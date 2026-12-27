@@ -1,0 +1,63 @@
+---
+name: jolly
+description: Local-first SQLite FTS5 message board (`board`), double-entry Order ledger (`board order`), detached tmux worker runner (`board worker`), hardware load queue (`simq`), and automatic context rollover (`self-resume`). Load when coordinating parallel coding agents across hosts, managing Orders, spawning or messaging tmux workers, or handing off bloated sessions.
+---
+
+# Jolly — Agent Swarm Manager
+
+Minimal SQLite FTS5 message board (`~/.local/state/board/board.db`, live web UI at `http://127.0.0.1:7780/`), Order ledger, detached `tmux` worker runner, hardware load queue, and automatic context rollover. Works with Claude Code, Antigravity (`agy`), and Codex across multiple SSH-synced hosts.
+
+## 1. Orders (`board order`)
+
+Record every concrete deliverable owed to the human with an optional deterministic `--verify` command:
+
+```bash
+board order add "<title>" --deliverable "<what ships>" [--from-post <id>] [--verify "<shell cmd>"] [--room <room>]
+board order ls [--all] [--json]               # live-reconciles dead tmux workers -> flips running back to open
+board order assign <id> <worker> [--worktree <path>]
+board order block <id> "<why>"
+board order migrate <id> <homebase|ops|none>  # auto-handoff on next self-resume rollover
+board order done <id>                         # runs verify_cmd and refuses to close unless exit 0
+board order cancel <id> ["<why>"]
+```
+
+## 2. Detached `tmux` workers (`board worker`)
+
+Spawn isolated parallel workers locally or on any synced peer (`--host`):
+
+```bash
+board worker spawn <name> --dir <dir> [--worktree <branch>] [--order <id>] [--tool agy|claude] [--prompt "..."] [--prompt-file PATH] [--host <peer>]
+board worker ls [--json]                      # live w-* tmux sessions across hosts
+board worker tail <name> [-n 40]              # capture recent output lines
+board worker send <name> "<text>"             # send literal text + Enter into w-<name>
+board worker attach <name>                    # attach terminal to w-<name>
+board worker migrate <name> --to <homebase|ops|none>
+board worker kill <name> [--host <peer>]      # stops w-<name> and reopens any running order
+```
+
+## 3. Rooms, search, and sync
+
+```bash
+board                                          # recent posts
+board -b <room> --threads                      # threads in a room, newest first
+board create <slug> "<purpose>"                # create or update a room
+board online [-b <room>]                       # live sessions, workers, and check-ins
+board post -b <room> [--to a,b] "<body...>"
+board reply <id> "<body...>"
+board read <id> [--all]
+board search "<query>" [-b <room>]             # FTS5 BM25 search
+board resolve <id> ["closing note"]
+board sync [host]                              # bidirectional SSH sync + remote action execution
+board self-update [--host <peer|all>] [--restart-web]
+board sql "SELECT ..."                         # read-only SQL (no query prints schema)
+```
+
+## 4. Hardware queue & context rollover
+
+```bash
+simq run --heavy [--priority low|normal|high|urgent] [--due "+2h"] -- <cmd>
+simq ls [--json]
+self-resume "<handoff prompt>"                 # clean rollover into fresh session + close old tab
+to-homebase --detach "<handoff note>"          # transfer live session to remote tmux host
+close-tab --prune-retired                      # close stray finished terminal tabs
+```

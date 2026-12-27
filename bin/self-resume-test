@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Unit tests for bin/self-resume."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "bin" / "self-resume"
+
+loader = importlib.machinery.SourceFileLoader("self_resume", str(BIN))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+sr = importlib.util.module_from_spec(spec)
+loader.exec_module(sr)
+
+failures = 0
+
+
+def check(name: str, cond: bool, detail: object = "") -> None:
+    global failures
+    if cond:
+        print(f"PASS  {name}")
+    else:
+        failures += 1
+        print(f"FAIL  {name}: {detail}")
+
+
+# 1. Resume marker and expect derivation
+check("ensure_resume_marker prepends marker when missing",
+      sr.ensure_resume_marker("Resume overlord work").startswith("<!-- resume-prompt -->\nResume overlord work"))
+check("ensure_resume_marker does not double-prepend",
+      sr.ensure_resume_marker("<!-- resume-prompt -->\nAlready marked").count("<!-- resume-prompt -->") == 1)
+check("derive_expect skips marker and markdown bullets",
+      sr.derive_expect("<!-- resume-prompt -->\n\n- Resume overlord coordination in agent-ops")
+      == "Resume overlord coordination in agent-op")
+check("shows matches wrapped text across whitespace",
+      sr.shows("  Resume  overlord\ncoordination   in agent-ops ", "Resume overlord coordination"))
+
+# 2. Tool detection
+check("detect_tool prefers ANTIGRAVITY_CONVERSATION_ID -> agy",
+      sr.detect_tool("", {"ANTIGRAVITY_CONVERSATION_ID": "abc"}) == "agy")
+check("detect_tool detects CLAUDE_CODE_SESSION_ID -> claude",
+      sr.detect_tool("", {"CLAUDE_CODE_SESSION_ID": "sid-1"}) == "claude")
+check("detect_tool honors explicit override",
+      sr.detect_tool("claude", {"ANTIGRAVITY_CONVERSATION_ID": "abc"}) == "claude")
+
+# 3. Parent process walk & inherited flag extraction (strips session/prompt/remote-control flags)
+fake_ps = {
+    1: (0, 86400, "/sbin/launchd"),
+    100: (1, 86400, "/usr/bin/login"),
+    200: (100, 86400, "-zsh"),
+    300: (200, 7200, "/opt/homebrew/bin/antigravity --dangerously-skip-permissions --model gemini-4-neon-high --add-dir /Users/dev/Projects --conversation old-cid --remote-control -i 'old prompt'"),
+    400: (300, 5, "zsh -c self-resume"),
+    500: (400, 2, "python3 self-resume"),
+    600: (300, 120, "zsh -c simq run --heavy -- bin/test"),
+    601: (300, 10, "python3 /Users/dev/Projects/agent-ops/bin/agy-bridge async-hook"),
+    602: (300, 28800, "node --test test/stale-orphan.test.js"),
+}
+apid, acmd, lineage = sr.find_enclosing_agent_pid("agy", ps_table=fake_ps, start_pid=500)
+check("find_enclosing_agent_pid finds antigravity pid and excludes self lineage",
+      apid == 300 and lineage == {400, 500}, (apid, lineage))
+
+flags = sr.extract_inherited_flags("agy", acmd)
+check("extract_inherited_flags keeps safe flags and drops --conversation/--remote-control/-i",
+      "--dangerously-skip-permissions" in flags
+      and "--model" in flags and "gemini-4-neon-high" in flags
+      and "--add-dir" in flags and "/Users/dev/Projects" in flags
+      and "--conversation" not in flags and "--remote-control" not in flags and "-i" not in flags,
+      flags)
+
+default_agy_flags = sr.extract_inherited_flags("agy", "/opt/homebrew/bin/antigravity")
+check("extract_inherited_flags defaults agy to --mode auto when none set",
+      default_agy_flags == ["--mode", "auto"], default_agy_flags)
+
+inline_settings = '{"preferredNotifChannel": "iterm2", "hooks": {"Stop": []}}'
+check("inline JSON settings are kept whole, though ps drops their quotes",
+      sr.extract_inherited_flags("claude", f"claude --settings {inline_settings} --model opus")
+      == ["--permission-mode", "auto", "--model", "opus", "--settings", inline_settings])
+check("inline settings ps cut short are left out",
+      sr.extract_inherited_flags("claude", 'claude --model opus --settings {"preferredNotif')
+      == ["--permission-mode", "auto", "--model", "opus"])
+check("a settings file is still inherited",
+      sr.extract_inherited_flags("claude", "claude --settings /tmp/s.json")
+      == ["--permission-mode", "auto", "--settings", "/tmp/s.json"])
+default_claude_flags = sr.extract_inherited_flags("claude", "claude --model opus")
+check("extract_inherited_flags defaults claude to --permission-mode auto and preserves --model",
+      default_claude_flags == ["--permission-mode", "auto", "--model", "opus"], default_claude_flags)
+
+# 4. Active subagent & sibling background process safety guard (both directions)
+with tempfile.TemporaryDirectory() as tmp:
+    fake_brain = Path(tmp) / "brain"
+    for cid in ("parent-self", "sub-running", "sub-idle"):
+        tp = fake_brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        tp.write_text(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 1000}) + "\n")
+
+    old_brain = os.environ.get("AGY_BRAIN_DIR")
+    os.environ["AGY_BRAIN_DIR"] = str(fake_brain)
+    try:
+        fake_env = {
+            "ANTIGRAVITY_CONVERSATION_ID": "parent-self",
+            "ANTIGRAVITY_LS_ADDRESS": "localhost:99999",
+            "ANTIGRAVITY_CSRF_TOKEN": "tok",
+        }
+        states = {"sub-running": "RUN_STATE_RUNNING", "sub-idle": "RUN_STATE_IDLE"}
+        convs, procs = sr.find_blocking_work(
+            "agy", env=fake_env, ps_table=fake_ps, start_pid=500,
+            run_state_fn=lambda cid, a, t: states.get(cid, ""),
+        )
+        check("find_blocking_work detects running subagent and sibling background task (ignoring agy-bridge async-hook)",
+              convs == ["sub-running"] and len(procs) == 1 and "pid=600" in procs[0],
+              (convs, procs))
+
+        # Control (opposite direction): when no subagents are running and no sibling tasks exist -> clean!
+        clean_ps = {k: v for k, v in fake_ps.items() if k != 600}
+        convs_ok, procs_ok = sr.find_blocking_work(
+            "agy", env=fake_env, ps_table=clean_ps, start_pid=500,
+            run_state_fn=lambda cid, a, t: "RUN_STATE_IDLE",
+        )
+        check("find_blocking_work returns empty when all subagents are idle and no sibling tasks run",
+              convs_ok == [] and procs_ok == [], (convs_ok, procs_ok))
+    finally:
+        if old_brain is None:
+            os.environ.pop("AGY_BRAIN_DIR", None)
+        else:
+            os.environ["AGY_BRAIN_DIR"] = old_brain
+
+# 5. Env scrubbing, board identity carry-over & shell command construction
+scrub = sr.scrub_env_args({"ANTIGRAVITY_CONVERSATION_ID": "x", "CLAUDE_CODE_SESSION_ID": "y", "PATH": "/usr/bin"})
+check("scrub_env_args unsets ANTIGRAVITY_* and CLAUDE_CODE_* and BOARD_AGENT/BOARD_ROOM",
+      "-u" in scrub and "ANTIGRAVITY_CONVERSATION_ID" in scrub and "CLAUDE_CODE_SESSION_ID" in scrub
+      and "BOARD_AGENT" in scrub and "BOARD_ROOM" in scrub,
+      scrub)
+
+with tempfile.TemporaryDirectory() as tmp:
+    import sqlite3 as _sq
+    db_file = Path(tmp) / "board.db"
+    c = _sq.connect(db_file)
+    c.execute("CREATE TABLE presence (handle TEXT, board TEXT, working_on TEXT, session_id TEXT, updated_at TEXT)")
+    c.execute("INSERT INTO presence VALUES ('overlord', 'agent-ops', 'Overlord coordination', 'sid-old', '2026-12-27T08:00:00Z')")
+    c.commit()
+    c.close()
+    check("read_board_identity reads checked-in handle and room from presence for current session",
+          sr.read_board_identity({"ANTIGRAVITY_CONVERSATION_ID": "sid-old"}, db_path=db_file)
+          == ("overlord", "agent-ops", "Overlord coordination"))
+    check("read_board_identity falls back to BOARD_AGENT when session has no presence row",
+          sr.read_board_identity({"ANTIGRAVITY_CONVERSATION_ID": "sid-other", "BOARD_AGENT": "@lead", "BOARD_ROOM": "mix"}, db_path=db_file)
+          == ("lead", "mix", ""))
+    check("read_board_identity returns empty when neither presence nor BOARD_AGENT is set",
+          sr.read_board_identity({"ANTIGRAVITY_CONVERSATION_ID": "sid-other"}, db_path=db_file)
+          == ("", "", ""))
+
+cmd = sr.build_shell_command(
+    tool="agy", cwd="/tmp", flags=["--dangerously-skip-permissions"],
+    prompt_file="/tmp/self-resume-123.txt", title="overlord",
+    board_agent="overlord", board_room="agent-ops", board_task="Overlord coordination",
+    env={"SHELL": "/bin/zsh", "ANTIGRAVITY_CONVERSATION_ID": "old"},
+)
+check("build_shell_command reads and removes temp prompt file, sets tab-title, scrubs env, carries BOARD_AGENT/ROOM, uses -i, and auto-closes cleanly on exit 0",
+      "tab-title" in cmd and "overlord" in cmd
+      and 'rm -f /tmp/self-resume-123.txt' in cmd
+      and "-u ANTIGRAVITY_CONVERSATION_ID" in cmd
+      and "BOARD_AGENT=overlord" in cmd and "BOARD_ROOM=agent-ops" in cmd
+      and '-i "$_sr_prompt"' in cmd
+      and "close-tab" in cmd and 'if [ "$_sr_rc" -eq 0 ]' in cmd,
+      cmd)
+
+cmd_plain = sr.build_shell_command(
+    tool="agy", cwd="/tmp", flags=["--mode", "auto"],
+    prompt_file="/tmp/self-resume-456.txt",
+    env={"SHELL": "/bin/zsh"},
+)
+check("build_shell_command omits BOARD_AGENT assignment when no handle is carried",
+      "BOARD_AGENT=" not in cmd_plain, cmd_plain)
+
+# 6. End-to-end CLI --dry-run (safe: opens/closes nothing)
+dry = subprocess.run(
+    [sys.executable, str(BIN), "--dry-run", "--force", "--tool", "agy", "--title", "overlord", "Resume task 42"],
+    env={**os.environ, "BOARD_HOST": "homebase"},
+    capture_output=True, text=True,
+)
+check("CLI --dry-run exits 0 and emits structured JSON plan",
+      dry.returncode == 0 and json.loads(dry.stdout).get("title") == "overlord"
+      and json.loads(dry.stdout).get("expect") == "Resume task 42"
+      and json.loads(dry.stdout).get("migration") is None,
+      dry.stdout + dry.stderr)
+
+# 7. Battery parsing & migration decision logic (bidirectional)
+b_ac_full = sr.parse_battery_status("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t88%; charging; 0:20 remaining present: true\n")
+b_ac_dead = sr.parse_battery_status("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t7%; AC attached; not charging present: true\n")
+b_batt_mid = sr.parse_battery_status("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t64%; discharging; 3:10 remaining present: true\n")
+b_batt_low = sr.parse_battery_status("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t14%; discharging; 0:30 remaining present: true\n")
+b_desktop = sr.parse_battery_status("Now drawing from 'AC Power'\n")
+
+check("battery_should_migrate triggers on battery power and <20% (including AC not charging), stays local on healthy AC or desktop",
+      sr.battery_should_migrate(b_ac_full)[0] is False
+      and sr.battery_should_migrate(b_desktop)[0] is False
+      and sr.battery_should_migrate(b_ac_dead)[0] is True and "7%" in sr.battery_should_migrate(b_ac_dead)[1]
+      and sr.battery_should_migrate(b_batt_mid)[0] is True and "battery" in sr.battery_should_migrate(b_batt_mid)[1]
+      and sr.battery_should_migrate(b_batt_low)[0] is True and "14%" in sr.battery_should_migrate(b_batt_low)[1],
+      (b_ac_full, b_ac_dead, b_batt_mid, b_batt_low, b_desktop))
+
+# 8. Deterministic end-to-end self-resume migration routing (mocking to-homebase, homebase-up, pmset)
+with tempfile.TemporaryDirectory(prefix="sr-mig-") as mtmp:
+    mp = Path(mtmp)
+    db_file = mp / "board.db"
+    mig_dir = mp / "migrate"
+    mig_dir.mkdir(parents=True, exist_ok=True)
+    to_hb_log = mp / "to-homebase.log"
+
+    def make_exec(path: Path, body: str) -> Path:
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return path
+
+    hb_up_ok = make_exec(mp / "hb-up-ok", "exit 0\n")
+    hb_up_fail = make_exec(mp / "hb-up-fail", "exit 1\n")
+    pmset_ac_ok = make_exec(mp / "pmset-ac-ok", "printf \"Now drawing from 'AC Power'\\n -InternalBattery-0 (id=1)\\t88%%; charging; 0:20 remaining present: true\\n\"\n")
+    pmset_low = make_exec(mp / "pmset-low", "printf \"Now drawing from 'AC Power'\\n -InternalBattery-0 (id=1)\\t7%%; AC attached; not charging present: true\\n\"\n")
+    fake_to_hb_ok = make_exec(
+        mp / "to-homebase-ok",
+        f'python3 -c "import json,sys; open({str(to_hb_log)!r}, \'w\').write(json.dumps(sys.argv[1:]))" "$@"\n'
+        'echo "Transferred agy session demo1234 -> homebase tmux:hb-agent-ops-demo12"\n'
+        'exit 0\n',
+    )
+    fake_to_hb_fail = make_exec(mp / "to-homebase-fail", "echo 'ssh failed' >&2; exit 2\n")
+
+    import sqlite3 as _sq
+    c = _sq.connect(db_file)
+    c.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, uid TEXT, post_id INTEGER, title TEXT, ben_words TEXT, "
+        "deliverable TEXT, verify_cmd TEXT, status TEXT, worker TEXT, worktree TEXT, host TEXT, room TEXT, "
+        "note TEXT, migrate_to TEXT, created_at TEXT, updated_at TEXT, delivered_at TEXT)"
+    )
+    c.execute(
+        "INSERT INTO orders VALUES (42, 'lap-42', NULL, 'Migrate test', '', 'deliv', '', 'running', 'w-mig', '', "
+        "'dev-laptop', 'agent-ops', '', 'homebase', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z', '')"
+    )
+    c.commit()
+    c.close()
+    (mig_dir / "w-mig").write_text("homebase\n")
+
+    base_mig_env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("TMUX", "TMUX_PANE", "ITERM_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+    }
+    base_mig_env.update({
+        "BOARD_DB": str(db_file),
+        "BOARD_HOST": "dev-laptop",
+        "BOARD_NO_SYNC": "1",
+        "BOARD_WORKER": "w-mig",
+        "ANTIGRAVITY_CONVERSATION_ID": "deadbeef-1234-5678-90ab-cdef12345678",
+        "HOMEBASE_UP": str(hb_up_ok),
+        "SELF_RESUME_PMSET": str(pmset_ac_ok),
+        "SELF_RESUME_TO_HOMEBASE": str(fake_to_hb_ok),
+        "SELF_RESUME_BOARD_BIN": str(mp / "no-board"),
+    })
+
+    # 8a. Order marked migrate_to=homebase -> calls to-homebase --detach and clears migrate_to + marker
+    r_hb = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--no-close", "--tool", "agy", "Resume order 42 work"],
+        env=base_mig_env, capture_output=True, text=True,
+    )
+    called_args = json.loads(to_hb_log.read_text()) if to_hb_log.is_file() else []
+    c = _sq.connect(db_file)
+    after_mig = c.execute("SELECT migrate_to FROM orders WHERE id = 42").fetchone()[0]
+    c.close()
+    check("self-resume on laptop auto-hands off when order migrate_to=homebase and clears migrate_to + marker",
+          r_hb.returncode == 0
+          and called_args[:6] == ["--detach", "--no-close", "--agy", "deadbeef-1234-5678-90ab-cdef12345678", "--worker", "w-mig"]
+          and "Resume order 42 work" in called_args[6]
+          and after_mig == ""
+          and not (mig_dir / "w-mig").exists(),
+          {"rc": r_hb.returncode, "out": r_hb.stdout, "err": r_hb.stderr, "args": called_args, "after": after_mig})
+
+    # 8b. Order marked migrate_to=ops -> hands off to homebase with [MIGRATE_TARGET=ops] batch directive and clears migrate_to
+    to_hb_log.unlink(missing_ok=True)
+    c = _sq.connect(db_file)
+    c.execute("UPDATE orders SET migrate_to = 'ops' WHERE id = 42")
+    c.commit(); c.close()
+    r_ops = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--no-close", "--tool", "agy", "Finish cno render"],
+        env=base_mig_env, capture_output=True, text=True,
+    )
+    ops_args = json.loads(to_hb_log.read_text()) if to_hb_log.is_file() else []
+    c = _sq.connect(db_file)
+    after_ops = c.execute("SELECT migrate_to FROM orders WHERE id = 42").fetchone()[0]
+    c.close()
+    check("self-resume routes migrate_to=ops through homebase with ops directive and clears migrate_to",
+          r_ops.returncode == 0
+          and len(ops_args) == 7
+          and ops_args[4:6] == ["--worker", "w-mig"]
+          and "[MIGRATE_TARGET=ops]" in ops_args[6] and "ops" in ops_args[6]
+          and "Finish cno render" in ops_args[6]
+          and after_ops == "",
+          {"rc": r_ops.returncode, "args": ops_args, "after": after_ops, "err": r_ops.stderr})
+
+    # 8c. Failure control: if to-homebase fails, exits non-zero and preserves migrate_to
+    c = _sq.connect(db_file)
+    c.execute("UPDATE orders SET migrate_to = 'homebase' WHERE id = 42")
+    c.commit(); c.close()
+    r_fail = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--no-close", "--tool", "agy", "Retry handoff"],
+        env={**base_mig_env, "SELF_RESUME_TO_HOMEBASE": str(fake_to_hb_fail)},
+        capture_output=True, text=True,
+    )
+    c = _sq.connect(db_file)
+    kept_mig = c.execute("SELECT migrate_to FROM orders WHERE id = 42").fetchone()[0]
+    c.close()
+    check("self-resume keeps migrate_to intact when to-homebase fails",
+          r_fail.returncode != 0 and kept_mig == "homebase",
+          {"rc": r_fail.returncode, "kept": kept_mig, "err": r_fail.stderr})
+
+    # 8d. Low battery (<20%, AC not charging) triggers automatic handoff even with migrate_to cleared
+    to_hb_log.unlink(missing_ok=True)
+    c = _sq.connect(db_file)
+    c.execute("UPDATE orders SET migrate_to = '' WHERE id = 42")
+    c.commit(); c.close()
+    r_batt = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--no-close", "--tool", "agy", "Battery handoff prompt"],
+        env={**base_mig_env, "SELF_RESUME_PMSET": str(pmset_low)},
+        capture_output=True, text=True,
+    )
+    batt_args = json.loads(to_hb_log.read_text()) if to_hb_log.is_file() else []
+    check("self-resume auto-hands off on critically low laptop battery (7% not charging)",
+          r_batt.returncode == 0 and len(batt_args) == 7 and batt_args[4:6] == ["--worker", "w-mig"] and "Battery handoff prompt" in batt_args[6],
+          {"rc": r_batt.returncode, "args": batt_args, "err": r_batt.stderr})
+
+    # 8e. Controls (opposite directions): --local opt-out, unreachable homebase fallback, and running on homebase itself
+    r_local = subprocess.run(
+        [sys.executable, str(BIN), "--dry-run", "--force", "--local", "--tool", "agy", "Stay local"],
+        env={**base_mig_env, "SELF_RESUME_PMSET": str(pmset_low)},
+        capture_output=True, text=True,
+    )
+    r_offline = subprocess.run(
+        [sys.executable, str(BIN), "--dry-run", "--force", "--tool", "agy", "Offline laptop"],
+        env={**base_mig_env, "SELF_RESUME_PMSET": str(pmset_low), "HOMEBASE_UP": str(hb_up_fail)},
+        capture_output=True, text=True,
+    )
+    r_on_hb = subprocess.run(
+        [sys.executable, str(BIN), "--dry-run", "--force", "--tool", "agy", "Already homebase"],
+        env={**base_mig_env, "BOARD_HOST": "homebase", "SELF_RESUME_PMSET": str(pmset_low)},
+        capture_output=True, text=True,
+    )
+    j_local = json.loads(r_local.stdout)
+    j_offline = json.loads(r_offline.stdout)
+    j_on_hb = json.loads(r_on_hb.stdout)
+    check("self-resume stays local with --local, falls back when homebase is unreachable, and never migrates from homebase",
+          j_local.get("migration") is None and j_local.get("backend") != "to-homebase"
+          and j_offline.get("migration", {}).get("reachable") is False and j_offline.get("backend") != "to-homebase"
+          and j_on_hb.get("migration") is None and j_on_hb.get("backend") != "to-homebase",
+          {"local": j_local, "offline": j_offline, "on_hb": j_on_hb})
+
+    # 8f. Session without order uses migrate/<session> marker file and clears it on handoff
+    to_hb_log.unlink(missing_ok=True)
+    sess_marker = mig_dir / "solo-sess-1234-5678-90ab-cdef12345678"
+    sess_marker.write_text("homebase\n")
+    solo_env = {
+        **base_mig_env,
+        "BOARD_WORKER": "",
+        "ANTIGRAVITY_CONVERSATION_ID": "solo-sess-1234-5678-90ab-cdef12345678",
+    }
+    r_solo = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--no-close", "--tool", "agy", "Solo session handoff"],
+        env=solo_env, capture_output=True, text=True,
+    )
+    check("self-resume honors migrate/<session> marker for sessions without an order and removes it after handoff",
+          r_solo.returncode == 0 and to_hb_log.is_file() and not sess_marker.exists(),
+          {"rc": r_solo.returncode, "exists": sess_marker.exists(), "err": r_solo.stderr})
+
+    # 8g. Bidirectional tab-close check on handoff: closes exact ITERM_SESSION_ID by default, skips with --no-close
+    close_log = mp / "close-tab.log"
+    fake_close = make_exec(
+        mp / "fake-close-tab",
+        f'python3 -c "import json,sys; open({str(close_log)!r}, \'w\').write(json.dumps(sys.argv[1:]))" "$@"\nexit 0\n',
+    )
+    iterm_mig_env = {
+        **base_mig_env,
+        "ITERM_SESSION_ID": "w0t0p0:ITERM-OLD-999",
+        "SELF_RESUME_PMSET": str(pmset_low),
+        "SELF_RESUME_CLOSE_TAB": str(fake_close),
+    }
+    r_close_yes = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--tool", "agy", "Handoff and close"],
+        env=iterm_mig_env, capture_output=True, text=True,
+    )
+    close_args = json.loads(close_log.read_text()) if close_log.is_file() else []
+    close_log.unlink(missing_ok=True)
+    r_close_no = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--no-close", "--tool", "agy", "Handoff keep tab"],
+        env=iterm_mig_env, capture_output=True, text=True,
+    )
+    check("self-resume passes explicit --session to close-tab on handoff and skips it with --no-close",
+          r_close_yes.returncode == 0 and close_args == ["--session", "ITERM-OLD-999"]
+          and r_close_no.returncode == 0 and not close_log.exists(),
+          {"yes": r_close_yes.returncode, "args": close_args, "no": r_close_no.returncode, "no_exists": close_log.exists()})
+
+sys.exit(1 if failures else 0)

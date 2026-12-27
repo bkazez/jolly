@@ -1,0 +1,877 @@
+#!/usr/bin/env python3
+"""Transfer an agy or claude session to homebase and interact with it there.
+
+Usage:
+  to-homebase [NOTE...]            transfer current session (agy or claude) to homebase
+  to-homebase --open [NOTE...]     transfer and open a new iTerm2 tab attached to it
+  to-homebase --detach [NOTE...]   transfer without attaching (default when non-interactive)
+  to-homebase --attach [NOTE...]   transfer and attach in this terminal (default when TTY)
+  to-homebase --agy [ID] [NOTE...] transfer a specific (or latest for $PWD) agy session
+  to-homebase --claude [ID]        transfer a specific (or latest for $PWD) claude session
+  to-homebase --worker NAME        preserve board worker name `w-NAME` on homebase & clean up local pane
+  to-homebase ls                   list live transferred sessions on homebase
+  to-homebase attach [NAME]        attach to a homebase session (auto-reconnects on wifi drops)
+  to-homebase stop NAME            stop a transferred tmux session on homebase
+
+Sessions run inside tmux on homebase so they survive laptop sleep, battery death and
+airplane wifi dropouts. `attach` uses keepalive SSH and reconnects automatically when
+the connection drops; detach cleanly with Ctrl-b d.
+"""
+import glob
+import json
+import os
+import re
+import shlex
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path.home()
+HOST = os.environ.get("HOMEBASE_HOST", "homebase")
+GEMINI_DIR = Path(os.environ.get("TO_HOMEBASE_GEMINI", HOME / ".gemini" / "antigravity-cli"))
+OPEN_TAB = Path(os.environ.get("JOLLY_OPEN_TAB", str(HOME / "bin" / "open-tab")))
+BIN_DIR = Path(__file__).resolve().parent
+GUARDED_REPOS_FILE = BIN_DIR.parent / "lib" / "guarded-repos"
+HOMEBASE_UP = BIN_DIR / "homebase-up"
+CLOSE_TAB = BIN_DIR / "close-tab"
+DEFAULT_GUARDED_REPOS = ("secrets", "infra", "billing")
+REMOTE_PATH = "$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+EXPECT_TIMEOUT = 45
+SSH_OPTS = [
+    "-o", "ServerAliveInterval=10",
+    "-o", "ServerAliveCountMax=3",
+    "-o", "ConnectTimeout=10",
+    "-o", "TCPKeepAlive=yes",
+]
+
+
+def guarded_repos():
+    if GUARDED_REPOS_FILE.is_file():
+        names = [
+            line.strip()
+            for line in GUARDED_REPOS_FILE.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        if names:
+            return tuple(names)
+    return DEFAULT_GUARDED_REPOS
+
+
+def is_guarded_repo(repo_or_path):
+    """True when `repo_or_path` is (or sits inside) a guarded repo or its worktree."""
+    guarded = guarded_repos()
+    for part in Path(str(repo_or_path)).parts:
+        for name in guarded:
+            if part == name or part.startswith(f"{name}-"):
+                return True
+    return False
+
+
+def agy_launch_flags(repo_or_path):
+    flags = ["--mode", "auto"]
+    if not is_guarded_repo(repo_or_path):
+        flags.append("--dangerously-skip-permissions")
+    flags.extend(["--add-dir", '"$HOME/Projects"'])
+    return flags
+
+
+def ensure_remote_trusted(rdir):
+    """Pre-trust `rdir` in homebase's agy settings so detached transfers never stall on a first-time trust prompt."""
+    script = (
+        "import json, os, pathlib; "
+        "p = pathlib.Path.home() / '.gemini/antigravity-cli/settings.json'; "
+        "p.parent.mkdir(parents=True, exist_ok=True); "
+        "d = json.loads(p.read_text()) if p.exists() else {}; "
+        "target = os.path.realpath(os.path.expandvars(os.environ['HB_TRUST_DIR'])); "
+        "tw = d.setdefault('trustedWorkspaces', []); "
+        "target not in tw and (tw.append(target), p.write_text(json.dumps(d, indent=2) + '\\n'))"
+    )
+    ssh(f'HB_TRUST_DIR="{rdir}" python3 -c {shlex.quote(script)}')
+
+
+def on_homebase():
+    return socket.gethostname().lower().startswith("homebase")
+
+
+def homebase_reachable():
+    if on_homebase():
+        return True
+    probe = Path(os.environ.get("HOMEBASE_UP", str(HOMEBASE_UP)))
+    if not probe.is_file():
+        return True
+    return subprocess.run([str(probe), "-q", HOST], check=False).returncode == 0
+
+
+def require_homebase(tool="to-homebase"):
+    if not homebase_reachable():
+        sys.exit(f"{tool}: {HOST} is unreachable — run this work locally instead.")
+
+
+def ssh(*cmd, capture=True, tty=False):
+    args = ["ssh", *SSH_OPTS]
+    if tty:
+        args.append("-t")
+    remote = f"export PATH={REMOTE_PATH}; " + " ".join(cmd)
+    args.extend([HOST, remote])
+    return subprocess.run(args, capture_output=capture, text=True)
+
+
+def scp(local_path, remote_path):
+    return subprocess.run(
+        ["scp", "-q", *SSH_OPTS, str(local_path), f"{HOST}:{remote_path}"],
+        capture_output=True, text=True,
+    )
+
+
+def safe_name(repo, sid):
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", repo).strip("-")[:16] or "work"
+    return f"hb-{slug}-{sid[:6]}"
+
+
+def normalize_worker_name(raw):
+    clean = (raw or "").strip()
+    if not clean:
+        return None
+    if clean.startswith("w-"):
+        clean = clean[2:]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,48}", clean):
+        sys.exit(f"to-homebase: invalid worker name: {raw!r}")
+    return f"w-{clean}"
+
+
+def current_tmux_session(env=None):
+    env = os.environ if env is None else env
+    if not env.get("TMUX"):
+        return None
+    cmd = ["tmux", "display-message", "-p"]
+    if env.get("TMUX_PANE"):
+        cmd.extend(["-t", env["TMUX_PANE"]])
+    cmd.append("#S")
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+        if res.returncode == 0:
+            sess = res.stdout.strip()
+            return sess or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def detect_worker_session(explicit_worker=None, env=None):
+    """Return canonical `w-<name>` if migrating a board worker, else None."""
+    env = os.environ if env is None else env
+    if explicit_worker:
+        return normalize_worker_name(explicit_worker)
+    bw = (env.get("BOARD_WORKER") or "").strip()
+    if bw:
+        return normalize_worker_name(bw)
+    sess = current_tmux_session(env)
+    if sess and sess.startswith("w-"):
+        return normalize_worker_name(sess)
+    return None
+
+
+def board_bin_path():
+    override = (os.environ.get("TO_HOMEBASE_BOARD") or "").strip()
+    if override:
+        p = Path(override)
+        return p if p.is_file() else None
+    sibling = Path(__file__).resolve().parent / "board"
+    if sibling.is_file():
+        return sibling
+    cand = HOME / "bin" / "board"
+    return cand if cand.is_file() else None
+
+
+def clear_local_migrate_marker(worker_sess):
+    if not worker_sess:
+        return
+    dbp = Path(os.environ.get("BOARD_DB", str(HOME / ".local" / "state" / "board" / "board.db"))).expanduser()
+    marker = dbp.parent / "migrate" / worker_sess
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def migrate_worker_order(worker_sess):
+    """Update linked active orders on homebase (`orders.host='homebase'`, clear `migrate_to`) and sync."""
+    if not worker_sess:
+        return []
+    clear_local_migrate_marker(worker_sess)
+    board_bin = board_bin_path()
+    if board_bin:
+        subprocess.run([str(board_bin), "sync", "--quiet"], check=False, capture_output=True, timeout=15)
+    updated = []
+    ls_res = ssh("~/bin/board order ls --json 2>/dev/null || true")
+    if ls_res.returncode == 0 and ls_res.stdout.strip():
+        try:
+            orders = json.loads(ls_res.stdout)
+        except ValueError:
+            orders = []
+        if isinstance(orders, list):
+            for o in orders:
+                if isinstance(o, dict) and o.get("worker") == worker_sess and o.get("id") is not None:
+                    oid = int(o["id"])
+                    upd = ssh(
+                        f"~/bin/board order assign {oid} {shlex.quote(worker_sess)} >/dev/null && "
+                        f"~/bin/board order migrate {oid} none >/dev/null"
+                    )
+                    if upd.returncode == 0:
+                        updated.append(oid)
+    if board_bin:
+        subprocess.run([str(board_bin), "sync", "--quiet"], check=False, capture_output=True, timeout=15)
+    return updated
+
+
+def kill_local_worker_session(worker_sess, env=None):
+    """Kill the old local `w-*` tmux session after remote `w-*` is confirmed live."""
+    if not worker_sess or on_homebase():
+        return False
+    env = os.environ if env is None else env
+    has = subprocess.run(["tmux", "has-session", "-t", f"={worker_sess}"], capture_output=True, text=True)
+    if has.returncode != 0:
+        return False
+    board_bin = board_bin_path()
+    inside_self = current_tmux_session(env) == worker_sess
+    if inside_self:
+        delay = max(0.0, float(env.get("TO_HOMEBASE_KILL_DELAY", "2")))
+        code = (
+            "import subprocess, sys, time\n"
+            "time.sleep(float(sys.argv[1]))\n"
+            "subprocess.run(['tmux', 'kill-session', '-t', '=' + sys.argv[2]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "if sys.argv[3]:\n"
+            "    subprocess.run([sys.argv[3], 'sync', '--quiet'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        )
+        subprocess.Popen(
+            [sys.executable, "-c", code, str(delay), worker_sess, str(board_bin or "")],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        close_worker_tabs(worker_sess)
+        return True
+    killed = subprocess.run(["tmux", "kill-session", "-t", f"={worker_sess}"], capture_output=True, text=True).returncode == 0
+    if killed:
+        close_worker_tabs(worker_sess)
+        if board_bin:
+            subprocess.run([str(board_bin), "sync", "--quiet"], check=False, capture_output=True, timeout=15)
+    return killed
+
+
+def remote_cwd(local_cwd):
+    """Map local directory to its homebase equivalent (relative to $HOME)."""
+    p = Path(local_cwd).resolve()
+    try:
+        rel = p.relative_to(HOME.resolve())
+        return f"$HOME/{rel}"
+    except ValueError:
+        return "$HOME/Projects"
+
+
+def resolve_remote_dir(local_cwd):
+    """Return a directory that exists on homebase, falling back from worktrees to base repo."""
+    target = remote_cwd(local_cwd)
+    base = Path(local_cwd).resolve().name
+    candidates = [target]
+    # Worktree named <repo>-<branch> -> try $HOME/Projects/<repo>
+    if "-" in base and target.startswith("$HOME/Projects/"):
+        parts = base.split("-")
+        for i in range(len(parts) - 1, 0, -1):
+            candidates.append(f"$HOME/Projects/{'-'.join(parts[:i])}")
+    candidates.append("$HOME/Projects")
+    check = " || ".join(f'[ -d "{c}" ] && echo "{c}"' for c in candidates)
+    res = ssh(f"({check}) | head -1")
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    return "$HOME/Projects"
+
+
+def find_agy_session(explicit_id=None, cwd=None):
+    """Locate (conversation_id, transcript_path) for an agy session."""
+    cid = explicit_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    if cid:
+        matches = sorted(
+            GEMINI_DIR.glob(f"brain/{cid}*/.system_generated/logs/transcript.jsonl"),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        if not matches:
+            return None, None
+        return matches[0].parents[2].name, matches[0]
+
+    db = GEMINI_DIR / "conversation_summaries.db"
+    if db.exists():
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            rows = con.execute(
+                "SELECT conversation_id, workspace_uris FROM conversation_summaries "
+                "ORDER BY last_modified_time DESC LIMIT 30"
+            ).fetchall()
+            con.close()
+            cwd_raw = str(Path(cwd or os.getcwd()))
+            cwd_norm = str(Path(cwd or os.getcwd()).resolve())
+            for conv_id, uris in rows:
+                u = uris or ""
+                if cwd_raw in u or cwd_norm in u:
+                    tp = GEMINI_DIR / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+                    if tp.exists():
+                        return conv_id, tp
+            for conv_id, _ in rows:
+                tp = GEMINI_DIR / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+                if tp.exists():
+                    return conv_id, tp
+        except sqlite3.Error:
+            pass
+
+    all_tp = sorted(
+        GEMINI_DIR.glob("brain/*/.system_generated/logs/transcript.jsonl"),
+        key=lambda p: p.stat().st_mtime, reverse=True,
+    )
+    if all_tp:
+        return all_tp[0].parents[2].name, all_tp[0]
+    return None, None
+
+
+def claude_slug(cwd):
+    return "-" + str(Path(cwd).resolve()).lstrip("/").replace("/", "-")
+
+
+def find_claude_session(explicit_id=None, cwd=None):
+    """Locate (session_id, transcript_path) for a Claude Code session."""
+    sid = explicit_id or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    patterns = (
+        [str(HOME / ".claude*" / "projects" / "*" / f"{sid}*.jsonl")]
+        if sid else
+        [str(HOME / ".claude*" / "projects" / claude_slug(cwd or os.getcwd()) / "*.jsonl")]
+    )
+    hits = [Path(p) for pat in patterns for p in glob.glob(pat)]
+    hits = [p for p in hits if p.is_file()]
+    if not hits:
+        return None, None
+    newest = max(hits, key=lambda p: p.stat().st_mtime)
+    return newest.stem, newest
+
+
+def detect_session(kind=None, explicit_id=None, cwd=None):
+    """Return (kind, sid, transcript_path) for the active or newest session in cwd."""
+    if kind == "agy":
+        sid, path = find_agy_session(explicit_id, cwd)
+        return ("agy", sid, path) if sid else (None, None, None)
+    if kind == "claude":
+        sid, path = find_claude_session(explicit_id, cwd)
+        return ("claude", sid, path) if sid else (None, None, None)
+
+    if os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        sid, path = find_agy_session(None, cwd)
+        if sid:
+            return "agy", sid, path
+    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        sid, path = find_claude_session(None, cwd)
+        if sid:
+            return "claude", sid, path
+
+    a_sid, a_path = find_agy_session(None, cwd)
+    c_sid, c_path = find_claude_session(None, cwd)
+    if a_path and c_path:
+        return ("agy", a_sid, a_path) if a_path.stat().st_mtime >= c_path.stat().st_mtime else ("claude", c_sid, c_path)
+    if a_path:
+        return "agy", a_sid, a_path
+    if c_path:
+        return "claude", c_sid, c_path
+    return None, None, None
+
+
+def build_agy_prompt(sid, remote_transcript, note=""):
+    parts = [
+        f"Resume from laptop agy session {sid}: load the resume-agy skill and read the "
+        f"transferred transcript at {remote_transcript} (newest entries at the end: "
+        f"jq -r 'select(.source==\"USER_EXPLICIT\" or .type==\"PLANNER_RESPONSE\") | "
+        f"\"\\(.source // .type): \\(.content // empty)\"' {remote_transcript} | tail -c 60000). "
+        f"Pick up directly where it left off without redoing finished commits."
+    ]
+    if note:
+        parts.append(f"Continue with: {note}")
+    return " ".join(parts)
+
+
+def tmux_target(name, pane=False):
+    # shlex.quote leaves leading '=' unquoted because POSIX sh treats '=' as safe,
+    # while remote zsh expands '=name' as command-path lookup. Always single-quote it.
+    raw = f"={name}:" if pane else f"={name}"
+    return "'" + raw.replace("'", "'\"'\"'") + "'"
+
+
+def wait_for_pane(session_name, needle, timeout=EXPECT_TIMEOUT):
+    squash = lambda s: "".join(s.split())
+    want = squash(needle)
+    trust_prompt = squash("Do you trust the contents of this project?")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        res = ssh(f"tmux capture-pane -p -J -S -200 -t {tmux_target(session_name, pane=True)} 2>/dev/null || true")
+        if res.returncode == 0:
+            screen = squash(res.stdout)
+            if want in screen:
+                return "ready"
+            if trust_prompt in screen:
+                return "trust"
+        time.sleep(2)
+    return "timeout"
+
+
+def transfer_agy(sid, transcript_path, cwd, note="", worker=None):
+    require_homebase()
+    worker_sess = normalize_worker_name(worker) if worker else None
+    rdir = resolve_remote_dir(cwd)
+    repo = Path(rdir.replace("$HOME", str(HOME))).name
+    session_name = worker_sess or safe_name(repo, sid)
+    remote_dir = "$HOME/.gemini/antigravity-cli/handoffs"
+    remote_transcript = f"~/.gemini/antigravity-cli/handoffs/{sid}.jsonl"
+    remote_prompt_file = f"~/.gemini/antigravity-cli/handoffs/{sid}.prompt"
+
+    mk = ssh(f"mkdir -p {remote_dir}")
+    if mk.returncode != 0:
+        sys.exit(f"to-homebase: cannot reach {HOST}: {mk.stderr.strip()}")
+
+    cp = scp(transcript_path, f".gemini/antigravity-cli/handoffs/{sid}.jsonl")
+    if cp.returncode != 0:
+        sys.exit(f"to-homebase: transcript copy failed: {cp.stderr.strip()}")
+
+    prompt = build_agy_prompt(sid, remote_transcript, note)
+    with tempfile.NamedTemporaryFile("w", delete=False, prefix="hb-prompt-", suffix=".txt") as f:
+        f.write(prompt)
+        local_prompt = f.name
+    try:
+        cp2 = scp(local_prompt, f".gemini/antigravity-cli/handoffs/{sid}.prompt")
+        if cp2.returncode != 0:
+            sys.exit(f"to-homebase: prompt copy failed: {cp2.stderr.strip()}")
+    finally:
+        os.unlink(local_prompt)
+
+    check_existing = ssh(f"tmux has-session -t {tmux_target(session_name)} 2>/dev/null")
+    if check_existing.returncode == 0:
+        print(f"Session {session_name} is already running on {HOST}.")
+        if worker_sess:
+            migrate_worker_order(worker_sess)
+            kill_local_worker_session(worker_sess)
+        return session_name, None
+
+    if not is_guarded_repo(rdir) and not is_guarded_repo(cwd):
+        ensure_remote_trusted(rdir)
+
+    flags = " ".join(agy_launch_flags(rdir if is_guarded_repo(rdir) else cwd))
+    worker_env = f"export BOARD_CAPTURE_CHAT=0 BOARD_WORKER={shlex.quote(worker_sess)}; " if worker_sess else ""
+    inner = (
+        f'{worker_env}cd {rdir} && '
+        f'PROMPT="$(cat {remote_prompt_file})" && '
+        f'agy {flags} -i "$PROMPT"; '
+        f'_hb_rc=$?; if [ "$_hb_rc" -ne 0 ]; then exec $SHELL -l; fi'
+    )
+    start = ssh(
+        f"tmux new-session -d -s {shlex.quote(session_name)} "
+        f"zsh -lic {shlex.quote(inner)}"
+    )
+    if start.returncode != 0:
+        sys.exit(f"to-homebase: failed to start tmux session: {start.stderr.strip()}")
+
+    state = wait_for_pane(session_name, f"Resume from laptop agy session {sid[:8]}")
+    if state == "trust":
+        print(f"Workspace trust prompt waiting in {session_name} on {HOST} — press Enter once in the tab to confirm.")
+    elif state != "ready":
+        pane = ssh(f"tmux capture-pane -p -t {tmux_target(session_name, pane=True)} 2>/dev/null | tail -n 15")
+        sys.exit(
+            f"to-homebase: tmux session {session_name} started on {HOST} but agy did not show the prompt "
+            f"within {EXPECT_TIMEOUT}s.\nLast pane output:\n{pane.stdout}"
+        )
+    # Record the moved session on both hosts so retired-tab pruners and board presence know it migrated.
+    board_bin = board_bin_path()
+    if board_bin:
+        handle = subprocess.run([str(board_bin), "_name", sid], capture_output=True, text=True).stdout.strip()
+        mark = f"_moved {shlex.quote(sid)} {HOST} {shlex.quote(handle)}"
+        ssh(f"~/bin/board {mark} 2>/dev/null || true")
+        subprocess.run([str(board_bin), *shlex.split(mark)], check=False, capture_output=True)
+    if worker_sess:
+        migrate_worker_order(worker_sess)
+        kill_local_worker_session(worker_sess)
+    return session_name, None
+
+
+SCRATCH = re.compile(r"/private/tmp/claude-\d+/s/\d+/scratchpad")
+
+
+def git(where, *args):
+    return subprocess.run(["git", "-C", str(where), *args], capture_output=True, text=True).stdout.strip()
+
+
+def places(transcript_path):
+    """The git worktrees a session worked in, and the scratch folder it used most."""
+    folders, scratch = {}, {}
+    for line in open(transcript_path, errors="ignore"):
+        for m in SCRATCH.findall(line):
+            scratch[m] = scratch.get(m, 0) + 1
+        try:
+            where = json.loads(line).get("cwd")
+        except ValueError:
+            continue
+        if where:
+            folders[where] = True
+    worktrees = {}
+    for where in folders:
+        if Path(where).is_dir():
+            top = git(where, "rev-parse", "--show-toplevel")
+            if top and (Path(top) / ".git").is_file():  # a linked worktree; a plain checkout lives on both Macs already
+                worktrees[top] = True
+    return list(worktrees), max(scratch, key=scratch.get, default=None)
+
+
+def carry_worktree(source):
+    """The same worktree at the same path on homebase, with commits nobody pushed and changes nobody committed."""
+    rel = Path(source).relative_to(HOME)
+    if ssh(f"test -e {shlex.quote(str(rel))}").returncode == 0:
+        return f"{rel.name}: already there, left alone"
+    main = Path(git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent.relative_to(HOME)
+    head, branch = git(source, "rev-parse", "HEAD"), git(source, "branch", "--show-current")
+    ref = f"refs/from-laptop/{rel.name}"
+    push = subprocess.run(["git", "-C", source, "push", "-q", "--no-verify", f"{HOST}:{main}", f"+{head}:{ref}"],
+                          capture_output=True, text=True)
+    if push.returncode != 0:
+        return f"{rel.name}: NOT carried: {push.stderr.strip()[-200:]}"
+    there = f'"$HOME"/{shlex.quote(str(rel))}'
+    detached = f"git worktree add -q --detach {there} {ref}"
+    named = f"git worktree add -q -b {shlex.quote(branch)} {there} {ref} 2>/dev/null || " if branch else ""
+    made = ssh(f"cd {shlex.quote(str(main))} && {{ {named}{detached}; }}")
+    if made.returncode != 0:
+        return f"{rel.name}: NOT carried: {made.stderr.strip()[-200:]}"
+    listed = subprocess.run(["git", "-C", source, "ls-files", "-z", "-m", "-o", "--exclude-standard"], capture_output=True).stdout
+    changed = [f for f in dict.fromkeys(listed.split(b"\0")) if f and (Path(source) / os.fsdecode(f)).is_file()]
+    if not changed:
+        return f"{rel.name}: carried"
+    sent = subprocess.run(["rsync", "-asI", "--from0", "--files-from=-", f"{source}/", f"{HOST}:{rel}/"],
+                          input=b"\0".join(changed), capture_output=True)
+    if sent.returncode != 0:
+        return f"{rel.name}: carried, but NOT its uncommitted changes: {sent.stderr.decode()[-200:]}"
+    return f"{rel.name}: carried with {len(changed)} uncommitted files"
+
+
+def carry_places(transcript_path):
+    worktrees, scratch = places(transcript_path)
+    for source in worktrees:
+        print("  " + carry_worktree(source), flush=True)
+    if scratch and Path(scratch).is_dir():
+        files = notes_in(scratch)
+        ssh(f"mkdir -p {shlex.quote(scratch)}")
+        sent = subprocess.run(["rsync", "-as", "--from0", "--files-from=-", f"{scratch}/", f"{HOST}:{scratch}/"],
+                              input=b"\0".join(map(os.fsencode, files)), capture_output=True)
+        print(f"  {len(files)} scratch files: {'carried' if sent.returncode == 0 else 'NOT all carried: ' + sent.stderr.decode().strip()[-200:]}"
+              " (audio, builds and anything over 2 MB stay behind)", flush=True)
+
+
+def notes_in(folder, each=2_000_000, total=200_000_000):
+    """The scripts, notes and logs in a scratch folder, newest first. Renders and builds there run to 200 GB."""
+    skip, found = re.compile(r"^(build.*|node_modules|\.git|DerivedData|Media|.*\.(app|dSYM|noindex))$"), []
+    for where, folders, files in os.walk(folder):
+        folders[:] = [d for d in folders if not skip.match(d)]
+        for name in files:
+            path = os.path.join(where, name)
+            if os.path.islink(path) or not os.path.isfile(path) or name.endswith((".o", ".d", ".a", ".wav", ".f32")):
+                continue
+            st = os.stat(path)
+            if st.st_size <= each:
+                found.append((st.st_mtime, st.st_size, os.path.relpath(path, folder)))
+    kept = []
+    for _, size, name in sorted(found, reverse=True):
+        total -= size
+        if total < 0:
+            break
+        kept.append(name)
+    return kept
+
+
+def at_work(sid):
+    """Whether a session open on this Mac is in the middle of something."""
+    for path in HOME.glob(".claude*/sessions/*.json"):
+        try:
+            s = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if s.get("sessionId") == sid and s.get("status") != "idle":
+            return True
+    return False
+
+
+def transfer_claude(sid, transcript_path, cwd):
+    require_homebase()
+    # Files take minutes and the conversation a second, so it goes last: a session woken meanwhile would go on in two places.
+    carry_places(transcript_path)
+    if sid != os.environ.get("CLAUDE_CODE_SESSION_ID") and at_work(sid):
+        sys.exit(f"to-homebase: {sid[:8]} started working again, so it stays here. Its files are over there; run this again when it is idle.")
+    rel = transcript_path.resolve().relative_to(HOME.resolve())
+    remote_parent = str(rel.parent)
+    mk = ssh(f"mkdir -p {shlex.quote(remote_parent)}")  # from the login folder: a quoted $HOME would be a folder of that name
+    if mk.returncode != 0:
+        sys.exit(f"to-homebase: cannot reach {HOST}: {mk.stderr.strip()}")
+
+    cp = scp(transcript_path, str(rel))
+    if cp.returncode != 0:
+        sys.exit(f"to-homebase: transcript copy failed: {cp.stderr.strip()}")
+
+    sidecar = transcript_path.with_suffix("")
+    if sidecar.is_dir():
+        subprocess.run(
+            ["scp", "-qr", *SSH_OPTS, str(sidecar), f"{HOST}:{rel.with_suffix('')}"],
+            check=False, capture_output=True, text=True,
+        )
+
+    res = ssh(f"remote-control-resume {shlex.quote(sid)}")
+    if res.returncode != 0:
+        sys.exit(f"to-homebase: remote-control-resume failed: {res.stderr.strip() or res.stdout.strip()}")
+
+    url = None
+    for line in res.stdout.splitlines():
+        if "https://claude.ai/code/" in line:
+            url = line.split("https://", 1)[1].split()[0]
+            url = "https://" + url
+            break
+    # Both copies carry one session id: without this the one left open here would answer the board as well.
+    handle = subprocess.run([str(HOME / "bin" / "board"), "_name", sid], capture_output=True, text=True).stdout.strip()
+    mark = f"_moved {shlex.quote(sid)} {HOST} {shlex.quote(handle)}"
+    ssh(f"~/bin/board {mark}")
+    subprocess.run([str(HOME / "bin" / "board"), *shlex.split(mark)], check=False, capture_output=True)
+    return f"rs-{sid[:8]}", url
+
+
+def list_sessions():
+    require_homebase()
+    res = ssh(
+        "tmux list-sessions -F '#{session_name}\t#{session_activity}\t#{session_attached}' 2>/dev/null || true"
+    )
+    if res.returncode != 0:
+        sys.exit(f"to-homebase: cannot reach {HOST}: {res.stderr.strip()}")
+    rows = []
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        name, act, attached = parts[0], int(parts[1] or 0), parts[2]
+        if name.startswith(("hb-", "rs-", "agy-", "ragy-", "board-", "w-")):
+            rows.append((act, name, attached))
+    rows.sort(reverse=True)
+    return rows
+
+
+def cmd_ls():
+    rows = list_sessions()
+    if not rows:
+        print(f"No transferred sessions running on {HOST}.")
+        return 0
+    for act, name, attached in rows:
+        ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(act))
+        state = "attached" if attached != "0" else "detached"
+        print(f"{name:28s}  {state:8s}  last activity {ts}")
+    return 0
+
+
+def resolve_session_name(query=None):
+    rows = list_sessions()
+    if not rows:
+        sys.exit(f"to-homebase: no sessions running on {HOST}.")
+    names = [name for _, name, _ in rows]
+    if not query:
+        return names[0]
+    if query in names:
+        return query
+    matches = [n for n in names if query in n]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        sys.exit(f"to-homebase: no session matching {query!r}. Running: {', '.join(names)}")
+    sys.exit(f"to-homebase: ambiguous {query!r}; matches: {', '.join(matches)}")
+
+
+def close_tab_bin():
+    override = (os.environ.get("TO_HOMEBASE_CLOSE_TAB") or "").strip()
+    if override:
+        p = Path(override)
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    if CLOSE_TAB.is_file() and os.access(CLOSE_TAB, os.X_OK):
+        return str(CLOSE_TAB)
+    return shutil_which("close-tab")
+
+
+def close_current_tab(delay=3.0):
+    sid = (os.environ.get("ITERM_SESSION_ID") or "").strip()
+    if not sid or on_homebase():
+        return False
+    ct = close_tab_bin()
+    if not ct:
+        return False
+    uuid = sid.split(":", 1)[1].strip() if ":" in sid else sid
+    res = subprocess.run(
+        [ct, "--session", uuid, "--delay", str(delay)],
+        capture_output=True, text=True,
+    )
+    return res.returncode == 0
+
+
+def close_worker_tabs(session_name):
+    if on_homebase():
+        return False
+    ct = close_tab_bin()
+    if not ct:
+        return False
+    res = subprocess.run(
+        [ct, "--worker", session_name, "--delay", "0"],
+        capture_output=True, text=True,
+    )
+    return res.returncode == 0
+
+
+def cmd_attach(query=None, no_close=False):
+    name = resolve_session_name(query)
+    if shutil_which("tab-title"):
+        subprocess.run(["tab-title", "homebase", name], check=False)
+    print(f"Attaching to {name} on {HOST} (Ctrl-b d to detach; auto-reconnects on wifi drops)...")
+    while True:
+        res = ssh(f"tmux attach-session -t {tmux_target(name)}", capture=False, tty=True)
+        if res.returncode == 0 or res.returncode != 255:
+            # Close this iTerm2 tab cleanly if the remote tmux session ended/was killed (not a manual Ctrl-b d detach).
+            if not no_close and os.environ.get("ITERM_SESSION_ID"):
+                alive = ssh(f"tmux has-session -t {tmux_target(name)} 2>/dev/null")
+                if alive.returncode != 0:
+                    close_current_tab(delay=0.0)
+            return res.returncode
+        print(f"\n[{time.strftime('%H:%M:%S')}] connection to {HOST} dropped — reconnecting in 3s (Ctrl-C to stop)...", file=sys.stderr)
+        try:
+            time.sleep(3)
+        except KeyboardInterrupt:
+            return 130
+
+
+def cmd_stop(name):
+    target = resolve_session_name(name)
+    res = ssh(f"tmux kill-session -t {tmux_target(target)}")
+    if res.returncode != 0:
+        sys.exit(f"to-homebase: failed to stop {target}: {res.stderr.strip()}")
+    close_worker_tabs(target)
+    print(f"Stopped {target} on {HOST}.")
+    return 0
+
+
+def open_attached_tab(session_name):
+    me = str(Path(__file__).resolve())
+    if OPEN_TAB.exists():
+        res = subprocess.run([str(OPEN_TAB), str(HOME), me, "attach", session_name], capture_output=True, text=True)
+        if res.returncode == 0:
+            return res.stdout.strip()
+    return None
+
+
+def shutil_which(cmd):
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = Path(d) / cmd
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
+def parse_args(argv):
+    if argv[:1] in (["-h"], ["--help"], ["help"]):
+        print(__doc__.strip())
+        sys.exit(0)
+    if argv[:1] == ["ls"]:
+        return ("ls", {})
+    if argv[:1] == ["attach"]:
+        rest = argv[1:]
+        no_close = any(x in ("--no-close", "--keep-tab") for x in rest)
+        pos = [x for x in rest if x not in ("--no-close", "--keep-tab")]
+        return ("attach", {"name": pos[0] if pos else None, "no_close": no_close})
+    if argv[:1] == ["stop"]:
+        if len(argv) < 2:
+            sys.exit("Usage: to-homebase stop NAME")
+        return ("stop", {"name": argv[1]})
+
+    opts = {"kind": None, "id": None, "mode": None, "note": [], "no_close": False, "worker": None}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--open", "--attach", "--detach"):
+            opts["mode"] = a[2:]
+            i += 1
+        elif a in ("--no-close", "--keep-tab"):
+            opts["no_close"] = True
+            i += 1
+        elif a == "--worker":
+            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+                sys.exit("Usage: to-homebase --worker NAME [...]")
+            opts["worker"] = normalize_worker_name(argv[i + 1])
+            i += 2
+        elif a.startswith("--worker="):
+            opts["worker"] = normalize_worker_name(a.split("=", 1)[1])
+            i += 1
+        elif a in ("--agy", "--claude"):
+            opts["kind"] = a[2:]
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-") and re.fullmatch(r"[0-9a-f-]{6,}", argv[i + 1]):
+                opts["id"] = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+        else:
+            opts["note"].append(a)
+            i += 1
+    opts["note"] = " ".join(opts["note"]).strip()
+    return ("transfer", opts)
+
+
+def main(argv=None):
+    cmd, opts = parse_args(sys.argv[1:] if argv is None else argv)
+    if cmd == "ls":
+        return cmd_ls()
+    if cmd == "attach":
+        return cmd_attach(opts["name"], no_close=opts.get("no_close", False))
+    if cmd == "stop":
+        return cmd_stop(opts["name"])
+
+    if on_homebase():
+        sys.exit("to-homebase: already on homebase.")
+    require_homebase()
+
+    cwd = os.getcwd()
+    kind, sid, path = detect_session(opts["kind"], opts["id"], cwd)
+    if not sid or not path:
+        sys.exit("to-homebase: no local agy or claude session found for this directory.")
+
+    worker_sess = detect_worker_session(opts.get("worker"))
+    if kind == "agy":
+        session_name, url = transfer_agy(sid, path, cwd, opts["note"], worker=worker_sess)
+    else:
+        session_name, url = transfer_claude(sid, path, cwd)
+        if worker_sess:
+            migrate_worker_order(worker_sess)
+            kill_local_worker_session(worker_sess)
+
+    print(f"Transferred {kind} session {sid[:8]} -> {HOST} tmux:{session_name}")
+    if url:
+        print(f"Remote Control URL: {url}")
+    print(f"Attach: to-homebase attach {session_name}")
+
+    mode = opts["mode"] or ("attach" if sys.stdin.isatty() and sys.stdout.isatty() else "detach")
+    if mode == "open":
+        where = open_attached_tab(session_name)
+        if where:
+            print(where)
+            if not opts["no_close"] and close_current_tab(delay=3.0):
+                print("Closing old iTerm2 tab in 3s without confirmation.")
+    elif mode == "attach":
+        return cmd_attach(session_name, no_close=opts["no_close"])
+    elif mode == "detach":
+        if not opts["no_close"] and close_current_tab(delay=3.0):
+            print("Closing old iTerm2 tab in 3s without confirmation.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

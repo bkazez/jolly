@@ -1,0 +1,954 @@
+#!/usr/bin/env python3
+"""Hand off the current interactive agent session to a fresh tab and close the old one.
+
+    self-resume "Resume task X..."                open a fresh tab, verify it started, close this tab
+    self-resume --prompt-file /tmp/resume.md      read handoff prompt from a file (or stdin if omitted)
+    self-resume --title overlord --expect "..."   carry tab title and custom startup check string
+    self-resume --dry-run "Resume task X..."      show plan without opening or closing tabs
+
+Opens a new iTerm2 tab in the same window (keeping Ben's focus if this tab was active, staying
+behind if it was in the background) or a new tmux window on headless hosts, verifies the new agent
+took the prompt, and closes the old tab cleanly via `close-tab` with zero confirmation dialogs.
+
+For `agy`, refuses to close while another conversation or sibling background task is still running
+inside the same `antigravity` process (pass `--force` to override).
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+LIB_DIR = BIN_DIR.parent / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import agy_tokens  # noqa: E402
+import iterm_tab_title  # noqa: E402
+
+RESUME_MARKER = "<!-- resume-prompt -->"
+DEFAULT_TIMEOUT = 60
+RECENT_CHILD_MAX_SEC = 3600
+LOW_BATTERY_PCT = 20
+OPS_HANDOFF_NOTE = (
+    "[MIGRATE_TARGET=ops] This order/worker is targeted for ops: route all eligible headless `cno` "
+    "eligible headless batch jobs to your `ops` worker first "
+    "(the ops VM does not host interactive agents directly, so this session is running on the build host)."
+)
+
+SCRUB_ENV_PREFIXES = ("CLAUDE_CODE_", "AGY_", "ANTIGRAVITY_")
+SCRUB_ENV_EXACT = (
+    "BOARD_START",
+    "BOARD_AGENT",
+    "BOARD_ROOM",
+    "BOARD_TASK",
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "LC_CLAUDE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+)
+
+# Flags to copy from the parent agent's invocation when launching the fresh replacement.
+AGY_VALUE_FLAGS = ("--mode", "--model", "--effort", "--add-dir", "--project", "--agent", "--settings")
+AGY_BOOL_FLAGS = ("--dangerously-skip-permissions", "--sandbox")
+CLAUDE_VALUE_FLAGS = ("--permission-mode", "--model", "--add-dir", "--settings")
+CLAUDE_BOOL_FLAGS = ("--dangerously-skip-permissions",)
+
+ITERM_OPEN_SAME_WINDOW = """on run argv
+  set ownerId to item 1 of argv
+  set tabCmd to item 2 of argv
+  tell application "iTerm2"
+    if (count of windows) = 0 then
+      set w to (create window with default profile command tabCmd)
+      return unique id of current session of w
+    end if
+    set targetWin to current window
+    set wasTab to current tab of targetWin
+    set ownerActive to false
+    if ownerId is not "" then
+      repeat with w in windows
+        repeat with t in tabs of w
+          repeat with s in sessions of t
+            if unique id of s is ownerId then
+              set targetWin to w
+              set wasTab to current tab of w
+              if wasTab is t then set ownerActive to true
+              exit repeat
+            end if
+          end repeat
+        end repeat
+      end repeat
+    end if
+    tell targetWin to set nt to (create tab with default profile command tabCmd)
+    if not ownerActive then
+      try
+        select wasTab
+      end try
+    end if
+    return unique id of current session of nt
+  end tell
+end run"""
+
+ITERM_SESSION_TEXT = """on run argv
+  set targetId to item 1 of argv
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if unique id of s is targetId then return contents of s
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return ""
+end run"""
+
+ITERM_SESSION_NAME = """on run argv
+  set targetId to item 1 of argv
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if unique id of s is targetId then return name of s
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return ""
+end run"""
+
+
+def detect_tool(explicit: str = "", env: dict[str, str] | None = None) -> str:
+    env = os.environ if env is None else env
+    if explicit in ("agy", "claude"):
+        return explicit
+    if env.get("ANTIGRAVITY_CONVERSATION_ID") or env.get("ANTIGRAVITY_AGENT"):
+        return "agy"
+    if env.get("CLAUDE_CODE_SESSION_ID") or env.get("CLAUDECODE"):
+        return "claude"
+    return "agy"
+
+
+def ensure_resume_marker(prompt: str) -> str:
+    text = (prompt or "").strip()
+    if not text:
+        return ""
+    first_nonempty = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    if RESUME_MARKER in first_nonempty.lower():
+        return text
+    return f"{RESUME_MARKER}\n{text}"
+
+
+def derive_expect(prompt: str) -> str:
+    for line in (prompt or "").splitlines():
+        s = line.strip()
+        if not s or RESUME_MARKER in s.lower():
+            continue
+        # Strip leading markdown bullets/headings for a reliable terminal substring match.
+        s = re.sub(r"^[#>*`\-\d.\s]+", "", s).strip()
+        if len(s) >= 8:
+            return s[:40].strip()
+    compact = " ".join((prompt or "").split())
+    return compact[:40].strip()
+
+
+def shows(screen: str, text: str) -> bool:
+    if not text:
+        return True
+    squash = lambda s: "".join(s.split())
+    return squash(text) in squash(screen)
+
+
+def scrub_env_args(env: dict[str, str] | None = None) -> list[str]:
+    env = os.environ if env is None else env
+    keys = sorted({
+        *(k for k in env if k.startswith(SCRUB_ENV_PREFIXES)),
+        *SCRUB_ENV_EXACT,
+    })
+    out: list[str] = ["env"]
+    for k in keys:
+        out.extend(["-u", k])
+    return out
+
+
+def _parse_etime_seconds(raw: str) -> int | None:
+    """Parse ps `etime` ([[dd-]hh:]mm:ss) into elapsed seconds."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    days = 0
+    if "-" in s:
+        d_part, s = s.split("-", 1)
+        try:
+            days = int(d_part)
+        except ValueError:
+            return None
+    parts = s.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        return days * 86400 + nums[0] * 60 + nums[1]
+    if len(nums) == 3:
+        return days * 86400 + nums[0] * 3600 + nums[1] * 60 + nums[2]
+    return None
+
+
+def _read_ps_table() -> dict[int, tuple[int, int | None, str]]:
+    """Return {pid: (ppid, elapsed_sec, command)} from ps."""
+    res = subprocess.run(["ps", "-eo", "pid=,ppid=,etime=,command="], capture_output=True, text=True)
+    table: dict[int, tuple[int, int | None, str]] = {}
+    if res.returncode != 0:
+        return table
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        table[pid] = (ppid, _parse_etime_seconds(parts[2]), parts[3])
+    return table
+
+
+def _unpack_ps_entry(entry: tuple) -> tuple[int, int | None, str]:
+    if len(entry) == 3:
+        return entry[0], entry[1], entry[2]
+    return entry[0], None, entry[1]
+
+
+def find_enclosing_agent_pid(
+    tool: str,
+    ps_table: dict[int, tuple] | None = None,
+    start_pid: int | None = None,
+) -> tuple[int | None, str, set[int]]:
+    """Walk parent PIDs upward to find the enclosing `antigravity` or `claude` process.
+
+    Returns (agent_pid, agent_cmdline, lineage_pids_below_agent).
+    """
+    table = _read_ps_table() if ps_table is None else ps_table
+    cur = os.getpid() if start_pid is None else start_pid
+    lineage: set[int] = set()
+    needle = "antigravity" if tool == "agy" else "claude"
+    seen: set[int] = set()
+    while cur > 1 and cur not in seen:
+        seen.add(cur)
+        entry = table.get(cur)
+        if not entry:
+            break
+        ppid, _elapsed, cmd = _unpack_ps_entry(entry)
+        first_tok = (cmd.split(None, 1)[0] if cmd else "").rsplit("/", 1)[-1].lower()
+        if first_tok in (needle, "agy" if tool == "agy" else "claude"):
+            return cur, cmd, lineage
+        lineage.add(cur)
+        cur = ppid
+    return None, "", lineage
+
+
+def extract_inherited_flags(tool: str, parent_cmdline: str) -> list[str]:
+    """Extract safe launch flags from the parent agent's command line (never session/prompt flags)."""
+    # `ps` prints arguments without their shell quotes, so settings given as JSON are read whole first.
+    inline: list[str] = []
+    before, given, after = parent_cmdline.partition("--settings {")
+    if given:
+        try:
+            _, end = json.JSONDecoder().raw_decode("{" + after)
+            inline = ["--settings", ("{" + after)[:end]]
+            after = ("{" + after)[end:]
+        except ValueError:
+            after = ""      # cut short by `ps`: starting without them beats not starting
+        parent_cmdline = before + after
+    try:
+        tokens = shlex.split(parent_cmdline)
+    except ValueError:
+        tokens = parent_cmdline.split()
+    tokens = tokens[1:] if tokens else []
+    val_flags = AGY_VALUE_FLAGS if tool == "agy" else CLAUDE_VALUE_FLAGS
+    bool_flags = AGY_BOOL_FLAGS if tool == "agy" else CLAUDE_BOOL_FLAGS
+    flags: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in bool_flags:
+            if tok not in flags:
+                flags.append(tok)
+            i += 1
+            continue
+        matched_val = False
+        for vf in val_flags:
+            if tok == vf and i + 1 < len(tokens):
+                flags.extend([vf, tokens[i + 1]])
+                i += 2
+                matched_val = True
+                break
+            if tok.startswith(vf + "="):
+                flags.extend([vf, tok.split("=", 1)[1]])
+                i += 1
+                matched_val = True
+                break
+        if not matched_val:
+            i += 1
+
+    flags.extend(inline)
+    if tool == "agy":
+        has_perm = any(f in ("--dangerously-skip-permissions", "--mode") for f in flags)
+        if not has_perm:
+            flags = ["--mode", "auto", *flags]
+    else:
+        has_perm = any(f in ("--dangerously-skip-permissions", "--permission-mode") for f in flags)
+        if not has_perm:
+            flags = ["--permission-mode", "auto", *flags]
+    return flags
+
+
+def query_ls_run_state(conv_id: str, ls_address: str, csrf_token: str, timeout: float = 1.5) -> str:
+    """Query Antigravity ConversationService/GetConversation for a conversation's runState."""
+    if not conv_id or not ls_address or not csrf_token:
+        return ""
+    url = f"http://{ls_address}/product.v1.ConversationService/GetConversation"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"conversationId": conv_id}).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf_token,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return ""
+    conv = data.get("conversation", data) if isinstance(data, dict) else {}
+    state = conv.get("state", {}) if isinstance(conv, dict) else {}
+    return str(state.get("runState") or "")
+
+
+def find_blocking_work(
+    tool: str,
+    *,
+    env: dict[str, str] | None = None,
+    ps_table: dict[int, tuple] | None = None,
+    start_pid: int | None = None,
+    run_state_fn=query_ls_run_state,
+) -> tuple[list[str], list[str]]:
+    """Return (running_subagent_ids, sibling_child_procs) that closing this process would kill."""
+    if tool != "agy":
+        return [], []
+    env = os.environ if env is None else env
+    table = _read_ps_table() if ps_table is None else ps_table
+    agent_pid, _cmd, lineage = find_enclosing_agent_pid("agy", ps_table=table, start_pid=start_pid)
+
+    sibling_procs: list[str] = []
+    if agent_pid is not None:
+        for pid, entry in sorted(table.items()):
+            ppid, elapsed, cmd = _unpack_ps_entry(entry)
+            if ppid != agent_pid or pid in lineage:
+                continue
+            # Ignore short-lived hook helpers, daemons, and hours-old orphaned test processes.
+            if "agy-bridge async-hook" in cmd or "mockup-serve __daemon" in cmd:
+                continue
+            if elapsed is not None and elapsed > RECENT_CHILD_MAX_SEC:
+                continue
+            sibling_procs.append(f"pid={pid} ({cmd[:80]})")
+
+    running_convs: list[str] = []
+    my_cid = (env.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    ls_addr = (env.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    csrf = (env.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if ls_addr and csrf:
+        recent = agy_tokens.scan_recent_agy_sessions(max_age_sec=3600)
+        for sess in recent[:25]:
+            cid = str(sess.get("conversation_id") or "").strip()
+            if not cid or cid == my_cid:
+                continue
+            if run_state_fn(cid, ls_addr, csrf) == "RUN_STATE_RUNNING":
+                running_convs.append(cid)
+    return running_convs, sibling_procs
+
+
+def resolve_executable(tool: str) -> str:
+    if tool == "agy":
+        return shutil.which("agy") or "/opt/homebrew/bin/agy"
+    return shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
+
+
+def read_board_identity(
+    env: dict[str, str] | None = None,
+    db_path: Path | str | None = None,
+) -> tuple[str, str, str]:
+    """Return (handle, room, working_on) for the current session so resumed tabs keep their board handle."""
+    env = os.environ if env is None else env
+    session_id = (env.get("ANTIGRAVITY_CONVERSATION_ID") or env.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+    dbp = Path(db_path) if db_path is not None else Path(
+        env.get("BOARD_DB") or (Path.home() / ".local" / "state" / "board" / "board.db")
+    ).expanduser()
+    if session_id and dbp.is_file():
+        with contextlib.suppress(sqlite3.Error, OSError), contextlib.closing(
+            sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.5)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT handle, board, working_on FROM presence WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if row and row["handle"]:
+                return (
+                    str(row["handle"]).strip().lstrip("@"),
+                    str(row["board"] or "").strip(),
+                    str(row["working_on"] or "").strip(),
+                )
+    return (
+        (env.get("BOARD_AGENT") or "").strip().lstrip("@"),
+        (env.get("BOARD_ROOM") or "").strip(),
+        (env.get("BOARD_TASK") or "").strip(),
+    )
+
+
+def build_shell_command(
+    *,
+    tool: str,
+    cwd: str,
+    flags: list[str],
+    prompt_file: str,
+    title: str = "",
+    board_agent: str = "",
+    board_room: str = "",
+    board_task: str = "",
+    env: dict[str, str] | None = None,
+) -> str:
+    """Build the login-shell line for the new tab, reading the prompt from prompt_file and deleting it."""
+    env = os.environ if env is None else env
+    exe = resolve_executable(tool)
+    cwd_abs = os.path.abspath(os.path.expanduser(cwd))
+    launch: list[str] = [*scrub_env_args(env)]
+    if board_agent:
+        launch.append(f"BOARD_AGENT={board_agent}")
+        if board_room:
+            launch.append(f"BOARD_ROOM={board_room}")
+        if board_task:
+            launch.append(f"BOARD_TASK={board_task}")
+    if shutil.which("direnv") and os.path.exists(os.path.join(cwd_abs, ".envrc")):
+        subprocess.run(["direnv", "allow", cwd_abs], capture_output=True)
+        launch.extend(["direnv", "exec", cwd_abs])
+    launch.append(exe)
+    launch.extend(flags)
+    if tool == "agy":
+        launch.append("-i")
+
+    prefix_parts = [f"cd {shlex.quote(cwd_abs)}"]
+    if title:
+        title_args = shlex.join(title.split()[:2])
+        prefix_parts.append(
+            f'{{ [ -x "$HOME/bin/tab-title" ] && "$HOME/bin/tab-title" {title_args} || true; }}'
+        )
+    pf_q = shlex.quote(prompt_file)
+    prefix_parts.append(f'_sr_prompt="$(cat {pf_q})"')
+    prefix_parts.append(f"rm -f {pf_q}")
+    shell_bin = env.get("SHELL", "/bin/zsh")
+    close_bin = shlex.quote(str(BIN_DIR / "close-tab"))
+    return (
+        " && ".join(prefix_parts)
+        + f' && {shlex.join(launch)} "$_sr_prompt"; _sr_rc=$?; '
+        + f'if [ "$_sr_rc" -eq 0 ]; then [ -n "${{ITERM_SESSION_ID:-}}" ] && [ -x {close_bin} ] && {close_bin} --delay 0 >/dev/null 2>&1 || true; exit 0; fi; '
+        + f'exec {shlex.quote(shell_bin)} -l'
+    )
+
+
+def current_iterm_session_id(env: dict[str, str] | None = None) -> str:
+    env = os.environ if env is None else env
+    raw = (env.get("ITERM_SESSION_ID") or "").strip()
+    return raw.split(":", 1)[1] if ":" in raw else raw
+
+
+def read_iterm_title(session_id: str, env: dict[str, str] | None = None) -> str:
+    env = os.environ if env is None else env
+    if session_id:
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            st = iterm_tab_title.read_state(iterm_tab_title.state_path(session_id, env))
+            if st.get("explicit_repo") and st.get("repo") and st.get("task"):
+                return f"{st['repo']} {st['task']}"
+            if st.get("task"):
+                return str(st["task"])
+    if not session_id:
+        return ""
+    res = subprocess.run(["osascript", "-e", ITERM_SESSION_NAME, session_id], capture_output=True, text=True)
+    if res.returncode != 0:
+        return ""
+    name = (res.stdout or "").strip()
+    low = name.lower()
+    if not name or low in ("zsh", "-zsh", "bash", "antigravity", "agy", "claude"):
+        return ""
+    return name
+
+
+def wait_for_text(read_fn, expect: str, timeout: int) -> bool:
+    deadline = time.monotonic() + max(1, timeout)
+    while time.monotonic() < deadline:
+        if shows(read_fn(), expect):
+            return True
+        time.sleep(2)
+    return False
+
+
+def current_host(env: dict[str, str] | None = None) -> str:
+    env = os.environ if env is None else env
+    return (env.get("BOARD_HOST") or env.get("AGENTS_HOST") or socket.gethostname().split(".")[0]).strip()
+
+
+def is_homebase_host(env: dict[str, str] | None = None) -> bool:
+    return current_host(env).lower().startswith("homebase")
+
+
+def parse_battery_status(pmset_text: str) -> dict[str, object]:
+    text = pmset_text or ""
+    has_batt = "InternalBattery" in text
+    on_batt = "Battery Power" in text or "discharging" in text.lower()
+    charging = (
+        bool(re.search(r";\s*(?:charging|finishing charge|charged)\b", text, re.I))
+        and "not charging" not in text.lower()
+    )
+    m = re.search(r"(\d{1,3})%", text)
+    pct = int(m.group(1)) if m else None
+    return {"has_battery": has_batt, "on_battery": on_batt, "charging": charging, "percent": pct}
+
+
+def read_battery_status(env: dict[str, str] | None = None) -> dict[str, object]:
+    env = os.environ if env is None else env
+    pmset_bin = env.get("SELF_RESUME_PMSET") or shutil.which("pmset") or "/usr/bin/pmset"
+    if not Path(pmset_bin).is_file():
+        return {"has_battery": False, "on_battery": False, "charging": False, "percent": None}
+    try:
+        res = subprocess.run([pmset_bin, "-g", "batt"], capture_output=True, text=True, timeout=3)
+        if res.returncode != 0:
+            return {"has_battery": False, "on_battery": False, "charging": False, "percent": None}
+        return parse_battery_status(res.stdout)
+    except (OSError, subprocess.SubprocessError):
+        return {"has_battery": False, "on_battery": False, "charging": False, "percent": None}
+
+
+def battery_should_migrate(batt: dict[str, object]) -> tuple[bool, str]:
+    if not batt.get("has_battery"):
+        return False, ""
+    pct = batt.get("percent")
+    on_batt = bool(batt.get("on_battery"))
+    if isinstance(pct, int) and pct < LOW_BATTERY_PCT:
+        return True, f"critically low battery ({pct}%)"
+    if on_batt:
+        suffix = f" ({pct}%)" if isinstance(pct, int) else ""
+        return True, f"on battery power{suffix}"
+    return False, ""
+
+
+def _current_worker_session(env: dict[str, str] | None = None) -> str:
+    env = os.environ if env is None else env
+    bw = (env.get("BOARD_WORKER") or "").strip()
+    if bw:
+        return bw if bw.startswith("w-") else f"w-{bw}"
+    if env.get("TMUX") and env.get("TMUX_PANE"):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            res = subprocess.run(
+                ["tmux", "display-message", "-p", "-t", env["TMUX_PANE"], "#S"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            sess = (res.stdout or "").strip()
+            if sess.startswith("w-"):
+                return sess
+    return ""
+
+
+def _read_marker_file(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    with contextlib.suppress(OSError, ValueError):
+        raw = path.read_text(encoding="utf-8").strip()
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            raw = str(data.get("migrate_to") or data.get("to") or data.get("target") or "")
+        val = raw.strip().lower()
+        if val in ("homebase", "ops"):
+            return val
+    return ""
+
+
+def read_migration_marker(
+    env: dict[str, str] | None = None,
+    db_path: Path | str | None = None,
+) -> tuple[str, dict[str, object]]:
+    """Return (target, info) where target is '' | 'homebase' | 'ops'."""
+    env = os.environ if env is None else env
+    dbp = Path(db_path) if db_path is not None else Path(
+        env.get("BOARD_DB") or (Path.home() / ".local" / "state" / "board" / "board.db")
+    ).expanduser()
+    migrate_dir = dbp.parent / "migrate"
+    worker_sess = _current_worker_session(env)
+    session_id = (env.get("ANTIGRAVITY_CONVERSATION_ID") or env.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+
+    if worker_sess and dbp.is_file():
+        with contextlib.suppress(sqlite3.Error, OSError), contextlib.closing(
+            sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.5)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)")}
+            if "migrate_to" in cols:
+                row = conn.execute(
+                    "SELECT id, migrate_to FROM orders WHERE worker = ? AND status IN ('open', 'running', 'blocked') ORDER BY id DESC LIMIT 1",
+                    (worker_sess,),
+                ).fetchone()
+                if row is not None:
+                    mig = str(row["migrate_to"] or "").strip().lower()
+                    mp = migrate_dir / worker_sess
+                    if mig in ("homebase", "ops"):
+                        return mig, {
+                            "order_id": int(row["id"]),
+                            "worker": worker_sess,
+                            "marker_path": str(mp) if mp.is_file() else "",
+                        }
+                    return "", {"order_id": int(row["id"]), "worker": worker_sess, "marker_path": ""}
+
+    for key in [k for k in (worker_sess, session_id) if k]:
+        mp = migrate_dir / key
+        mig = _read_marker_file(mp)
+        if mig:
+            return mig, {
+                "order_id": None,
+                "worker": worker_sess,
+                "session_id": session_id,
+                "marker_path": str(mp),
+            }
+    return "", {"order_id": None, "worker": worker_sess, "session_id": session_id, "marker_path": ""}
+
+
+def homebase_reachable(env: dict[str, str] | None = None) -> bool:
+    env = os.environ if env is None else env
+    if is_homebase_host(env):
+        return True
+    probe = Path(env.get("HOMEBASE_UP") or (BIN_DIR / "homebase-up"))
+    if not probe.is_file():
+        found = shutil.which("homebase-up")
+        if not found:
+            return False
+        probe = Path(found)
+    host = (env.get("HOMEBASE_HOST") or "homebase").strip()
+    try:
+        return subprocess.run([str(probe), "-q", host], check=False, timeout=5, capture_output=True).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def decide_migration(
+    *,
+    env: dict[str, str] | None = None,
+    db_path: Path | str | None = None,
+    local_only: bool = False,
+    battery_fn=read_battery_status,
+    reachable_fn=homebase_reachable,
+) -> dict[str, object] | None:
+    """Decide whether a laptop self-resume should auto-transfer to homebase."""
+    env = os.environ if env is None else env
+    if local_only or is_homebase_host(env):
+        return None
+    marked_target, info = read_migration_marker(env=env, db_path=db_path)
+    if marked_target:
+        target = marked_target
+        src = f"order #{info['order_id']}" if info.get("order_id") is not None else (info.get("worker") or "session marker")
+        reason = f"marked migrate_to={target} ({src})"
+    else:
+        batt = battery_fn(env)
+        should_batt, batt_reason = battery_should_migrate(batt)
+        if not should_batt:
+            return None
+        target = "homebase"
+        reason = batt_reason
+    reachable = bool(reachable_fn(env))
+    return {
+        "target": target,
+        "handoff_host": "homebase",
+        "audio_route_target": "ops" if target == "ops" else "",
+        "reason": reason,
+        "reachable": reachable,
+        "order_id": info.get("order_id"),
+        "worker": info.get("worker") or "",
+        "marker_path": info.get("marker_path") or "",
+    }
+
+
+def apply_migration_prompt(prompt: str, migration: dict[str, object] | None) -> str:
+    if not migration or migration.get("target") != "ops":
+        return prompt
+    if "[MIGRATE_TARGET=ops]" in prompt:
+        return prompt
+    if prompt.startswith(RESUME_MARKER + "\n"):
+        rest = prompt[len(RESUME_MARKER) + 1 :]
+        return f"{RESUME_MARKER}\n{OPS_HANDOFF_NOTE}\n\n{rest}"
+    return f"{OPS_HANDOFF_NOTE}\n\n{prompt}"
+
+
+def clear_migration_state(
+    migration: dict[str, object],
+    *,
+    env: dict[str, str] | None = None,
+    db_path: Path | str | None = None,
+) -> None:
+    env = os.environ if env is None else env
+    mp = str(migration.get("marker_path") or "")
+    if mp:
+        with contextlib.suppress(OSError):
+            Path(mp).unlink(missing_ok=True)
+    dbp = Path(db_path) if db_path is not None else Path(
+        env.get("BOARD_DB") or (Path.home() / ".local" / "state" / "board" / "board.db")
+    ).expanduser()
+    worker = str(migration.get("worker") or "")
+    if worker:
+        with contextlib.suppress(OSError):
+            (dbp.parent / "migrate" / worker).unlink(missing_ok=True)
+    oid = migration.get("order_id")
+    if oid is not None:
+        board_bin = Path(env.get("SELF_RESUME_BOARD_BIN") or (BIN_DIR / "board"))
+        if board_bin.is_file():
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                res = subprocess.run(
+                    [str(board_bin), "order", "migrate", str(oid), "none"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if res.returncode == 0:
+                    return
+        if dbp.is_file():
+            with contextlib.suppress(sqlite3.Error, OSError), contextlib.closing(sqlite3.connect(dbp, timeout=2.0)) as conn:
+                with conn:
+                    conn.execute(
+                        "UPDATE orders SET migrate_to = '', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?",
+                        (int(oid),),
+                    )
+
+
+def schedule_tmux_pane_close(pane_id: str) -> None:
+    code = (
+        "import subprocess, sys, time\n"
+        "time.sleep(3)\n"
+        "subprocess.run(['tmux', 'kill-pane', '-t', sys.argv[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    )
+    subprocess.Popen(
+        [sys.executable, "-c", code, pane_id],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Open a fresh agent tab with a resume prompt and close the old tab.")
+    ap.add_argument("prompt", nargs="*", help="Resume prompt text (or use --prompt-file / stdin)")
+    ap.add_argument("--prompt-file", default="", help="Read resume prompt from file")
+    ap.add_argument("--title", default="", help="iTerm2 tab title to carry over")
+    ap.add_argument("--expect", default="", help="Substring to confirm in the new tab before closing the old one")
+    ap.add_argument("--tool", choices=("agy", "claude"), default="", help="Override detected agent CLI")
+    ap.add_argument("--cwd", default="", help="Working directory for the new tab (default: current directory)")
+    ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="Seconds to wait for new tab startup")
+    ap.add_argument("--no-close", action="store_true", help="Keep the current tab open after starting the new one")
+    ap.add_argument("--local", action="store_true", help="Keep resumed session on this machine even if marked for migration or on battery")
+    ap.add_argument("--force", action="store_true", help="Proceed even if subagents or sibling tasks are running")
+    ap.add_argument("--dry-run", action="store_true", help="Print the resume plan without opening or closing tabs")
+    args = ap.parse_args(argv)
+
+    raw_prompt = ""
+    if args.prompt_file:
+        raw_prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+    elif args.prompt:
+        raw_prompt = " ".join(args.prompt)
+    elif not sys.stdin.isatty():
+        raw_prompt = sys.stdin.read()
+
+    prompt = ensure_resume_marker(raw_prompt)
+    if not prompt:
+        sys.exit("self-resume: provide a resume prompt via argument, --prompt-file, or stdin")
+
+    tool = detect_tool(args.tool)
+    cwd = os.path.abspath(os.path.expanduser(args.cwd or os.getcwd()))
+    expect = args.expect.strip() or derive_expect(prompt)
+
+    ps_table = _read_ps_table()
+    if not args.force and not args.no_close:
+        running_convs, sibling_procs = find_blocking_work(tool, ps_table=ps_table)
+        if running_convs or sibling_procs:
+            lines = ["self-resume: refusing to close this agy process while active child work is still running:"]
+            if running_convs:
+                lines.append("  running subagents: " + ", ".join(running_convs))
+            if sibling_procs:
+                lines.append("  active child processes: " + "; ".join(sibling_procs))
+            lines.append("Wait for them to finish first, or pass --force (kills in-process subagents) / --no-close.")
+            print("\n".join(lines), file=sys.stderr)
+            return 2
+
+    _agent_pid, parent_cmd, _lineage = find_enclosing_agent_pid(tool, ps_table=ps_table)
+    flags = extract_inherited_flags(tool, parent_cmd)
+    owner_iterm_id = current_iterm_session_id()
+    title = args.title.strip() or (read_iterm_title(owner_iterm_id) if owner_iterm_id else "")
+    board_agent, board_room, board_task = read_board_identity()
+    migration = decide_migration(local_only=args.local)
+    handoff_prompt = apply_migration_prompt(prompt, migration)
+
+    if args.dry_run:
+        will_handoff = bool(migration and migration.get("reachable"))
+        shell_line = build_shell_command(
+            tool=tool, cwd=cwd, flags=flags, prompt_file="/tmp/self-resume-DRYRUN.txt",
+            title=title, board_agent=board_agent, board_room=board_room, board_task=board_task,
+        )
+        print(json.dumps({
+            "tool": tool,
+            "cwd": cwd,
+            "title": title,
+            "board_agent": board_agent,
+            "board_room": board_room,
+            "expect": expect,
+            "flags": flags,
+            "backend": "to-homebase" if will_handoff else ("iterm2" if owner_iterm_id else ("tmux" if os.environ.get("TMUX") else "none")),
+            "will_close_old": not args.no_close,
+            "migration": migration,
+            "shell_line": shell_line,
+            "prompt_chars": len(handoff_prompt),
+        }, indent=2))
+        return 0
+
+    if migration:
+        if not migration.get("reachable"):
+            print(
+                f"self-resume: migration to {migration['target']} requested ({migration['reason']}), "
+                f"but homebase is unreachable — continuing locally.",
+                file=sys.stderr,
+            )
+        else:
+            to_hb = Path(os.environ.get("SELF_RESUME_TO_HOMEBASE") or (BIN_DIR / "to-homebase"))
+            hb_cmd = [str(to_hb), "--detach", "--no-close"]
+            if tool == "agy":
+                hb_cmd.append("--agy")
+                cid = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+                if cid:
+                    hb_cmd.append(cid)
+            elif tool == "claude":
+                hb_cmd.append("--claude")
+                sid = (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+                if sid:
+                    hb_cmd.append(sid)
+            if migration.get("worker"):
+                hb_cmd.extend(["--worker", str(migration["worker"])])
+            hb_cmd.append(handoff_prompt)
+            hb_res = subprocess.run(hb_cmd, cwd=cwd, capture_output=True, text=True)
+            if hb_res.returncode != 0:
+                err = (hb_res.stderr or hb_res.stdout or "").strip()
+                print(
+                    f"self-resume: auto-handoff to homebase failed ({migration['reason']}): {err}; keeping current tab open",
+                    file=sys.stderr,
+                )
+                return hb_res.returncode or 1
+            if hb_res.stdout.strip():
+                print(hb_res.stdout.strip())
+            clear_migration_state(migration)
+            print(f"self-resume: handed off {tool} session to homebase ({migration['reason']}).")
+            if not args.no_close:
+                if owner_iterm_id:
+                    close_bin = Path(os.environ.get("SELF_RESUME_CLOSE_TAB") or (BIN_DIR / "close-tab"))
+                    close_res = subprocess.run([str(close_bin), "--session", owner_iterm_id], capture_output=True, text=True)
+                    if close_res.returncode != 0:
+                        sys.exit(f"self-resume: handed off to homebase, but close-tab failed: {close_res.stderr.strip()}")
+                    print("self-resume: closing old iTerm2 tab in 3s without confirmation.")
+                elif os.environ.get("TMUX") and os.environ.get("TMUX_PANE"):
+                    schedule_tmux_pane_close(os.environ["TMUX_PANE"])
+                    print("self-resume: closing old tmux pane in 3s.")
+            return 0
+
+    fd, tmp_path = tempfile.mkstemp(prefix="self-resume-", suffix=".txt")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(prompt)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+    shell_line = build_shell_command(
+        tool=tool, cwd=cwd, flags=flags, prompt_file=tmp_path,
+        title=title, board_agent=board_agent, board_room=board_room, board_task=board_task,
+    )
+    shell_bin = os.environ.get("SHELL", "/bin/zsh")
+    tab_cmd = shlex.join([shell_bin, "-lic", shell_line])
+
+    if owner_iterm_id:
+        res = subprocess.run(["osascript", "-e", ITERM_OPEN_SAME_WINDOW, owner_iterm_id, tab_cmd], capture_output=True, text=True)
+        if res.returncode != 0 or not res.stdout.strip():
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            sys.exit(f"self-resume: failed to open new iTerm2 tab: {(res.stderr or res.stdout).strip()}")
+        new_sid = res.stdout.strip()
+        read_fn = lambda: subprocess.run(["osascript", "-e", ITERM_SESSION_TEXT, new_sid], capture_output=True, text=True).stdout
+        if not wait_for_text(read_fn, expect, args.timeout):
+            sys.exit(f"self-resume: new iTerm2 tab ({new_sid}) never showed {expect!r} within {args.timeout}s; keeping old tab open")
+        print(f"self-resume: new {tool} tab ({new_sid}) started and took the prompt.")
+        if not args.no_close:
+            close_bin = Path(os.environ.get("SELF_RESUME_CLOSE_TAB") or (BIN_DIR / "close-tab"))
+            close_res = subprocess.run([str(close_bin), "--session", owner_iterm_id], capture_output=True, text=True)
+            if close_res.returncode != 0:
+                sys.exit(f"self-resume: new tab is running, but close-tab failed: {close_res.stderr.strip()}")
+            print("self-resume: closing old iTerm2 tab in 3s without confirmation.")
+        return 0
+
+    if os.environ.get("TMUX") and os.environ.get("TMUX_PANE"):
+        old_pane = os.environ["TMUX_PANE"]
+        res = subprocess.run(
+            ["tmux", "new-window", "-P", "-F", "#{pane_id}", "-c", cwd, tab_cmd],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            sys.exit(f"self-resume: failed to open new tmux window: {(res.stderr or res.stdout).strip()}")
+        new_pane = res.stdout.strip()
+        read_fn = lambda: subprocess.run(
+            ["tmux", "capture-pane", "-p", "-J", "-S", "-200", "-t", new_pane],
+            capture_output=True,
+            text=True,
+        ).stdout
+        if not wait_for_text(read_fn, expect, args.timeout):
+            sys.exit(f"self-resume: new tmux pane ({new_pane}) never showed {expect!r} within {args.timeout}s; keeping old pane open")
+        print(f"self-resume: new {tool} tmux window ({new_pane}) started and took the prompt.")
+        if not args.no_close:
+            schedule_tmux_pane_close(old_pane)
+            print("self-resume: closing old tmux pane in 3s.")
+        return 0
+
+    with contextlib.suppress(OSError):
+        os.unlink(tmp_path)
+    sys.exit("self-resume: neither iTerm2 (ITERM_SESSION_ID) nor tmux (TMUX/TMUX_PANE) detected")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

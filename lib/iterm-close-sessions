@@ -1,0 +1,117 @@
+#!/usr/bin/env -S PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["iterm2"]
+# ///
+"""List or force-close iTerm2 sessions via the native Python API (zero confirmation).
+
+Usage:
+  iterm-close-sessions list
+  iterm-close-sessions close <session-uuid>...
+"""
+from __future__ import annotations
+
+import json
+import sys
+
+import iterm2
+
+TAIL_LINES = 35
+
+
+async def _screen_tail(session) -> str:
+    try:
+        contents = await session.async_get_screen_contents()
+    except Exception:
+        return ""
+    if not contents:
+        return ""
+    lines: list[str] = []
+    for i in range(contents.number_of_lines):
+        line = contents.line(i).string.rstrip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines[-TAIL_LINES:])
+
+
+async def _list(connection) -> None:
+    app = await iterm2.async_get_app(connection)
+    out = []
+    for win in app.windows:
+        for tab in win.tabs:
+            tab_title = ""
+            try:
+                tab_title = (
+                    await tab.async_get_variable("titleOverride")
+                    or await tab.async_get_variable("title")
+                    or ""
+                )
+            except Exception:
+                tab_title = ""
+            pane_count = len(tab.sessions)
+            for sess in tab.sessions:
+                async def _var(key: str) -> str:
+                    try:
+                        val = await sess.async_get_variable(key)
+                        return str(val) if val is not None else ""
+                    except Exception:
+                        return ""
+
+                out.append({
+                    "session_id": sess.session_id,
+                    "tab_id": tab.tab_id,
+                    "window_id": win.window_id,
+                    "pane_count": pane_count,
+                    "tty": await _var("tty"),
+                    "name": await _var("name"),
+                    "job": await _var("jobName"),
+                    "path": await _var("path"),
+                    "title": str(tab_title),
+                    "screen_tail": await _screen_tail(sess),
+                })
+    print(json.dumps(out))
+
+
+async def _close(connection, session_ids: list[str]) -> None:
+    app = await iterm2.async_get_app(connection)
+    closed: list[str] = []
+    not_found: list[str] = []
+    errors: dict[str, str] = {}
+    for sid in session_ids:
+        sess = app.get_session_by_id(sid)
+        if sess is None:
+            not_found.append(sid)
+            continue
+        try:
+            await sess.async_close(force=True)
+            closed.append(sid)
+        except Exception as exc:
+            errors[sid] = str(exc)
+    print(json.dumps({"ok": not errors, "closed": closed, "not_found": not_found, "errors": errors}))
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        sys.stderr.write("usage: iterm-close-sessions list | close <session-uuid>...\n")
+        return 2
+    cmd = sys.argv[1]
+    if cmd == "list":
+        iterm2.run_until_complete(_list)
+        return 0
+    if cmd == "close":
+        ids = [s.split(":", 1)[-1].strip() for s in sys.argv[2:] if s.strip()]
+        if not ids:
+            print(json.dumps({"ok": True, "closed": [], "not_found": [], "errors": {}}))
+            return 0
+        iterm2.run_until_complete(lambda conn: _close(conn, ids))
+        return 0
+    sys.stderr.write(f"unknown subcommand: {cmd}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        sys.stderr.write(f"iterm-close-sessions: {exc}\n")
+        sys.exit(1)

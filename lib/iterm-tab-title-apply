@@ -1,0 +1,80 @@
+#!/usr/bin/env -S PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["iterm2"]
+# ///
+"""Apply a tab's desired title override in iTerm2 from a per-session state file.
+
+Usage: iterm-tab-title-apply <session-uuid> <state-file> [--preserve-existing]
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+import iterm2
+
+
+def read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data) + "\n")
+    os.replace(tmp, path)
+
+
+async def apply(connection, session_uuid: str, state_path: Path, preserve_existing: bool) -> None:
+    state = read_json(state_path)
+    if "desired" not in state:
+        return
+    desired = state.get("desired") or ""
+    clear_file = bool(state.get("clear_file"))
+
+    app = await iterm2.async_get_app(connection)
+    session = app.get_session_by_id(session_uuid)
+    if not session or not session.tab:
+        return
+
+    if preserve_existing and desired:
+        existing = await session.tab.async_get_variable("titleOverride")
+        if existing:
+            latest = read_json(state_path)
+            if not latest.get("explicit"):
+                latest["desired"] = existing
+                latest["applied"] = existing
+                write_json(state_path, latest)
+            return
+
+    await session.tab.async_set_title(desired)
+    if clear_file:
+        state_path.unlink(missing_ok=True)
+        return
+
+    latest = read_json(state_path)
+    latest["applied"] = desired
+    write_json(state_path, latest)
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        return 0
+    session_uuid = sys.argv[1]
+    state_path = Path(sys.argv[2])
+    preserve_existing = "--preserve-existing" in sys.argv[3:]
+    try:
+        iterm2.run_until_complete(
+            lambda conn: apply(conn, session_uuid, state_path, preserve_existing)
+        )
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

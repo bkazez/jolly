@@ -1,0 +1,22 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: brew install tmux ffmpeg
+      - name: Run test suites
+        run: |
+          ./bin/tab-title-test
+          ./bin/close-tab-test
+          ./bin/to-homebase-test
+          ./bin/self-resume-test
+          ./bin/simq-test
+          ./bin/board-test
+          ./bin/board-front-test

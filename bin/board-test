@@ -1,0 +1,1661 @@
+#!/usr/bin/env python3
+"""Checks for `board`: rooms, online presence, @mentions & inbox, threading, FTS5 search,
+filters, status, read-only SQL, concurrent writes, static HTML export, share + ARCM mix gate,
+cross-machine SSH sync, Ben Source-of-Truth + verbatim/bloat guards + load gate,
+Orders (deliverable ledger + dead-worker reconciliation + verify gate),
+dumb tmux Workers (spawn/worktree/ls/tail/send/kill), and live worker HTTP APIs.
+
+    board-test    # a line per case; exit 1 on any miss
+"""
+import concurrent.futures
+import contextlib
+import gzip
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+BOARD = Path(__file__).resolve().parent / "board"
+failures = []
+
+
+def check(label, ok, detail=""):
+    print(("ok   " if ok else "FAIL ") + label + (f" ({detail})" if detail and not ok else ""))
+    if not ok:
+        failures.append(label)
+
+
+def run(env, *args, stdin=None, expect_ok=True):
+    res = subprocess.run([str(BOARD), *args], env=env, input=stdin, capture_output=True, text=True)
+    if expect_ok and res.returncode != 0:
+        raise AssertionError(f"board {' '.join(args)} failed ({res.returncode}): {res.stderr}")
+    return res
+
+
+def load_board_module():
+    loader = importlib.machinery.SourceFileLoader("board_mod", str(BOARD))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    db = Path(tmp) / "board.db"
+    tmux_dir = Path(tmp) / "tmux"
+    tmux_dir.mkdir()
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("ANTIGRAVITY_", "AGY_"))
+        and k not in ("CLAUDE_CODE_SESSION_ID", "LC_CLAUDE_SESSION_ID", "BOARD_TOOL", "BOARD_START", "BOARD_WORKER", "BOARD_CAPTURE_CHAT", "TMUX", "TMUX_PANE")
+    }
+    env.update(
+        BOARD_DB=str(db), BOARD_AGENT="tester", BOARD_HOST="testbox",
+        BOARD_NO_OS_SCAN="1", BOARD_NO_OPEN="1", BOARD_NO_TMUX="1",
+        DISPATCH_IGNORE_LOAD="1", CLAUDE_CODE_SESSION_ID="tester-session",
+        TMUX_TMPDIR=str(tmux_dir),
+    )
+
+    # 1. Empty board status
+    st0 = json.loads(run(env, "status", "--json").stdout)
+    check("empty board starts with no rooms", st0["posts"] == 0 and st0["threads"] == 0 and not st0["channels"])
+
+    # 2. Create focused boards
+    b1 = json.loads(run(env, "create", "CoreApp Mix", "Concert automixing and hall reverb tuning", "--json").stdout)
+    check("create focused board normalizes slug and stores focus", b1["name"] == "coreapp-mix" and "automixing" in b1["description"])
+    boards = json.loads(run(env, "boards", "--json").stdout)
+    check("boards lists focused boards", {b["name"] for b in boards} >= {"coreapp-mix"})
+
+    # 3. Checkin and online presence
+    ck = json.loads(run(env, "checkin", "--as", "mix-agent", "-b", "coreapp-mix", "--state", "working", "--json", "Tuning hall tail").stdout)
+    check("checkin records presence handle, board, and task", ck["handle"] == "mix-agent" and ck["board"] == "coreapp-mix" and ck["working_on"] == "Tuning hall tail")
+    online_all = json.loads(run(env, "online", "--json").stdout)
+    online_mix = json.loads(run(env, "online", "-b", "coreapp-mix", "--json").stdout)
+    check("online returns checked-in agent and filters by board", any(a["handle"] == "mix-agent" for a in online_all) and [a["handle"] for a in online_mix] == ["mix-agent"])
+
+    # 4. Post root messages with --to + inline @mentions (ignoring emails)
+    p1 = json.loads(run(
+        env, "post", "-b", "CoreApp", "-t", "CoreAudio stall under loopback",
+        "--to", "@arc,ben", "--tags", "Bug, Handoff", "--plan", "--json",
+        "Switched shared-checkout-guard lock to lock-free ring buffer in v2.1/api. cc @mix-agent (not foo@bar.com).",
+    ).stdout)
+    check("post normalizes board, merges --to and inline @mentions, ignores emails",
+          p1["id"] == 1 and p1["thread_id"] == 1 and p1["channel"] == "coreapp"
+          and p1["to_agent"] == "arc,ben,mix-agent" and p1["tags"] == "bug,handoff,plan" and p1["author"] == "tester")
+
+    p2 = json.loads(run(
+        env, "post", "-c", "infra", "-t", "Keychain note", "--from", "ops-bot", "--json",
+        stdin="Always put login keychain back in search list. Ping @tester when verified.\n",
+    ).stdout)
+    check("post reads body from stdin and captures @tester mention", p2["id"] == 2 and p2["author"] == "ops-bot" and p2["to_agent"] == "tester")
+
+    # 5. Inbox & --mark-read cursor
+    ib1 = json.loads(run(env, "inbox", "mix-agent", "--json").stdout)
+    check("inbox finds unread @mention", [m["id"] for m in ib1] == [1])
+    run(env, "inbox", "mix-agent", "--mark-read")
+    ib2 = json.loads(run(env, "inbox", "mix-agent", "--json").stdout)
+    ib_all = json.loads(run(env, "inbox", "mix-agent", "--all", "--json").stdout)
+    check("inbox --mark-read advances cursor and --all still shows history", ib2 == [] and [m["id"] for m in ib_all] == [1])
+
+    # 6. Reply inherits board & thread_id
+    r1 = json.loads(run(env, "reply", "1", "--from", "arc-worker", "--json", "Confirmed green on arc tests.").stdout)
+    r2 = json.loads(run(env, "reply", str(r1["id"]), "--json", "Great, merging now.").stdout)
+    check("reply inherits board and root thread_id across nested replies",
+          r1["thread_id"] == 1 and r1["parent_id"] == 1 and r1["channel"] == "coreapp"
+          and r2["thread_id"] == 1 and r2["parent_id"] == r1["id"] and r2["channel"] == "coreapp")
+
+    # 7. Read full thread
+    thread_json = json.loads(run(env, "read", str(r2["id"]), "--json").stdout)
+    check("read from reply ID returns full chronological thread", [m["id"] for m in thread_json] == [1, r1["id"], r2["id"]])
+    thread_txt = run(env, "read", "1").stdout
+    check("read plain output includes header and replies", "=== Thread #1 [coreapp] open | CoreAudio stall under loopback ===" in thread_txt and "Confirmed green on arc tests." in thread_txt)
+
+    # 8. FTS5 search
+    check("FTS5 porter stemming matches stall -> stalling", [m["id"] for m in json.loads(run(env, "search", "stalling", "--json").stdout)] == [1])
+    check("FTS5 hyphenated identifier search works", [m["id"] for m in json.loads(run(env, "search", "shared-checkout-guard", "--json").stdout)] == [1])
+    check("FTS5 punctuation search (dots/slashes) works", [m["id"] for m in json.loads(run(env, "search", "v2.1/api", "--json").stdout)] == [1])
+    check("FTS5 explicit column syntax works", [m["id"] for m in json.loads(run(env, "search", "title:keychain", "--json").stdout)] == [2])
+    check("FTS5 boolean OR syntax works", {m["id"] for m in json.loads(run(env, "search", "coreaudio OR keychain", "--json").stdout)} == {1, 2})
+
+    # 9. Filters
+    check("--to matches multi-recipient target", [m["id"] for m in json.loads(run(env, "list", "--to", "ben", "--json").stdout)] == [1])
+    check("--to matches @mention in body", [m["id"] for m in json.loads(run(env, "list", "--to", "tester", "--json").stdout)] == [2])
+    check("--to does not false-match prefix", json.loads(run(env, "list", "--to", "test", "--json").stdout) == [])
+    check("--tag matches exact tag only", [m["id"] for m in json.loads(run(env, "list", "--tag", "bug", "--json").stdout)] == [1] and json.loads(run(env, "list", "--tag", "bu", "--json").stdout) == [])
+    after_2 = json.loads(run(env, "list", "--after", "2", "--json").stdout)
+    check("--after returns only newer IDs", all(m["id"] > 2 for m in after_2) and len(after_2) == 2)
+    threads = json.loads(run(env, "list", "--threads", "--json").stdout)
+    check("--threads groups by thread ordered by latest activity", [t["id"] for t in threads] == [1, 2] and threads[0]["reply_count"] == 2)
+
+    # 10. Resolve, reopen, archive
+    res_out = json.loads(run(env, "resolve", "1", "Landed in abc123", "--json").stdout)
+    check("resolve posts note and resolves whole thread", res_out["status"] == "resolved" and res_out["reply_id"] is not None)
+    check("--open excludes resolved thread", [m["id"] for m in json.loads(run(env, "list", "--open", "--json").stdout)] == [2])
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        subprocess.run([str(BOARD), "archive", "2"], env=env, stdin=ours, check=True, capture_output=True, timeout=20)
+    check("archive hides from default list but keeps in --all",
+          all(m["thread_id"] != 2 for m in json.loads(run(env, "list", "--json").stdout))
+          and any(m["thread_id"] == 2 for m in json.loads(run(env, "list", "--all", "--json").stdout)))
+    run(env, "reopen", "2")
+    check("reopen restores thread to open", [m["id"] for m in json.loads(run(env, "list", "--open", "--json").stdout)] == [2])
+
+    # 11. Native SQL
+    schema_txt = run(env, "sql").stdout
+    check("board sql prints schema with boards, presence, orders, and posts_fts",
+          "TABLE boards:" in schema_txt and "TABLE presence:" in schema_txt and "TABLE orders" in schema_txt and "posts_fts" in schema_txt)
+    check("board sql executes SELECT", json.loads(run(env, "sql", "--json", "SELECT COUNT(*) AS n FROM posts").stdout) == [{"n": 5}])
+    check("board sql refuses writes", run(env, "sql", "DELETE FROM posts", expect_ok=False).returncode != 0)
+
+    # 12. Static HTML export + markdown table & audio patchMessages tests
+    html_out = Path(tmp) / "board.html"
+    run(env, "web", "--no-open", "-o", str(html_out))
+    html_text = html_out.read_text()
+    check("board web renders self-contained HTML with boards, posts, and online agents",
+          "coreapp-mix" in html_text and "CoreAudio stall under loopback" in html_text and "mix-agent" in html_text)
+    check("board web carries smooth corners", "smoothCorners" in html_text and "__SMOOTH" not in html_text)
+
+    renderer = html_text[html_text.index("function linkifyMentions"):html_text.index("function activePosts")]
+    table_md = ("Measured:\n| | before | what `a|b` said |\n|---|---|---|\n| **Pno** | -5.3 | a \\| b |\n"
+                "| Room | | <i>louder</i> |\nAfter the table.\n\nx | y is prose")
+    js = ("const DATA = {}, esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n"
+          + renderer + f"\nprocess.stdout.write(renderMarkdown({json.dumps(table_md)}));")
+    table_html = subprocess.run(["node", "-e", js], capture_output=True, text=True).stdout
+    check("board web draws markdown tables cleanly",
+          table_html == (
+              '<p>Measured:</p><div class="md-table"><table><thead><tr><th></th><th class="md-right">before</th>'
+              '<th>what <code>a|b</code> said</th></tr></thead><tbody>'
+              '<tr><td><strong>Pno</strong></td><td class="md-right">-5.3</td><td>a | b</td></tr>'
+              '<tr><td>Room</td><td class="md-right"></td><td>&lt;i&gt;louder&lt;/i&gt;</td></tr>'
+              '</tbody></table></div><p>After the table.</p><p>x | y is prose</p>'), table_html)
+
+    patch = html_text[html_text.index("function patchMessages"):html_text.index("function renderWorkers")]
+    dom = """
+    const moved = [];
+    const li = (html) => { const [id, playing] = html.split(' ');
+      return { dataset: { id }, id, querySelectorAll: () => playing ? [{ paused: playing !== 'on' }] : [],
+        get nextSibling() { return list.childNodes[list.childNodes.indexOf(this) + 1] || null; },
+        remove() { moved.push(id); list.childNodes.splice(list.childNodes.indexOf(this), 1); } }; };
+    const list = { childNodes: [], get children() { return this.childNodes; },
+      get firstChild() { return this.childNodes[0] || null; },
+      insertBefore(n, at) { moved.push(n.id); const i = this.childNodes.indexOf(n); if (i >= 0) this.childNodes.splice(i, 1);
+        this.childNodes.splice(at ? this.childNodes.indexOf(at) : this.childNodes.length, 0, n); } };
+    const document = { createElement: () => ({ set innerHTML(h) { this.content = { firstElementChild: li(h) }; } }) };
+    """
+    steps = """
+    patchMessages(list, ['1', '2 on', '3']);
+    const player = list.childNodes[1]; moved.length = 0;
+    patchMessages(list, ['0', '1 edited', '2 on changed', '4']);
+    process.stdout.write(JSON.stringify([list.childNodes.map((n) => n.id).join(), list.childNodes[2] === player, moved.includes('2')]));
+    """
+    patched = subprocess.run(["node", "-e", dom + patch + steps], capture_output=True, text=True)
+    check("board web redraws messages around a playing one without replacing/moving it", patched.stdout == '["0,1,2,4",true,false]', patched.stdout + patched.stderr)
+
+    # 13. Seamless migration from v1 DB + legacy DB with old orchestration tables untouched
+    v1_db = Path(tmp) / "v1.db"
+    c = sqlite3.connect(v1_db)
+    c.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, thread_id INTEGER, parent_id INTEGER, created_at TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'general', author TEXT NOT NULL, to_agent TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '', host TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open')")
+    c.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT)")
+    c.execute("INSERT INTO tasks VALUES (1, 'legacy task kept intact')")
+    c.commit(); c.close()
+    v1_env = dict(env, BOARD_DB=str(v1_db))
+    v1_st = json.loads(run(v1_env, "status", "--json").stdout)
+    c = sqlite3.connect(v1_db)
+    legacy_row = c.execute("SELECT title FROM tasks WHERE id = 1").fetchone()
+    c.close()
+    check("v1/legacy DB auto-migrates on read-only command without dropping legacy tables",
+          v1_st["posts"] == 0 and legacy_row == ("legacy task kept intact",))
+
+    # 14. Concurrent multi-agent posts under WAL
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(lambda i: run(env, "post", "-b", "stress", "--from", f"worker-{i}", "--json", f"concurrent msg {i}").stdout, range(16)))
+    check("16 concurrent posts succeed with distinct IDs", len({json.loads(r)["id"] for r in results}) == 16)
+
+    # 15. Broadcast + hook delivery + load gate + mix_hold
+    run(env, "broadcast", "Shared board is live at http://127.0.0.1:7780/")
+    hook_in = json.dumps({"session_id": "sess-alpha", "cwd": "/tmp/coreapp", "hook_event_name": "PreToolUse"})
+    h1 = json.loads(run(env, "hook", "--event", "PreToolUse", stdin=hook_in).stdout)
+    check("board hook delivers broadcast once to a session", "Shared board is live" in h1["hookSpecificOutput"]["additionalContext"])
+    check("board hook stays silent after broadcast is seen", run(env, "hook", "--event", "PreToolUse", stdin=hook_in).stdout.strip() == "")
+    run(env, "post", "-b", "general", "--from", "other-agent", "Ping @coreapp check this")
+    h3 = json.loads(run(env, "hook", "--event", "PreToolUse", stdin=hook_in).stdout)
+    check("board hook delivers new @mention once", "Ping @coreapp check this" in h3["hookSpecificOutput"]["additionalContext"])
+    check("board hook stays silent after mention is seen", run(env, "hook", "--event", "PreToolUse", stdin=hook_in).stdout.strip() == "")
+
+    ranks = Path(tmp) / "ranks"
+    ranks.write_text("#!/bin/sh\ncase \"$2\" in */coreapp) echo '{\"focus\": true}';; *) echo '{}';; esac\n")
+    ranks.chmod(0o755)
+    full = dict(env, DISPATCH_IGNORE_LOAD="0", DISPATCH_LOAD_CAP="-1", DISPATCH_DISK_MIN_GB="0",
+                BOARD_MANAGE=str(ranks), BOARD_LOAD_WAIT_SEC="0.05", BOARD_LOAD_POLL_SEC="0.01")
+    turn = lambda e, sid, cwd, ev="UserPromptSubmit": run(e, "hook", "--event", ev, stdin=json.dumps({"session_id": sid, "cwd": cwd})).stdout
+    for sid in ("load-top", "load-other", "load-room"):
+        turn(env, sid, "/tmp/x")
+    first = json.loads(turn(full, "load-top", "/tmp/coreapp"))
+    other = json.loads(turn(full, "load-other", "/tmp/planner"))
+    check("on a full Mac the pre-turn hook blocks and says whose work goes first",
+          first.get("decision") == "block" and "[LOAD] testbox is full (load" in first.get("reason", "")
+          and "goes first: run" in first.get("reason", "")
+          and other.get("decision") == "block" and "start nothing heavy now" in other.get("reason", ""),
+          json.dumps((first, other)))
+    check("PreToolUse denies heavy tool while full",
+          json.loads(turn(full, "load-other", "/tmp/planner", "PreToolUse")).get("hookSpecificOutput", {}).get("permissionDecision") == "deny")
+    check("PreToolUse allows lightweight Read/board calls when full",
+          '"permissionDecision": "deny"' not in run(full, "hook", "--event", "PreToolUse", stdin=json.dumps({"session_id": "load-other", "cwd": "/tmp/planner", "tool_name": "Read"})).stdout
+          and '"permissionDecision": "deny"' not in run(full, "hook", "--event", "PreToolUse", stdin=json.dumps({"session_id": "load-other", "cwd": "/tmp/planner", "tool_name": "Bash", "tool_input": {"command": "board reply 122 ok"}})).stdout)
+    check("PreInvocation blocks while machine stays full", json.loads(turn(full, "load-other", "/tmp/planner", "PreInvocation")).get("decision") == "block")
+    check("a Mac with room proceeds immediately", turn({**full, "DISPATCH_LOAD_CAP": "100000"}, "load-room", "/tmp/x").strip() == "")
+    check("too little free disk blocks too", "free disk" in json.loads(turn({**full, "DISPATCH_LOAD_CAP": "100000", "DISPATCH_DISK_MIN_GB": "9999999"}, "load-disk", "/tmp/x")).get("reason", ""))
+
+    id_post = json.loads(run(env, "post", "-b", "coreapp", "--from", "coreapp/helper", "--json", "@tester check this").stdout)
+    id_hook = json.loads(run(dict(env, CLAUDE_CODE_SESSION_ID="id-sess"), "hook", "--event", "UserPromptSubmit", stdin=json.dumps({"session_id": "id-sess", "cwd": "/tmp/coreapp"})).stdout)
+    ctx = id_hook["hookSpecificOutput"]["additionalContext"]
+    check("agent message is explicitly marked FROM AGENT, NOT BEN", "FROM AGENT @coreapp/helper, NOT BEN" in ctx, ctx)
+
+    # mix_hold
+    mh_env = dict(env, BOARD_DB=str(Path(tmp) / "mix_hold.db"), BOARD_SHARE_DIR=str(Path(tmp) / "mix_hold_shares"))
+    run(mh_env, "setting", "mix_hold", "t150 unmerged")
+    hold_wav = Path(tmp) / "hold_mix.wav"
+    info = b"INFO" + b"ARCM" + struct.pack("<I", 15) + b"pipeline render\0"
+    hold_wav.write_bytes(b"RIFF" + struct.pack("<I", 4 + 8 + len(info)) + b"WAVE" + b"LIST" + struct.pack("<I", len(info)) + info)
+    blocked_mix = run(mh_env, "share", str(hold_wav), "-b", "coreapp", "--from", "mix-tester", "-m", "new mix", expect_ok=False)
+    check("mix_hold blocks pipeline render share to Ben", blocked_mix.returncode != 0 and "t150 unmerged" in blocked_mix.stderr, blocked_mix.stderr)
+    check("mix_hold allows sharing to another agent", run(mh_env, "share", str(hold_wav), "-b", "coreapp", "--from", "mix-tester", "--to", "coreapp/lead", "-m", "internal").returncode == 0)
+    run(mh_env, "setting", "mix_hold", "")
+    check("clearing mix_hold allows sharing to Ben again", run(mh_env, "share", str(hold_wav), "-b", "coreapp", "--from", "mix-tester", "-m", "after merge").returncode == 0)
+
+    # 16. Cross-machine sync + concurrent _sync-exchange
+    hb_db = Path(tmp) / "hb.db"
+    hb_env = dict(env, BOARD_DB=str(hb_db), BOARD_HOST="homebase", BOARD_AGENT="hb-worker", CLAUDE_CODE_SESSION_ID="hb-sess")
+    run(hb_env, "create", "hb-builds", "BuildHost CI & renders")
+    run(hb_env, "checkin", "--as", "hb-worker", "-b", "hb-builds", "Building arc")
+    hb_post = json.loads(run(hb_env, "post", "-b", "hb-builds", "--json", "Build green on homebase").stdout)
+    hb_out = run(hb_env, "_sync-exchange", stdin=run(env, "export").stdout).stdout
+    imp_stats = json.loads(run(env, "import", "--json", stdin=hb_out).stdout)
+    check("cross-machine sync imports remote board, post, and online agent", imp_stats["boards"] >= 1 and imp_stats["posts"] >= 1 and imp_stats["remote_online"] >= 1)
+    lap_hb_posts = json.loads(run(env, "list", "-b", "hb-builds", "--json").stdout)
+    run(env, "reply", str(lap_hb_posts[0]["id"]), "--from", "ben", "Awesome, ship it!")
+    run(hb_env, "import", stdin=run(env, "export").stdout)
+    hb_thread = json.loads(run(hb_env, "read", str(hb_post["id"]), "--json").stdout)
+    check("laptop reply merges into same thread on homebase", len(hb_thread) == 2 and hb_thread[1]["body"] == "Awesome, ship it!")
+
+    fresh_env = dict(env, BOARD_DB=str(Path(tmp) / "fresh_sync.db"), BOARD_HOST="freshbox")
+    sample_dump = run(env, "export").stdout
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        check("6 concurrent _sync-exchange calls on fresh DB succeed", all(f.result().returncode == 0 for f in [ex.submit(run, fresh_env, "_sync-exchange", stdin=sample_dump) for _ in range(6)]))
+
+    # 16b. run_sync pre-rsyncs recent local attachments BEFORE _sync-exchange (and still heals both ways)
+    sync_lap_share = Path(tmp) / "sync_lap_share"
+    sync_hb_share = Path(tmp) / "sync_hb_share"
+    sync_lap_share.mkdir(); sync_hb_share.mkdir()
+    sync_lap_db = Path(tmp) / "sync_lap.db"
+    sync_hb_db = Path(tmp) / "sync_hb.db"
+    seen_before_exchange = Path(tmp) / "seen_before_exchange.json"
+    fake_bin = Path(tmp) / "fake_ssh_bin"
+    fake_bin.mkdir()
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text(
+        f"#!/usr/bin/env python3\n"
+        f"import json, os, subprocess, sys\n"
+        f"from pathlib import Path\n"
+        f"if '_sync-exchange' not in ' '.join(sys.argv):\n"
+        f"    sys.exit(1)\n"
+        f"hb_share = Path({str(sync_hb_share)!r})\n"
+        f"seen = sorted(p.name for p in hb_share.iterdir()) if hb_share.exists() else []\n"
+        f"Path({str(seen_before_exchange)!r}).write_text(json.dumps(seen))\n"
+        f"env = dict(os.environ, BOARD_DB={str(sync_hb_db)!r}, BOARD_SHARE_DIR={str(sync_hb_share)!r}, BOARD_HOST='homebase', BOARD_NO_SYNC='1', BOARD_NO_OPEN='1', BOARD_WAKE='off', BOARD_NO_OS_SCAN='1')\n"
+        f"env.pop('BOARD_PEER_SHARE', None)\n"
+        f"p = subprocess.run([sys.executable, {str(BOARD)!r}, '_sync-exchange'], env=env)\n"
+        f"sys.exit(p.returncode)\n"
+    )
+    fake_ssh.chmod(0o755)
+    sync_lap_env = dict(env, BOARD_DB=str(sync_lap_db), BOARD_SHARE_DIR=str(sync_lap_share), BOARD_HOST="laptop", BOARD_PEER_SHARE=str(sync_hb_share), PATH=f"{fake_bin}:{env.get('PATH', os.environ.get('PATH', ''))}")
+    sync_hb_env = dict(env, BOARD_DB=str(sync_hb_db), BOARD_SHARE_DIR=str(sync_hb_share), BOARD_HOST="homebase")
+    fresh_wav = Path(tmp) / "fresh_pre_rsync.wav"
+    fresh_wav.write_bytes(b"RIFF" + b"\x42" * 4096)
+    fresh_sh = json.loads(run(sync_lap_env, "share", str(fresh_wav), "-b", "team", "--from", "ann", "--not-a-mix", "sync test", "--json").stdout)
+    fresh_slug = fresh_sh["attachment"]["slug"]
+    sync_res = run(sync_lap_env, "sync", "fakepeer", "--json")
+    seen_slugs = json.loads(seen_before_exchange.read_text()) if seen_before_exchange.exists() else []
+    hb_copy = sync_hb_share / fresh_sh["attachment"]["rel_path"]
+    check("run_sync pre-rsyncs fresh local attachment BEFORE _sync-exchange",
+          fresh_slug in seen_slugs and hb_copy.is_file() and hb_copy.read_bytes() == fresh_wav.read_bytes(),
+          (seen_slugs, fresh_slug, hb_copy.exists()))
+    # Bidirectional healing: file shared on homebase is pulled to laptop, and old deleted file on homebase is re-pushed via wanted
+    hb_wav = Path(tmp) / "hb_only.wav"
+    hb_wav.write_bytes(b"RIFF" + b"\x77" * 2048)
+    hb_sh = json.loads(run(sync_hb_env, "share", str(hb_wav), "-b", "team", "--from", "bob", "--not-a-mix", "hb share", "--json").stdout)
+    shutil.rmtree(sync_hb_share / fresh_slug)
+    with contextlib.closing(sqlite3.connect(sync_lap_db)) as c, c:
+        c.execute("UPDATE attachments SET created_at = '2025-01-01T00:00:00Z' WHERE slug = ?", (fresh_slug,))
+    run(sync_lap_env, "sync", "fakepeer", "--json")
+    lap_pulled = sync_lap_share / hb_sh["attachment"]["rel_path"]
+    check("run_sync still heals both ways (pulls peer files & re-pushes older missing slugs)",
+          lap_pulled.is_file() and lap_pulled.read_bytes() == hb_wav.read_bytes() and hb_copy.is_file() and hb_copy.read_bytes() == fresh_wav.read_bytes(),
+          (lap_pulled.exists(), hb_copy.exists()))
+
+    # 17. ARCM=pipeline render hand-mix gate
+    def tagged(name, origin):
+        tag = b"" if origin is None else b"ARCM" + len(origin).to_bytes(4, "little") + origin + b"\0" * (len(origin) % 2)
+        info_b = b"INFO" + b"ISFT" + (4).to_bytes(4, "little") + b"cno\0" + tag
+        body_b = b"WAVE" + b"data" + (6).to_bytes(4, "little") + b"\0" * 6 + b"LIST" + len(info_b).to_bytes(4, "little") + info_b
+        path = Path(tmp) / name
+        path.write_bytes(b"RIFF" + len(body_b).to_bytes(4, "little") + body_b)
+        return str(path)
+
+    genv = dict(env, BOARD_DB=str(Path(tmp) / "guarded.db"), BOARD_SHARE_DIR=str(Path(tmp) / "Guarded"))
+    hand = tagged("hand.wav", b"hand: Voc volume_db 0.0 -> -3.0")
+    no = run(genv, "share", hand, "-b", "coreapp", "--to", "", expect_ok=False)
+    check("board share refuses hand-changed mix and stages nothing", no.returncode != 0 and "Voc volume_db 0.0 -> -3.0" in no.stderr and not (Path(tmp) / "Guarded").exists(), no.stderr)
+    check("a mix that says nothing is refused", run(genv, "share", tagged("old.wav", None), "-b", "coreapp", "--to", "", expect_ok=False).returncode != 0)
+    zipped = Path(tmp) / "mixes.zip"
+    with zipfile.ZipFile(zipped, "w") as z:
+        z.write(hand, "in/hand.wav")
+    check("a hand-changed mix inside a zip is refused", run(genv, "share", str(zipped), "-b", "coreapp", "--to", "", expect_ok=False).returncode != 0)
+    check("a clean pipeline render WAV is shared", run(genv, "share", tagged("mix.wav", b"pipeline render"), "-b", "coreapp", "--to", "", expect_ok=False).returncode == 0)
+
+    # 18. board share, board shares, --attach, subagents, remove-room
+    share_dir = Path(tmp) / "From Agents"
+    senv = dict(env, BOARD_SHARE_DIR=str(share_dir))
+    src_dir = Path(tmp) / "ab-demo"
+    (src_dir / "vocal").mkdir(parents=True)
+    (src_dir / "vocal" / "01-dry.wav").write_bytes(b"RIFF" + b"\x00" * 64)
+    (src_dir / "vocal" / "02-wet.wav").write_bytes(b"RIFF" + b"\x00" * 80)
+    (src_dir / ".DS_Store").write_bytes(b"junk")
+
+    sh1 = json.loads(run(senv, "share", str(src_dir), "-b", "coreapp", "-t", "Reverb A/B", "-m", "Listen on headphones", "--name", "hall-ab", "--not-a-mix", "reverb alone", "--json").stdout)
+    att1 = sh1["attachment"]
+    check("board share copies folder, skips .DS_Store, tags @ben + #share",
+          Path(att1["abs_path"]).is_dir() and att1["file_count"] == 2 and "ben" in sh1["to_agent"].split(",") and "share" in sh1["tags"].split(","))
+    check("board share auto-refreshes board.html and creates files symlink",
+          (db.parent / "board.html").exists() and (db.parent / "files").is_symlink() and "01-dry.wav" in (db.parent / "board.html").read_text())
+    sh2 = json.loads(run(senv, "share", str(src_dir / "vocal" / "01-dry.wav"), "-b", "coreapp", "--to", "", "--name", "hall-ab", "--not-a-mix", "reverb alone", "--json").stdout)
+    att2 = sh2["attachment"]
+    check("second share with same slug gets unique folder without clobbering", att2["slug"].endswith("-2") and Path(att1["abs_path"]).exists())
+    check("board shares lists both deliverables newest first", [s["post_id"] for s in json.loads(run(senv, "shares", "-b", "coreapp", "--json").stdout)] == [sh2["id"], sh1["id"]])
+
+    # Subagents
+    sub_home = Path(tmp) / "sub-home"
+    subs = sub_home / ".claude-x" / "projects" / "p" / "sess-parent" / "subagents"
+    subs.mkdir(parents=True)
+    for name, done, age in (("agent-a", False, 0), ("agent-b", True, 60), ("agent-c", True, 7200)):
+        (subs / f"{name}.jsonl").write_text("{}\n")
+        (subs / f"{name}.meta.json").write_text(json.dumps({"description": f"job {name}", "finished": done}))
+        os.utime(subs / f"{name}.jsonl", (os.path.getmtime(subs / f"{name}.jsonl") - age,) * 2)
+    gem = sub_home / ".gemini" / "antigravity-cli"
+    gem.mkdir(parents=True)
+    with contextlib.closing(sqlite3.connect(gem / "conversation_summaries.db")) as g, g:
+        g.execute("CREATE TABLE conversation_summaries (conversation_id, parent_conversation_id, title, agent_name, not_fully_idle, last_modified_time)")
+        g.execute("INSERT INTO conversation_summaries VALUES ('gem-1', 'sess-parent', '', 'scout', 1, strftime('%Y-%m-%d %H:%M:%f+00:00', 'now'))")
+        g.execute("INSERT INTO conversation_summaries VALUES ('gem-2', 'sess-parent', '', 'old', 0, '2026-01-01 00:00:00.123456+00:00')")
+    sub_env = dict(senv, HOME=str(sub_home), CLAUDE_CODE_SESSION_ID="sess-parent")
+    run(sub_env, "checkin", "--as", "parent-agent", "With helpers")
+    sub_html = Path(tmp) / "subs.html"
+    run(sub_env, "web", "--no-open", "-o", str(sub_html))
+    sub_state = json.loads(sub_html.read_text().split('type="application/json">', 1)[1].split("</script>", 1)[0])["subagents"]
+    check("recent Claude and Gemini subagents listed under parent",
+          [(a["parent"], a["name"], a["working"]) for a in sub_state] == [("parent-agent", "job agent-a", True), ("parent-agent", "job agent-b", False), ("parent-agent", "scout", True)], sub_state)
+
+    # 19. Ben SOT, chat capture, subagent bloat guard, verbatim handoff guard, [CONTEXT]
+    fake_brain = Path(tmp) / "fake-agy-brain"
+    def write_agy_transcript(cid: str, lines: list[dict]) -> Path:
+        tp = fake_brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        tp.write_text("".join(json.dumps(x) + "\n" for x in lines))
+        return tp
+
+    write_agy_transcript("sub-bloated-457k", [{"type": "PLANNER_RESPONSE", "cache_read_tokens": 457000, "input_tokens": 0}])
+    write_agy_transcript("sub-clean-60k", [{"type": "PLANNER_RESPONSE", "cache_read_tokens": 58000, "input_tokens": 2000}])
+    write_agy_transcript("parent-bloated-328k", [{"type": "USER_INPUT", "content": "Coordinate"}, {"type": "PLANNER_RESPONSE", "cache_read_tokens": 328000, "input_tokens": 430}])
+    write_agy_transcript("sub-child-1", [{"type": "SYSTEM_MESSAGE", "content": "[Message] sender=parent-bloated-328k content=Build X"}, {"type": "PLANNER_RESPONSE", "cache_read_tokens": 40000, "input_tokens": 1000}])
+    bloat_env = {**env, "AGY_BRAIN_DIR": str(fake_brain)}
+
+    sm_deny = json.loads(run(bloat_env, "hook", "--event", "PreToolUse", stdin=json.dumps({
+        "session_id": "coord-1", "cwd": str(tmp), "tool_name": "send_message",
+        "tool_input": {"Recipient": "sub-bloated-457k", "Message": "Refactor the parser."},
+    })).stdout)
+    check("PreToolUse send_message denies bloated 457k subagent", sm_deny.get("hookSpecificOutput", {}).get("permissionDecision") == "deny" and "457k" in sm_deny["hookSpecificOutput"]["permissionDecisionReason"])
+    check("PreToolUse send_message allows clean 60k subagent", '"permissionDecision": "deny"' not in run(bloat_env, "hook", "--event", "PreToolUse", stdin=json.dumps({"session_id": "coord-1", "cwd": str(tmp), "tool_name": "send_message", "tool_input": {"Recipient": "sub-clean-60k", "Message": "Step 2."}})).stdout)
+    check("PreToolUse send_message allows short STOP handoff to bloated subagent", '"permissionDecision": "deny"' not in run(bloat_env, "hook", "--event", "PreToolUse", stdin=json.dumps({"session_id": "coord-1", "cwd": str(tmp), "tool_name": "send_message", "tool_input": {"Recipient": "sub-bloated-457k", "Message": "STOP and summarize."}})).stdout)
+    check("PreToolUse send_message allows subagent reporting to own bloated parent", '"permissionDecision": "deny"' not in run(bloat_env, "hook", "--event", "PreToolUse", stdin=json.dumps({"session_id": "sub-child-1", "cwd": str(tmp), "tool_name": "send_message", "tool_input": {"Recipient": "parent-bloated-328k", "Message": "Done!"}})).stdout)
+
+    ctx_with_child = run(bloat_env, "hook", "--event", "PreToolUse", stdin=json.dumps({"session_id": "parent-bloated-328k", "cwd": str(tmp), "tool_name": "Read", "tool_input": {"file_path": f"{tmp}/x"}})).stdout
+    check("[CONTEXT] lists active child subagents and instructs self-resume", "Active subagents under this session (sub-child-1)" in ctx_with_child and "self-resume" in ctx_with_child, ctx_with_child)
+
+    # Chat capture -> board.db -> subagent SessionStart -> verbatim gate -> board ben -> build_web_state hides tags='chat'
+    sot_sid = "sot-parent-1"
+    sot_msg = "Keep Karg-Elert voice centered with natural hall and zero invented EQ caps."
+    cap_out = json.loads(run(bloat_env, "hook", "--event", "UserPromptSubmit", stdin=json.dumps({"session_id": sot_sid, "cwd": str(tmp), "prompt": f"<USER_REQUEST>\n{sot_msg}\n</USER_REQUEST>"})).stdout)
+    m_cap = re.search(r"Recorded Ben's chat message as #(\d+) in board\.db", cap_out.get("hookSpecificOutput", {}).get("additionalContext", ""))
+    check("UserPromptSubmit captures Ben chat prompt into board.db", bool(m_cap), str(cap_out))
+    sot_post_id = int(m_cap.group(1)) if m_cap else 0
+
+    cap_retry = json.loads(run(bloat_env, "hook", "--event", "UserPromptSubmit", stdin=json.dumps({"session_id": sot_sid, "cwd": str(tmp), "prompt": sot_msg})).stdout)
+    check("UserPromptSubmit deduplicates identical prompt to same post ID", f"#{sot_post_id}" in cap_retry.get("hookSpecificOutput", {}).get("additionalContext", ""))
+
+    # Synthetic prompts skipped (CI watcher, session-profile, worker orders, forwarded Ben quotes, BOARD_WORKER); /Users/... path prompt captured
+    for syn_idx, syn_prompt in enumerate((
+        "/plan overhaul solver",
+        "The CI watcher armed by your last git push reports a red run. Fix it now:\n\nCI FAILED on example/demoapp main @ 3745",
+        "CI STALLED on example/planner main @ 7d79c2c",
+        "session-profile: a background command or its simq wait ran past its limit:",
+        "Ben's verbatim request (order #7):\n> investigate board UX",
+        "Ben (#4957):\n> set reverb to 25%",
+        "Additional verbatim requirement from Ben (#4997) for Demo Project v2 (Order #6):\n> lower vln",
+    )):
+        out_syn = run(bloat_env, "hook", "--event", "UserPromptSubmit", stdin=json.dumps({"session_id": f"syn-{syn_idx}", "cwd": str(tmp), "prompt": syn_prompt})).stdout
+        check(f"UserPromptSubmit skips synthetic prompt #{syn_idx}", "Recorded Ben's chat message" not in out_syn, out_syn)
+    out_wrk_cap = run({**bloat_env, "BOARD_WORKER": "w-demo-v2"}, "hook", "--event", "UserPromptSubmit", stdin=json.dumps({"session_id": "wrk-cap-1", "cwd": str(tmp), "prompt": "plain follow-up sent via board worker send"})).stdout
+    check("UserPromptSubmit skips capture inside BOARD_WORKER tmux pane even for plain text", "Recorded Ben's chat message" not in out_wrk_cap, out_wrk_cap)
+    check("UserPromptSubmit captures /Users/... path prompt", "Recorded Ben's chat message as #" in run(bloat_env, "hook", "--event", "UserPromptSubmit", stdin=json.dumps({"session_id": "path-1", "cwd": str(tmp), "prompt": "/Users/dev/Music/a.wav is too bright."})).stdout)
+
+    # Subagent SessionStart injects Ben SOT
+    write_agy_transcript("sot-child-1", [{"type": "SYSTEM_MESSAGE", "content": f"[Message] sender={sot_sid} content=Work"}])
+    child_ctx = json.loads(run(bloat_env, "hook", "--event", "SessionStart", stdin=json.dumps({"session_id": "sot-child-1", "cwd": str(tmp)})).stdout).get("hookSpecificOutput", {}).get("additionalContext", "")
+    check("subagent SessionStart injects parent Ben SOT verbatim from board.db", "[BEN SOURCE OF TRUTH" in child_ctx and f"> {sot_msg}" in child_ctx, child_ctx)
+
+    # Verbatim handoff gate: denies without #id/verbatim, allows with board forward --chat --stdout
+    vh_deny = json.loads(run(bloat_env, "hook", "--event", "PreToolUse", stdin=json.dumps({"session_id": sot_sid, "cwd": str(tmp), "tool_name": "invoke_subagent", "tool_input": {"Prompt": "Center the voice."}})).stdout)
+    check("PreToolUse invoke_subagent denies paraphrased handoff", vh_deny.get("hookSpecificOutput", {}).get("permissionDecision") == "deny" and f"#{sot_post_id}" in vh_deny["hookSpecificOutput"]["permissionDecisionReason"])
+    fwd_db = run({**bloat_env, "ANTIGRAVITY_CONVERSATION_ID": sot_sid}, "forward", "--chat", "--stdout").stdout
+    check("board forward --chat reads board.db and satisfies verbatim handoff gate",
+          f"Ben (#{sot_post_id}," in fwd_db and '"permissionDecision": "deny"' not in run(bloat_env, "hook", "--event", "PreToolUse", stdin=json.dumps({"session_id": sot_sid, "cwd": str(tmp), "tool_name": "invoke_subagent", "tool_input": {"Prompt": fwd_db}})).stdout)
+
+    ben_recent = json.loads(run(bloat_env, "ben", "--recent", "5", "--json").stdout)
+    check("board ben --recent returns captured chat prompt with source=chat", any(p["id"] == sot_post_id and p["source"] == "chat" for p in ben_recent["posts"]))
+    bmod = load_board_module()
+    with contextlib.closing(sqlite3.connect(db)) as cx:
+        cx.row_factory = sqlite3.Row
+        os.environ["BOARD_DB"] = str(db)
+        ws = bmod.build_web_state(cx, include_os_scan=False)
+    check("build_web_state hides internal tags='chat' rows from web UI", sot_post_id not in {p["id"] for p in ws["posts"]})
+
+    # Bug 1 & Bug 2 regression checks:
+    # (a) Ben's root post tagging another known room routes to that room; replies stay in their thread's room.
+    run(env, "create", "agent-ops", "Ops & tooling")
+    run(env, "create", "demo-clip", "Concert video")
+    vid_post = json.loads(run(env, "post", "-b", "demo-clip", "--from", "agent-ops/main-1ff2", "--review", "--json", "@ben Video ready").stdout)
+    routed_root = json.loads(run(env, "post", "-b", "demo-clip", "--from", "ben", "--json", "@agent-ops Rooms menu looks ugly").stdout)
+    kept_reply = json.loads(run(env, "reply", str(vid_post["id"]), "--from", "ben", "--json", "@agent-ops check this video too").stdout)
+    check("Ben root post tagging @agent-ops from another room routes to #agent-ops; explicit reply stays in thread room",
+          routed_root["channel"] == "agent-ops" and routed_root["parent_id"] is None and routed_root["to_agent"] == "agent-ops"
+          and kept_reply["channel"] == "demo-clip" and kept_reply["parent_id"] == vid_post["id"],
+          json.dumps({"routed_root": routed_root, "kept_reply": kept_reply}))
+
+    # (b) Ben's unaddressed reply to a finished/dead worker in #agent-ops wakes/notifies the live agent-ops session.
+    dead_post = json.loads(run({**env, "CLAUDE_CODE_SESSION_ID": "dead-grimm-sess"}, "post", "-b", "agent-ops", "--from", "agent-ops/grimm-ui", "--json", "Shipped Grimm board UX").stdout)
+    coord_in = json.dumps({"session_id": "live-coord-sess", "cwd": "/tmp/agent-ops", "hook_event_name": "PreToolUse"})
+    run(env, "hook", "--event", "PreToolUse", stdin=coord_in)  # advance cursor past dead_post
+    ben_room_reply = json.loads(run(env, "reply", str(dead_post["id"]), "--from", "ben", "--json", "also allow changing queue prioritization").stdout)
+    ben_other_target = json.loads(run(env, "reply", str(dead_post["id"]), "--from", "ben", "--json", "@coreapp/other unrelated ping").stdout)
+    coord_hook = run(env, "hook", "--event", "PreToolUse", stdin=coord_in).stdout
+    check("board hook delivers Ben's unaddressed room reply (to dead worker) to live room session and skips other-agent mentions",
+          "also allow changing queue prioritization" in coord_hook
+          and f"#{ben_room_reply['id']}" in coord_hook
+          and f"#{ben_other_target['id']}" not in coord_hook,
+          coord_hook)
+
+    # (c) Checked-in presence board also receives Ben's unaddressed room replies even from a different cwd.
+    run({**env, "CLAUDE_CODE_SESSION_ID": "checkedin-sess"}, "checkin", "--as", "overlord-test", "-b", "coreapp-mix", "Coordinating mixes")
+    cm_agent = json.loads(run({**env, "CLAUDE_CODE_SESSION_ID": "other-cm-sess"}, "post", "-b", "coreapp-mix", "--from", "coreapp/mix-1", "--json", "Rendered T4").stdout)
+    cm_in = json.dumps({"session_id": "checkedin-sess", "cwd": "/tmp/unrelated-dir", "hook_event_name": "PreToolUse"})
+    run(env, "hook", "--event", "PreToolUse", stdin=cm_in)
+    cm_ben = json.loads(run(env, "reply", str(cm_agent["id"]), "--from", "ben", "--json", "drop violin 1 phon").stdout)
+    cm_hook = run(env, "hook", "--event", "PreToolUse", stdin=cm_in).stdout
+    check("board hook delivers Ben's unaddressed room post to session checked into that board",
+          f"#{cm_ben['id']}" in cm_hook and "drop violin 1 phon" in cm_hook, cm_hook)
+
+    # 20. GRIMM PRIMITIVE 1: Orders lifecycle (from-post verbatim, dead-worker reconciliation, verify_cmd gate)
+    ord_env = {**env, "BOARD_DB": str(Path(tmp) / "grimm.db"), "BOARD_NO_TMUX": "0", "BOARD_SHARE_DIR": str(Path(tmp) / "grimm_shares")}
+    ben_req = json.loads(run(ord_env, "post", "-b", "coreapp", "--from", "ben", "--json", "Make the Sprint room 25% max and verify with cno check.").stdout)
+    flag_file = Path(tmp) / "verified.ok"
+    o1 = json.loads(run(
+        ord_env, "order", "add", "Sprint 25% room",
+        "--deliverable", "Sprint WAV in From Agents",
+        "--from-post", str(ben_req["id"]),
+        "--verify", f"test -f {flag_file}",
+        "--json",
+    ).stdout)
+    check("order add --from-post pulls Ben's verbatim words and inherits room",
+          o1["post_id"] == ben_req["id"] and o1["room"] == "coreapp"
+          and o1["ben_words"] == "Make the Sprint room 25% max and verify with cno check."
+          and o1["status"] == "open", o1)
+
+    # Dead-worker reconciliation: assign to non-existent tmux worker, then `order ls` flips running -> open!
+    asgn = json.loads(run(ord_env, "order", "assign", str(o1["id"]), "ghost-worker", "--json").stdout)
+    check("order assign marks order running with w- prefix", asgn["status"] == "running" and asgn["worker"] == "w-ghost-worker")
+    ls_after_dead = json.loads(run(ord_env, "order", "ls", "--json").stdout)
+    check("order ls reconciles dead worker and automatically flips running -> open",
+          ls_after_dead[0]["id"] == o1["id"] and ls_after_dead[0]["status"] == "open" and ls_after_dead[0]["worker"] == "",
+          ls_after_dead)
+
+    # verify_cmd gate (both directions): fails when test -f fails, passes once flag_file exists
+    done_fail = run(ord_env, "order", "done", str(o1["id"]), expect_ok=False)
+    check("order done REFUSES to mark delivered when verify_cmd exits non-zero",
+          done_fail.returncode != 0 and "verify_cmd failed" in done_fail.stderr
+          and json.loads(run(ord_env, "order", "ls", "--json").stdout)[0]["status"] == "open",
+          done_fail.stderr)
+    flag_file.write_text("ok\n")
+    done_ok = json.loads(run(ord_env, "order", "done", str(o1["id"]), "--json").stdout)
+    check("order done marks delivered once verify_cmd exits 0",
+          done_ok["status"] == "delivered" and bool(done_ok["delivered_at"]), done_ok)
+    check("order ls hides delivered by default and shows with --all",
+          json.loads(run(ord_env, "order", "ls", "--json").stdout) == []
+          and len(json.loads(run(ord_env, "order", "ls", "--all", "--json").stdout)) == 1)
+
+    # block & cancel
+    o2 = json.loads(run(ord_env, "order", "add", "Color grade pass", "--deliverable", "ProRes cut", "--room", "video", "--json").stdout)
+    o2_blk = json.loads(run(ord_env, "order", "block", str(o2["id"]), "waiting on LUT", "--json").stdout)
+    check("order block sets status=blocked with reason", o2_blk["status"] == "blocked" and o2_blk["note"] == "waiting on LUT")
+    o2_can = json.loads(run(ord_env, "order", "cancel", str(o2["id"]), "superseded", "--json").stdout)
+    check("order cancel sets status=cancelled", o2_can["status"] == "cancelled")
+
+    # 21. GRIMM PRIMITIVE 2: Dumb tmux worker runner (real isolated tmux socket via TMUX_TMPDIR)
+    git_repo = Path(tmp) / "demo-repo"
+    git_repo.mkdir()
+    subprocess.run(["git", "-C", str(git_repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(git_repo), "config", "user.name", "Test"], check=True)
+    (git_repo / "README.md").write_text("hello\n")
+    subprocess.run(["git", "-C", str(git_repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(git_repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    o3 = json.loads(run(ord_env, "order", "add", "Fix UI spacing", "--deliverable", "clean CSS", "--from-post", str(ben_req["id"]), "--json").stdout)
+    w_env = {
+        **ord_env,
+        "CLAUDE_CODE_SESSION_ID": "must-be-scrubbed",
+        "AGY_CONVERSATION_ID": "must-be-scrubbed",
+        "BOARD_AGENT": "must-be-scrubbed",
+        "BOARD_WORKER_CMD": "sh -c 'echo PROMPT=$PROMPT; echo SCRUB=${CLAUDE_CODE_SESSION_ID:-clean}:${AGY_CONVERSATION_ID:-clean}:${BOARD_AGENT:-clean}:CAP=${BOARD_CAPTURE_CHAT:-unset}:WRK=${BOARD_WORKER:-unset}; echo READY; while IFS= read -r line; do echo ECHO:$line; done'",
+    }
+    try:
+        sp = json.loads(run(
+            w_env, "worker", "spawn", "ui-fix",
+            "--dir", str(git_repo), "--worktree", "wt-ui-fix",
+            "--order", str(o3["id"]), "--prompt", "tighten header padding", "--json",
+        ).stdout)
+        wt_expected = (git_repo.parent / "demo-repo-ui-fix").resolve()
+        check("worker spawn creates git worktree, detached tmux w-ui-fix, and links order",
+              sp["session"] == "w-ui-fix" and Path(sp["cwd"]).resolve() == wt_expected and wt_expected.is_dir() and sp["order_id"] == o3["id"], sp)
+
+        # Wait briefly for worker shell to print READY
+        tail_txt = ""
+        for _ in range(30):
+            tail_txt = run(ord_env, "worker", "tail", "ui-fix", "-n", "40").stdout
+            if "READY" in tail_txt:
+                break
+            time.sleep(0.1)
+        check("worker spawn scrubs session env, sets BOARD_CAPTURE_CHAT=0 & BOARD_WORKER, and delivers order + prompt",
+              "SCRUB=clean:clean:clean:CAP=0:WRK=w-ui-fix" in tail_txt and "tighten header padding" in tail_txt and "Sprint room 25% max" in tail_txt, tail_txt)
+
+        wls = json.loads(run(ord_env, "worker", "ls", "--json").stdout)
+        check("worker ls reports live w-ui-fix with attached order and last_line",
+              len(wls) == 1 and wls[0]["name"] == "ui-fix" and wls[0]["order"]["id"] == o3["id"] and bool(wls[0]["last_line"]), wls)
+
+        # order ls keeps order running while worker is alive
+        ols_alive = json.loads(run(ord_env, "order", "ls", "--json").stdout)
+        check("order ls keeps order running while worker tmux session is live",
+              ols_alive[0]["status"] == "running" and ols_alive[0]["worker"] == "w-ui-fix", ols_alive)
+
+        # worker send delivers literal message straight into tmux pane
+        run(ord_env, "worker", "send", "ui-fix", "make the header 8px tighter")
+        for _ in range(25):
+            tail_txt = run(ord_env, "worker", "tail", "ui-fix", "-n", "40").stdout
+            if "ECHO:make the header 8px tighter" in tail_txt:
+                break
+            time.sleep(0.1)
+        check("worker send delivers direct message into tmux worker pane", "ECHO:make the header 8px tighter" in tail_txt, tail_txt)
+
+        # 22. board serve HTTP tests: /api/state, gzip, Range, traversal, /api/workers (+ active_work), /api/workers/<name>/tail, /api/workers/<name>/send, /api/orders
+        active_root = Path(tmp) / "active-agy"
+        active_brain = active_root / "brain"
+        def write_active_tx(cid: str, lines: list[dict], age_sec: int = 0) -> Path:
+            tp = active_brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            tp.parent.mkdir(parents=True, exist_ok=True)
+            tp.write_text("".join(json.dumps(x) + "\n" for x in lines))
+            if age_sec:
+                t = time.time() - age_sec
+                os.utime(tp, (t, t))
+            return tp
+
+        parent_cid = "parent-coord-1"
+        live_run_cid = "sub-live-run"
+        live_wait_cid = "sub-live-wait"
+        done_cid = "sub-retired-done"
+        stale_cid = "sub-stale-old"
+        killed_cid = "sub-killed"
+        write_active_tx(parent_cid, [
+            {"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "invoke_subagent", "args": {"Role": '"Sprint Mix Engineer"'}},
+                {"name": "invoke_subagent", "args": {"Role": '"Demo Video Producer"'}},
+                {"name": "invoke_subagent", "args": {"Role": '"Retired Agent"'}},
+            ]},
+            {"type": "GENERIC", "content": f'Created the following subagent:\n{{"conversationId": "{live_run_cid}"}}'},
+            {"type": "GENERIC", "content": f'Created the following subagent:\n{{"conversationId": "{live_wait_cid}"}}'},
+            {"type": "GENERIC", "content": f'Created the following subagent:\n{{"conversationId": "{done_cid}"}}'},
+        ])
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        write_active_tx(live_run_cid, [
+            {"type": "SYSTEM_MESSAGE", "content": f"[Message] sender={parent_cid} content=Mix Sprint T4"},
+            {"type": "PLANNER_RESPONSE", "created_at": now_iso, "content": "Mixing Sprint T4 (+2 phon, 25% room)."},
+        ])
+        write_active_tx(live_wait_cid, [
+            {"type": "SYSTEM_MESSAGE", "content": f"[Message] sender={parent_cid} content=Encode Demo Clip"},
+            {"type": "GENERIC", "status": "RUNNING", "created_at": now_iso, "content": f"Tool is running as a background task with task id: {live_wait_cid}/task-9"},
+            {"type": "PLANNER_RESPONSE", "created_at": now_iso, "content": "Waiting for simq #1083 Demo Clip encode."},
+        ])
+        write_active_tx(done_cid, [
+            {"type": "SYSTEM_MESSAGE", "content": f"[Message] sender={parent_cid} content=Old job"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "send_message", "args": {"Recipient": f'"{parent_cid}"'}}], "content": ""},
+            {"type": "GENERIC", "status": "DONE", "content": f'Message sent to "{parent_cid}".'},
+            {"type": "PLANNER_RESPONSE", "created_at": now_iso, "content": "Done — all finished and retiring."},
+        ])
+        write_active_tx(stale_cid, [
+            {"type": "SYSTEM_MESSAGE", "content": f"[Message] sender={parent_cid} content=Stale job"},
+            {"type": "PLANNER_RESPONSE", "content": "Stuck hours ago."},
+        ], age_sec=3600)
+        write_active_tx(killed_cid, [
+            {"type": "SYSTEM_MESSAGE", "content": f"[Message] sender={parent_cid} content=Killed job"},
+            {"type": "PLANNER_RESPONSE", "created_at": now_iso, "content": "Was killed."},
+        ])
+        with contextlib.closing(sqlite3.connect(active_root / "conversation_summaries.db")) as g, g:
+            g.execute("CREATE TABLE conversation_summaries (conversation_id, parent_conversation_id, title, agent_name, status, not_fully_idle, killed, workspace_uris, last_modified_time)")
+            now_db = time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime())
+            old_db = time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime(time.time() - 3600))
+            g.execute("INSERT INTO conversation_summaries VALUES (?, '', 'Coordination', '', 'CASCADE_RUN_STATUS_IDLE', 1, 0, '[\"file:///tmp/agent-ops\"]', ?)", (parent_cid, now_db))
+            g.execute("INSERT INTO conversation_summaries VALUES (?, ?, '', 'self', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, '[\"file:///tmp/demo-proj-sprint\"]', ?)", (live_run_cid, parent_cid, now_db))
+            g.execute("INSERT INTO conversation_summaries VALUES (?, ?, '', 'self', 'CASCADE_RUN_STATUS_IDLE', 0, 0, '[\"file:///tmp/demo-clip\"]', ?)", (live_wait_cid, parent_cid, now_db))
+            g.execute("INSERT INTO conversation_summaries VALUES (?, ?, '', 'self', 'CASCADE_RUN_STATUS_IDLE', 0, 0, '[\"file:///tmp/agent-ops\"]', ?)", (done_cid, parent_cid, now_db))
+            g.execute("INSERT INTO conversation_summaries VALUES (?, ?, '', 'self', 'CASCADE_RUN_STATUS_IDLE', 0, 0, '[\"file:///tmp/agent-ops\"]', ?)", (stale_cid, parent_cid, old_db))
+            g.execute("INSERT INTO conversation_summaries VALUES (?, ?, '', 'self', 'CASCADE_RUN_STATUS_RUNNING', 1, 1, '[\"file:///tmp/agent-ops\"]', ?)", (killed_cid, parent_cid, now_db))
+
+        simq_fixture = json.dumps([
+            {"id": 1047, "state": "running", "kind": "heavy", "priority": "normal", "label": "Sprint T4 static render", "cwd": "/tmp/demo-proj-sprint", "started": time.time() - 600, "enqueued": time.time() - 600},
+            {"id": 1083, "state": "waiting", "kind": "heavy", "priority": "high", "label": "bash -c set -euo pipefail ffmpeg demo-clip.mov", "cwd": "/tmp/demo-clip", "enqueued": time.time() - 120},
+        ])
+
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            port = free.getsockname()[1]
+        srv_env = {**ord_env, "BOARD_SHARE_DIR": str(share_dir), "AGY_BRAIN_DIR": str(active_brain), "BOARD_SIMQ_JSON": simq_fixture}
+        # Copy attachment into grimm.db for range/traversal test via share
+        sh_srv = json.loads(run(srv_env, "share", str(src_dir / "vocal" / "01-dry.wav"), "-b", "coreapp", "--to", "", "--not-a-mix", "test", "--json").stdout)
+        srv_proc = subprocess.Popen([str(BOARD), "serve", "--port", str(port), "--no-open"], env=srv_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            st_live = {}
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=1) as resp:
+                        st_live = json.loads(resp.read().decode())
+                        break
+                except Exception:
+                    time.sleep(0.1)
+            check("board serve /api/state includes attachments, workers, active_work, and orders",
+                  any(p.get("attachments") for p in st_live.get("posts", []))
+                  and any(w["name"] == "ui-fix" for w in st_live.get("workers", []))
+                  and any(o["id"] == o3["id"] for o in st_live.get("orders", []))
+                  and len(st_live.get("active_work", {}).get("simq", [])) == 2)
+
+            packed = urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(packed, timeout=5) as resp:
+                page = resp.read()
+                check("the page is gzip-compressed and unpacks whole", resp.headers["Content-Encoding"] == "gzip" and gzip.decompress(page).rstrip().endswith(b"</html>"))
+
+            req_rng = urllib.request.Request(f"http://127.0.0.1:{port}/files/{sh_srv['attachment']['rel_path']}", headers={"Range": "bytes=0-3"})
+            with urllib.request.urlopen(req_rng, timeout=2) as resp:
+                check("board serve /files supports HTTP Range 206", resp.status == 206 and resp.read() == b"RIFF")
+
+            req_head = urllib.request.Request(f"http://127.0.0.1:{port}/files/{sh_srv['attachment']['rel_path']}", method="HEAD")
+            with urllib.request.urlopen(req_head, timeout=2) as resp:
+                check("board serve /files supports HEAD with Accept-Ranges and empty body",
+                      resp.status == 200 and resp.headers.get("Accept-Ranges") == "bytes"
+                      and int(resp.headers.get("Content-Length") or 0) > 0 and resp.read() == b"")
+
+            # Re-importing an already-recorded attachment whose folder is missing on disk still reports missing_slugs
+            exp_data = run(srv_env, "export").stdout
+            dst_db = Path(tmp) / "reimport-missing.db"
+            dst_share = Path(tmp) / "reimport-empty-share"
+            dst_share.mkdir()
+            dst_env = {**srv_env, "BOARD_DB": str(dst_db), "BOARD_SHARE_DIR": str(dst_share)}
+            subprocess.run([str(BOARD), "import"], input=exp_data, text=True, capture_output=True, env=dst_env, check=True)
+            imp2_res = subprocess.run([str(BOARD), "import", "--json"], input=exp_data, text=True, capture_output=True, env=dst_env, check=True)
+            imp2 = json.loads(imp2_res.stdout)
+            check("board import still flags missing_slugs when attachment row exists but files are absent on disk",
+                  sh_srv["attachment"]["slug"] in (imp2.get("missing_slugs") or []), imp2)
+
+            blocked = False
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/files/../../etc/passwd", timeout=2)
+            except urllib.error.HTTPError as err:
+                blocked = err.code == 404
+            check("board serve /files blocks path traversal", blocked)
+
+            # .mov with H.264 + 24-bit PCM serves lossless QuickTime normally and cached MP4 (H.264+AAC) with ?web=1
+            ffmpeg_bin = shutil.which("ffmpeg")
+            ffprobe_bin = shutil.which("ffprobe")
+            if ffmpeg_bin and ffprobe_bin:
+                mov_src = Path(tmp) / "clip.mov"
+                subprocess.run([
+                    ffmpeg_bin, "-nostdin", "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.4:r=25",
+                    "-f", "lavfi", "-i", "sine=f=440:d=0.4:r=48000",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s24le",
+                    str(mov_src),
+                ], check=True)
+                sh_mov = json.loads(run(
+                    srv_env, "share", str(mov_src), "-b", "coreapp", "--to", "",
+                    "--not-a-mix", "test mov video", "--json",
+                ).stdout)
+                mov_url = f"http://127.0.0.1:{port}/files/{sh_mov['attachment']['rel_path']}"
+                with urllib.request.urlopen(mov_url, timeout=5) as resp:
+                    check("board serve /files serves original .mov master as video/quicktime",
+                          resp.headers.get("Content-Type") == "video/quicktime" and resp.read(16)[4:8] == b"ftyp")
+                with urllib.request.urlopen(f"{mov_url}?web=1", timeout=15) as resp:
+                    web_bytes = resp.read()
+                    web_ct = resp.headers.get("Content-Type")
+                web_out = Path(tmp) / "web_out.mp4"
+                web_out.write_bytes(web_bytes)
+                probe = json.loads(subprocess.check_output([
+                    ffprobe_bin, "-v", "error", "-show_entries", "stream=codec_type,codec_name,pix_fmt",
+                    "-of", "json", str(web_out),
+                ]).decode())
+                v_s = next((s for s in probe.get("streams", []) if s.get("codec_type") == "video"), {})
+                a_s = next((s for s in probe.get("streams", []) if s.get("codec_type") == "audio"), {})
+                check("board serve /files?web=1 remuxes .mov PCM to Firefox-playable MP4 (H.264+AAC)",
+                      web_ct == "video/mp4" and v_s.get("codec_name") == "h264" and v_s.get("pix_fmt") == "yuv420p" and a_s.get("codec_name") == "aac")
+                req_web_rng = urllib.request.Request(f"{mov_url}?web=1", headers={"Range": "bytes=4-7"})
+                with urllib.request.urlopen(req_web_rng, timeout=5) as resp:
+                    check("board serve /files?web=1 supports HTTP Range 206", resp.status == 206 and resp.read() == b"ftyp")
+
+            # Direct worker & orders APIs (+ enriched active_work: live subagents + simq, zero retired/stale/killed)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/workers", timeout=2) as r:
+                w_api = json.loads(r.read().decode())
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/orders", timeout=2) as r:
+                o_api = json.loads(r.read().decode())
+            sub_ids = {a["id"]: a for a in w_api.get("active_work", {}).get("subagents", [])}
+            simq_ids = [j["id"] for j in w_api.get("active_work", {}).get("simq", [])]
+            check("GET /api/workers returns live tmux workers, live agy subagents (excluding retired/stale/killed), simq jobs, and orders",
+                  any(w["name"] == "ui-fix" for w in w_api["workers"])
+                  and any(o["id"] == o3["id"] and o["status"] == "running" for o in o_api["orders"])
+                  and any(o["id"] == o3["id"] for o in w_api.get("orders", []))
+                  and set(sub_ids.keys()) == {live_run_cid, live_wait_cid}
+                  and sub_ids[live_run_cid]["role"] == "Sprint Mix Engineer"
+                  and "Mixing Sprint T4" in sub_ids[live_run_cid]["status_line"]
+                  and sub_ids[live_wait_cid]["role"] == "Demo Video Producer"
+                  and done_cid not in sub_ids and stale_cid not in sub_ids and killed_cid not in sub_ids
+                  and simq_ids == [1047, 1083],
+                  json.dumps({"subs": sub_ids, "simq": simq_ids}))
+
+            # Evil Origin rejected on POST /api/workers/<name>/send
+            evil_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/workers/ui-fix/send",
+                data=json.dumps({"text": "pwned"}).encode(),
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            )
+            evil_blocked = False
+            try:
+                urllib.request.urlopen(evil_req, timeout=2)
+            except urllib.error.HTTPError as err:
+                evil_blocked = err.code == 403
+            check("POST /api/workers/<name>/send rejects cross-origin CSRF request with 403", evil_blocked)
+
+            # Valid same-origin POST sends straight into tmux worker and shows up in /tail
+            ok_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/workers/ui-fix/send",
+                data=json.dumps({"text": "hello from web ui"}).encode(),
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+            )
+            with urllib.request.urlopen(ok_req, timeout=2) as r:
+                send_res = json.loads(r.read().decode())
+            tail_api = ""
+            for _ in range(25):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/workers/ui-fix/tail", timeout=2) as r:
+                    tail_api = json.loads(r.read().decode())["tail"]
+                if "ECHO:hello from web ui" in tail_api:
+                    break
+                time.sleep(0.1)
+            check("POST /api/workers/<name>/send delivers message and GET /tail reflects it",
+                  send_res.get("ok") is True and "ECHO:hello from web ui" in tail_api and "pwned" not in tail_api, tail_api)
+        finally:
+            srv_proc.terminate()
+            srv_proc.wait(timeout=5)
+
+        # worker kill kills tmux session and automatically reopens running order -> open
+        kres = json.loads(run(ord_env, "worker", "kill", "ui-fix", "--json").stdout)
+        ols_after_kill = json.loads(run(ord_env, "order", "ls", "--json").stdout)
+        check("worker kill stops tmux session and flips running order back to open",
+              kres["killed"] is True and o3["id"] in kres["reopened_orders"]
+              and json.loads(run(ord_env, "worker", "ls", "--json").stdout) == []
+              and ols_after_kill[0]["status"] == "open" and ols_after_kill[0]["worker"] == "",
+              f"kill={kres} orders={ols_after_kill}")
+
+        # SessionStart with carried BOARD_AGENT/BOARD_ROOM rebinds presence to new session_id
+        rebind_env = {**ord_env, "BOARD_AGENT": "overlord", "BOARD_ROOM": "agent-ops", "BOARD_TASK": "Overlord coordination"}
+        rebind_hook = subprocess.run(
+            [str(BOARD), "hook", "--event", "SessionStart"],
+            input=json.dumps({"hook_event_name": "SessionStart", "session_id": "new-overlord-sid", "cwd": str(BOARD.parent.parent)}),
+            text=True, capture_output=True, env=rebind_env,
+        )
+        pres_after = json.loads(run(ord_env, "sql", "--json", "SELECT handle, board, session_id FROM presence WHERE handle = 'overlord'").stdout)
+        check("SessionStart with carried BOARD_AGENT rebinds presence.session_id automatically",
+              rebind_hook.returncode == 0 and len(pres_after) == 1
+              and pres_after[0]["session_id"] == "new-overlord-sid" and pres_after[0]["board"] == "agent-ops",
+              f"rc={rebind_hook.returncode} pres={pres_after}")
+
+        # board wait: (1) timeout cleanly when quiet; (2) wakes immediately on mention, Ben post, and order transition
+        w_quiet = json.loads(run(ord_env, "wait", "--as", "overlord", "--orders", "--ben", "--interval", "0.05", "--timeout", "0.15", "--json").stdout)
+        check("board wait returns timeout=true cleanly when no events occur",
+              w_quiet.get("timeout") is True and w_quiet.get("events") == [], w_quiet)
+
+        pre_max = int(json.loads(run(ord_env, "sql", "--json", "SELECT COALESCE(MAX(arrived),0) AS m FROM posts").stdout)[0]["m"])
+        run({**ord_env, "BOARD_AGENT": "app-8"}, "post", "-b", "coreapp", "--to", "overlord", "a4cfab81 landed on main")
+        w_mention = json.loads(run(ord_env, "wait", "--as", "overlord", "--since", str(pre_max), "--interval", "0.05", "--timeout", "1", "--json").stdout)
+        check("board wait wakes immediately on @overlord mention",
+              w_mention.get("timeout") is False
+              and any(e["kind"] == "mention" and "a4cfab81" in e["body"] for e in w_mention.get("events", [])),
+              w_mention)
+
+        pre_ben = int(json.loads(run(ord_env, "sql", "--json", "SELECT COALESCE(MAX(arrived),0) AS m FROM posts").stdout)[0]["m"])
+        run({**ord_env, "BOARD_AGENT": "ben"}, "post", "-b", "planner", "--tags", "chat", "private chat in another tab")
+        w_chat_skip = json.loads(run(ord_env, "wait", "--as", "overlord", "--ben", "--since", str(pre_ben), "--interval", "0.05", "--timeout", "0.15", "--json").stdout)
+        check("board wait --ben ignores private tags='chat' prompts from other tabs",
+              w_chat_skip.get("timeout") is True and w_chat_skip.get("events") == [], w_chat_skip)
+        run({**ord_env, "BOARD_AGENT": "ben"}, "post", "-b", "agent-ops", "check queue priority")
+        w_ben = json.loads(run(ord_env, "wait", "--as", "overlord", "--ben", "--since", str(pre_ben), "--interval", "0.05", "--timeout", "1", "--json").stdout)
+        check("board wait --ben wakes immediately on author='ben' board post",
+              w_ben.get("timeout") is False
+              and any(e["kind"] == "ben" and "queue priority" in e["body"] for e in w_ben.get("events", [])),
+              w_ben)
+
+        # Spawn background waiter, then mutate an order and confirm it exits immediately with the order event
+        w_proc = subprocess.Popen(
+            [str(BOARD), "wait", "--as", "overlord", "--orders", "--interval", "0.05", "--timeout", "5", "--json"],
+            env=ord_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.15)
+        run(ord_env, "order", "block", str(o3["id"]), "holding per Ben")
+        w_out, w_err = w_proc.communicate(timeout=5)
+        w_ord = json.loads(w_out)
+        check("board wait wakes immediately on order status transition",
+              w_proc.returncode == 0 and w_ord.get("timeout") is False
+              and any(e["kind"] == "order" and e["id"] == o3["id"] and e["status"] == "blocked" for e in w_ord.get("events", [])),
+              f"rc={w_proc.returncode} out={w_out} err={w_err}")
+
+        # Interactive simq queue API: priority, due, rm (waiting + running), slots, strict validation, CSRF, and remote SSH routing
+        simq_dir = Path(tmp) / "simq-api"
+        simq_jobs_dir = simq_dir / "jobs"
+        simq_jobs_dir.mkdir(parents=True)
+        (simq_dir / "slots").write_text("2")
+        ssh_log = Path(tmp) / "mock-ssh.jsonl"
+        mock_ssh = Path(tmp) / "mock-ssh"
+        mock_ssh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"with open({str(ssh_log)!r}, 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "print('simq: remote ok')\n"
+        )
+        mock_ssh.chmod(0o755)
+        p_run_pid = int(subprocess.check_output(
+            [sys.executable, "-c", "import subprocess; p = subprocess.Popen(['sleep', '60'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)"],
+            text=True,
+        ).strip())
+        p_wait = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        now_s = time.time()
+        for j in (
+            {"id": 11, "pid": p_run_pid, "pgid": p_run_pid, "state": "running", "kind": "heavy", "priority": "normal", "session": "", "label": "Build app", "cwd": "/tmp/app", "started": now_s - 60, "enqueued": now_s - 70},
+            {"id": 12, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "session": "", "label": "Slow encode", "cwd": "/tmp/vid", "enqueued": now_s - 50},
+            {"id": 13, "pid": p_wait.pid, "state": "waiting", "kind": "sim", "priority": "low", "session": "", "label": "UI test", "cwd": "/tmp/ui", "enqueued": now_s - 30},
+        ):
+            (simq_jobs_dir / f"{j['id']}.json").write_text(json.dumps(j))
+        with socket.create_server(("127.0.0.1", 0)) as free2:
+            port2 = free2.getsockname()[1]
+        simq_srv_env = {
+            **ord_env,
+            "SIMQ_DIR": str(simq_dir),
+            "BOARD_SIMQ_SSH_BIN": str(mock_ssh),
+            "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_P_CORES": "8", "SIMQ_TEST_E_CORES": "2",
+            "SIMQ_TEST_HAS_BATTERY": "0", "SIMQ_TEST_ON_BATTERY": "0",
+            "SIMQ_TEST_MEM_PRESSURE": "1", "SIMQ_TEST_THERMAL_LIMIT": "100", "SIMQ_TEST_LOAD_1M": "9.4",
+        }
+        simq_srv = subprocess.Popen([str(BOARD), "serve", "--port", str(port2), "--no-open"], env=simq_srv_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def simq_post(path, payload, *, origin=None):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port2}{path}",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json", "Origin": origin or f"http://127.0.0.1:{port2}"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+            except urllib.error.HTTPError as err:
+                raw = err.read().decode()
+                try:
+                    return err.code, json.loads(raw or "{}")
+                except ValueError:
+                    return err.code, {"error": raw}
+
+        try:
+            sq0 = {}
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port2}/api/simq", timeout=1) as resp:
+                        sq0 = json.loads(resp.read().decode())
+                        break
+                except Exception:
+                    time.sleep(0.1)
+            check("GET /api/simq lists live isolated SIMQ_DIR jobs and automatic hardware host_load status",
+                  [j["id"] for j in sq0.get("simq", [])] == [11, 12, 13]
+                  and sq0.get("simq_slots") == 2
+                  and sq0.get("load_cap") == 18.0
+                  and sq0.get("host_load", {}).get("mode") == "full"
+                  and sq0.get("host_load", {}).get("status") == "Full · 52%"
+                  and sq0.get("host_load", {}).get("utilization_pct") == 52
+                  and sq0.get("hosts_load", {}).get(sq0.get("local_host"), {}).get("load_cap") == 18.0
+                  and sq0.get("hosts_load", {}).get(sq0.get("local_host"), {}).get("status") == "Full · 52%",
+                  json.dumps(sq0))
+
+            c_csrf, _ = simq_post("/api/simq/priority", {"id": 13, "priority": "urgent"}, origin="https://evil.example")
+            check("POST /api/simq/* rejects cross-origin CSRF with 403", c_csrf == 403, str(c_csrf))
+
+            c_cap404, _ = simq_post("/api/simq/cap", {"load_cap": 56})
+            check("POST /api/simq/cap is removed (404) now that load admission is automatic", c_cap404 == 404, str(c_cap404))
+
+            bad_cases = [
+                ("/api/simq/priority", {"id": 13, "priority": "super"}),
+                ("/api/simq/priority", {"id": "abc", "priority": "high"}),
+                ("/api/simq/priority", {"id": 0, "priority": "high"}),
+                ("/api/simq/due", {"id": 12, "due": "not-a-deadline"}),
+                ("/api/simq/due", {"id": 12, "due": "; rm -rf /"}),
+                ("/api/simq/slots", {"slots": 0}),
+                ("/api/simq/slots", {"slots": 99}),
+                ("/api/simq/priority", {"id": 13, "priority": "high", "host": "-oProxyCommand=evil"}),
+                ("/api/simq/rm", {"id": 13, "host": "homebase;id"}),
+            ]
+            bad_codes = [simq_post(p, body)[0] for p, body in bad_cases]
+            check("POST /api/simq/* strictly validates id, priority, due, slots, and host (all 400)",
+                  all(c == 400 for c in bad_codes), str(bad_codes))
+
+            c404, _ = simq_post("/api/simq/priority", {"id": 9999, "priority": "high"})
+            check("POST /api/simq/priority returns 404 for nonexistent job id", c404 == 404, str(c404))
+
+            c_pr, d_pr = simq_post("/api/simq/priority", {"id": 13, "priority": "urgent"})
+            pr_jobs = d_pr.get("active_work", {}).get("simq", [])
+            check("POST /api/simq/priority updates waiting job and reorders urgent ahead of normal",
+                  c_pr == 200 and [j["id"] for j in pr_jobs] == [11, 13, 12]
+                  and next(j["priority"] for j in pr_jobs if j["id"] == 13) == "urgent", json.dumps(d_pr))
+
+            c_due, d_due = simq_post("/api/simq/due", {"id": 12, "due": "+90m"})
+            j12_due = next((j for j in d_due.get("active_work", {}).get("simq", []) if j["id"] == 12), {})
+            check("POST /api/simq/due sets canonical deadline and returns due_label/urgency",
+                  c_due == 200 and bool(j12_due.get("due_at")) and "due in" in (j12_due.get("due_label") or "")
+                  and j12_due.get("due_urgency") == "critical", json.dumps(j12_due))
+
+            c_clr, d_clr = simq_post("/api/simq/due", {"id": 12, "clear": True})
+            j12_clr = next((j for j in d_clr.get("active_work", {}).get("simq", []) if j["id"] == 12), {})
+            check("POST /api/simq/due with clear removes deadline",
+                  c_clr == 200 and j12_clr.get("due_at") == "" and j12_clr.get("due_label") == "", json.dumps(j12_clr))
+
+            c_sl, d_sl = simq_post("/api/simq/slots", {"slots": 4})
+            check("POST /api/simq/slots updates concurrency and persists slots file",
+                  c_sl == 200 and d_sl.get("active_work", {}).get("simq_slots") == 4
+                  and (simq_dir / "slots").read_text().strip() == "4", json.dumps(d_sl))
+
+            c_rmw, d_rmw = simq_post("/api/simq/rm", {"id": 13})
+            check("POST /api/simq/rm removes waiting job immediately",
+                  c_rmw == 200 and [j["id"] for j in d_rmw.get("active_work", {}).get("simq", [])] == [11, 12], json.dumps(d_rmw))
+
+            c_rmr, d_rmr = simq_post("/api/simq/rm", {"id": 11})
+            check("POST /api/simq/rm stops running job and removes it from fresh state",
+                  c_rmr == 200 and [j["id"] for j in d_rmr.get("active_work", {}).get("simq", [])] == [12], json.dumps(d_rmr))
+
+            # Remote host actions enqueue remote_actions cleanly (works even when peer cannot SSH back)
+            c_r1, d_r1 = simq_post("/api/simq/priority", {"id": 42, "priority": "high", "host": "homebase"})
+            c_r2, d_r2 = simq_post("/api/simq/due", {"id": 42, "due": "+2h", "host": "homebase"})
+            c_r3, d_r3 = simq_post("/api/simq/slots", {"slots": 3, "host": "homebase"})
+            c_r5, d_r5 = simq_post("/api/simq/rm", {"id": 42, "host": "homebase"})
+            queued_rows = json.loads(run(ord_env, "sql", "--json", "SELECT target_host, kind, done_at FROM remote_actions ORDER BY created_at ASC").stdout)
+            check("POST /api/simq/* enqueues remote_actions for remote host and returns queued=true",
+                  [c_r1, c_r2, c_r3, c_r5] == [200, 200, 200, 200]
+                  and all(d.get("ok") is True and d.get("queued") is True and d.get("host") == "homebase" for d in (d_r1, d_r2, d_r3, d_r5))
+                  and [r["kind"] for r in queued_rows[-4:]] == ["simq_priority", "simq_due", "simq_slots", "simq_rm"]
+                  and all(r["target_host"] == "homebase" and r["done_at"] is None for r in queued_rows[-4:]),
+                  json.dumps({"resp": [d_r1, d_r2, d_r3, d_r5], "rows": queued_rows}))
+        finally:
+            simq_srv.terminate()
+            simq_srv.wait(timeout=5)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(p_run_pid, 9)
+            if p_wait.poll() is None:
+                p_wait.kill()
+                p_wait.wait()
+
+        # 20. Multi-host sync: orders (uid/no-collision/LWW/reconcile guard), host_state (workers+tail/subagents/simq/stale TTL), and remote_actions round-trip
+        mh_lap_db = Path(tmp) / "mh_laptop.db"
+        mh_hb_db = Path(tmp) / "mh_homebase.db"
+        mh_lap_tmux = Path(tmp) / "mh_lap_tmux"
+        mh_hb_tmux = Path(tmp) / "mh_hb_tmux"
+        mh_lap_simq = Path(tmp) / "mh_lap_simq"
+        mh_hb_simq = Path(tmp) / "mh_hb_simq"
+        for d in (mh_lap_tmux, mh_hb_tmux, mh_lap_simq / "jobs", mh_hb_simq / "jobs"):
+            d.mkdir(parents=True)
+        (mh_lap_simq / "slots").write_text("3")
+        (mh_hb_simq / "slots").write_text("2")
+        p_lap_sq = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        now_mh = time.time()
+        for j in (
+            {"id": 201, "pid": p_lap_sq.pid, "state": "running", "kind": "heavy", "priority": "normal", "session": "", "label": "Laptop Mix T4", "cwd": "/tmp/demo-proj", "started": now_mh - 40, "enqueued": now_mh - 50},
+            {"id": 202, "pid": p_lap_sq.pid, "state": "waiting", "kind": "heavy", "priority": "low", "session": "", "label": "Laptop Encode Clip", "cwd": "/tmp/demo-clip", "enqueued": now_mh - 20},
+        ):
+            (mh_lap_simq / "jobs" / f"{j['id']}.json").write_text(json.dumps(j))
+        lap_sub_fixture = json.dumps([
+            {"id": "sub-lap-1", "short_id": "sub-lap-", "kind": "subagent", "role": "Laptop DSP Tuner", "status_line": "Auditing hall tail", "state": "running", "project": "coreapp", "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ctx_k": 42},
+        ])
+        mh_base = {k: v for k, v in env.items() if k not in ("BOARD_NO_TMUX", "TMUX_TMPDIR", "BOARD_SIMQ_JSON", "BOARD_ACTIVE_AGENTS_JSON")}
+        mh_lap_env = {
+            **mh_base, "BOARD_DB": str(mh_lap_db), "BOARD_HOST": "dev-laptop", "BOARD_NO_SYNC": "1",
+            "TMUX_TMPDIR": str(mh_lap_tmux), "SIMQ_DIR": str(mh_lap_simq), "BOARD_ACTIVE_AGENTS_JSON": lap_sub_fixture,
+            "SIMQ_TEST_CPUS": "16", "SIMQ_TEST_P_CORES": "12", "SIMQ_TEST_E_CORES": "4",
+            "SIMQ_TEST_HAS_BATTERY": "1", "SIMQ_TEST_ON_BATTERY": "0", "SIMQ_TEST_BATTERY_PCT": "100", "SIMQ_TEST_NOT_CHARGING": "0",
+            "SIMQ_TEST_HID_IDLE_SEC": "20",
+            "SIMQ_TEST_MEM_PRESSURE": "1", "SIMQ_TEST_THERMAL_LIMIT": "100", "SIMQ_TEST_LOAD_1M": "5.6",
+        }
+        mh_hb_env = {
+            **mh_base, "BOARD_DB": str(mh_hb_db), "BOARD_HOST": "homebase", "BOARD_NO_SYNC": "1",
+            "TMUX_TMPDIR": str(mh_hb_tmux), "SIMQ_DIR": str(mh_hb_simq),
+            "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_P_CORES": "8", "SIMQ_TEST_E_CORES": "2",
+            "SIMQ_TEST_HAS_BATTERY": "0", "SIMQ_TEST_ON_BATTERY": "0",
+            "SIMQ_TEST_MEM_PRESSURE": "1", "SIMQ_TEST_THERMAL_LIMIT": "100", "SIMQ_TEST_LOAD_1M": "7.2",
+        }
+        try:
+            # Both hosts independently create Order #1 (verifying collision-free uid sync)
+            hb_o1 = json.loads(run(mh_hb_env, "order", "add", "BuildHost Sprint order", "--deliverable", "Takes 1-11", "--room", "coreapp", "--json").stdout)
+            lap_o1 = json.loads(run(mh_lap_env, "order", "add", "Laptop Order One", "--deliverable", "Sync check", "--room", "agent-ops", "--json").stdout)
+            lap_o2 = json.loads(run(mh_lap_env, "order", "add", "Laptop Running Order", "--deliverable", "Live worker task", "--room", "agent-ops", "--json").stdout)
+            run({**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo LAPTOP_READY; while IFS= read -r line; do echo ECHO:$line; done'"}, "worker", "spawn", "lap-worker", "--dir", tmp, "--order", str(lap_o2["id"]))
+            for _ in range(30):
+                if "LAPTOP_READY" in run(mh_lap_env, "worker", "tail", "lap-worker").stdout:
+                    break
+                time.sleep(0.1)
+
+            # Bidirectional sync: laptop -> homebase -> laptop
+            hb_reply = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_env, "export").stdout).stdout
+            lap_imp = json.loads(run(mh_lap_env, "import", "--json", stdin=hb_reply).stdout)
+            hb_orders = json.loads(run(mh_hb_env, "order", "ls", "--json").stdout)
+            hb_orders_txt = run(mh_hb_env, "order", "ls").stdout
+            hb_workers = json.loads(run(mh_hb_env, "worker", "ls", "--json").stdout)
+            hb_workers_txt = run(mh_hb_env, "worker", "ls").stdout
+            lap_running_on_hb = next((o for o in hb_orders if o["title"] == "Laptop Running Order"), None)
+            check("multi-host sync transfers orders without ID collisions and reconcile_orders preserves remote running status",
+                  len(hb_orders) == 3
+                  and any(o["title"] == "BuildHost Sprint order" and o["host"] == "homebase" for o in hb_orders)
+                  and any(o["title"] == "Laptop Order One" and o["host"] == "dev-laptop" for o in hb_orders)
+                  and lap_running_on_hb is not None and lap_running_on_hb["status"] == "running" and lap_running_on_hb["worker"] == "w-lap-worker"
+                  and "@dev-laptop" in hb_orders_txt
+                  and any(w["name"] == "lap-worker" and w["host"] == "dev-laptop" for w in hb_workers)
+                  and "@dev-laptop" in hb_workers_txt,
+                  json.dumps({"orders": hb_orders, "workers": hb_workers, "lap_imp": lap_imp}))
+
+            # Order LWW update by uid (no duplicates)
+            time.sleep(1.1)
+            run(mh_lap_env, "order", "block", str(lap_o1["id"]), "waiting on Ben")
+            run(mh_hb_env, "import", stdin=run(mh_lap_env, "export").stdout)
+            hb_orders_after = json.loads(run(mh_hb_env, "order", "ls", "--json").stdout)
+            lap_o1_hb = next((o for o in hb_orders_after if o["uid"] == lap_o1["uid"]), None)
+            check("order updates sync by uid via LWW without duplicating rows",
+                  len(hb_orders_after) == 3 and lap_o1_hb is not None and lap_o1_hb["status"] == "blocked" and lap_o1_hb["note"] == "waiting on Ben",
+                  json.dumps(hb_orders_after))
+
+            # Start homebase HTTP server and verify multi-host APIs + remote /tail, /send, /api/simq/* + stale TTL
+            with socket.create_server(("127.0.0.1", 0)) as free_mh:
+                port_mh = free_mh.getsockname()[1]
+            mh_srv = subprocess.Popen([str(BOARD), "serve", "--port", str(port_mh), "--no-open"], env=mh_hb_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            def mh_get(path):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port_mh}{path}", timeout=3) as r:
+                    return r.status, json.loads(r.read().decode())
+
+            def mh_post(path, payload):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port_mh}{path}",
+                    data=json.dumps(payload).encode(),
+                    headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port_mh}"},
+                )
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    return r.status, json.loads(r.read().decode())
+
+            try:
+                w_mh = {}
+                for _ in range(40):
+                    try:
+                        _, w_mh = mh_get("/api/workers")
+                        break
+                    except Exception:
+                        time.sleep(0.1)
+                _, sq_mh = mh_get("/api/simq")
+                _, tl_mh = mh_get("/api/workers/lap-worker/tail?n=50")
+                check("homebase /api/workers, /api/simq, and /tail serve fresh remote laptop hardware load state",
+                      any(w["name"] == "lap-worker" and w["host"] == "dev-laptop" for w in w_mh.get("workers", []))
+                      and any(a["role"] == "Laptop DSP Tuner" and a["host"] == "dev-laptop" for a in w_mh.get("active_work", {}).get("subagents", []))
+                      and [j["id"] for j in sq_mh.get("simq", [])] == [201, 202]
+                      and sq_mh.get("hosts_simq", {}).get("dev-laptop") == 3
+                      and sq_mh.get("hosts_load", {}).get("dev-laptop", {}).get("mode") == "quiet"
+                      and sq_mh.get("hosts_load", {}).get("dev-laptop", {}).get("status") == "Quiet (user active)"
+                      and sq_mh.get("hosts_load", {}).get("dev-laptop", {}).get("load_cap") == 14.0
+                      and sq_mh.get("hosts_load", {}).get("homebase", {}).get("mode") == "full"
+                      and sq_mh.get("hosts_load", {}).get("homebase", {}).get("status") == "Full · 40%"
+                      and sq_mh.get("hosts_load", {}).get("homebase", {}).get("load_cap") == 18.0
+                      and len(w_mh.get("hosts", [])) == 2
+                      and tl_mh.get("host") == "dev-laptop" and tl_mh.get("remote") is True and "LAPTOP_READY" in tl_mh.get("tail", ""),
+                      json.dumps({"w": w_mh, "sq": sq_mh, "tl": tl_mh}))
+
+                # Enqueue remote worker send + remote simq priority (auto-resolved host by job id!) + remote simq slots
+                cs1, ds1 = mh_post("/api/workers/lap-worker/send", {"text": "hello across hosts"})
+                cs2, ds2 = mh_post("/api/simq/priority", {"id": 202, "priority": "urgent"})
+                cs3, ds3 = mh_post("/api/simq/slots", {"slots": 5, "host": "dev-laptop"})
+                check("homebase queues remote worker send and simq actions targeting laptop",
+                      [cs1, cs2, cs3] == [200, 200, 200]
+                      and all(d.get("ok") is True and d.get("queued") is True and d.get("host") == "dev-laptop" for d in (ds1, ds2, ds3)),
+                      json.dumps([ds1, ds2, ds3]))
+
+                # Laptop syncs with homebase -> executes queued remote_actions -> pushes updated host_state (now on battery!) back
+                ex1 = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_env, "export").stdout).stdout
+                imp_lap_exec = json.loads(run(mh_lap_env, "import", "--json", stdin=ex1).stdout)
+                for _ in range(25):
+                    if "ECHO:hello across hosts" in run(mh_lap_env, "worker", "tail", "lap-worker").stdout:
+                        break
+                    time.sleep(0.1)
+                # Second sync delivers updated tail, urgent priority, slots=5, and low-battery pause state back to homebase
+                mh_lap_batt_env = {**mh_lap_env, "SIMQ_TEST_ON_BATTERY": "0", "SIMQ_TEST_BATTERY_PCT": "7", "SIMQ_TEST_NOT_CHARGING": "1"}
+                run(mh_hb_env, "import", stdin=run(mh_lap_batt_env, "export").stdout)
+                _, tl_mh2 = mh_get("/api/workers/lap-worker/tail?n=50")
+                _, sq_mh2 = mh_get("/api/simq")
+                j202 = next((j for j in sq_mh2.get("simq", []) if j["id"] == 202), {})
+                check("remote_actions execute on laptop during import and updated tail/simq/host_load sync back to homebase",
+                      imp_lap_exec.get("executed_actions") == 3
+                      and "ECHO:hello across hosts" in tl_mh2.get("tail", "")
+                      and j202.get("priority") == "urgent"
+                      and (mh_lap_simq / "slots").read_text().strip() == "5"
+                      and sq_mh2.get("hosts_simq", {}).get("dev-laptop") == 5
+                      and sq_mh2.get("hosts_load", {}).get("dev-laptop", {}).get("mode") == "low_battery"
+                      and sq_mh2.get("hosts_load", {}).get("dev-laptop", {}).get("status") == "Low battery 7% · paused",
+                      json.dumps({"imp": imp_lap_exec, "tl": tl_mh2, "sq": sq_mh2}))
+
+                # Order + Worker migrate_to CLI, HTTP API, LWW sync, and marker files (bidirectional)
+                time.sleep(1.1)
+                lap_mig_o = json.loads(run(mh_lap_env, "order", "migrate", str(lap_o2["id"]), "homebase", "--json").stdout)
+                lap_ord_txt = run(mh_lap_env, "order", "ls").stdout
+                lap_wrk_txt = run(mh_lap_env, "worker", "ls").stdout
+                run(mh_hb_env, "import", stdin=run(mh_lap_env, "export").stdout)
+                _, w_mig_hb = mh_get("/api/workers")
+                _, o_mig_hb = mh_get("/api/orders")
+                hb_lap_o2 = next((o for o in o_mig_hb.get("orders", []) if o["uid"] == lap_o2["uid"]), {})
+                hb_lap_w = next((w for w in w_mig_hb.get("workers", []) if w["name"] == "lap-worker"), {})
+                check("board order migrate sets migrate_to, shows in CLI, and syncs to homebase /api/orders + /api/workers",
+                      lap_mig_o.get("migrate_to") == "homebase"
+                      and "[-> homebase]" in lap_ord_txt and "[-> homebase]" in lap_wrk_txt
+                      and hb_lap_o2.get("migrate_to") == "homebase"
+                      and hb_lap_w.get("migrate_to") == "homebase",
+                      json.dumps({"lap": lap_mig_o, "hb_o": hb_lap_o2, "hb_w": hb_lap_w}))
+
+                # BuildHost toggles worker migrate off via POST /api/workers/<name>/migrate -> syncs back & clears laptop order + marker
+                time.sleep(1.1)
+                cm_off, dm_off = mh_post("/api/workers/lap-worker/migrate", {"to": "none", "host": "dev-laptop"})
+                ex_mig = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_env, "export").stdout).stdout
+                imp_mig = json.loads(run(mh_lap_env, "import", "--json", stdin=ex_mig).stdout)
+                lap_o2_cleared = next((o for o in json.loads(run(mh_lap_env, "order", "ls", "--json").stdout) if o["id"] == lap_o2["id"]), {})
+                check("POST /api/workers/<name>/migrate clears order migrate_to and executes worker_migrate remote action on laptop",
+                      cm_off == 200 and dm_off.get("ok") is True and dm_off.get("migrate_to") == ""
+                      and imp_mig.get("executed_actions") == 1
+                      and lap_o2_cleared.get("migrate_to") == ""
+                      and not (mh_lap_db.parent / "migrate" / "w-lap-worker").exists(),
+                      json.dumps({"dm_off": dm_off, "imp_mig": imp_mig, "lap_o2": lap_o2_cleared}))
+
+                # Standalone worker without order uses migrate/<session> marker + ops target
+                run({**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo SOLO_READY; sleep 30'"}, "worker", "spawn", "lap-solo", "--dir", tmp)
+                wm_solo = json.loads(run(mh_lap_env, "worker", "migrate", "lap-solo", "--to", "ops", "--json").stdout)
+                solo_marker = mh_lap_db.parent / "migrate" / "w-lap-solo"
+                lap_solo_w = next((w for w in json.loads(run(mh_lap_env, "worker", "ls", "--json").stdout) if w["name"] == "lap-solo"), {})
+                wm_solo_clr = json.loads(run(mh_lap_env, "worker", "migrate", "lap-solo", "--to", "none", "--json").stdout)
+                check("board worker migrate stores and clears migrate/<session> marker for workers without an order",
+                      wm_solo.get("migrate_to") == "ops" and lap_solo_w.get("migrate_to") == "ops"
+                      and wm_solo_clr.get("migrate_to") == "" and not solo_marker.exists(),
+                      json.dumps({"set": wm_solo, "w": lap_solo_w, "clr": wm_solo_clr}))
+
+                # POST /api/orders/<id>/migrate sets ops and rejects invalid target
+                time.sleep(1.1)
+                cm_ord, dm_ord = mh_post(f"/api/orders/{hb_lap_o2['id']}/migrate", {"to": "ops"})
+                bad_ord_code = 0
+                try:
+                    mh_post(f"/api/orders/{hb_lap_o2['id']}/migrate", {"to": "mars"})
+                except urllib.error.HTTPError as e:
+                    bad_ord_code = e.code
+                check("POST /api/orders/<id>/migrate updates migrate_to and rejects invalid targets with 400",
+                      cm_ord == 200 and dm_ord.get("order", {}).get("migrate_to") == "ops" and bad_ord_code == 400,
+                      json.dumps({"dm_ord": dm_ord, "bad_code": bad_ord_code}))
+
+                # Cross-host tab close & prune_tabs: worker kill + order done + tidy-tabs + /api/tabs/* sync to laptop
+                lap_ct_log = Path(tmp) / "lap-close-tab.jsonl"
+                fake_lap_ct = Path(tmp) / "fake-lap-close-tab"
+                fake_lap_ct.write_text(
+                    "#!/usr/bin/env python3\n"
+                    f"import json, sys\n"
+                    f"open({str(lap_ct_log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "print(json.dumps({'ok': True, 'closed': [{'session_id': 'S1', 'reason': 'mock'}], 'kept': []}))\n"
+                )
+                fake_lap_ct.chmod(0o755)
+                mh_lap_ct_env = {**mh_lap_env, "BOARD_CLOSE_TAB": str(fake_lap_ct)}
+                # Spawn a local worker on homebase for hb_o1, kill it (queues close_tab for laptop), then assign+done another worker (also queues close_tab)
+                run({**mh_hb_env, "BOARD_WORKER_CMD": "sh -c 'echo HB_WRK; sleep 30'"}, "worker", "spawn", "hb-autoclose", "--dir", tmp, "--order", str(hb_o1["id"]))
+                run(mh_hb_env, "worker", "kill", "hb-autoclose")
+                run(mh_hb_env, "order", "assign", str(hb_o1["id"]), "hb-done-wrk")
+                run(mh_hb_env, "order", "done", str(hb_o1["id"]))
+                tt_q = json.loads(run(mh_hb_env, "tidy-tabs", "--host", "dev-laptop", "--dry-run", "--json").stdout)
+                c_tp, d_tp = mh_post("/api/tabs/prune", {"host": "dev-laptop"})
+                c_tc, d_tc = mh_post("/api/tabs/close", {"worker": "w-explicit", "host": "dev-laptop"})
+                ex_tabs = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_ct_env, "export").stdout).stdout
+                imp_tabs = json.loads(run(mh_lap_ct_env, "import", "--json", stdin=ex_tabs).stdout)
+                ct_calls = [json.loads(l) for l in lap_ct_log.read_text().splitlines()] if lap_ct_log.is_file() else []
+                check("worker kill, order done, tidy-tabs, and /api/tabs/* enqueue and execute close_tab/prune_tabs on laptop",
+                      tt_q.get("queued") is True and tt_q.get("host") == "dev-laptop"
+                      and c_tp == 200 and d_tp.get("queued") is True
+                      and c_tc == 200 and d_tc.get("queued") is True
+                      and imp_tabs.get("executed_actions") == 5
+                      and any("--worker" in c and "w-hb-autoclose" in c for c in ct_calls)
+                      and any("--worker" in c and "w-hb-done-wrk" in c for c in ct_calls)
+                      and any("--worker" in c and "w-explicit" in c for c in ct_calls)
+                      and any("--prune-retired" in c and "--dry-run" in c for c in ct_calls)
+                      and any("--prune-retired" in c and "--dry-run" not in c for c in ct_calls),
+                      json.dumps({"imp": imp_tabs, "calls": ct_calls, "tt": tt_q}))
+
+                # Cross-host worker dedup, finished/delivered/handed-off zombie filtering, and cross-host kill (bidirectional)
+                dup_ord = json.loads(run(mh_hb_env, "order", "add", "Migrated Mix Order", "--deliverable", "On homebase", "--room", "coreapp", "--json").stdout)
+                done_ord = json.loads(run(mh_lap_env, "order", "add", "Delivered Mix Order", "--deliverable", "Done mix", "--room", "coreapp", "--json").stdout)
+                # Spawn same-name worker `dup-mix` on BOTH homebase (owner) and laptop (stale zombie), plus `done-mix` (delivered) and `handed-off` (laptop handoff text)
+                run({**mh_hb_env, "BOARD_WORKER_CMD": "sh -c 'echo HB_DUP_READY; sleep 30'"}, "worker", "spawn", "dup-mix", "--dir", tmp, "--order", str(dup_ord["id"]))
+                run({**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo LAP_DUP_ZOMBIE; sleep 30'"}, "worker", "spawn", "dup-mix", "--dir", tmp)
+                run({**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo DONE_ZOMBIE; sleep 30'"}, "worker", "spawn", "done-mix", "--dir", tmp, "--order", str(done_ord["id"]))
+                run({**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo \"Transferred agy session deadbeef -> homebase tmux:w-handed-off\"; sleep 30'"}, "worker", "spawn", "handed-off", "--dir", tmp)
+                # Also spawn a bare interactive shell worker (exited agent) on homebase
+                subprocess.run(["tmux", "new-session", "-d", "-s", "w-bare-shell", "/bin/sh"], env=mh_hb_env, check=True)
+                time.sleep(0.3)
+                # Mark done-mix's order delivered on laptop (worker stays sitting idle in tmux!)
+                time.sleep(1.1)
+                run(mh_lap_env, "order", "done", str(done_ord["id"]))
+                run(mh_hb_env, "import", stdin=run(mh_lap_env, "export").stdout)
+                _, w_dedup = mh_get("/api/workers")
+                ws_list = w_dedup.get("workers", [])
+                dup_matches = [w for w in ws_list if w["name"] == "dup-mix"]
+                check("Active deduplicates cross-host workers preferring homebase and hides delivered, handed-off, and bare-shell zombies",
+                      len(dup_matches) == 1 and dup_matches[0]["host"] == "homebase"
+                      and not any(w["name"] == "done-mix" for w in ws_list)
+                      and not any(w["name"] == "handed-off" for w in ws_list)
+                      and not any(w["name"] == "bare-shell" for w in ws_list)
+                      and any(w["name"] == "lap-worker" and w["host"] == "dev-laptop" for w in ws_list),
+                      json.dumps(ws_list))
+
+                # Cross-host board worker kill (CLI + HTTP POST /api/workers/<name>/kill) queues worker_kill and executes on laptop
+                c_wk, d_wk = mh_post("/api/workers/lap-solo/kill", {"host": "dev-laptop"})
+                bad_wk_code = 0
+                try:
+                    mh_post("/api/workers/no-such-worker/kill", {})
+                except urllib.error.HTTPError as e:
+                    bad_wk_code = e.code
+                cli_kill = json.loads(run(mh_hb_env, "worker", "kill", "dup-mix", "--host", "dev-laptop", "--json").stdout)
+                # Sync to laptop -> laptop executes both worker_kill actions -> kills w-lap-solo and laptop's w-dup-mix (leaving homebase w-dup-mix alive!)
+                ex_kill = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_env, "export").stdout).stdout
+                imp_kill = json.loads(run(mh_lap_env, "import", "--json", stdin=ex_kill).stdout)
+                lap_tmux_after = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], env=mh_lap_env, capture_output=True, text=True).stdout.splitlines()
+                hb_tmux_after = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], env=mh_hb_env, capture_output=True, text=True).stdout.splitlines()
+                check("cross-host worker kill (API + CLI --host) hides immediately and kills remote tmux session without touching homebase copy",
+                      c_wk == 200 and d_wk.get("queued") is True and d_wk.get("host") == "dev-laptop"
+                      and not any(w["name"] == "lap-solo" for w in d_wk.get("workers", []))
+                      and bad_wk_code == 404
+                      and cli_kill.get("queued") is True and cli_kill.get("host") == "dev-laptop"
+                      and imp_kill.get("executed_actions", 0) >= 2
+                      and "w-lap-solo" not in lap_tmux_after
+                      and "w-dup-mix" not in lap_tmux_after
+                      and "w-dup-mix" in hb_tmux_after,
+                      json.dumps({"d_wk": d_wk, "bad": bad_wk_code, "cli": cli_kill, "imp": imp_kill, "lap": lap_tmux_after, "hb": hb_tmux_after}))
+
+                # Cross-host worker_spawn (CLI --host with prompt-file + order_uid + HTTP /api/workers/spawn + error paths)
+                bad_spawn_cli = run(mh_hb_env, "worker", "spawn", "bad-h", "--dir", tmp, "--host", "evil;id", expect_ok=False)
+                bad_spawn_http_codes = []
+                for bad_body in (
+                    {"name": "x", "dir": tmp, "host": "evil;id"},
+                    {"name": "x", "dir": "", "host": "dev-laptop"},
+                    {"name": "x", "dir": tmp, "tool": "rm", "host": "dev-laptop"},
+                    {"name": "x", "dir": tmp, "worktree": "-bad", "host": "dev-laptop"},
+                    {"name": "x", "dir": tmp, "order": 99999, "host": "dev-laptop"},
+                ):
+                    try:
+                        mh_post("/api/workers/spawn", bad_body)
+                        bad_spawn_http_codes.append(200)
+                    except urllib.error.HTTPError as e:
+                        bad_spawn_http_codes.append(e.code)
+                hb_rord = json.loads(run(mh_hb_env, "order", "add", "Remote Spawn Order", "--deliverable", "Commit laptop edit", "--room", "agent-ops", "--json").stdout)
+                sender_pf = Path(tmp) / "sender-only-prompt.txt"
+                sender_pf.write_text("REMOTE_PROMPT_FILE_PAYLOAD")
+                cli_rspawn = json.loads(run(
+                    mh_hb_env, "worker", "spawn", "lap-remote", "--dir", tmp,
+                    "--order", str(hb_rord["id"]), "--prompt-file", str(sender_pf), "--prompt", "EXTRA_INLINE_LINE",
+                    "--host", "dev-laptop", "--json",
+                ).stdout)
+                # Remove sender prompt file before peer syncs to prove prompt_file was inlined on the sending host
+                sender_pf.unlink()
+                c_sp_bad_dir, d_sp_bad_dir = mh_post("/api/workers/spawn", {"name": "lap-bad-dir", "dir": "/nonexistent/board-test-dir-xyz", "host": "dev-laptop"})
+                mh_lap_spawn_env = {**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo REMOTE_SPAWN_READY; printf \"%s\\n\" \"$PROMPT\"; sleep 30'"}
+                ex_sp = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_spawn_env, "export").stdout).stdout
+                imp_sp = json.loads(run(mh_lap_spawn_env, "import", "--json", stdin=ex_sp).stdout)
+                lap_remote_tail = ""
+                for _ in range(30):
+                    r_tl = run(mh_lap_spawn_env, "worker", "tail", "lap-remote", expect_ok=False)
+                    if r_tl.returncode == 0 and "EXTRA_INLINE_LINE" in r_tl.stdout:
+                        lap_remote_tail = r_tl.stdout
+                        break
+                    time.sleep(0.1)
+                # Sync laptop back to homebase -> worker + running order + done_at results propagate back
+                run(mh_hb_env, "import", stdin=run(mh_lap_spawn_env, "export").stdout)
+                _, w_after_sp = mh_get("/api/workers")
+                hb_ra_sp = json.loads(run(mh_hb_env, "sql", "--json", "SELECT uid, kind, done_at, result_json FROM remote_actions WHERE kind = 'worker_spawn' ORDER BY created_at ASC").stdout)
+                ok_ra = next((r for r in hb_ra_sp if r["uid"] == cli_rspawn["uid"]), {})
+                err_ra = next((r for r in hb_ra_sp if r["uid"] == d_sp_bad_dir["uid"]), {})
+                hb_rord_after = next((o for o in w_after_sp.get("orders", []) if o["uid"] == hb_rord["uid"]), {})
+                check("board worker spawn --host and POST /api/workers/spawn queue worker_spawn, execute on peer (with order_uid & prompt-file), and record errors",
+                      bad_spawn_cli.returncode != 0
+                      and bad_spawn_http_codes == [400, 400, 400, 400, 404]
+                      and cli_rspawn.get("queued") is True and cli_rspawn.get("host") == "dev-laptop"
+                      and c_sp_bad_dir == 200 and d_sp_bad_dir.get("queued") is True
+                      and imp_sp.get("executed_actions") == 2
+                      and "REMOTE_SPAWN_READY" in lap_remote_tail
+                      and "REMOTE_PROMPT_FILE_PAYLOAD" in lap_remote_tail
+                      and "EXTRA_INLINE_LINE" in lap_remote_tail
+                      and "Commit laptop edit" in lap_remote_tail
+                      and any(w["name"] == "lap-remote" and w["host"] == "dev-laptop" for w in w_after_sp.get("workers", []))
+                      and hb_rord_after.get("status") == "running" and hb_rord_after.get("worker") == "w-lap-remote"
+                      and ok_ra.get("done_at") is not None and json.loads(ok_ra.get("result_json") or "{}").get("ok") is True
+                      and err_ra.get("done_at") is not None and json.loads(err_ra.get("result_json") or "{}").get("ok") is False
+                      and "directory not found" in json.loads(err_ra.get("result_json") or "{}").get("error", ""),
+                      json.dumps({"bad_codes": bad_spawn_http_codes, "imp": imp_sp, "tail": lap_remote_tail, "ok_ra": ok_ra, "err_ra": err_ra, "ord": hb_rord_after}))
+
+                # Unknown remote_actions.kind stays pending (done_at IS NULL) while known sibling actions still execute
+                unk_uid = "homebase-unknown999999"
+                with contextlib.closing(sqlite3.connect(mh_hb_db)) as hc, hc:
+                    hc.execute(
+                        "INSERT INTO remote_actions (uid, target_host, kind, payload_json, created_at, done_at, result_json) VALUES (?, ?, ?, ?, ?, NULL, NULL)",
+                        (unk_uid, "dev-laptop", "future_action_v99", "{}", "2026-12-27T18:00:00Z"),
+                    )
+                known_kill = json.loads(run(mh_hb_env, "worker", "kill", "lap-remote", "--host", "dev-laptop", "--json").stdout)
+                ex_unk = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_env, "export").stdout).stdout
+                imp_unk = json.loads(run(mh_lap_env, "import", "--json", stdin=ex_unk).stdout)
+                run(mh_hb_env, "import", stdin=run(mh_lap_env, "export").stdout)
+                lap_unk_row = json.loads(run(mh_lap_env, "sql", "--json", f"SELECT uid, kind, done_at, result_json FROM remote_actions WHERE uid = '{unk_uid}'").stdout)[0]
+                hb_unk_row = json.loads(run(mh_hb_env, "sql", "--json", f"SELECT uid, kind, done_at, result_json FROM remote_actions WHERE uid = '{unk_uid}'").stdout)[0]
+                hb_known_row = json.loads(run(mh_hb_env, "sql", "--json", f"SELECT uid, done_at, result_json FROM remote_actions WHERE uid = '{known_kill['uid']}'").stdout)[0]
+                check("unknown remote_actions.kind stays pending (done_at IS NULL) while known sibling actions execute normally",
+                      imp_unk.get("remote_actions") == 3 and imp_unk.get("executed_actions") == 2
+                      and lap_unk_row["done_at"] is None
+                      and json.loads(lap_unk_row.get("result_json") or "{}").get("deferred") is True
+                      and hb_unk_row["done_at"] is None
+                      and hb_known_row["done_at"] is not None and json.loads(hb_known_row.get("result_json") or "{}").get("ok") is True,
+                      json.dumps({"imp": imp_unk, "lap_unk": lap_unk_row, "hb_unk": hb_unk_row, "known": hb_known_row}))
+
+                # self_update remote action: fast-forward origin/main + install.sh + optional board-web restart + error path
+                su_origin = Path(tmp) / "su_origin.git"
+                su_work = Path(tmp) / "su_work"
+                su_peer = Path(tmp) / "su_peer"
+                su_install_marker = Path(tmp) / "su_installed.log"
+                su_restart_marker = Path(tmp) / "su_restarted.log"
+                subprocess.run(["git", "init", "--bare", "-b", "main", str(su_origin)], check=True, capture_output=True)
+                subprocess.run(["git", "clone", str(su_origin), str(su_work)], check=True, capture_output=True)
+                for gcmd in (["config", "user.email", "t@e"], ["config", "user.name", "T"], ["checkout", "-B", "main"]):
+                    subprocess.run(["git", "-C", str(su_work), *gcmd], check=True, capture_output=True)
+                (su_work / "version.txt").write_text("v1\n")
+                (su_work / "install.sh").write_text(f"#!/bin/bash\nset -euo pipefail\ncat version.txt >> {str(su_install_marker)!r}\n")
+                (su_work / "install.sh").chmod(0o755)
+                subprocess.run(["git", "-C", str(su_work), "add", "."], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(su_work), "commit", "-m", "v1"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(su_work), "push", "-u", "origin", "main"], check=True, capture_output=True)
+                subprocess.run(["git", "clone", str(su_origin), str(su_peer)], check=True, capture_output=True)
+                for gcmd in (["config", "user.email", "t@e"], ["config", "user.name", "T"]):
+                    subprocess.run(["git", "-C", str(su_peer), *gcmd], check=True, capture_output=True)
+                # Advance origin/main to v2
+                (su_work / "version.txt").write_text("v2\n")
+                subprocess.run(["git", "-C", str(su_work), "add", "version.txt"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(su_work), "commit", "-m", "v2"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(su_work), "push", "origin", "main"], check=True, capture_output=True)
+
+                mh_lap_su_env = {
+                    **mh_lap_env,
+                    "BOARD_SELF_UPDATE_REPO": str(su_peer),
+                    "BOARD_SELF_UPDATE_RESTART_CMD": f"echo RESTARTED >> {str(su_restart_marker)!r}",
+                }
+                # 1) CLI self-update --host (no restart_web)
+                cli_su = json.loads(run(mh_hb_env, "self-update", "--host", "dev-laptop", "--json").stdout)
+                ex_su1 = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_su_env, "export").stdout).stdout
+                imp_su1 = json.loads(run(mh_lap_su_env, "import", "--json", stdin=ex_su1).stdout)
+                run(mh_hb_env, "import", stdin=run(mh_lap_su_env, "export").stdout)
+                su1_row = json.loads(run(mh_hb_env, "sql", "--json", f"SELECT done_at, result_json FROM remote_actions WHERE uid = '{cli_su['uid']}'").stdout)[0]
+                su1_res = json.loads(su1_row["result_json"] or "{}")
+
+                # 2) HTTP POST /api/self-update with restart_web=True (after advancing origin/main to v3)
+                (su_work / "version.txt").write_text("v3\n")
+                subprocess.run(["git", "-C", str(su_work), "add", "version.txt"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(su_work), "commit", "-m", "v3"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(su_work), "push", "origin", "main"], check=True, capture_output=True)
+                c_su2, d_su2 = mh_post("/api/self-update", {"host": "dev-laptop", "restart_web": True})
+                bad_su_code = 0
+                try:
+                    mh_post("/api/self-update", {"host": "evil;id"})
+                except urllib.error.HTTPError as e:
+                    bad_su_code = e.code
+                ex_su2 = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_su_env, "export").stdout).stdout
+                imp_su2 = json.loads(run(mh_lap_su_env, "import", "--json", stdin=ex_su2).stdout)
+                for _ in range(30):
+                    if su_restart_marker.is_file() and "RESTARTED" in su_restart_marker.read_text():
+                        break
+                    time.sleep(0.1)
+                run(mh_hb_env, "import", stdin=run(mh_lap_su_env, "export").stdout)
+                su2_row = json.loads(run(mh_hb_env, "sql", "--json", f"SELECT done_at, result_json FROM remote_actions WHERE uid = '{d_su2['uid']}'").stdout)[0]
+                su2_res = json.loads(su2_row["result_json"] or "{}")
+
+                # 3) Error path: non-main branch refuses self_update and records done_at + ok:false
+                subprocess.run(["git", "-C", str(su_peer), "checkout", "-b", "feature-wip"], check=True, capture_output=True)
+                cli_su_err = json.loads(run(mh_hb_env, "self-update", "--host", "dev-laptop", "--json").stdout)
+                ex_su3 = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_su_env, "export").stdout).stdout
+                imp_su3 = json.loads(run(mh_lap_su_env, "import", "--json", stdin=ex_su3).stdout)
+                run(mh_hb_env, "import", stdin=run(mh_lap_su_env, "export").stdout)
+                su3_row = json.loads(run(mh_hb_env, "sql", "--json", f"SELECT done_at, result_json FROM remote_actions WHERE uid = '{cli_su_err['uid']}'").stdout)[0]
+                su3_res = json.loads(su3_row["result_json"] or "{}")
+
+                check("self_update remote action fast-forwards origin/main, runs install.sh, optionally restarts board-web, and records error paths",
+                      cli_su.get("queued") is True and imp_su1.get("executed_actions") == 1
+                      and su1_row["done_at"] is not None and su1_res.get("ok") is True and su1_res.get("changed") is True
+                      and su1_res.get("installed") is True and su1_res.get("restarted_web") is False
+                      and c_su2 == 200 and d_su2.get("queued") is True and bad_su_code == 400
+                      and imp_su2.get("executed_actions") == 1
+                      and su2_row["done_at"] is not None and su2_res.get("ok") is True and su2_res.get("changed") is True
+                      and su2_res.get("restarted_web") is True and "_restart_web_cmd" not in su2_res
+                      and (su_peer / "version.txt").read_text().strip() == "v3"
+                      and su_install_marker.read_text().splitlines() == ["v2", "v3"]
+                      and su_restart_marker.is_file() and su_restart_marker.read_text().splitlines() == ["RESTARTED"]
+                      and imp_su3.get("executed_actions") == 1
+                      and su3_row["done_at"] is not None and su3_res.get("ok") is False
+                      and "non-main branch" in su3_res.get("error", ""),
+                      json.dumps({"su1": su1_res, "su2": su2_res, "su3": su3_res, "bad": bad_su_code,
+                                  "inst": su_install_marker.read_text() if su_install_marker.is_file() else "",
+                                  "rst": su_restart_marker.read_text() if su_restart_marker.is_file() else ""}))
+
+                # Stale remote host_state (>5m old) expires cleanly so sleeping laptop never leaves ghost workers/jobs
+                run(mh_hb_env, "worker", "kill", "dup-mix")
+                with contextlib.closing(sqlite3.connect(mh_hb_db)) as hc, hc:
+                    hc.execute("UPDATE host_state SET updated_at = '2020-01-01T00:00:00Z' WHERE host = 'dev-laptop'")
+                _, w_stale = mh_get("/api/workers")
+                _, sq_stale = mh_get("/api/simq")
+                check("stale remote host_state (>5m old) expires from /api/workers and /api/simq",
+                      w_stale.get("workers") == []
+                      and w_stale.get("active_work", {}).get("subagents") == []
+                      and sq_stale.get("simq") == []
+                      and "dev-laptop" not in sq_stale.get("hosts_simq", {}),
+                      json.dumps({"w": w_stale, "sq": sq_stale}))
+            finally:
+                mh_srv.terminate()
+                mh_srv.wait(timeout=5)
+        finally:
+            subprocess.run(["tmux", "kill-server"], env=mh_lap_env, capture_output=True)
+            subprocess.run(["tmux", "kill-server"], env=mh_hb_env, capture_output=True)
+            if p_lap_sq.poll() is None:
+                p_lap_sq.kill()
+                p_lap_sq.wait()
+    finally:
+        subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
+
+# Python 3.9 compatibility: mark_same_music must not rely on statistics.correlation (3.10+)
+with contextlib.ExitStack():
+    import importlib.machinery, importlib.util, math
+    loader = importlib.machinery.SourceFileLoader("board_mod_py39", str(BOARD))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    bm = importlib.util.module_from_spec(spec)
+    loader.exec_module(bm)
+    c1 = [math.sin(i / 7.0) + 2.0 for i in range(100)]
+    c2 = [1.1 * v + 0.05 for v in c1]
+    c3 = [math.cos(i / 2.3) + 2.0 for i in range(100)]
+    orig_lc = bm.loudness_curve
+    try:
+        bm.loudness_curve = lambda p: {"a.wav": c1, "b.wav": c2, "c.wav": c3}[p.name]
+        items = [
+            {"rel": "a.wav", "kind": "audio"},
+            {"rel": "b.wav", "kind": "audio"},
+            {"rel": "c.wav", "kind": "audio"},
+        ]
+        bm.mark_same_music(Path("."), items)
+        check("mark_same_music groups correlated audio and separates unrelated audio (Py 3.9+)",
+              items[0].get("music") == 1 and items[1].get("music") == 1 and items[2].get("music") == 2,
+              json.dumps(items))
+    finally:
+        bm.loudness_curve = orig_lc
+
+    # Cross-process non-blocking rsync flock in run_sync prevents overlapping duplicate rsync transfers
+    with tempfile.TemporaryDirectory(prefix="board-rsync-lock-") as rtmp:
+        prev_db = os.environ.get("BOARD_DB")
+        os.environ["BOARD_DB"] = str(Path(rtmp) / "board.db")
+        try:
+            with bm._try_rsync_lock() as free_acq:
+                check("_try_rsync_lock acquires when no other rsync holds the lock", free_acq is True, str(free_acq))
+            lock_file = Path(rtmp) / "board.db.rsync.lock"
+            holder = subprocess.Popen(
+                [sys.executable, "-c",
+                 f"import fcntl, sys, time; f = open({str(lock_file)!r}, 'a+'); fcntl.flock(f.fileno(), fcntl.LOCK_EX); print('HELD', flush=True); time.sleep(30)"],
+                stdout=subprocess.PIPE, text=True,
+            )
+            try:
+                assert holder.stdout.readline().strip() == "HELD"
+                t0 = time.monotonic()
+                with bm._try_rsync_lock() as busy_acq:
+                    elapsed = time.monotonic() - t0
+                    check("_try_rsync_lock skips immediately (non-blocking False) while another process holds flock",
+                          busy_acq is False and elapsed < 1.0, f"busy_acq={busy_acq} elapsed={elapsed:.2f}s")
+            finally:
+                holder.terminate()
+                holder.wait(timeout=5)
+            with bm._try_rsync_lock() as re_acq:
+                check("_try_rsync_lock acquires again once holder exits", re_acq is True, str(re_acq))
+        finally:
+            if prev_db is None:
+                os.environ.pop("BOARD_DB", None)
+            else:
+                os.environ["BOARD_DB"] = prev_db
+
+# Dictation diagnostics: container magic detection, silent-mic detection, quiet boost, punctuation filter, and VAD fallback
+with tempfile.TemporaryDirectory() as dtmp:
+    dtmp_p = Path(dtmp)
+    sys.path.insert(0, str(BOARD.parent.parent / "lib"))
+    import dictation as dmod
+
+    check("dictation._guess_suffix detects MP4/WebM/Ogg/WAV from magic bytes even with empty Content-Type",
+          dmod._guess_suffix(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00", "") == ".mp4"
+          and dmod._guess_suffix(b"\x1a\x45\xdf\xa3rest", "") == ".webm"
+          and dmod._guess_suffix(b"OggSrest", "") == ".ogg"
+          and dmod._guess_suffix(b"RIFF\x00\x00\x00\x00WAVE", "") == ".wav"
+          and dmod._guess_suffix(b"rawbytes", "audio/mp4;codecs=mp4a.40.2") == ".mp4",
+          dmod._guess_suffix(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00", ""))
+
+    check("dictation._clean_words drops bare punctuation and non-speech markers while keeping real words",
+          dmod._clean_words("-") == ""
+          and dmod._clean_words("...") == ""
+          and dmod._clean_words("[BLANK_AUDIO]") == ""
+          and dmod._clean_words("(silence)") == ""
+          and dmod._clean_words("  Yes.  ") == "Yes."
+          and dmod._clean_words("check  audio\nrender") == "check audio render")
+
+    # Bidirectional audio level checks: digital silence -> silent-mic; quiet -42dB fMP4 -> boosted & transcribed
+    fmp4_sil = dtmp_p / "sil.mp4"
+    fmp4_quiet = dtmp_p / "quiet.mp4"
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+                    "-t", "1.5", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", str(fmp4_sil)], check=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5",
+                    "-af", "volume=-24dB", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", str(fmp4_quiet)], check=True)
+
+    orig_instead = dmod.INSTEAD
+    orig_env_cmd = os.environ.pop("TRANSCRIBE_CMD", None)
+    orig_transcribe = dmod._transcribe_wav
+    seen_calls = []
+    try:
+        dmod.INSTEAD = []
+
+        def fake_transcribe(wav_path, prompt, duration_s):
+            _, peak_db, _, _ = dmod._wav_levels_and_boost(wav_path, dtmp_p / "unused.wav")
+            seen_calls.append((wav_path.name, round(peak_db, 1), round(duration_s, 2)))
+            return "recovered quiet speech"
+
+        dmod._transcribe_wav = fake_transcribe
+        w_empty, st_empty = dmod.dictated_detail(b"", "", "Projects: agent-ops.")
+        w_sil, st_sil = dmod.dictated_detail(fmp4_sil.read_bytes(), "", "Projects: agent-ops.")
+        w_quiet, st_quiet = dmod.dictated_detail(fmp4_quiet.read_bytes(), "", "Projects: agent-ops.")
+        check("dictation.dictated_detail detects too-short and silent-mic without invoking whisper, and boosts quiet -42dB fMP4",
+              (w_empty, st_empty) == ("", "too-short")
+              and (w_sil, st_sil) == ("", "silent-mic")
+              and (w_quiet, st_quiet) == ("recovered quiet speech", "ok")
+              and len(seen_calls) == 1 and seen_calls[0][0] == "16k_norm.wav" and seen_calls[0][1] > -10.0,
+              json.dumps({"empty": (w_empty, st_empty), "sil": (w_sil, st_sil), "quiet": (w_quiet, st_quiet), "calls": seen_calls}))
+    finally:
+        dmod._transcribe_wav = orig_transcribe
+        dmod.INSTEAD = orig_instead
+        if orig_env_cmd is not None:
+            os.environ["TRANSCRIBE_CMD"] = orig_env_cmd
+
+    # Bidirectional VAD fallback: short clip (<=30s) falls back to vad=False; long clip (>30s) uses low-threshold VAD instead of unguarded no-VAD
+    orig_infer = dmod._SERVER.infer
+    orig_cli = dmod._run_cli
+    orig_which = dmod.shutil.which
+    orig_no_srv = os.environ.pop("WHISPER_NO_SERVER", None)
+    vad_log = []
+    try:
+        dmod.shutil.which = lambda name: f"/fake/{name}" if name in ("whisper-server", "whisper-cli") else orig_which(name)
+        dmod._SERVER.infer = lambda wav, prompt, use_vad=True: (vad_log.append(("srv", use_vad)), "short ok" if not use_vad else "")[1]
+        dmod._run_cli = lambda wav, prompt, use_vad=True, vad_threshold=0.35: (vad_log.append(("cli", use_vad, vad_threshold)), "long ok")[1]
+        short_res = dmod._transcribe_wav(dtmp_p / "x.wav", "p", 5.0)
+        long_res = dmod._transcribe_wav(dtmp_p / "x.wav", "p", 45.0)
+        check("dictation._transcribe_wav retries short clips without VAD and long clips with low-threshold VAD",
+              short_res == "short ok" and long_res == "long ok"
+              and vad_log == [("srv", True), ("srv", False), ("srv", True), ("cli", True, 0.15)],
+              json.dumps({"short": short_res, "long": long_res, "log": vad_log}))
+    finally:
+        dmod._SERVER.infer = orig_infer
+        dmod._run_cli = orig_cli
+        dmod.shutil.which = orig_which
+        if orig_no_srv is not None:
+            os.environ["WHISPER_NO_SERVER"] = orig_no_srv
+
+sys.exit(1 if failures else 0)

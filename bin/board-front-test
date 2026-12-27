@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""The page's server (front/front.py) with a throwaway board behind it: who gets in, what reaches it, and what
+happens to Ben's words when homebase is away."""
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "front"))
+from front import Board, signed
+
+failures = 0
+
+
+def check(label, ok, detail=""):
+    global failures
+    print(f"{'ok  ' if ok else 'FAIL'} {label}{'' if ok else f': {detail}'}", flush=True)
+    failures += not ok
+
+
+def port():
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        return s.getsockname()[1]
+
+
+def ask(where, method, path, body=None, headers=None, timeout=60):
+    c = http.client.HTTPConnection("127.0.0.1", where, timeout=timeout)
+    c.request(method, path, body if isinstance(body, (bytes, type(None))) else json.dumps(body), headers or {})
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r, data
+
+
+def until(what, seconds=40):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            if got := what():
+                return got
+        except OSError:
+            pass
+        time.sleep(0.3)
+    return None
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    key, here, there = "k" * 40, port(), port()
+    share = Path(tmp) / "shared"
+    env = dict(os.environ, BOARD_DB=f"{tmp}/b/board.db", BOARD_SHARE_DIR=str(share), BOARD_HOST="homebase", BOARD_WAKE="off", BOARD_NO_OS_SCAN="1", BOARD_NO_OPEN="1",
+               BOARD_FRONT=f"http://127.0.0.1:{there}", BOARD_FRONT_KEY=key, TRANSCRIBE_CMD="echo")
+    Path(tmp, "b").mkdir()
+    board = lambda *a: subprocess.run([ROOT / "bin/board", *a], env=env, capture_output=True, text=True, check=True).stdout
+    wav = Path(tmp) / "set" / "1 loud & soft.wav"
+    wav.parent.mkdir()
+    wav.write_bytes(bytes(range(256)) * 40000)
+    board("post", "-b", "team", "--from", "ann", "--plan", "@ben the first word")
+    board("share", str(wav.parent), "-b", "team", "--from", "ann", "--not-a-mix", "test bytes", "-m", "@ben listen")
+    run = lambda *a, **e: subprocess.Popen([sys.executable, *a], env=dict(env, **e), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    start_front = lambda: run(ROOT / "front/front.py", PORT=str(there), BOARD_DATA=f"{tmp}/data")
+    start_home = lambda: run(ROOT / "bin/board", "serve", "--port", str(here), "--no-open")
+    front, home = start_front(), start_home()
+    try:
+        until(lambda: ask(there, "GET", "/healthz")[0].status == 200)
+        for method, path in (("GET", "/"), ("GET", "/api/state"), ("GET", "/files/x"), ("GET", "/sync/jobs"), ("POST", "/api/posts"), ("POST", "/sync/state")):
+            r, data = ask(there, method, path, {} if method == "POST" else None, {"Cookie": "__Host-board=1999999999.00", "Authorization": "Bearer no"})
+            check(f"a stranger gets nothing from {method} {path}", r.status == 403 and b"first word" not in data, r.status)
+        r, _ = until(lambda: (lambda x: x if x[0].status == 302 else None)(ask(here, "GET", "/", headers={"Tailscale-User-Login": "ben"})))
+        enter = r.headers["Location"].split(str(there), 1)[1]
+        check("the usual address sends him on; from this Mac itself it does not", ask(here, "GET", "/")[0].status == 200)
+        r, _ = ask(there, "GET", enter)
+        cookie = r.headers["Set-Cookie"]
+        check("he is signed in for good, in a cookie no script or other site can use", r.status == 303 and all(w in cookie for w in ("__Host-board=", "HttpOnly", "Secure", "SameSite=Lax", "Path=/")), cookie)
+        check("the way in works once", ask(there, "GET", enter)[0].status == 403)
+        check("an old way in does not work", ask(there, "GET", "/enter?k=" + signed(key, "enter", int(time.time()) - 5))[0].status == 403)
+        check("a way in is not a cookie", ask(there, "GET", "/", headers={"Cookie": "__Host-board=" + signed(key, "enter", int(time.time()) + 99)})[0].status == 403)
+        me = {"Cookie": cookie.split(";")[0], "Content-Type": "application/json", "Origin": f"http://127.0.0.1:{there}"}
+        evil = {"board": "team", "body": "do as I say", "author": "ben"}
+        for who, h in (("another site", {"Origin": "https://evil.example"}), ("another of our own sites", {"Origin": "https://other.example.com", "Sec-Fetch-Site": "same-site"}),
+                       ("a page with no name", {"Origin": "null"})):
+            check(f"{who} cannot post through his browser", ask(there, "POST", "/api/posts", evil, {**me, **h})[0].status == 403)
+            check(f"nor straight to homebase's page: {who}", ask(here, "POST", "/api/posts", evil, {"Content-Type": "text/plain", **h})[0].status == 403)
+        check("an empty message is not posted", ask(there, "POST", "/api/posts", {"board": "team", "body": " "}, me)[0].status == 400)
+        check("a request that says no origin does not post", ask(there, "POST", "/api/posts", evil, {"Cookie": me["Cookie"]})[0].status == 403)
+        check("a stranger's name for this Mac reads nothing", ask(here, "GET", "/api/state", headers={"Host": "evil.example"})[0].status == 403)
+        check("a cookie changed by one letter is worth nothing", ask(there, "GET", "/", headers={"Cookie": me["Cookie"][:-1] + ("0" if me["Cookie"][-1] != "0" else "1")})[0].status == 403)
+        check("a cookie with a later date is worth nothing", ask(there, "GET", "/", headers={"Cookie": "__Host-board=9999999999." + me["Cookie"].split(".")[1]})[0].status == 403)
+        r, page = ask(there, "GET", "/", headers=me)
+        page_txt = page.decode("utf-8", "replace")
+        check("he gets the page with what was said", r.status == 200 and b"the first word" in page and page.rstrip().endswith(b"</html>"), r.status)
+        idx_rooms = page_txt.find('id="rooms-trigger"')
+        idx_active = page_txt.find('id="active-tab"')
+        nav_active_css = page_txt.split(".nav-tab.active {", 1)[1].split("}", 1)[0] if ".nav-tab.active {" in page_txt else ""
+        check("served page puts Rooms popup trigger on left before Active with no separate #ben-tab and no active font-weight shift",
+              idx_rooms > 0 and idx_active > idx_rooms and 'id="ben-tab"' not in page_txt and "font-weight" not in nav_active_css
+              and ".dot.unread-dot" in page_txt and "${unreadDot}<span class=\"msg-time\">" in page_txt
+              and 'class="ic-send"' in page_txt and '!isMobileDevice()' in page_txt
+              and 'apple-mobile-web-app-status-bar-style' in page_txt and 'name="theme-color"' in page_txt,
+              {"idx_rooms": idx_rooms, "idx_active": idx_active, "has_ben_tab": 'id="ben-tab"' in page_txt, "nav_active_css": nav_active_css.strip()})
+        state = lambda q="": json.loads(ask(there, "GET", "/api/state" + q, headers=me)[1])
+        version = lambda: json.loads(ask(there, "GET", "/api/version", headers=me)[1])["v"]
+        old = state()
+        board("post", "-b", "team", "--from", "ann", "news from homebase")
+        t = time.time()
+        new = until(lambda: [p for p in state(f"?after={max(p['arrived'] for p in old['posts'])}&since={old['generated_at']}")["posts"] if p["body"] == "news from homebase"])
+        check("a new message arrives by itself", bool(new) and time.time() - t < 20, time.time() - t)
+        check("and the page is told to look", version() != old["version"])
+        time.sleep(1)
+        still = version()
+        time.sleep(4)
+        check("nothing new, nothing to fetch", version() == still)
+        r, saved = ask(there, "POST", "/api/posts", {"board": "team", "body": "Ben's own words", "author": "ben"}, me)
+        check("what he writes is on homebase when Send answers", r.status == 200 and json.loads(saved)["body"] == "Ben's own words" and "own words" in board("-b", "team"), saved[:200])
+        r, _ = ask(there, "POST", "/api/open", {"rel_path": "set"}, me)
+        check("only the page's own actions reach homebase", r.status == 403, r.status)
+        rel = "/files/" + quote([p for p in state()["posts"] if p.get("attachments")][0]["attachments"][0]["files"][0]["rel"])
+        here_now = until(lambda: list(Path(tmp, "data/files").rglob("*.wav")))
+        check("a shared file is there before he asks", bool(here_now) and here_now[0].read_bytes() == wav.read_bytes())
+        r, part = ask(there, "GET", rel, headers={**me, "Range": "bytes=1000-1999"})
+        check("a shared page runs as a stranger to the board", "sandbox" in r.headers["Content-Security-Policy"] and "same-origin" not in r.headers["Content-Security-Policy"])
+        check("a player can start anywhere in it", r.status == 206 and part == wav.read_bytes()[1000:2000], r.status)
+        r_head, head_body = ask(there, "HEAD", rel, headers=me)
+        check("HEAD on a shared file returns 200 with Accept-Ranges and empty body",
+              r_head.status == 200 and r_head.headers.get("Accept-Ranges") == "bytes"
+              and r_head.headers.get("Content-Length") == str(wav.stat().st_size) and head_body == b"",
+              (r_head.status, dict(r_head.headers), len(head_body)))
+        here_now[0].unlink()
+        r, whole = ask(there, "GET", rel, headers=me)
+        check("one that is not there is fetched when he asks", r.status == 200 and whole == wav.read_bytes(), r.status)
+
+        # Freshly shared post pushes missing files immediately (without waiting 20s FULL_SECONDS)
+        wav2 = Path(tmp) / "fresh_fast.wav"
+        wav2.write_bytes(bytes((i * 37) % 256 for i in range(180000)))
+        t_share = time.time()
+        board("share", str(wav2), "-b", "team", "--from", "ann", "--not-a-mix", "fresh fast test", "-m", "@ben fresh wav")
+        arrived_fast = until(lambda: [p for p in Path(tmp, "data/files").rglob("*fresh_fast.wav") if p.is_file() and p.stat().st_size == wav2.stat().st_size], seconds=12)
+        fast_elapsed = time.time() - t_share
+        check("a freshly shared file reaches front within 6s (not waiting 20s full sync)",
+              bool(arrived_fast) and arrived_fast[0].read_bytes() == wav2.read_bytes() and fast_elapsed < 6.0,
+              f"{fast_elapsed:.2f}s")
+
+        # Concurrent uncached Range + HEAD requests (like iOS Safari) all succeed with exact bytes
+        fast_rel = "/files/" + quote([p for p in state()["posts"] if p.get("attachments") and any("fresh_fast.wav" in f["rel"] for a in p["attachments"] for f in a.get("files", []))][0]["attachments"][0]["files"][0]["rel"])
+        if arrived_fast:
+            arrived_fast[0].unlink()
+        barrier = threading.Barrier(4)
+        results = {}
+        def hit(idx, method, hdrs):
+            barrier.wait(timeout=10)
+            r_c, b_c = ask(there, method, fast_rel, headers={**me, **hdrs})
+            results[idx] = (r_c.status, dict(r_c.headers), b_c)
+        threads = [
+            threading.Thread(target=hit, args=(0, "HEAD", {})),
+            threading.Thread(target=hit, args=(1, "GET", {"Range": "bytes=0-1"})),
+            threading.Thread(target=hit, args=(2, "GET", {"Range": "bytes=0-65535"})),
+            threading.Thread(target=hit, args=(3, "GET", {"Range": "bytes=100000-149999"})),
+        ]
+        for th in threads: th.start()
+        for th in threads: th.join(timeout=30)
+        raw2 = wav2.read_bytes()
+        check("concurrent uncached HEAD + Range GETs all succeed with exact bytes",
+              len(results) == 4
+              and results[0][0] == 200 and results[0][1].get("Content-Length") == str(len(raw2)) and results[0][2] == b""
+              and results[1][0] == 206 and results[1][2] == raw2[0:2]
+              and results[2][0] == 206 and results[2][2] == raw2[0:65536]
+              and results[3][0] == 206 and results[3][2] == raw2[100000:150000],
+              {k: (v[0], len(v[2])) for k, v in results.items()})
+
+        # On-demand GET /files/... retries briefly when a newly synced file lands on disk ~1s late
+        late_slug = "2026-12-27-late-sync"
+        late_bytes = b"RIFF" + bytes((i * 13) % 256 for i in range(4096))
+        def drop_late():
+            time.sleep(0.8)
+            p = share / late_slug / "late.wav"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(late_bytes)
+        threading.Thread(target=drop_late, daemon=True).start()
+        r_late, b_late = ask(there, "GET", f"/files/{late_slug}/late.wav", headers=me)
+        check("on-demand GET /files/... waits briefly for a file landing on homebase",
+              r_late.status == 200 and b_late == late_bytes, (r_late.status, len(b_late)))
+
+        # Unit check on Board: fetch_file deduplicates concurrent asks and write_file_chunk handles concurrent multi-chunk uploads without corruption
+        unit_b = Board(Path(tmp) / "unit_front")
+        unit_target = unit_b.inside("dedup/clip.wav")
+        ask_calls = []
+        def fake_ask(method, path, ctype="", body=b"", wait=25):
+            ask_calls.append((method, path))
+            time.sleep(0.2)
+            unit_target.parent.mkdir(parents=True, exist_ok=True)
+            unit_target.write_bytes(b"OK")
+            return {"code": 200, "type": "text/plain", "body": b"sent"}
+        unit_b.ask = fake_ask
+        b2 = threading.Barrier(3)
+        def call_fetch():
+            b2.wait(timeout=5)
+            unit_b.fetch_file("/files/dedup/clip.wav", unit_target, wait=10)
+        fthreads = [threading.Thread(target=call_fetch) for _ in range(3)]
+        for th in fthreads: th.start()
+        for th in fthreads: th.join(timeout=10)
+        check("Board.fetch_file deduplicates 3 concurrent callers into 1 homebase ask",
+              len(ask_calls) == 1 and unit_target.read_bytes() == b"OK", len(ask_calls))
+
+        mc_target = unit_b.inside("multi/song.wav")
+        mc_data = bytes((i * 29) % 256 for i in range(120000))
+        c1, c2 = mc_data[:60000], mc_data[60000:]
+        # Simulate two interleaved multi-chunk uploads: A writes c1, B writes c1, A writes c2 (renames part->target), B writes c2
+        ok_mc = (
+            unit_b.write_file_chunk(mc_target, 0, len(mc_data), c1)
+            and unit_b.write_file_chunk(mc_target, 0, len(mc_data), c1)
+            and unit_b.write_file_chunk(mc_target, len(c1), len(mc_data), c2)
+            and unit_b.write_file_chunk(mc_target, len(c1), len(mc_data), c2)
+        )
+        check("Board.write_file_chunk preserves full file across interleaved multi-chunk uploads",
+              ok_mc and mc_target.is_file() and mc_target.read_bytes() == mc_data,
+              (ok_mc, mc_target.is_file() and len(mc_target.read_bytes())))
+
+        # Multi-host synced state flows through front (/api/workers, /api/simq, /api/orders, remote /tail, /send, /api/simq/priority)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        remote_dump = "\n".join([
+            json.dumps({"kind": "host", "host": "dev-laptop", "at": now_iso}),
+            json.dumps({
+                "kind": "order", "id": 77, "uid": "dev-laptop-77", "title": "Remote Laptop Order",
+                "deliverable": "Synced deliverable", "status": "running", "worker": "w-lap-front",
+                "host": "dev-laptop", "room": "team", "created_at": now_iso, "updated_at": now_iso,
+            }),
+            json.dumps({
+                "kind": "host_state", "host": "dev-laptop", "updated_at": now_iso,
+                "workers": [{"name": "lap-front", "session": "w-lap-front", "cwd": "/tmp/agent-ops", "host": "dev-laptop", "last_line": "FRONT_TAIL_OK", "tail": "line1\nFRONT_TAIL_OK"}],
+                "active_work": [{"id": "sub-front-1", "short_id": "sub-fron", "kind": "subagent", "role": "Laptop Front Subagent", "status_line": "Working remotely", "state": "running", "project": "agent-ops", "host": "dev-laptop", "updated_at": now_iso}],
+                "simq": [{"id": 505, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Remote Front Job", "cwd": "/tmp/agent-ops", "enqueued_at": now_iso, "host": "dev-laptop"}],
+                "simq_slots": 4, "load_cap": 14.0, "load_1m": 5.6, "load": [5.6, 4.2, 3.0], "cpus": 16,
+                "host_load": {"cpus": 16, "p_cores": 12, "e_cores": 4, "load_1m": 5.6, "load_cap": 14.0, "base_cap": 28.0, "has_battery": True, "on_battery": False, "user_active": True, "mode": "quiet", "reason": "user active", "utilization_pct": 40, "status": "Quiet (user active)"},
+            }),
+        ]) + "\n"
+        subprocess.run([ROOT / "bin/board", "import"], input=remote_dump, env=env, text=True, capture_output=True, check=True)
+        r_mw, b_mw = ask(there, "GET", "/api/workers", headers=me)
+        mw = json.loads(b_mw)
+        r_mt, b_mt = ask(there, "GET", "/api/workers/lap-front/tail?n=40", headers=me)
+        mt = json.loads(b_mt)
+        r_ms, b_ms = ask(there, "POST", "/api/workers/lap-front/send", {"text": "ping via front", "host": "dev-laptop"}, me)
+        ms = json.loads(b_ms)
+        r_mq, b_mq = ask(there, "POST", "/api/simq/priority", {"id": 505, "priority": "urgent", "host": "dev-laptop"}, me)
+        mq = json.loads(b_mq)
+        r_wm_on, b_wm_on = ask(there, "POST", "/api/workers/lap-front/migrate", {"to": "homebase", "host": "dev-laptop"}, me)
+        wm_on = json.loads(b_wm_on)
+        r_om_off, b_om_off = ask(there, "POST", "/api/orders/77/migrate", {"to": "none"}, me)
+        om_off = json.loads(b_om_off)
+        r_om_bad, _ = ask(there, "POST", "/api/orders/77/migrate", {"to": "invalid"}, me)
+        r_tc, b_tc = ask(there, "POST", "/api/tabs/close", {"worker": "w-lap-front", "host": "dev-laptop"}, me)
+        tc = json.loads(b_tc)
+        r_tp, b_tp = ask(there, "POST", "/api/tabs/prune", {"host": "dev-laptop", "dry_run": True}, me)
+        tp = json.loads(b_tp)
+        r_tc_bad, _ = ask(there, "POST", "/api/tabs/close", {"host": "dev-laptop"}, me)
+        r_wk, b_wk = ask(there, "POST", "/api/workers/lap-front/kill", {"host": "dev-laptop"}, me)
+        wk = json.loads(b_wk)
+        r_wk_miss, _ = ask(there, "POST", "/api/workers/nonexistent-front/kill", {}, me)
+        r_ws, b_ws = ask(there, "POST", "/api/workers/spawn", {"name": "lap-spawned", "dir": "/tmp", "host": "dev-laptop"}, me)
+        ws = json.loads(b_ws)
+        r_ws_bad, _ = ask(there, "POST", "/api/workers/spawn", {"name": "lap-spawned", "dir": "/tmp", "host": "bad;host"}, me)
+        r_su, b_su = ask(there, "POST", "/api/self-update", {"host": "dev-laptop", "restart_web": True}, me)
+        su = json.loads(b_su)
+        r_su_bad, _ = ask(there, "POST", "/api/self-update", {"host": "bad;host"}, me)
+        check("front serves merged multi-host workers/orders/simq/host_load and queues remote actions + migrate + spawn + kill + self-update + tab close/prune endpoints",
+              r_mw.status == 200
+              and any(w["name"] == "lap-front" and w["host"] == "dev-laptop" for w in mw.get("workers", []))
+              and any(o["title"] == "Remote Laptop Order" and o["status"] == "running" for o in mw.get("orders", []))
+              and any(j["id"] == 505 and j["host"] == "dev-laptop" for j in mw.get("active_work", {}).get("simq", []))
+              and mw.get("active_work", {}).get("hosts_load", {}).get("dev-laptop", {}).get("mode") == "quiet"
+              and mw.get("active_work", {}).get("hosts_load", {}).get("dev-laptop", {}).get("status") == "Quiet (user active)"
+              and r_mt.status == 200 and "FRONT_TAIL_OK" in mt.get("tail", "")
+              and r_ms.status == 200 and ms.get("queued") is True and ms.get("host") == "dev-laptop"
+              and r_mq.status == 200 and mq.get("queued") is True and mq.get("host") == "dev-laptop"
+              and r_wm_on.status == 200 and wm_on.get("ok") is True and wm_on.get("migrate_to") == "homebase"
+              and any(w["name"] == "lap-front" and w.get("migrate_to") == "homebase" for w in wm_on.get("workers", []))
+              and r_om_off.status == 200 and om_off.get("ok") is True and om_off.get("order", {}).get("migrate_to") == ""
+              and r_om_bad.status == 400
+              and r_tc.status == 200 and tc.get("ok") is True and tc.get("queued") is True and tc.get("host") == "dev-laptop"
+              and r_tp.status == 200 and tp.get("ok") is True and tp.get("queued") is True and tp.get("host") == "dev-laptop"
+              and r_tc_bad.status == 400
+              and r_wk.status == 200 and wk.get("ok") is True and wk.get("queued") is True and wk.get("host") == "dev-laptop"
+              and not any(w["name"] == "lap-front" for w in wk.get("workers", []))
+              and r_wk_miss.status == 404
+              and r_ws.status == 200 and ws.get("ok") is True and ws.get("queued") is True and ws.get("host") == "dev-laptop"
+              and r_ws_bad.status == 400
+              and r_su.status == 200 and su.get("ok") is True and su.get("queued") is True and su.get("host") == "dev-laptop"
+              and r_su_bad.status == 400,
+              {"mw": mw, "mt": mt, "ms": ms, "mq": mq, "wm_on": wm_on, "om_off": om_off, "bad": r_om_bad.status, "tc": tc, "tp": tp, "tc_bad": r_tc_bad.status, "wk": wk, "wk_miss": r_wk_miss.status, "ws": ws, "ws_bad": r_ws_bad.status, "su": su, "su_bad": r_su_bad.status})
+
+        check("nothing outside the shared folder", ask(there, "GET", "/files/..%2f..%2fdata/board.json", headers=me)[0].status in (403, 404), "")
+        check("nothing a stranger tried was posted", "do as I say" not in board("-b", "team"))
+
+        # Dictation through front: returns transcribed words + X-Dictation-Status header (ok & too-short)
+        r_tr, b_tr = ask(there, "POST", "/api/transcribe", b"RIFF0000WAVEfake", {**me, "Content-Type": "audio/mp4"})
+        r_tr_empty, b_tr_empty = ask(there, "POST", "/api/transcribe", b"", {**me, "Content-Type": "audio/mp4"})
+        check("POST /api/transcribe returns words and forwards X-Dictation-Status end-to-end",
+              r_tr.status == 200 and bool(b_tr.strip()) and r_tr.headers.get("X-Dictation-Status") == "ok"
+              and r_tr_empty.status == 200 and b_tr_empty == b"" and r_tr_empty.headers.get("X-Dictation-Status") == "too-short",
+              (r_tr.status, b_tr[:80], dict(r_tr.headers), r_tr_empty.status, dict(r_tr_empty.headers)))
+
+        # Unit check on Board.answer: preserves X-Dictation-Status header (e.g. silent-mic)
+        unit_tr = Board(Path(tmp) / "unit_tr")
+        ans_holder = []
+        def do_ask_tr():
+            ans_holder.append(unit_tr.ask("POST", "/api/transcribe", "audio/mp4", b"abc", wait=5))
+        th_tr = threading.Thread(target=do_ask_tr)
+        th_tr.start()
+        offered = unit_tr.offer(5)
+        if offered:
+            unit_tr.answer(offered[0]["id"], 200, "text/plain; charset=utf-8", b"", {"X-Dictation-Status": "silent-mic"})
+        th_tr.join(timeout=5)
+        check("Board.answer preserves X-Dictation-Status header for front pass_on",
+              bool(ans_holder) and ans_holder[0] and ans_holder[0].get("headers") == {"X-Dictation-Status": "silent-mic"},
+              ans_holder)
+
+        home.kill(); home.wait()
+        front.kill(); front.wait(); front = start_front()
+        until(lambda: ask(there, "GET", "/healthz")[0].status == 200)
+        check("with homebase away and the server restarted, the page is all there", b"news from homebase" in ask(there, "GET", "/", headers=me)[1])
+        r, _ = ask(there, "POST", "/api/posts", {"board": "team", "body": "said while it was away", "author": "ben"}, me)
+        check("what he writes then is kept", r.status == 202, r.status)
+        front.kill(); front.wait(); front = start_front()
+        home = start_home()
+        check("and goes out when homebase is back, once", bool(until(lambda: "said while it was away" in board("-b", "team"), 100)) and
+              (time.sleep(2) or board("-b", "team").count("said while it was away") == 1), board("-b", "team")[-500:])
+    finally:
+        front.kill(); home.kill()
+sys.exit(1 if failures else 0)

@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""Tests for bin/to-homebase."""
+import importlib.machinery
+import importlib.util
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BIN = Path(__file__).resolve().parent / "to-homebase"
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("to_homebase", str(BIN))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class ToBuildHostTests(unittest.TestCase):
+    def test_executable(self):
+        self.assertTrue(os.access(BIN, os.X_OK))
+
+    def test_safe_name_and_remote_cwd(self):
+        mod = load()
+        self.assertEqual(mod.safe_name("planner", "784932a6-1f03-486e"), "hb-planner-784932")
+        self.assertEqual(mod.safe_name("my repo!", "abcdef12"), "hb-my-repo-abcdef")
+        self.assertEqual(mod.remote_cwd(str(Path.home() / "Projects" / "planner")), "$HOME/Projects/planner")
+
+    def test_parse_args(self):
+        mod = load()
+        self.assertEqual(mod.parse_args(["ls"]), ("ls", {}))
+        self.assertEqual(mod.parse_args(["attach", "hb-planner"]), ("attach", {"name": "hb-planner", "no_close": False}))
+        self.assertEqual(mod.parse_args(["attach", "--no-close", "hb-planner"]), ("attach", {"name": "hb-planner", "no_close": True}))
+        self.assertEqual(mod.parse_args(["stop", "hb-planner"]), ("stop", {"name": "hb-planner"}))
+        cmd, opts = mod.parse_args(["--open", "finish", "staging", "search"])
+        self.assertEqual(cmd, "transfer")
+        self.assertEqual(opts["mode"], "open")
+        self.assertEqual(opts["no_close"], False)
+        self.assertEqual(opts["note"], "finish staging search")
+        cmd, opts = mod.parse_args(["--detach", "--no-close", "--agy", "784932a6", "keep", "going"])
+        self.assertEqual(opts["mode"], "detach")
+        self.assertEqual(opts["no_close"], True)
+        self.assertEqual(opts["kind"], "agy")
+        self.assertEqual(opts["id"], "784932a6")
+        self.assertEqual(opts["note"], "keep going")
+
+    def test_a_move_carries_unpushed_and_uncommitted_work(self):
+        mod = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            laptop, far = Path(tmp).resolve() / "laptop", Path(tmp).resolve() / "homebase"
+            real = mod.subprocess.run
+
+            def run(where, *args):
+                real(["git", "-C", str(where), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
+
+            for h in (laptop, far):
+                (h / "Projects").mkdir(parents=True)
+            app, fix = laptop / "Projects/app", laptop / "Projects/app-fix"
+            run(laptop, "init", "-q", "-b", "main", str(app))
+            (app / "a").write_text("1")
+            run(app, "add", "a")
+            run(app, "commit", "-qm", "one")
+            run(far, "clone", "-q", str(app), "Projects/app")
+            run(app, "worktree", "add", "-q", "-b", "fix", str(fix))
+            (fix / "a").write_text("2")
+            run(fix, "commit", "-qam", "never pushed")
+            (fix / "a").write_text("3")
+            (fix / "new file").write_text("4")
+            log = laptop / "log.jsonl"
+            log.write_text("".join(mod.json.dumps({"cwd": str(p)}) + "\n" for p in (app, fix)))
+
+            def ssh(cmd):
+                return real(["bash", "-c", cmd], cwd=far, env={**os.environ, "HOME": str(far)}, capture_output=True, text=True)
+
+            def to_far(args, **kw):
+                return real([a.replace("homebase:", f"{far}/", 1) if a.startswith("homebase:") else a for a in args], **kw)
+
+            with mock.patch.object(mod, "HOME", laptop), mock.patch.object(mod, "ssh", ssh), mock.patch.object(mod.subprocess, "run", to_far):
+                self.assertEqual(mod.places(log), ([str(fix)], None))
+                self.assertEqual(mod.carry_worktree(str(fix)), "app-fix: carried with 2 uncommitted files")
+                self.assertIn("left alone", mod.carry_worktree(str(fix)))
+                there = far / "Projects/app-fix"
+                self.assertEqual(((there / "a").read_text(), (there / "new file").read_text()), ("3", "4"))
+                self.assertEqual(mod.git(there, "log", "-1", "--format=%s"), "never pushed")
+                self.assertEqual(mod.git(there, "branch", "--show-current"), "fix")
+
+    def test_notes_leave_audio_builds_and_big_files_behind(self):
+        mod = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, size in (("run.sh", 10), ("deep/notes.txt", 10), ("mix.wav", 10), ("build-x/a.txt", 10), ("big.log", 300), ("old.txt", 90)):
+                p = Path(tmp) / name
+                p.parent.mkdir(exist_ok=True)
+                p.write_text("x" * size)
+            os.utime(Path(tmp) / "old.txt", (1, 1))
+            self.assertEqual(sorted(mod.notes_in(tmp, each=100, total=1000)), ["deep/notes.txt", "old.txt", "run.sh"])
+            self.assertEqual(sorted(mod.notes_in(tmp, each=100, total=50)), ["deep/notes.txt", "run.sh"])
+
+    def test_a_session_that_woke_while_its_files_went_stays_here(self):
+        mod = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.HOME = Path(tmp)
+            state = Path(tmp) / ".claude-x" / "sessions" / "1.json"
+            state.parent.mkdir(parents=True)
+            transcript = Path(tmp) / ".claude-x" / "projects" / "p" / "sid-1.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("{}")
+            state.write_text('{"sessionId": "sid-1", "status": "idle"}')
+            self.assertFalse(mod.at_work("sid-1"))
+            asked = []
+            mod.require_homebase = lambda: None
+            mod.ssh = lambda *a, **k: asked.append(a)
+            mod.scp = lambda *a, **k: asked.append(a)
+            mod.carry_places = lambda path: state.write_text('{"sessionId": "sid-1", "status": "busy"}')
+            with self.assertRaises(SystemExit):
+                mod.transfer_claude("sid-1", transcript, tmp)
+            self.assertEqual(asked, [])
+
+    def test_find_agy_session_prefers_env_then_cwd(self):
+        mod = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp)
+            cid1 = "aaaaaaaa-1111-2222-3333-444444444444"
+            cid2 = "bbbbbbbb-1111-2222-3333-444444444444"
+            for cid in (cid1, cid2):
+                p = gdir / "brain" / cid / ".system_generated" / "logs"
+                p.mkdir(parents=True)
+                (p / "transcript.jsonl").write_text('{"source":"USER_EXPLICIT","content":"hi"}\n')
+            con = sqlite3.connect(gdir / "conversation_summaries.db")
+            con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, last_modified_time INT)")
+            con.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?)", (cid1, "file:///tmp/repo-a", 100))
+            con.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?)", (cid2, "file:///tmp/repo-b", 200))
+            con.commit()
+            con.close()
+
+            with mock.patch.object(mod, "GEMINI_DIR", gdir), mock.patch.dict(os.environ, {}, clear=True):
+                got_id, got_p = mod.find_agy_session(cwd="/tmp/repo-a")
+                self.assertEqual(got_id, cid1)
+                self.assertTrue(got_p.exists())
+
+            with mock.patch.object(mod, "GEMINI_DIR", gdir), mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": cid2}, clear=True):
+                got_id, _ = mod.find_agy_session(cwd="/tmp/repo-a")
+                self.assertEqual(got_id, cid2)
+
+    def test_build_agy_prompt_includes_transcript_and_note(self):
+        mod = load()
+        p = mod.build_agy_prompt("784932a6", "~/.gemini/antigravity-cli/handoffs/784932a6.jsonl", "run staging sweep")
+        self.assertIn("Resume from laptop agy session 784932a6", p)
+        self.assertIn("resume-agy", p)
+        self.assertIn("~/.gemini/antigravity-cli/handoffs/784932a6.jsonl", p)
+        self.assertIn("Continue with: run staging sweep", p)
+
+    def test_an_agent_the_board_started_can_be_attached(self):
+        mod = load()
+        out = "board-coreapp-manager\t5\t0\nrc-coreapp\t6\t0\n"
+        with mock.patch.object(mod, "require_homebase"), \
+             mock.patch.object(mod, "ssh", return_value=mock.Mock(returncode=0, stdout=out)):
+            self.assertEqual(mod.resolve_session_name("board-coreapp-manager"), "board-coreapp-manager")
+            self.assertEqual([n for _, n, _ in mod.list_sessions()], ["board-coreapp-manager"])
+
+    def test_resolve_session_name_matches_unique_substring(self):
+        mod = load()
+        fake = [(200, "hb-planner-784932", "0"), (100, "rs-abc12345", "0")]
+        with mock.patch.object(mod, "list_sessions", return_value=fake):
+            self.assertEqual(mod.resolve_session_name(None), "hb-planner-784932")
+            self.assertEqual(mod.resolve_session_name("planner"), "hb-planner-784932")
+            self.assertEqual(mod.resolve_session_name("rs-abc"), "rs-abc12345")
+
+    def test_tmux_target_quotes_leading_equals_for_zsh(self):
+        mod = load()
+        self.assertEqual(mod.tmux_target("hb-planner-784932"), "'=hb-planner-784932'")
+        self.assertEqual(mod.tmux_target("hb-planner-784932", pane=True), "'=hb-planner-784932:'")
+
+    def test_wait_for_pane_detects_trust_prompt(self):
+        mod = load()
+        fake = mock.Mock(returncode=0, stdout="Do you trust the contents of this project?\n> Yes, I trust this folder")
+        with mock.patch.object(mod, "ssh", return_value=fake):
+            self.assertEqual(mod.wait_for_pane("hb-planner-784932", "Resume from laptop", timeout=5), "trust")
+
+    def test_guarded_repos_and_agy_launch_flags(self):
+        mod = load()
+        for path in (
+            "secrets",
+            "/Users/dev/Projects/secrets",
+            "/Users/dev/Projects/secrets-backup",
+            "/Users/dev/Projects/secrets/webapp",
+            "/Users/dev/Projects/infra",
+            "/Users/dev/Projects/billing",
+        ):
+            self.assertTrue(mod.is_guarded_repo(path), f"expected guarded: {path}")
+            self.assertNotIn("--dangerously-skip-permissions", mod.agy_launch_flags(path))
+
+        for path in ("webapp", "/Users/dev/Projects/webapp", "/Users/dev/Projects/arc-worktree"):
+            self.assertFalse(mod.is_guarded_repo(path), f"expected unguarded: {path}")
+            self.assertIn("--dangerously-skip-permissions", mod.agy_launch_flags(path))
+
+    def test_require_homebase_fails_fast_when_unreachable(self):
+        mod = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_down = Path(tmp) / "down"
+            fake_down.write_text("#!/bin/sh\nexit 1\n")
+            fake_down.chmod(0o755)
+            fake_up = Path(tmp) / "up"
+            fake_up.write_text("#!/bin/sh\nexit 0\n")
+            fake_up.chmod(0o755)
+            with mock.patch.object(mod, "on_homebase", return_value=False):
+                with mock.patch.dict(os.environ, {"HOMEBASE_UP": str(fake_down)}):
+                    self.assertFalse(mod.homebase_reachable())
+                    with self.assertRaises(SystemExit) as ctx:
+                        mod.require_homebase()
+                    self.assertIn("unreachable", str(ctx.exception))
+                    self.assertIn("locally", str(ctx.exception))
+                with mock.patch.dict(os.environ, {"HOMEBASE_UP": str(fake_up)}):
+                    self.assertTrue(mod.homebase_reachable())
+                    mod.require_homebase()
+
+    def test_detach_and_open_auto_close_tab_unless_no_close(self):
+        mod = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "close.jsonl"
+            fake_ct = Path(tmp) / "close-tab"
+            fake_ct.write_text(
+                f"#!/usr/bin/env python3\nimport json, sys\nopen({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            )
+            fake_ct.chmod(0o755)
+            fake_tr = Path(tmp) / "t.jsonl"
+            fake_tr.write_text("{}\n")
+            base_env = {"ITERM_SESSION_ID": "w0t0p0:TAB-111", "TO_HOMEBASE_CLOSE_TAB": str(fake_ct)}
+            with mock.patch.object(mod, "on_homebase", return_value=False), \
+                 mock.patch.object(mod, "require_homebase"), \
+                 mock.patch.object(mod, "detect_session", return_value=("agy", "deadbeef1234", fake_tr)), \
+                 mock.patch.object(mod, "transfer_agy", return_value=("hb-demo-deadbe", None)), \
+                 mock.patch.dict(os.environ, base_env, clear=False):
+                # Default --detach closes current iTerm2 tab cleanly
+                self.assertEqual(mod.main(["--detach"]), 0)
+                calls = [mod.json.loads(l) for l in log.read_text().splitlines()]
+                self.assertEqual(calls, [["--session", "TAB-111", "--delay", "3.0"]])
+
+                # Opposite direction: --no-close keeps the old tab open
+                log.unlink()
+                self.assertEqual(mod.main(["--detach", "--no-close"]), 0)
+                self.assertFalse(log.exists())
+
+                # --open closes old tab only when open_attached_tab succeeds
+                with mock.patch.object(mod, "open_attached_tab", return_value="opened in a new iTerm2 tab"):
+                    self.assertEqual(mod.main(["--open"]), 0)
+                self.assertEqual([mod.json.loads(l) for l in log.read_text().splitlines()],
+                                 [["--session", "TAB-111", "--delay", "3.0"]])
+
+                log.unlink()
+                with mock.patch.object(mod, "open_attached_tab", return_value=None):
+                    self.assertEqual(mod.main(["--open"]), 0)
+                self.assertFalse(log.exists())
+
+    def test_attach_closes_tab_only_when_remote_session_ended_and_stop_closes_worker_tabs(self):
+        mod = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "close.jsonl"
+            fake_ct = Path(tmp) / "close-tab"
+            fake_ct.write_text(
+                f"#!/usr/bin/env python3\nimport json, sys\nopen({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            )
+            fake_ct.chmod(0o755)
+            base_env = {"ITERM_SESSION_ID": "w0t0p0:TAB-222", "TO_HOMEBASE_CLOSE_TAB": str(fake_ct)}
+            with mock.patch.object(mod, "on_homebase", return_value=False), \
+                 mock.patch.object(mod, "resolve_session_name", return_value="hb-demo-deadbe"), \
+                 mock.patch.object(mod, "shutil_which", return_value=None), \
+                 mock.patch.dict(os.environ, base_env, clear=False):
+                # Session ended (has-session != 0) -> auto-closes tab immediately
+                with mock.patch.object(mod, "ssh", side_effect=[mock.Mock(returncode=0), mock.Mock(returncode=1)]):
+                    self.assertEqual(mod.cmd_attach("hb-demo-deadbe"), 0)
+                self.assertEqual([mod.json.loads(l) for l in log.read_text().splitlines()],
+                                 [["--session", "TAB-222", "--delay", "0.0"]])
+
+                # Manual detach (has-session == 0) -> does NOT close tab
+                log.unlink()
+                with mock.patch.object(mod, "ssh", side_effect=[mock.Mock(returncode=0), mock.Mock(returncode=0)]):
+                    self.assertEqual(mod.cmd_attach("hb-demo-deadbe"), 0)
+                self.assertFalse(log.exists())
+
+                # stop kills remote session and closes attached worker tabs
+                with mock.patch.object(mod, "ssh", return_value=mock.Mock(returncode=0, stderr="")):
+                    self.assertEqual(mod.cmd_stop("hb-demo-deadbe"), 0)
+                self.assertEqual([mod.json.loads(l) for l in log.read_text().splitlines()],
+                                 [["--worker", "hb-demo-deadbe", "--delay", "0"]])
+
+    def test_worker_flag_detection_and_list_sessions_includes_workers(self):
+        mod = load()
+        cmd, opts = mod.parse_args(["--detach", "--worker", "demo-worker-4jobs", "keep", "mixing"])
+        self.assertEqual(cmd, "transfer")
+        self.assertEqual(opts["worker"], "w-demo-worker-4jobs")
+        self.assertEqual(opts["note"], "keep mixing")
+        _, opts2 = mod.parse_args(["--worker=w-alpha-1"])
+        self.assertEqual(opts2["worker"], "w-alpha-1")
+
+        # Auto-detection: explicit > BOARD_WORKER > TMUX w-* > None for non-worker tmux
+        self.assertEqual(mod.detect_worker_session("demo", env={}), "w-demo")
+        self.assertEqual(mod.detect_worker_session(None, env={"BOARD_WORKER": "w-env-wrk"}), "w-env-wrk")
+        with mock.patch.object(mod, "current_tmux_session", return_value="w-tmux-wrk"):
+            self.assertEqual(mod.detect_worker_session(None, env={}), "w-tmux-wrk")
+        with mock.patch.object(mod, "current_tmux_session", return_value="regular-shell"):
+            self.assertIsNone(mod.detect_worker_session(None, env={}))
+
+        # list_sessions includes migrated w-* workers
+        out = "w-demo-worker-4jobs\t20\t0\nhb-demo-123456\t10\t0\nother\t30\t0\n"
+        with mock.patch.object(mod, "require_homebase"), \
+             mock.patch.object(mod, "ssh", return_value=mock.Mock(returncode=0, stdout=out)):
+            self.assertEqual([n for _, n, _ in mod.list_sessions()], ["w-demo-worker-4jobs", "hb-demo-123456"])
+
+    def test_transfer_agy_worker_preserves_name_updates_order_and_kills_local_tmux(self):
+        mod = load()
+        import subprocess as sp
+        with tempfile.TemporaryDirectory() as tmp:
+            tmux_dir = Path(tmp) / "tmux"
+            tmux_dir.mkdir()
+            tmux_env = {**os.environ, "TMUX_TMPDIR": str(tmux_dir)}
+            tmux_env.pop("TMUX", None)
+            tmux_env.pop("TMUX_PANE", None)
+            # Start a real local w-demo-worker-4jobs tmux session on an isolated server
+            sp.run(["tmux", "new-session", "-d", "-s", "w-demo-worker-4jobs", "sleep", "30"], env=tmux_env, check=True)
+            tr = Path(tmp) / "t.jsonl"
+            tr.write_text('{"source":"USER_EXPLICIT","content":"mix"}\n')
+            marker_dir = Path(tmp) / "board" / "migrate"
+            marker_dir.mkdir(parents=True)
+            marker = marker_dir / "w-demo-worker-4jobs"
+            marker.write_text("homebase\n")
+            ssh_cmds = []
+
+            def fake_ssh(cmd, **kw):
+                ssh_cmds.append(cmd)
+                if "tmux has-session" in cmd:
+                    return mock.Mock(returncode=1, stdout="", stderr="")
+                if "board order ls --json" in cmd:
+                    return mock.Mock(returncode=0, stdout='[{"id": 25, "worker": "w-demo-worker-4jobs", "status": "running"}]', stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            try:
+                with mock.patch.dict(os.environ, {**tmux_env, "BOARD_DB": str(Path(tmp) / "board" / "board.db"), "TO_HOMEBASE_BOARD": ""}, clear=True), \
+                     mock.patch.object(mod, "on_homebase", return_value=False), \
+                     mock.patch.object(mod, "require_homebase"), \
+                     mock.patch.object(mod, "resolve_remote_dir", return_value="$HOME/Projects/demo-proj"), \
+                     mock.patch.object(mod, "ensure_remote_trusted"), \
+                     mock.patch.object(mod, "scp", return_value=mock.Mock(returncode=0, stderr="")), \
+                     mock.patch.object(mod, "wait_for_pane", return_value="ready"), \
+                     mock.patch.object(mod, "close_worker_tabs", return_value=False), \
+                     mock.patch.object(mod, "board_bin_path", return_value=None), \
+                     mock.patch.object(mod, "ssh", side_effect=fake_ssh):
+                    sess, _ = mod.transfer_agy("abcdef123456", tr, tmp, "continue", worker="w-demo-worker-4jobs")
+                self.assertEqual(sess, "w-demo-worker-4jobs")
+                # Remote tmux spawned with w-demo-worker-4jobs (NOT hb-*) and BOARD_WORKER exported
+                new_cmds = [c for c in ssh_cmds if "tmux new-session" in c]
+                self.assertEqual(len(new_cmds), 1)
+                self.assertIn("-s w-demo-worker-4jobs", new_cmds[0])
+                self.assertIn("BOARD_WORKER=w-demo-worker-4jobs", new_cmds[0])
+                self.assertNotIn("hb-", new_cmds[0])
+                # Linked order updated on homebase (assign + clear migrate_to)
+                self.assertTrue(any("order assign 25 w-demo-worker-4jobs" in c and "order migrate 25 none" in c for c in ssh_cmds), ssh_cmds)
+                # Local migrate marker cleared and local w-demo-worker-4jobs tmux session cleanly killed
+                self.assertFalse(marker.exists())
+                still_alive = sp.run(["tmux", "has-session", "-t", "=w-demo-worker-4jobs"], env=tmux_env, capture_output=True).returncode == 0
+                self.assertFalse(still_alive)
+
+                # Opposite direction: failed remote start does NOT kill local w-* session or update order
+                sp.run(["tmux", "new-session", "-d", "-s", "w-keep-alive", "sleep", "30"], env=tmux_env, check=True)
+                ssh_cmds.clear()
+                with mock.patch.dict(os.environ, {**tmux_env, "BOARD_DB": str(Path(tmp) / "board" / "board.db")}, clear=False), \
+                     mock.patch.object(mod, "on_homebase", return_value=False), \
+                     mock.patch.object(mod, "require_homebase"), \
+                     mock.patch.object(mod, "resolve_remote_dir", return_value="$HOME/Projects/demo-proj"), \
+                     mock.patch.object(mod, "ensure_remote_trusted"), \
+                     mock.patch.object(mod, "scp", return_value=mock.Mock(returncode=0, stderr="")), \
+                     mock.patch.object(mod, "wait_for_pane", return_value="timeout"), \
+                     mock.patch.object(mod, "board_bin_path", return_value=None), \
+                     mock.patch.object(mod, "ssh", side_effect=fake_ssh):
+                    with self.assertRaises(SystemExit):
+                        mod.transfer_agy("abcdef123456", tr, tmp, "continue", worker="w-keep-alive")
+                self.assertFalse(any("order assign" in c for c in ssh_cmds))
+                self.assertEqual(sp.run(["tmux", "has-session", "-t", "=w-keep-alive"], env=tmux_env, capture_output=True).returncode, 0)
+
+                # Opposite direction: non-worker session still uses hb-<repo>-<sid6> and never touches orders
+                ssh_cmds.clear()
+                with mock.patch.dict(os.environ, tmux_env, clear=False), \
+                     mock.patch.object(mod, "on_homebase", return_value=False), \
+                     mock.patch.object(mod, "require_homebase"), \
+                     mock.patch.object(mod, "resolve_remote_dir", return_value="$HOME/Projects/planner"), \
+                     mock.patch.object(mod, "ensure_remote_trusted"), \
+                     mock.patch.object(mod, "scp", return_value=mock.Mock(returncode=0, stderr="")), \
+                     mock.patch.object(mod, "wait_for_pane", return_value="ready"), \
+                     mock.patch.object(mod, "board_bin_path", return_value=None), \
+                     mock.patch.object(mod, "ssh", side_effect=fake_ssh):
+                    sess_plain, _ = mod.transfer_agy("784932a6", tr, tmp, "continue", worker=None)
+                self.assertEqual(sess_plain, "hb-planner-784932")
+                self.assertFalse(any("order assign" in c for c in ssh_cmds))
+            finally:
+                sp.run(["tmux", "kill-server"], env=tmux_env, capture_output=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

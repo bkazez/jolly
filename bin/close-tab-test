@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Bidirectional unit & CLI tests for bin/close-tab."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "bin" / "close-tab"
+HELPER = ROOT / "lib" / "iterm-close-sessions"
+
+loader = importlib.machinery.SourceFileLoader("close_tab", str(BIN))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+ct = importlib.util.module_from_spec(spec)
+loader.exec_module(ct)
+
+failures = 0
+
+
+def check(name: str, cond: bool, detail: object = "") -> None:
+    global failures
+    if cond:
+        print(f"PASS  {name}")
+    else:
+        failures += 1
+        print(f"FAIL  {name}: {detail}")
+
+
+check("bin/close-tab and lib/iterm-close-sessions are executable",
+      os.access(BIN, os.X_OK) and os.access(HELPER, os.X_OK))
+
+# 1. classify_session: RETIRED cases (must return 'retired')
+retired_cases = [
+    (
+        "dead pane with no tty or processes",
+        {"session_id": "S-dead", "tty": "", "name": "zsh", "title": "", "path": "/tmp", "screen_tail": ""},
+        [],
+        {},
+    ),
+    (
+        "bare shell with SessionEnd retired marker",
+        {"session_id": "S-ended", "tty": "/dev/ttys001", "name": "zsh", "title": "agent-ops", "path": "/tmp", "screen_tail": "% "},
+        [{"pid": 10, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
+        {"retired_marker_ids": {"S-ended"}},
+    ),
+    (
+        "bare shell with dead remote hb-* session in title",
+        {"session_id": "S-hb-dead", "tty": "/dev/ttys002", "name": "homebase hb-planner-784932", "title": "homebase hb-planner-784932", "path": "/tmp", "screen_tail": ""},
+        [{"pid": 11, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
+        {"live_local_tmux": set(), "live_remote_tmux": {"hb-other-111111"}},
+    ),
+    (
+        "bare shell with dead w-* worker session in title",
+        {"session_id": "S-w-dead", "tty": "/dev/ttys003", "name": "worker w-old-task", "title": "worker w-old-task", "path": "/tmp", "screen_tail": ""},
+        [{"pid": 12, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
+        {"live_local_tmux": {"w-live"}, "live_remote_tmux": {"w-other"}},
+    ),
+    (
+        "bare shell with completed self-resume handoff output",
+        {"session_id": "S-sr", "tty": "/dev/ttys004", "name": "zsh", "title": "", "path": "/tmp",
+         "screen_tail": "self-resume: new agy tab (NEW-UUID) started and took the prompt.\nself-resume: closing old iTerm2 tab in 3s without confirmation.\n% "},
+        [{"pid": 13, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
+        {},
+    ),
+    (
+        "bare shell with completed to-homebase transfer output",
+        {"session_id": "S-th", "tty": "/dev/ttys005", "name": "zsh", "title": "", "path": "/tmp",
+         "screen_tail": "Transferred agy session deadbeef -> homebase tmux:hb-agent-ops-deadbe\n% "},
+        [{"pid": 14, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
+        {},
+    ),
+    (
+        "bare shell with exited claude CLI footer",
+        {"session_id": "S-cli", "tty": "/dev/ttys006", "name": "zsh", "title": "", "path": "/tmp",
+         "screen_tail": "Resume this session with:\nclaude --resume 12345678-1111-2222-3333-444444444444\n% "},
+        [{"pid": 15, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
+        {},
+    ),
+    (
+        "active to-homebase attach targeting confirmed dead remote session",
+        {"session_id": "S-att-dead", "tty": "/dev/ttys007", "name": "homebase hb-dead-123456", "title": "homebase hb-dead-123456", "path": "/tmp", "screen_tail": ""},
+        [
+            {"pid": 16, "ppid": 1, "stat": "Ss", "cmd": "-zsh"},
+            {"pid": 17, "ppid": 16, "stat": "S+", "cmd": "python3 /Users/dev/bin/to-homebase attach hb-dead-123456"},
+        ],
+        {"live_local_tmux": set(), "live_remote_tmux": {"hb-alive-999999"}},
+    ),
+    (
+        "live claude whose session_id is recorded in board.db moved table",
+        {"session_id": "S-moved", "tty": "/dev/ttys008", "name": "claude", "title": "agent-ops", "path": "/tmp", "screen_tail": ""},
+        [{"pid": 18, "ppid": 1, "stat": "S+", "cmd": "claude --resume aaaaaaaa-1111-2222-3333-444444444444"}],
+        {"moved_sessions": {"aaaaaaaa-1111-2222-3333-444444444444": "homebase"}},
+    ),
+    (
+        "live agy sitting right after self-resume close-tab banner",
+        {"session_id": "S-agy-sr", "tty": "/dev/ttys009", "name": "agy", "title": "agent-ops", "path": "/tmp",
+         "screen_tail": "self-resume: handed off agy session to homebase (on battery).\nself-resume: closing old iTerm2 tab in 3s without confirmation."},
+        [{"pid": 19, "ppid": 1, "stat": "S+", "cmd": "/opt/homebrew/bin/antigravity --mode auto"}],
+        {},
+    ),
+    (
+        "live agy sitting right after confirmed to-homebase transfer",
+        {"session_id": "S-agy-hb", "tty": "/dev/ttys010", "name": "agy", "title": "agent-ops", "path": "/tmp",
+         "screen_tail": "Transferred agy session deadbeef -> homebase tmux:hb-agent-ops-deadbe\nAttach: to-homebase attach hb-agent-ops-deadbe"},
+        [{"pid": 20, "ppid": 1, "stat": "S+", "cmd": "/opt/homebrew/bin/antigravity --mode auto"}],
+        {"live_remote_tmux": {"hb-agent-ops-deadbe"}},
+    ),
+]
+
+for label, sess, procs, kw in retired_cases:
+    verdict, reason = ct.classify_session(sess, procs, **kw)
+    check(f"RETIRED: {label}", verdict == "retired", (verdict, reason))
+
+# 2. classify_session: STRICTLY PROTECTED / LIVE / MANUAL controls (opposite direction — must return 'keep'!)
+keep_cases = [
+    (
+        "current session running close-tab itself",
+        {"session_id": "S-me", "tty": "", "name": "zsh", "title": "", "path": "/tmp", "screen_tail": "self-resume: closing old iTerm2 tab"},
+        [],
+        {"current_session_id": "S-me"},
+    ),
+    (
+        "protected color tab (by title) even when dead",
+        {"session_id": "S-color", "tty": "", "name": "color", "title": "color grading", "path": "/tmp", "screen_tail": ""},
+        [],
+        {},
+    ),
+    (
+        "protected release-build tab (by path) even when retired marker exists",
+        {"session_id": "S-cmac", "tty": "/dev/ttys020", "name": "zsh", "title": "build", "path": "/Users/dev/Projects/release-build", "screen_tail": ""},
+        [{"pid": 30, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
+        {"retired_marker_ids": {"S-cmac"}},
+    ),
+    (
+        "plain manual bare shell tab (Cmd-T)",
+        {"session_id": "S-manual", "tty": "/dev/ttys021", "name": "zsh", "title": "agent-ops", "path": "/Users/dev/Projects/agent-ops",
+         "screen_tail": "dev@mac % git status\nnothing to commit\ndev@mac % "},
+        [{"pid": 31, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
+        {"live_local_tmux": set(), "live_remote_tmux": set()},
+    ),
+    (
+        "live agy agent doing active work",
+        {"session_id": "S-live-agy", "tty": "/dev/ttys022", "name": "agy", "title": "coreapp mix", "path": "/Users/dev/Projects/coreapp",
+         "screen_tail": "Running tests..."},
+        [
+            {"pid": 32, "ppid": 1, "stat": "Ss", "cmd": "zsh -lic agy --mode auto"},
+            {"pid": 33, "ppid": 32, "stat": "S+", "cmd": "/opt/homebrew/bin/antigravity --mode auto"},
+        ],
+        {"live_local_tmux": set(), "live_remote_tmux": set()},
+    ),
+    (
+        "live agy that only printed unconfirmed transfer text (e.g. test output)",
+        {"session_id": "S-agy-test", "tty": "/dev/ttys023", "name": "agy", "title": "agent-ops", "path": "/tmp",
+         "screen_tail": "Transferred agy session fake1234 -> homebase tmux:hb-fake-1234"},
+        [{"pid": 34, "ppid": 1, "stat": "S+", "cmd": "/opt/homebrew/bin/antigravity --mode auto"}],
+        {"live_remote_tmux": set(), "moved_sessions": {}},
+    ),
+    (
+        "live user foreground process (vim) even with SessionEnd marker",
+        {"session_id": "S-vim", "tty": "/dev/ttys024", "name": "vim", "title": "agent-ops", "path": "/tmp", "screen_tail": ""},
+        [
+            {"pid": 35, "ppid": 1, "stat": "Ss", "cmd": "-zsh"},
+            {"pid": 36, "ppid": 35, "stat": "S+", "cmd": "vim README.md"},
+        ],
+        {"retired_marker_ids": {"S-vim"}},
+    ),
+    (
+        "live to-homebase attach targeting LIVE remote session",
+        {"session_id": "S-att-live", "tty": "/dev/ttys025", "name": "homebase hb-alive-999999", "title": "homebase hb-alive-999999", "path": "/tmp", "screen_tail": ""},
+        [{"pid": 37, "ppid": 1, "stat": "S+", "cmd": "python3 /Users/dev/bin/to-homebase attach hb-alive-999999"}],
+        {"live_remote_tmux": {"hb-alive-999999"}},
+    ),
+    (
+        "live to-homebase attach when homebase is unreachable (fail-safe)",
+        {"session_id": "S-att-off", "tty": "/dev/ttys026", "name": "homebase hb-off-111111", "title": "homebase hb-off-111111", "path": "/tmp", "screen_tail": ""},
+        [{"pid": 38, "ppid": 1, "stat": "S+", "cmd": "python3 /Users/dev/bin/to-homebase attach hb-off-111111"}],
+        {"live_remote_tmux": None},
+    ),
+    (
+        "live local board worker attach targeting LIVE local worker",
+        {"session_id": "S-loc-live", "tty": "/dev/ttys027", "name": "worker w-active", "title": "worker w-active", "path": "/tmp", "screen_tail": ""},
+        [{"pid": 39, "ppid": 1, "stat": "S+", "cmd": "tmux attach -t w-active"}],
+        {"live_local_tmux": {"w-active"}},
+    ),
+    (
+        "bare shell detached from STILL-LIVE remote session",
+        {"session_id": "S-det-live", "tty": "/dev/ttys028", "name": "homebase hb-alive-999999", "title": "homebase hb-alive-999999", "path": "/tmp", "screen_tail": "[detached]"},
+        [{"pid": 40, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
+        {"live_local_tmux": set(), "live_remote_tmux": {"hb-alive-999999"}},
+    ),
+]
+
+for label, sess, procs, kw in keep_cases:
+    verdict, reason = ct.classify_session(sess, procs, **kw)
+    check(f"PROTECTED: {label}", verdict == "keep", (verdict, reason))
+
+# 3. match_worker_session precision (exact token match, no prefix collision, respects protection)
+s_foo = {"session_id": "W1", "tty": "/dev/ttys030", "name": "worker w-foo", "title": "worker w-foo", "path": "/tmp", "screen_tail": ""}
+s_foobar = {"session_id": "W2", "tty": "/dev/ttys031", "name": "worker w-foobar", "title": "worker w-foobar", "path": "/tmp", "screen_tail": ""}
+s_prot = {"session_id": "W3", "tty": "/dev/ttys032", "name": "release-build w-foo", "title": "release-build w-foo", "path": "/tmp", "screen_tail": ""}
+s_live_other = {"session_id": "W4", "tty": "/dev/ttys033", "name": "worker w-foo", "title": "worker w-foo", "path": "/tmp", "screen_tail": ""}
+
+check("match_worker_session matches exact worker by title and attach cmdline without colliding on prefix",
+      ct.match_worker_session(s_foo, [{"pid": 1, "ppid": 0, "stat": "Ss", "cmd": "-zsh"}], "w-foo") is True
+      and ct.match_worker_session(s_foo, [{"pid": 1, "ppid": 0, "stat": "Ss", "cmd": "-zsh"}], "foo") is True
+      and ct.match_worker_session(s_foobar, [{"pid": 1, "ppid": 0, "stat": "Ss", "cmd": "-zsh"}], "w-foo") is False
+      and ct.match_worker_session(s_foobar, [{"pid": 1, "ppid": 0, "stat": "S+", "cmd": "ssh homebase tmux attach -t =w-foobar"}], "w-foo") is False
+      and ct.match_worker_session(s_prot, [{"pid": 1, "ppid": 0, "stat": "Ss", "cmd": "-zsh"}], "w-foo") is False
+      and ct.match_worker_session(s_live_other, [{"pid": 1, "ppid": 0, "stat": "S+", "cmd": "vim notes.txt"}], "w-foo") is False)
+
+# 4. End-to-end CLI with mocked iTerm2 Python API helper (verifies zero-confirmation close, dry-run, --worker, --prune-retired, marker cleanup)
+with tempfile.TemporaryDirectory(prefix="close-tab-test-") as tmp:
+    tp = Path(tmp)
+    sessions_file = tp / "sessions.json"
+    closed_log = tp / "closed.jsonl"
+    state_dir = tp / "tab-titles"
+    state_dir.mkdir()
+    (state_dir / "S-RET-MARKER.retired.json").write_text(json.dumps({"session_id": "S-RET-MARKER", "event": "SessionEnd"}))
+
+    # Fake sessions returned by mock iTerm2 helper (using nonexistent ttys so real `ps -t` returns empty -> wait: test live vs bare via unit + CLI dead/marker!)
+    # To test live vs bare shell in CLI end-to-end, spawn a real helper script? Even better: empty tty = dead pane, marker = retired, and mock helper list!
+    fixture_sessions = [
+        {"session_id": "S-CURRENT", "tty": "", "name": "current", "title": "current", "path": "/tmp", "screen_tail": "self-resume: closing old iTerm2 tab"},
+        {"session_id": "S-RET-DEAD", "tty": "", "name": "dead-pane", "title": "old", "path": "/tmp", "screen_tail": ""},
+        {"session_id": "S-RET-MARKER", "tty": "", "name": "exited-agent", "title": "agent-ops", "path": "/tmp", "screen_tail": ""},
+        {"session_id": "S-COLOR", "tty": "", "name": "color", "title": "color", "path": "/tmp", "screen_tail": ""},
+        {"session_id": "S-CMAC", "tty": "", "name": "release-build", "title": "release-build", "path": "/Users/dev/Projects/release-build", "screen_tail": ""},
+        {"session_id": "S-WORKER-FOO", "tty": "", "name": "worker w-foo", "title": "worker w-foo", "path": "/tmp", "screen_tail": ""},
+        {"session_id": "S-WORKER-FOOBAR", "tty": "", "name": "worker w-foobar", "title": "worker w-foobar", "path": "/tmp", "screen_tail": ""},
+    ]
+    sessions_file.write_text(json.dumps(fixture_sessions))
+
+    fake_helper = tp / "fake-iterm-helper"
+    fake_helper.write_text("#!/usr/bin/env python3\n" + textwrap.dedent(f"""\
+        import json, sys
+        from pathlib import Path
+        sf = Path({str(sessions_file)!r})
+        cl = Path({str(closed_log)!r})
+        cmd = sys.argv[1]
+        if cmd == "list":
+            print(sf.read_text())
+        elif cmd == "close":
+            ids = sys.argv[2:]
+            with cl.open("a") as f:
+                f.write(json.dumps(ids) + "\\n")
+            data = json.loads(sf.read_text())
+            sf.write_text(json.dumps([s for s in data if s["session_id"] not in ids]))
+            print(json.dumps({{"ok": True, "closed": ids, "not_found": [], "errors": {{}}}}))
+    """))
+    fake_helper.chmod(0o755)
+
+    base_env = {
+        **os.environ,
+        "CLOSE_TAB_ITERM_HELPER": str(fake_helper),
+        "CLOSE_TAB_NO_APPLESCRIPT": "1",
+        "ITERM_TAB_TITLE_DIR": str(state_dir),
+        "ITERM_SESSION_ID": "w0t0p0:S-CURRENT",
+        "HOMEBASE_UP": str(tp / "no-hb"),
+    }
+
+    # 4a. Without ITERM_SESSION_ID and no flags -> exits 1
+    no_iterm_env = {k: v for k, v in base_env.items() if k != "ITERM_SESSION_ID"}
+    r_no = subprocess.run([sys.executable, str(BIN)], env=no_iterm_env, capture_output=True, text=True)
+    check("CLI without ITERM_SESSION_ID or target flags exits 1",
+          r_no.returncode == 1 and "not running inside iTerm2" in r_no.stderr, r_no.stderr)
+
+    # 4b. --dry-run (default current session) prints name and closes nothing
+    r_dry = subprocess.run([sys.executable, str(BIN), "--dry-run"], env=base_env, capture_output=True, text=True)
+    check("CLI --dry-run prints current session name and closes nothing",
+          r_dry.returncode == 0 and r_dry.stdout.strip() == "current" and not closed_log.exists(),
+          (r_dry.returncode, r_dry.stdout, closed_log.exists()))
+
+    # 4c. --worker w-foo --delay 0 closes ONLY S-WORKER-FOO (not S-WORKER-FOOBAR)
+    r_wrk = subprocess.run([sys.executable, str(BIN), "--worker", "w-foo", "--delay", "0", "--json"], env=base_env, capture_output=True, text=True)
+    wrk_j = json.loads(r_wrk.stdout) if r_wrk.stdout.strip() else {}
+    check("CLI --worker w-foo closes ONLY exact worker tab and skips w-foobar",
+          r_wrk.returncode == 0 and [c["session_id"] for c in wrk_j.get("closed", [])] == ["S-WORKER-FOO"]
+          and wrk_j.get("method") == "iterm2-api",
+          wrk_j)
+
+    # 4d. --prune-retired --dry-run reports retired vs kept without closing anything
+    closed_before = closed_log.read_text() if closed_log.exists() else ""
+    r_pdry = subprocess.run([sys.executable, str(BIN), "--prune-retired", "--dry-run", "--json"], env=base_env, capture_output=True, text=True)
+    pdry_j = json.loads(r_pdry.stdout) if r_pdry.stdout.strip() else {}
+    would_ids = {x["session_id"] for x in pdry_j.get("would_close", [])}
+    kept_ids = {x["session_id"] for x in pdry_j.get("kept", [])}
+    check("CLI --prune-retired --dry-run identifies dead/retired tabs while keeping current/color/release-build and closing nothing",
+          r_pdry.returncode == 0
+          and {"S-RET-DEAD", "S-RET-MARKER"}.issubset(would_ids)
+          and {"S-CURRENT", "S-COLOR", "S-CMAC"} == kept_ids
+          and (closed_log.read_text() if closed_log.exists() else "") == closed_before,
+          pdry_j)
+
+    # 4e. --prune-retired actually closes retired tabs via force=True API and cleans up retired marker
+    r_pr = subprocess.run([sys.executable, str(BIN), "--prune-retired", "--json"], env=base_env, capture_output=True, text=True)
+    pr_j = json.loads(r_pr.stdout) if r_pr.stdout.strip() else {}
+    closed_ids = {x["session_id"] for x in pr_j.get("closed", [])}
+    kept_after = {x["session_id"] for x in pr_j.get("kept", [])}
+    remaining_ids = {s["session_id"] for s in json.loads(sessions_file.read_text())}
+    check("CLI --prune-retired closes ONLY retired tabs, preserves current/color/release-build, and removes retired marker",
+          r_pr.returncode == 0
+          and {"S-RET-DEAD", "S-RET-MARKER"}.issubset(closed_ids)
+          and kept_after == {"S-CURRENT", "S-COLOR", "S-CMAC"}
+          and remaining_ids == {"S-CURRENT", "S-COLOR", "S-CMAC"}
+          and not (state_dir / "S-RET-MARKER.retired.json").exists(),
+          {"pr": pr_j, "remaining": sorted(remaining_ids)})
+
+    # 5. Fallback safety: AppleScript close is NEVER invoked if processes remain on tty (zero confirmation guarantee)
+    called_as = []
+    with mock.patch.object(ct, "is_iterm_running", return_value=True), \
+         mock.patch.object(ct, "iterm_helper_path", return_value=None), \
+         mock.patch.object(ct, "_kill_tty_processes", return_value=False), \
+         mock.patch.object(ct, "_applescript_close_if_empty", side_effect=lambda sid, tty: (called_as.append(sid), True)[1]):
+        res_busy = ct.close_sessions_now([{"session_id": "S-BUSY", "tty": "/dev/ttys099"}], env={})
+    check("FALLBACK CONTROL: refuses AppleScript close when tty still has live processes (prevents confirmation prompt)",
+          res_busy["ok"] is False and res_busy["failed"] == ["S-BUSY"] and called_as == [],
+          (res_busy, called_as))
+
+    called_as2 = []
+    with mock.patch.object(ct, "is_iterm_running", return_value=True), \
+         mock.patch.object(ct, "iterm_helper_path", return_value=None), \
+         mock.patch.object(ct, "_kill_tty_processes", return_value=True), \
+         mock.patch.object(ct, "_applescript_close_if_empty", side_effect=lambda sid, tty: (called_as2.append(sid), True)[1]):
+        res_clean = ct.close_sessions_now([{"session_id": "S-CLEAN", "tty": "/dev/ttys099"}], env={})
+    check("FALLBACK: closes cleanly via AppleScript only after tty processes are gone",
+          res_clean["ok"] is True and res_clean["closed"] == ["S-CLEAN"] and called_as2 == ["S-CLEAN"],
+          (res_clean, called_as2))
+
+sys.exit(1 if failures else 0)

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Checks for tab-title and iterm-tab-status title synchronization.
+
+    tab-title-test     # a line per case; exit 1 on any miss
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+TAB_TITLE = ROOT / "tab-title"
+TAB_STATUS = ROOT / "iterm-tab-status"
+failures = []
+
+
+def check(label, ok, detail=""):
+    print(f"{'ok  ' if ok else 'FAIL'}  {label}{'' if ok else '  -- ' + str(detail)[:300]}")
+    if not ok:
+        failures.append(label)
+
+
+def git(cwd, *args):
+    subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        check=True,
+        capture_output=True,
+        env=dict(
+            os.environ,
+            GIT_AUTHOR_NAME="t",
+            GIT_AUTHOR_EMAIL="t@t",
+            GIT_COMMITTER_NAME="t",
+            GIT_COMMITTER_EMAIL="t@t",
+        ),
+    )
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        repo = base / "my-repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "a.txt").write_text("a\n")
+        git(repo, "add", "a.txt")
+        git(repo, "commit", "-qm", "init")
+        wt = base / "my-repo-feature"
+        git(repo, "worktree", "add", "-q", "-b", "feature", str(wt))
+
+        other = base / "other-repo"
+        other.mkdir()
+        git(other, "init", "-q", "-b", "main")
+
+        state_dir = base / "state"
+        apply_log = base / "apply.jsonl"
+        fake_it2 = base / "it2"
+        fake_it2.write_text("#!/bin/sh\nexit 0\n")
+        fake_it2.chmod(0o755)
+
+        fake_apply = base / "fake-apply"
+        fake_apply.write_text("#!/usr/bin/env python3\n" + textwrap.dedent(f"""\
+            import json, os, sys
+            from pathlib import Path
+            uuid, state_file = sys.argv[1], Path(sys.argv[2])
+            preserve = "--preserve-existing" in sys.argv[3:]
+            if os.environ.get("SIMULATE_SANDBOX_BLOCK") == "1":
+                sys.exit(1)
+            state = json.loads(state_file.read_text())
+            with open({str(apply_log)!r}, "a") as f:
+                f.write(json.dumps({{"uuid": uuid, "desired": state["desired"], "preserve": preserve, "clear": bool(state.get("clear_file"))}}) + "\\n")
+            if state.get("clear_file"):
+                state_file.unlink(missing_ok=True)
+            else:
+                state["applied"] = state["desired"]
+                state_file.write_text(json.dumps(state) + "\\n")
+        """))
+        fake_apply.chmod(0o755)
+
+        base_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.environ.get("HOME", ""),
+            "ITERM_SESSION_ID": "w1t0p0:SESS-1",
+            "ITERM_TAB_TITLE_DIR": str(state_dir),
+            "ITERM_TAB_TITLE_APPLY": str(fake_apply),
+            "ITERM_TAB_TITLE_SYNC": "1",
+            "ITERM_TAB_STATUS_IT2": str(fake_it2),
+        }
+
+        def read_applies():
+            if not apply_log.exists():
+                return []
+            return [json.loads(l) for l in apply_log.read_text().splitlines()]
+
+        def run_title(args, cwd, extra_env=None):
+            apply_log.unlink(missing_ok=True)
+            env = {**base_env, **(extra_env or {})}
+            for k in list(env):
+                if env[k] is None:
+                    del env[k]
+            done = subprocess.run([sys.executable, str(TAB_TITLE), *args], cwd=cwd, env=env, capture_output=True, text=True)
+            return done, read_applies()
+
+        def run_hook(payload, extra_env=None):
+            apply_log.unlink(missing_ok=True)
+            env = {**base_env, **(extra_env or {})}
+            done = subprocess.run(
+                [sys.executable, str(TAB_STATUS)],
+                input=json.dumps(payload),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            return done, read_applies()
+
+        # 1. SessionStart automatically titles tab with repo name (preserving manual titles).
+        done, calls = run_hook({"hook_event_name": "SessionStart", "source": "startup", "cwd": str(wt)})
+        check(
+            "SessionStart in a worktree titles tab with the main repo name and --preserve-existing",
+            done.returncode == 0 and calls == [{"uuid": "SESS-1", "desired": "my-repo", "preserve": True, "clear": False}],
+            calls,
+        )
+
+        # 2. Subsequent hook in same repo does NOT re-invoke the applier (0ms steady state).
+        done, calls = run_hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(wt)})
+        check("steady-state PreToolUse does not re-spawn title applier", done.returncode == 0 and calls == [], calls)
+
+        # 3. `tab-title <word>` sets '<repo> <word>' from a worktree, overriding existing title.
+        done, calls = run_title(["tabs"], cwd=wt)
+        check(
+            "tab-title <word> in a worktree sets '<main-repo> <word>' without --preserve-existing",
+            done.returncode == 0 and calls == [{"uuid": "SESS-1", "desired": "my-repo tabs", "preserve": False, "clear": False}],
+            calls,
+        )
+
+        # 4. Multi-word input is trimmed to 1 word.
+        done, calls = run_title(["fix broken tabs"], cwd=repo)
+        check(
+            "tab-title keeps only 1 word for the task",
+            done.returncode == 0 and calls == [{"uuid": "SESS-1", "desired": "my-repo fix", "preserve": False, "clear": False}],
+            calls,
+        )
+
+        # 5. Sandbox fallback: tab-title blocked -> next PostToolUse applies it unsandboxed.
+        done, calls = run_title(["deploy"], cwd=repo, extra_env={"SIMULATE_SANDBOX_BLOCK": "1"})
+        check("sandboxed tab-title still exits 0 and persists desired state", done.returncode == 0 and calls == [], calls)
+        done, calls = run_hook({"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": str(repo)})
+        check(
+            "unsandboxed PostToolUse applies pending title written inside sandbox",
+            done.returncode == 0 and calls == [{"uuid": "SESS-1", "desired": "my-repo deploy", "preserve": False, "clear": False}],
+            calls,
+        )
+
+        # 6. Changing cwd to another repo updates repo prefix while keeping the task word.
+        done, calls = run_hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(other)})
+        check(
+            "moving to another repo updates repo prefix while preserving task word",
+            done.returncode == 0 and calls == [{"uuid": "SESS-1", "desired": "other-repo deploy", "preserve": False, "clear": False}],
+            calls,
+        )
+
+        # 7. Explicit `<repo> <word>` is not overwritten by cwd.
+        done, calls = run_title(["infra", "hooks"], cwd=repo)
+        check(
+            "tab-title <repo> <word> sets explicit repo and task",
+            done.returncode == 0 and calls == [{"uuid": "SESS-1", "desired": "infra hooks", "preserve": False, "clear": False}],
+            calls,
+        )
+        done, calls = run_hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(repo)})
+        check("explicit repo override is preserved across hooks", done.returncode == 0 and calls == [], calls)
+
+        # 8. SessionEnd clears the tab title override and deletes state file.
+        done, calls = run_hook({"hook_event_name": "SessionEnd", "cwd": str(repo)})
+        check(
+            "SessionEnd clears tab title override and cleans up state",
+            done.returncode == 0
+            and calls == [{"uuid": "SESS-1", "desired": "", "preserve": False, "clear": True}]
+            and not (state_dir / "SESS-1.json").exists(),
+            calls,
+        )
+
+        # 9. CONTROL: without ITERM_SESSION_ID, tab-title is a silent no-op.
+        done, calls = run_title(["bench"], cwd=repo, extra_env={"ITERM_SESSION_ID": None})
+        check("CONTROL: without ITERM_SESSION_ID, tab-title does not invoke applier",
+              done.returncode == 0 and calls == [], calls)
+
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

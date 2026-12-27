@@ -1,0 +1,1416 @@
+#!/usr/bin/env python3
+"""One queue for the simulators on this Mac, shared by every session on it.
+
+  simq run [--label TEXT] [--timeout MIN] [--priority low|normal|high|urgent] [--due SPEC] [--heavy] [--calm | --calm-minutes MIN] -- CMD ARGS...
+                                           wait for a slot, run CMD, free the slot;
+                                           CMD is stopped after MIN minutes (30);
+                                           --due sets a hard deadline (e.g. "22:00 CET", "+90m",
+                                           ISO-8601); approaching deadlines auto-elevate priority
+                                           and sort Earliest-Deadline-First ahead of open-ended work;
+                                           --heavy queues any CPU-heavy job (build, test, mix)
+                                           in the same slot pool with `nice`, skips battery
+                                           refusal and simulator reap
+  simq hold PID [--label TEXT]             wait for a slot and leave it held until
+                                           process PID exits (a CI job's runner worker);
+                                           a `simq run` under PID runs inside that slot
+  simq ls [--json]                         what is running and what is waiting (with hardware load status)
+  simq status [--json]                     show automatic hardware load policy and live status
+  simq priority ID LEVEL                   change a waiting job's priority in place (low|normal|high|urgent)
+  simq due ID... SPEC|--clear              set or clear a job's deadline in place
+  simq rm ID...                            take a job out: a waiting one never
+                                           runs, a running one is stopped
+  simq cap                                 deprecated: load limits are automatic from hardware (prints status)
+  simq slots [N]                           deprecated alias (kept for compatibility; admission uses hardware load)
+  simq reap                                shut down simulators nobody is using
+  simq calm [MIN]                          wait until half the CPU is idle over a minute,
+                                           up to MIN minutes (60); exit 76 if it never is
+
+  simq run -- bin/test
+  simq run --label "app duo" -- xcodebuild test -scheme MyApp -destination "id=$SIM"
+  ssh homebase '~/bin/simq run -- bash -c "cd ~/Projects/app && bin/test"'
+
+Why: on 2026-11-14 eight sessions each booted their own iPhone Duo simulator
+and ran builds and UI tests at once. homebase's load average went past 900,
+`simctl install` hung for fifteen minutes, SpringBoard crashed in the middle of
+test runs, and nobody's tests finished. Two at a time, each runs at full speed.
+
+A job is everything between `simq run` and its exit, so wrap a whole sequence
+(build, install, launch, screenshot) in one `simq run bash -c '...'` rather
+than queueing each step behind other sessions' work.
+
+A job's simulators shut down when it ends, however it ends: whatever booted while
+it ran goes, unless a job still running may have booted it. `simq reap`, every
+minute, does the same for a CI job's slot and for a simq that was killed, and
+shuts down any other simulator no process has named for IDLE_MINUTES.
+
+A job that runs past its timeout is stopped, so a hung xcodebuild frees its
+slot: on 2026-11-16 one hung for 6 hours and another for 17, and every other
+session's tests waited behind them. A soak test that really needs longer says
+so with --timeout.
+
+Each job is recorded by session-profile (~/.local/bin) under the
+Claude session that queued it, from CLAUDE_CODE_SESSION_ID here or
+LC_CLAUDE_SESSION_ID across ssh. A job that waits or runs past its limit from
+that history says so on stderr while it is still waiting or running, and every
+job ends with one line the queuing session's hook reads:
+
+  simq: #12 on homebase done: waited 182s, ran 730s, exit 0
+
+--priority high is for work an imminent App Store submission waits on: it goes
+ahead of every normal job in line, and with no slot free it has the normal job
+that started last step aside. That job's command is stopped, it goes back in
+line, and it runs again from the start when a slot frees.
+
+--calm is for a job whose output is a picture of time passing: a screen
+recording, a product film. It starts only on a quiet Mac: no other job
+running, and at least half the CPU idle over a minute (top; the 1-minute load
+under half the cores where top cannot be read). While it runs
+nothing else starts and nothing steps it aside, --priority high included; jobs
+behind it in line wait too. A recording made at load 400 holds frames for 40 to
+200 ms (a screen-recording pass), and no cutting afterwards takes the
+stutter out. A calm job that waits CALM_MINUTES (60, or --calm-minutes MIN)
+without the Mac quietening is refused with exit 76 rather than recorded jerky.
+
+A job's own build loads the Mac too: a recording job's xcodebuild left the
+load at 170 when its recording began. So a recorder also runs `simq calm`
+right before it starts recording, after everything heavy in its own job.
+
+CMD runs with SIMQ_JOB set, so a script that queues itself does not wait
+behind itself. The queue lives in ~/.cache/simq; `SIMQ=off` runs CMD at once.
+"""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import plistlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+_LIB_DIR = Path(__file__).resolve().parent.parent / "lib"
+if str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+import deadlines
+
+HOME = Path.home()
+DIR = Path(os.environ.get("SIMQ_DIR", str(HOME / ".cache/simq"))).expanduser()
+JOBS = DIR / "jobs"
+LOCK = DIR / "lock"
+SLOTS = DIR / "slots"
+LOAD_CAP_FILE = DIR / "load_cap"
+SEEN = DIR / "idle-since.json"
+ENDED = DIR / "ended.json"
+DEFAULT_SLOTS = 2
+MIN_AUTO_CAP = 2.0
+P_CORE_WEIGHT = 1.0
+E_CORE_WEIGHT = 0.5
+LOAD_PER_EFF_CORE = 2.0       # sustainable 1m load per effective core (P + 0.5*E) on unattended AC
+FALLBACK_LOAD_PER_CORE = 1.75 # fallback when perflevel sysctls are unavailable
+USER_ACTIVE_HOLD_SECONDS = 180.0
+USER_ACTIVE_IDLE_SECONDS = 300.0
+USER_ACTIVE_SCALE = 0.50      # ~50% of unattended AC budget while user is active on a laptop
+BATTERY_SCALE = 0.25          # ~25% of unattended AC budget (~0.4x cores) on laptop battery
+LOW_BATTERY_PCT = 20          # <=20% on a laptop (even on AC / weak charger): hard brake (load_cap=0, pause non-urgent)
+NOT_CHARGING_WARN_PCT = 75    # below 75% and not charging/discharging on AC: weak charger throttle
+NET_DISCHARGE_MA = -50        # InstantAmperage <= -50 mA on AC (below 95%): charger cannot keep up with load
+NET_DISCHARGE_MAX_PCT = 95    # ignore tiny trickle discharges near 100% full charge
+MEM_WARN_SCALE = 0.50
+MEM_CRIT_SCALE = 0.25
+THERM_THROTTLE_THRESHOLD = 95
+MIN_COMBINED_SCALE = 0.20
+IDLE_MINUTES = 10
+POLL = 2.0
+REMOVED = 75
+TIMEOUT_MINUTES = 30
+TIMED_OUT = 124
+CALM_MINUTES = 60
+NOT_CALM = 76
+PRIORITIES = {"low": -1, "normal": 0, "high": 1, "urgent": 2}
+STAGGER_SECONDS = 15.0        # pause between starting two jobs so load_1m catches up
+RESERVE_WINDOW = 90.0         # seconds a newly started job carries a synthetic core reserve
+RESERVE_CORES = 3.5           # synthetic cores reserved per newly started job
+AGING_FACTOR = 2.0            # each second waited reduces effective job size by 2s (prevents starvation)
+PROFILE = Path(os.environ.get("SIMQ_SESSION_PROFILE", str(HOME / ".local/lib/session_profile.py")))
+HOST = os.uname().nodename.split(".")[0]
+_SCRIPT_PATH = Path(__file__).resolve()
+try:
+    _SCRIPT_MTIME = _SCRIPT_PATH.stat().st_mtime
+except OSError:
+    _SCRIPT_MTIME = 0.0
+
+
+def script_changed(path=_SCRIPT_PATH, loaded_mtime=_SCRIPT_MTIME, now=None):
+    """Whether bin/simq was updated on disk since this process started, with a 1s settle guard."""
+    if not loaded_mtime:
+        return False
+    try:
+        st_mtime = Path(path).stat().st_mtime
+    except OSError:
+        return False
+    now = time.time() if now is None else now
+    return st_mtime > loaded_mtime and (now - st_mtime) >= 1.0
+
+
+def profiler():
+    """session-profile as a module, or None: simq runs without it."""
+    try:
+        loader = importlib.machinery.SourceFileLoader("session_profile", str(PROFILE))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+
+
+def seconds(s):
+    s = int(s)
+    return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
+
+
+@contextmanager
+def locked():
+    JOBS.mkdir(parents=True, exist_ok=True)
+    with open(LOCK, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def jobs():
+    """Every job, oldest first; a job whose simq process is gone is dropped."""
+    out = []
+    for path in JOBS.glob("*.json"):
+        try:
+            job = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not alive(job["pid"]):
+            path.unlink(missing_ok=True)
+            ended(job)
+            continue
+        out.append(job)
+    return sorted(out, key=lambda j: j["id"])
+
+
+def read_json(path, empty):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return empty
+
+
+def ended(job):
+    """Leaves JOB's running time for `reap`, which shuts down what it booted. Call it locked."""
+    if job.get("started"):
+        ENDED.write_text(json.dumps(read_json(ENDED, []) + [
+            {"started": job["started"], "ended": time.time(), "pgid": job.get("pgid")}]))
+
+
+def write(job):
+    tmp = JOBS / f".{job['id']}.tmp"
+    tmp.write_text(json.dumps(job))
+    tmp.replace(JOBS / f"{job['id']}.json")
+
+
+def heed_priority(job, path):
+    """Takes up a priority or deadline `simq priority` / `simq due` set in the file, which writing JOB back would undo."""
+    try:
+        disk = json.loads(path.read_text())
+        job["priority"] = disk.get("priority", job["priority"])
+        if "due_at" in disk:
+            job["due_at"] = disk["due_at"]
+        else:
+            job.pop("due_at", None)
+    except (OSError, ValueError):
+        pass
+
+
+def slots():
+    try:
+        return max(1, int(SLOTS.read_text()))
+    except (OSError, ValueError):
+        return DEFAULT_SLOTS
+
+
+def current_load_1m():
+    test_val = os.environ.get("SIMQ_TEST_LOAD_1M", "").strip()
+    if test_val:
+        try:
+            v = float(test_val)
+            if v == v and v not in (float("inf"), float("-inf")):
+                return max(0.0, v)
+        except ValueError:
+            pass
+    try:
+        return float(os.getloadavg()[0])
+    except OSError:
+        return 0.0
+
+
+def _env_int(name):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(float(raw))
+    except ValueError:
+        return None
+
+
+def _env_float(name):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        v = float(raw)
+        return v if v == v and v not in (float("inf"), float("-inf")) else None
+    except ValueError:
+        return None
+
+
+def _env_bool(name):
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def parse_sysctl_ints(text):
+    out = {}
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*[:=]\s*(-?\d+)\s*$", line)
+        if m:
+            out[m.group(1)] = int(m.group(2))
+    return out
+
+
+def parse_battery_info(text):
+    """Return {has_battery, on_battery, battery_pct, not_charging} from `pmset -g batt` output."""
+    s = text or ""
+    has_batt = "InternalBattery" in s
+    on_batt = "'Battery Power'" in s
+    m = re.search(r"InternalBattery[^\n]*?\b(\d{1,3})%", s)
+    batt_pct = max(0, min(100, int(m.group(1)))) if m else None
+    low_s = s.lower()
+    draining = has_batt and ("; discharging" in low_s or "not charging" in low_s)
+    # Ignore macOS Optimized Battery Charging holding steady at >=75% on AC.
+    not_charging = bool(has_batt and not on_batt and draining and (batt_pct is None or batt_pct < NOT_CHARGING_WARN_PCT))
+    return {
+        "has_battery": has_batt,
+        "on_battery": on_batt,
+        "battery_pct": batt_pct,
+        "not_charging": not_charging,
+    }
+
+
+def parse_smart_battery_amperage(text):
+    """Return signed InstantAmperage in mA from `ioreg -r -c AppleSmartBattery`, or None.
+    macOS often prints negative 64-bit integers as unsigned two's complement (>= 2^63)."""
+    m = re.search(r'"InstantAmperage"\s*=\s*(-?\d+)', text or "")
+    if not m:
+        return None
+    val = int(m.group(1))
+    if val >= (1 << 63):
+        val -= (1 << 64)
+    return val
+
+
+def parse_thermal_speed_limit(text):
+    """Return CPU speed limit percentage (10..100) from `pmset -g therm`, or 100 if unthrottled."""
+    found = [int(m) for m in re.findall(r"CPU_Speed_Limit\s*=\s*(\d+)", text or "")]
+    if not found:
+        return 100
+    return max(10, min(100, min(found)))
+
+
+def parse_hid_idle_seconds(text):
+    """Return seconds since last keyboard/mouse/trackpad event from `ioreg -c IOHIDSystem`, or None."""
+    found = [int(m) for m in re.findall(r'"HIDIdleTime"\s*=\s*(\d+)', text or "")]
+    if not found:
+        return None
+    return max(0.0, min(found) / 1e9)
+
+
+def parse_display_awake(text):
+    """Return True/False from `ioreg -n IODisplayWrangler` power state, or None when absent (Apple Silicon)."""
+    found = [int(m) for m in re.findall(r'"(?:CurrentPowerState|DevicePowerState)"\s*=\s*(\d+)', text or "")]
+    if not found:
+        return None
+    return max(found) >= 4
+
+
+def _run_probe(argv, timeout=1.5):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=None,
+                   thermal_speed_limit=None, has_battery=None, on_battery=None,
+                   battery_pct=None, not_charging=None, instant_amperage_ma=None,
+                   hid_idle_sec=None, display_awake=None):
+    """Probe live Mac hardware state (cores, memory pressure, thermal throttle, battery, HID idle).
+    Every field accepts an explicit kwarg or SIMQ_TEST_* env override for deterministic testing."""
+    env_cpus = _env_int("SIMQ_TEST_CPUS")
+    mocked_cpus = cpus is not None or env_cpus is not None
+    cpus_val = max(1, int(cpus if cpus is not None else (env_cpus if env_cpus is not None else (os.cpu_count() or 4))))
+
+    p_val = p_cores if p_cores is not None else _env_int("SIMQ_TEST_P_CORES")
+    e_val = e_cores if e_cores is not None else _env_int("SIMQ_TEST_E_CORES")
+    mem_val = memory_pressure if memory_pressure is not None else _env_int("SIMQ_TEST_MEM_PRESSURE")
+
+    need_sysctl_cores = (p_val is None and e_val is None and not mocked_cpus)
+    if need_sysctl_cores or mem_val is None:
+        sys_vals = parse_sysctl_ints(_run_probe([
+            "sysctl",
+            "hw.perflevel0.physicalcpu",
+            "hw.perflevel1.physicalcpu",
+            "kern.memorystatus_vm_pressure_level",
+        ]))
+        if need_sysctl_cores:
+            p_val = sys_vals.get("hw.perflevel0.physicalcpu")
+            e_val = sys_vals.get("hw.perflevel1.physicalcpu")
+        if mem_val is None:
+            mem_val = sys_vals.get("kern.memorystatus_vm_pressure_level", 1)
+
+    therm_val = thermal_speed_limit if thermal_speed_limit is not None else _env_int("SIMQ_TEST_THERMAL_LIMIT")
+    if therm_val is None:
+        therm_val = parse_thermal_speed_limit(_run_probe(["pmset", "-g", "therm"]))
+    therm_val = max(10, min(100, int(therm_val)))
+
+    hb_val = has_battery if has_battery is not None else _env_bool("SIMQ_TEST_HAS_BATTERY")
+    ob_val = on_battery if on_battery is not None else _env_bool("SIMQ_TEST_ON_BATTERY")
+    bp_val = battery_pct if battery_pct is not None else _env_int("SIMQ_TEST_BATTERY_PCT")
+    nc_val = not_charging if not_charging is not None else _env_bool("SIMQ_TEST_NOT_CHARGING")
+    amp_val = instant_amperage_ma if instant_amperage_ma is not None else _env_int("SIMQ_TEST_AMPERAGE_MA")
+    if hb_val is None or ob_val is None or (hb_val is not False and (bp_val is None or nc_val is None)):
+        binfo = parse_battery_info(_run_probe(["pmset", "-g", "batt"]))
+        if hb_val is None:
+            hb_val = binfo["has_battery"]
+        if ob_val is None:
+            ob_val = binfo["on_battery"]
+        if hb_val:
+            if bp_val is None:
+                bp_val = binfo["battery_pct"]
+            if nc_val is None:
+                nc_val = binfo["not_charging"]
+    if ob_val or nc_val:
+        hb_val = True
+    if hb_val and not ob_val and amp_val is None and _env_bool("SIMQ_TEST_NOT_CHARGING") is None and not_charging is None:
+        amp_val = parse_smart_battery_amperage(_run_probe(["ioreg", "-r", "-c", "AppleSmartBattery", "-d", "1"]))
+    if not hb_val:
+        bp_val = None
+        nc_val = False
+        amp_val = None
+    elif bp_val is not None:
+        bp_val = max(0, min(100, int(bp_val)))
+
+    idle_val = hid_idle_sec if hid_idle_sec is not None else _env_float("SIMQ_TEST_HID_IDLE_SEC")
+    disp_val = display_awake if display_awake is not None else _env_bool("SIMQ_TEST_DISPLAY_AWAKE")
+    if hb_val:
+        if idle_val is None:
+            idle_val = parse_hid_idle_seconds(_run_probe(["ioreg", "-c", "IOHIDSystem", "-d", "4"]))
+        if disp_val is None:
+            parsed_disp = parse_display_awake(_run_probe(["ioreg", "-n", "IODisplayWrangler", "-r"]))
+            disp_val = True if parsed_disp is None else parsed_disp
+    else:
+        if disp_val is None:
+            disp_val = True
+
+    return {
+        "cpus": cpus_val,
+        "p_cores": p_val if (p_val is not None and p_val > 0) else None,
+        "e_cores": e_val if (e_val is not None and e_val >= 0) else None,
+        "memory_pressure": int(mem_val or 1),
+        "thermal_speed_limit": therm_val,
+        "has_battery": bool(hb_val),
+        "on_battery": bool(ob_val),
+        "battery_pct": bp_val,
+        "not_charging": bool(nc_val),
+        "instant_amperage_ma": amp_val,
+        "hid_idle_sec": None if idle_val is None else round(float(idle_val), 1),
+        "display_awake": bool(disp_val),
+    }
+
+
+def _user_active_factor(has_battery, display_awake, hid_idle_sec):
+    """Smooth laptop user-presence scale: 0.50 when active (<3m), ramping smoothly to 1.0 by 5m idle."""
+    if not has_battery or not display_awake or hid_idle_sec is None:
+        return False, 1.0
+    idle = max(0.0, float(hid_idle_sec))
+    if idle >= USER_ACTIVE_IDLE_SECONDS:
+        return False, 1.0
+    if idle <= USER_ACTIVE_HOLD_SECONDS:
+        return True, USER_ACTIVE_SCALE
+    frac = (idle - USER_ACTIVE_HOLD_SECONDS) / (USER_ACTIVE_IDLE_SECONDS - USER_ACTIVE_HOLD_SECONDS)
+    return True, round(USER_ACTIVE_SCALE + (1.0 - USER_ACTIVE_SCALE) * frac, 3)
+
+
+def format_load_status(policy, waiting_count=0):
+    """Plain-English hardware load status for UI and CLI."""
+    mode = policy.get("mode") or "full"
+    reason = policy.get("reason") or ""
+    bp = policy.get("battery_pct")
+    if mode == "low_battery":
+        return f"Low battery {bp}% · paused" if bp is not None else "Low battery · paused"
+    if mode == "throttled":
+        return "Throttled (thermal)" if "thermal" in reason else "Throttled (memory)"
+    if mode == "battery":
+        if policy.get("not_charging") and not policy.get("on_battery"):
+            return f"Low power ({bp}% · not charging)" if bp is not None else "Low power (not charging)"
+        return "Low power (battery)"
+    if mode == "quiet":
+        return "Quiet (user active)"
+    pct = int(policy.get("utilization_pct") or 0)
+    if float(policy.get("load_1m") or 0.0) >= float(policy.get("load_cap") or 1.0):
+        return "Busy · queued" if waiting_count > 0 else f"Busy · {pct}%"
+    return f"Full · {pct}%"
+
+
+def hardware_load_policy(hw=None, *, load_1m=None, waiting_count=0):
+    """Compute automatic hardware-appropriate 1-minute load ceiling and plain-English status.
+
+    Base unattended AC ceiling:
+      - Apple Silicon (P + E cores known): 2.0 * (P + 0.5 * E), e.g. 18 on 10-core M1 Max (8P+2E),
+        28 on 16-core M3/M4 Max (12P+4E), 40 on 24-core Ultra (16P+8E).
+      - Fallback: 1.75 * logical cores.
+    Adaptive scaling:
+      - Laptop critically low battery (<20%, even plugged into a weak charger): pauses all non-urgent jobs.
+      - Laptop on battery (>=20%) or AC discharging/not charging (<75%): 25% of AC budget (~0.4x cores),
+        and pauses low-priority background work.
+      - Laptop with user active (HIDIdleTime < 5m and display awake): 50% while active (<3m),
+        smoothly ramping back to 100% by 5m idle.
+      - macOS memory pressure: 50% on warn (2), 25% on critical (4).
+      - Thermal throttling (pmset CPU_Speed_Limit < 95): scaled by CPU_Speed_Limit / 100.
+    """
+    if hw is None:
+        info = probe_hardware()
+    else:
+        raw_bp = hw.get("battery_pct")
+        bp_clean = max(0, min(100, int(raw_bp))) if raw_bp is not None else None
+        raw_amp = hw.get("instant_amperage_ma")
+        amp_clean = int(raw_amp) if raw_amp is not None else None
+        not_chg = bool(hw.get("not_charging", False))
+        on_batt = bool(hw.get("on_battery", False))
+        has_batt = bool(hw.get("has_battery", False) or on_batt or not_chg or bp_clean is not None or amp_clean is not None)
+        info = {
+            "cpus": max(1, int(hw.get("cpus") or os.cpu_count() or 4)),
+            "p_cores": hw.get("p_cores"),
+            "e_cores": hw.get("e_cores"),
+            "memory_pressure": int(hw.get("memory_pressure") or 1),
+            "thermal_speed_limit": max(10, min(100, int(hw.get("thermal_speed_limit", 100)))),
+            "has_battery": has_batt,
+            "on_battery": on_batt,
+            "battery_pct": bp_clean if has_batt else None,
+            "not_charging": not_chg and not on_batt and has_batt,
+            "instant_amperage_ma": amp_clean if has_batt else None,
+            "hid_idle_sec": hw.get("hid_idle_sec"),
+            "display_awake": bool(hw.get("display_awake", True)),
+        }
+    cpus = info["cpus"]
+    p_cores = info["p_cores"]
+    e_cores = info["e_cores"]
+    if p_cores is not None and p_cores > 0:
+        eff_cores = p_cores * P_CORE_WEIGHT + (e_cores or 0) * E_CORE_WEIGHT
+        base_cap = round(max(MIN_AUTO_CAP, eff_cores * LOAD_PER_EFF_CORE), 1)
+    else:
+        base_cap = round(max(MIN_AUTO_CAP, cpus * FALLBACK_LOAD_PER_CORE), 1)
+
+    mem_p = info["memory_pressure"]
+    mem_factor = MEM_CRIT_SCALE if mem_p >= 4 else (MEM_WARN_SCALE if mem_p >= 2 else 1.0)
+    therm_lim = info["thermal_speed_limit"]
+    therm_factor = max(0.25, therm_lim / 100.0) if therm_lim < THERM_THROTTLE_THRESHOLD else 1.0
+
+    bp = info["battery_pct"]
+    amp = info["instant_amperage_ma"]
+    net_discharging_ac = bool(
+        info["has_battery"] and not info["on_battery"]
+        and amp is not None and amp <= NET_DISCHARGE_MA
+        and (bp is None or bp < NET_DISCHARGE_MAX_PCT)
+    )
+    not_charging_eff = bool(info["not_charging"] or net_discharging_ac)
+    info["not_charging"] = not_charging_eff
+    low_battery = bool(info["has_battery"] and bp is not None and bp <= LOW_BATTERY_PCT)
+    battery_throttled = bool(info["on_battery"] or not_charging_eff)
+    user_active, user_factor = _user_active_factor(info["has_battery"], info["display_awake"], info["hid_idle_sec"])
+    if low_battery:
+        scale = 0.0
+        effective_cap = 0.0
+    else:
+        if battery_throttled:
+            power_factor = BATTERY_SCALE
+        elif user_active:
+            power_factor = user_factor
+        else:
+            power_factor = 1.0
+        scale = max(MIN_COMBINED_SCALE, min(1.0, power_factor * mem_factor * therm_factor))
+        effective_cap = round(max(MIN_AUTO_CAP, base_cap * scale), 1)
+
+    paused = False
+    if low_battery:
+        mode, reason, paused = "low_battery", f"low battery {bp}%", True
+    elif mem_p >= 4:
+        mode, reason = "throttled", "memory critical"
+    elif therm_lim < THERM_THROTTLE_THRESHOLD:
+        mode, reason = "throttled", "thermal throttle"
+    elif mem_p >= 2:
+        mode, reason = "throttled", "memory pressure"
+    elif info["on_battery"]:
+        mode, reason = "battery", "on battery"
+    elif not_charging_eff:
+        mode, reason = "battery", "draining on AC" if net_discharging_ac else "not charging"
+    elif user_active:
+        mode, reason = "quiet", "user active"
+    else:
+        mode, reason = "full", ""
+
+    cur_load = current_load_1m() if load_1m is None else max(0.0, float(load_1m))
+    util_pct = int(round((cur_load / effective_cap) * 100.0)) if effective_cap > 0 else 100
+    policy = {
+        **info,
+        "user_active": user_active,
+        "paused": paused,
+        "load_1m": round(cur_load, 2),
+        "base_cap": base_cap,
+        "load_cap": effective_cap,
+        "scale": round(scale, 3),
+        "mode": mode,
+        "reason": reason,
+        "utilization_pct": util_pct,
+    }
+    policy["status"] = format_load_status(policy, waiting_count=waiting_count)
+    return policy
+
+
+def default_load_cap(cpus=None):
+    hw = {"cpus": cpus} if cpus is not None else None
+    return hardware_load_policy(hw)["base_cap"]
+
+
+def load_cap(cpus=None, hw=None):
+    """Automatic hardware-appropriate 1-minute load ceiling for admitting jobs on this Mac."""
+    if hw is None and cpus is not None:
+        hw = {"cpus": cpus}
+    return float(hardware_load_policy(hw)["load_cap"])
+
+
+def ancestors(pid):
+    """PID's parents, nearest first."""
+    for _ in range(30):
+        try:
+            pid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                                     capture_output=True, text=True).stdout.strip())
+        except ValueError:
+            return
+        if pid <= 1:
+            return
+        yield pid
+
+
+def inside_held_slot(everyone, above):
+    """Whether one of the ABOVE processes holds a running slot."""
+    held = {j["pid"] for j in everyone if j.get("held") and j["state"] == "running"}
+    return bool(held) and any(p in held for p in above)
+
+
+def session_name():
+    """The Claude session this was run from, if any: ~/.claude/sessions/<pid>.json
+    of the nearest ancestor that has one."""
+    pid = os.getppid()
+    for _ in range(30):
+        f = HOME / ".claude/sessions" / f"{pid}.json"
+        if f.exists():
+            try:
+                return json.loads(f.read_text()).get("name") or ""
+            except (OSError, ValueError):
+                return ""
+        try:
+            pid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                                     capture_output=True, text=True).stdout.strip())
+        except ValueError:
+            return ""
+        if pid <= 1:
+            return ""
+    return ""
+
+
+def next_id():
+    counter = DIR / "counter"
+    try:
+        n = int(counter.read_text()) + 1
+    except (OSError, ValueError):
+        n = 1
+    counter.write_text(str(n))
+    return n
+
+
+def age(since):
+    return seconds(time.time() - since)
+
+
+def describe(job):
+    who = job["session"] or f"pid {job['pid']}"
+    prio = f" [{job['priority']}]" if job.get("priority") in ("urgent", "high", "low") else ""
+    due = f" [{deadlines.format_due(job.get('due_at'))}]" if job.get("due_at") else ""
+    kind = " [heavy]" if job.get("kind") == "heavy" else ""
+    return f"#{job['id']} {who}: {job['label']}{prio}{due}{kind}"
+
+
+CALM_AGES = 30            # minutes a calm job waits before it goes ahead of later high-priority ones
+
+
+def is_focus_cwd(cwd):
+    """Whether CWD belongs to Ben's #1 ranked venture (`manage --of`), so focus work outranks background repos automatically."""
+    exe = os.environ.get("SIMQ_MANAGE") or (None if os.environ.get("SIMQ_DIR") else "")
+    if not exe or not Path(exe).is_file():
+        return False
+    try:
+        out = subprocess.run([exe, "--of", str(cwd)], capture_output=True, text=True, timeout=2).stdout
+        return bool((json.loads(out) or {}).get("focus"))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def load_room(running, now=None, *, load_1m=None, disk_free_gb=None, cpus=None, cap=None, hw=None):
+    """Whether this Mac has headroom to admit another job (simulator or heavy) right now.
+
+    Unified hardware-adaptive staggered admission (no manual load cap or fixed slot count):
+    - Always admits the first job when zero jobs are running (no starvation).
+    - Enforces a short stagger window between starts so the 1-minute load average
+      can register the previous launch (no thundering herd).
+    - Adds a decaying synthetic core reserve for jobs started <RESERVE_WINDOW ago,
+      then checks real load_1m + reserve < hardware-adaptive load_cap and free disk >= floor.
+    Returns (allowed: bool, reason: str).
+    """
+    now = time.time() if now is None else now
+    if not running:
+        return True, ""
+    if cap is not None:
+        effective_cap = float(cap)
+        policy_reason = ""
+    else:
+        policy_hw = hw if hw is not None else ({"cpus": cpus} if cpus is not None else None)
+        policy = hardware_load_policy(policy_hw, load_1m=load_1m)
+        effective_cap = float(policy["load_cap"])
+        policy_reason = policy["reason"]
+    stagger = float(os.environ.get("SIMQ_STAGGER_SEC", str(STAGGER_SECONDS)))
+    disk_min_gb = float(os.environ.get("SIMQ_DISK_MIN_GB", "20"))
+    max_heavy = os.environ.get("SIMQ_MAX_HEAVY")
+    if max_heavy:
+        running_heavy = [j for j in running if j.get("kind") == "heavy"]
+        if len(running_heavy) >= max(1, int(max_heavy)):
+            return False, f"{len(running_heavy)} heavy jobs >= SIMQ_MAX_HEAVY {max_heavy}"
+    newest = max(float(j.get("started") or 0) for j in running)
+    if now - newest < stagger:
+        return False, f"staggering {int(stagger - (now - newest))}s after last start"
+    if load_1m is None:
+        load_1m = current_load_1m()
+    if disk_free_gb is None:
+        disk_path = Path("/System/Volumes/Data") if Path("/System/Volumes/Data").exists() else Path("/")
+        try:
+            disk_free_gb = shutil.disk_usage(disk_path).free / (1024 ** 3)
+        except OSError:
+            disk_free_gb = 999.0
+    if disk_free_gb < disk_min_gb:
+        return False, f"free disk {disk_free_gb:.1f} GB < {disk_min_gb:g} GB"
+    reserve = sum(
+        RESERVE_CORES * max(0.0, 1.0 - (now - float(j.get("started") or 0)) / RESERVE_WINDOW)
+        for j in running
+        if 0 <= now - float(j.get("started") or 0) < RESERVE_WINDOW
+    )
+    if load_1m + reserve >= effective_cap:
+        why = f" ({policy_reason})" if policy_reason else ""
+        return False, f"load {load_1m:.1f}{f' + {reserve:.1f} starting' if reserve >= 0.5 else ''} >= auto {effective_cap:g}{why}"
+    return True, ""
+
+
+heavy_room = load_room
+
+
+def slot_available(job, running, place, now=None, *, load_1m=None, disk_free_gb=None, cpus=None, cap=None, hw=None):
+    """Whether JOB at position PLACE in line may start now alongside RUNNING.
+    Both simulator and heavy jobs share the unified hardware-adaptive admission pool.
+    On critically low laptop battery (<20%, even on a weak charger), non-urgent jobs are paused
+    even when idle so the laptop never drains to 0%; while on battery / not charging, low-priority
+    background jobs pause as well."""
+    if place != 0:
+        return False, ""
+    if cap is None:
+        policy_hw = hw if hw is not None else ({"cpus": cpus} if cpus is not None else None)
+        policy = hardware_load_policy(policy_hw, load_1m=load_1m)
+        eff_prio = rank(job, now=now)[0] if isinstance(job, dict) else 0
+        if policy["mode"] == "low_battery" and eff_prio < PRIORITIES["urgent"]:
+            return False, f"{policy['reason']} (non-urgent jobs paused)"
+        if policy["mode"] == "battery" and eff_prio < PRIORITIES["normal"]:
+            return False, f"{policy['reason']} (low-priority jobs paused)"
+    return load_room(running, now=now, load_1m=load_1m, disk_free_gb=disk_free_gb, cpus=cpus, cap=cap, hw=hw)
+
+
+def _deadline_info(job, now=None):
+    due_at = job.get("due_at") or ""
+    if not due_at:
+        return None
+    return deadlines.deadline_metrics(due_at, now=now, est_sec=float(job.get("est_sec") or 0.0))
+
+
+def rank(job, now=None):
+    """Priority tuple (effective_priority_level, focus_boost).
+    Approaching/critical deadlines automatically elevate effective priority above open-ended
+    work (overdue/critical -> urgent, soon -> high). A calm job that has waited CALM_AGES
+    minutes also ranks with high priority (screen-recording pass)."""
+    now_ts = time.time() if now is None else now
+    focus = 1 if job.get("focus") else 0
+    base = PRIORITIES.get(job.get("priority", "normal"), 0)
+    if job.get("calm") and job.get("state") == "waiting" and now_ts - job["enqueued"] > CALM_AGES * 60:
+        base = max(base, PRIORITIES["high"])
+    dm = _deadline_info(job, now=now_ts)
+    if dm and dm["simq_floor_priority"]:
+        base = max(base, PRIORITIES[dm["simq_floor_priority"]])
+    return (base, focus)
+
+
+def sjf_score(job, now=None):
+    """Effective size for Shortest-Job-First ordering with anti-starvation aging.
+    Smaller jobs run first within the same priority tier; each second waited shaves
+    AGING_FACTOR seconds off a job's effective size so long jobs never starve."""
+    now = time.time() if now is None else now
+    est = float(job.get("est_sec") or (TIMEOUT_MINUTES * 60))
+    waited = max(0.0, now - float(job.get("enqueued") or now))
+    return est - AGING_FACTOR * waited
+
+
+def in_line(everyone, now=None):
+    """The waiting jobs in the order they run: effective priority (with deadline escalation),
+    deadline urgency band + Earliest-Deadline-First, focus boost, SJF with aging, then ID."""
+    now = time.time() if now is None else now
+
+    def sort_key(j):
+        prio, focus = rank(j, now=now)
+        dm = _deadline_info(j, now=now)
+        band = dm["simq_band"] if dm else 0
+        due_ts = dm["due_ts"] if (dm and dm["due_ts"] is not None) else float("inf")
+        return (-prio, -band, due_ts, -focus, sjf_score(j, now), j["id"])
+
+    return sorted((j for j in everyone if j["state"] == "waiting"), key=sort_key)
+
+
+CALM_IDLE = 50.0          # per cent of the CPU a calm job needs free
+QUIET_SECONDS = 60        # over this long
+
+
+def calm_limit():
+    """The 1-minute load average a calm job starts under, where the CPU's idle share
+    cannot be read: half the cores."""
+    return (os.cpu_count() or 2) / 2
+
+
+def idle_from_top(text):
+    """The idle share in the last `CPU usage:` line top printed, or None. The first of
+    top's samples counts since boot; the last is the interval just measured."""
+    found = re.findall(r"CPU usage:.*?([\d.]+)% idle", text)
+    return float(found[-1]) if found else None
+
+
+def quiet(seconds=QUIET_SECONDS):
+    """Whether the Mac has room for a recording, and what was measured: at least CALM_IDLE
+    per cent of the CPU idle over SECONDS. That, not the load average, is what decides
+    whether the simulator draws on time: homebase carries a VM's steady four cores of load
+    while six sit idle. The load average stands in only where top cannot be read."""
+    try:
+        out = subprocess.run(["top", "-l", "2", "-n", "0", "-s", str(int(seconds))],
+                             capture_output=True, text=True, timeout=seconds + 60).stdout
+        idle = idle_from_top(out)
+    except (OSError, subprocess.TimeoutExpired):
+        idle = None
+    if idle is not None:
+        return idle >= CALM_IDLE, f"CPU {idle:.0f}% idle over {seconds:g} s, calm at {CALM_IDLE:g}%"
+    load = os.getloadavg()[0]
+    return load < calm_limit(), f"load {load:.1f}, calm under {calm_limit():g} (no idle share from top)"
+
+
+def held_back(job, running, ahead=()):
+    """Why JOB may not take a free slot now, or None, before the Mac is measured. A calm
+    job runs alone, nothing starts beside one, nothing starts past one waiting ahead
+    of it in line, and two jobs never run simultaneously in the same checkout (`cwd`)."""
+    if any(j.get("calm") for j in running):
+        return "a calm job is running"
+    if any(j.get("calm") for j in ahead):
+        return "a calm job ahead is waiting for the Mac to empty"
+    if job.get("calm") and running:
+        return f"{len(running)} other job(s) running"
+    cwd = job.get("cwd")
+    if cwd and any(j.get("cwd") == cwd for j in running):
+        return "another job is running in this checkout"
+    return None
+
+
+def preempt_candidate(job, running, place, reason="", now=None):
+    """Running job to ask to step aside for JOB, or None.
+    Preempts across effective priority tiers (`urgent > high > normal > low`, including
+    deadline-elevated jobs) or when a critical deadline job faces an open-ended job at the
+    same tier — never on the `focus` tiebreaker, never a job with an earlier deadline, and
+    never when JOB is only waiting on stagger or its own checkout. Because simulator and
+    heavy jobs share one unified load pool, any lower-priority running job can step aside
+    to free load headroom without restarting ahead of JOB."""
+    if place != 0:
+        return None
+    if reason and (reason.startswith("staggering") or "this checkout" in reason or "paused" in reason):
+        return None
+    now_ts = time.time() if now is None else now
+    my_prio = rank(job, now=now_ts)[0]
+    my_dm = _deadline_info(job, now=now_ts)
+    my_band = my_dm["simq_band"] if my_dm else 0
+    my_due = my_dm["due_ts"] if (my_dm and my_dm["due_ts"] is not None) else float("inf")
+
+    def can_preempt(other):
+        if other.get("yield") or other.get("calm") or other.get("held"):
+            return False
+        o_prio = rank(other, now=now_ts)[0]
+        o_dm = _deadline_info(other, now=now_ts)
+        o_band = o_dm["simq_band"] if o_dm else 0
+        o_due = o_dm["due_ts"] if (o_dm and o_dm["due_ts"] is not None) else float("inf")
+        if o_due <= my_due and o_band >= my_band and o_due < float("inf"):
+            return False
+        if o_prio < my_prio:
+            return True
+        if my_band >= 2 and o_prio == my_prio and o_band == 0:
+            return True
+        return False
+
+    lower = [j for j in running if can_preempt(j)]
+    return max(lower, key=lambda j: j["started"]) if lower else None
+
+
+def on_battery(power):
+    return "'Battery Power'" in power
+
+
+def run(argv):
+    label = None
+    timeout = TIMEOUT_MINUTES
+    priority = "normal"
+    due_at = ""
+    kind = "sim"
+    calm = False
+    calm_minutes = CALM_MINUTES
+    while argv[:1] in (["--label"], ["--timeout"], ["--priority"], ["--due"], ["--heavy"], ["--kind"], ["--calm"], ["--calm-minutes"]):
+        if argv[0] == "--calm":
+            calm = True
+            argv = argv[1:]
+            continue
+        if argv[0] == "--heavy":
+            kind = "heavy"
+            argv = argv[1:]
+            continue
+        if argv[0] == "--calm-minutes":
+            calm, calm_minutes = True, float(argv[1])
+            argv = argv[2:]
+            continue
+        if argv[0] == "--label":
+            label = argv[1]
+        elif argv[0] == "--timeout":
+            timeout = float(argv[1])
+        elif argv[0] == "--due":
+            try:
+                due_at = deadlines.parse_deadline(argv[1])
+            except ValueError as exc:
+                sys.exit(f"simq run: --due {exc}")
+        elif argv[0] == "--kind":
+            kind = argv[1]
+            if kind not in ("sim", "heavy"):
+                sys.exit("simq run: --kind is sim or heavy")
+        else:
+            priority = argv[1]
+            if priority not in PRIORITIES:
+                sys.exit(f"simq run: --priority is one of {', '.join(PRIORITIES)}")
+        argv = argv[2:]
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    if not argv:
+        sys.exit("simq run: no command; usage: simq run [--label TEXT] [--heavy] -- CMD ARGS...")
+    with locked():
+        everyone = jobs()
+    if os.environ.get("SIMQ") == "off" or os.environ.get("SIMQ_JOB") \
+            or inside_held_slot(everyone, ancestors(os.getpid())):
+        os.execvp(argv[0], argv)
+    if kind == "sim" and on_battery(subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout):
+        sys.exit("simq: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\n"
+                 "Push your branch and run it on homebase: ssh homebase '~/bin/simq run -- bash -c \"cd DIR && CMD\"'")
+
+    cwd = os.getcwd()
+    job_label = label or " ".join(argv)[:160]
+    profile = profiler()
+    try:
+        wait_limit, run_limit = profile.simq_limits(job_label)
+    except Exception:
+        wait_limit = run_limit = float("inf")
+    # Estimated duration for Shortest-Job-First ordering: use historical run limit when known, else timeout hint.
+    est_sec = min(float(timeout) * 60.0, run_limit) if run_limit < float("inf") else float(timeout) * 60.0
+    focus = is_focus_cwd(cwd)
+
+    resume_id = os.environ.pop("SIMQ_RESUME_ID", None)
+    with locked():
+        resumed = None
+        if resume_id:
+            rpath = JOBS / f"{resume_id}.json"
+            if rpath.exists():
+                try:
+                    resumed = json.loads(rpath.read_text())
+                    resumed["pid"] = os.getpid()
+                    resumed.setdefault("focus", focus)
+                    resumed.setdefault("est_sec", round(est_sec, 1))
+                    write(resumed)
+                except (OSError, ValueError):
+                    resumed = None
+        if resumed is not None:
+            job = resumed
+        else:
+            job = {"id": next_id(), "pid": os.getpid(), "state": "waiting", "priority": priority, "kind": kind,
+                   "focus": focus, "est_sec": round(est_sec, 1),
+                   "label": job_label, "cwd": cwd, "calm": calm,
+                   "calm_minutes": calm_minutes,
+                   "session": session_name(), "enqueued": time.time(),
+                   "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("LC_CLAUDE_SESSION_ID"),
+                   "caller": (os.environ.get("SSH_CLIENT") or "").split(" ")[0] or None}
+            if due_at:
+                job["due_at"] = due_at
+            write(job)
+    path = JOBS / f"{job['id']}.json"
+
+    def finish(code):
+        ended = time.time()
+        started = job.get("started", ended)
+        print(f"simq: #{job['id']} on {HOST} done: waited {int(started - job['enqueued'])}s, "
+              f"ran {int(ended - started)}s, exit {code}", file=sys.stderr)
+        try:
+            profile.record_simq(job, code, ended)
+        except Exception:
+            pass
+
+    cmd = ["nice", "-n", "10", *argv] if kind == "heavy" and argv[0] != "nice" else argv
+    while True:
+        wait_for_slot(job, path, finish, wait_limit)
+        if kind == "sim":
+            reap()  # a killed job's simulators, before this one can start using them
+        code = run_in_slot(job, path, cmd, timeout, run_limit)
+        if code is not None:
+            break
+    with locked():
+        path.unlink(missing_ok=True)
+        ended(job)
+    code = code if code >= 0 else 128 - code
+    finish(code)
+    reap()
+    sys.exit(code)
+
+
+def wait_for_slot(job, path, finish, wait_limit):
+    """Waits until JOB is first in line with a slot free; a high-priority job with
+    no slot free asks the normal job that started last to step aside."""
+    said = None
+    warned = False
+    while True:
+        with locked():
+            if not path.exists():
+                print(f"simq: #{job['id']} was removed from the queue", file=sys.stderr)
+                finish(REMOVED)
+                sys.exit(REMOVED)
+            heed_priority(job, path)
+            everyone = jobs()
+            running = [j for j in everyone if j["state"] == "running"]
+            waiting = in_line(everyone)
+            busy_cwds = {j.get("cwd") for j in running if j.get("cwd")}
+            runnable = [j for j in waiting if not (j.get("cwd") and j.get("cwd") in busy_cwds)]
+            place = next(i for i, j in enumerate(waiting) if j["id"] == job["id"])
+            run_place = next((i for i, j in enumerate(runnable) if j["id"] == job["id"]), place)
+            reason = held_back(job, running, waiting[:place])
+            if reason:
+                free = False
+            else:
+                free, load_reason = slot_available(job, running, run_place)
+                if not free and load_reason:
+                    reason = load_reason
+            if free and not job.get("calm"):
+                job.update(state="running", started=time.time())
+                job.pop("yield", None)
+                write(job)
+                return
+            # A calm job is a recording: stopping it halfway wastes the quiet it waited for.
+            give_way = preempt_candidate(job, running, run_place, reason or "")
+            if give_way:
+                give_way["yield"] = job["id"]
+                write(give_way)
+                print(f"simq: #{job['id']} [{job.get('priority', 'high')}] asks {describe(give_way)} to step aside", file=sys.stderr)
+        if free:
+            # Measured outside the lock: it takes a minute, and every other simq waits on it.
+            calm, measured = quiet()
+            with locked():
+                everyone = jobs()
+                running = [j for j in everyone if j["state"] == "running"]
+                waiting = in_line(everyone)
+                busy_cwds = {j.get("cwd") for j in running if j.get("cwd")}
+                runnable = [j for j in waiting if not (j.get("cwd") and j.get("cwd") in busy_cwds)]
+                place = next(i for i, j in enumerate(waiting) if j["id"] == job["id"])
+                run_place = next((i for i, j in enumerate(runnable) if j["id"] == job["id"]), place)
+                can_run, _ = slot_available(job, running, run_place)
+                if calm and can_run and not held_back(job, running, waiting[:place]):
+                    job.update(state="running", started=time.time(), quiet=measured)
+                    job.pop("yield", None)
+                    write(job)
+                    return
+            reason = measured
+        state = (place, [j["id"] for j in running], reason and reason.split(" ")[0])
+        if state != said:
+            print(f"simq: #{job['id']} waiting, {place + 1} in line"
+                  + (f", held back: {reason}" if reason else "") + "; running: "
+                  + "; ".join(f"{describe(j)} (for {age(j['started'])})" for j in running),
+                  file=sys.stderr)
+            said = state
+        waited = time.time() - job["enqueued"]
+        if job.get("calm") and waited > job.get("calm_minutes", CALM_MINUTES) * 60:
+            with locked():
+                path.unlink(missing_ok=True)
+            print(f"simq: #{job['id']} refused: the Mac did not quieten in {job['calm_minutes']:g} minutes "
+                  f"({reason}); a recording now would stutter.", file=sys.stderr)
+            finish(NOT_CALM)
+            sys.exit(NOT_CALM)
+        if not warned and waited > wait_limit:
+            load = os.getloadavg()[0]
+            print(f"simq: #{job['id']} warning: waited {seconds(waited)}, past its limit of "
+                  f"{seconds(wait_limit)}; {place} ahead; load {load:.0f} on {os.cpu_count()} cores",
+                  file=sys.stderr)
+            warned = True
+        if not job.get("held") and os.environ.get("SIMQ_NO_REEXEC") != "1" and script_changed():
+            try:
+                os.environ["SIMQ_RESUME_ID"] = str(job["id"])
+                os.execv(sys.executable, [sys.executable, str(_SCRIPT_PATH), *sys.argv[1:]])
+            except OSError:
+                os.environ.pop("SIMQ_RESUME_ID", None)
+        time.sleep(POLL)
+
+
+def hold(argv):
+    if not argv:
+        sys.exit("simq hold: which process? usage: simq hold PID [--label TEXT]")
+    pid = int(argv[0])
+    label = argv[2] if argv[1:2] == ["--label"] else f"pid {pid}"
+    with locked():
+        job = {"id": next_id(), "pid": pid, "held": True, "state": "waiting", "priority": "normal",
+               "label": label, "cwd": os.getcwd(), "session": "", "enqueued": time.time()}
+        write(job)
+    wait_for_slot(job, JOBS / f"{job['id']}.json", lambda code: None, float("inf"))
+    print(f"simq: #{job['id']} holds a slot until process {pid} exits", file=sys.stderr)
+
+
+def run_in_slot(job, path, argv, timeout, run_limit):
+    """Runs CMD in the slot JOB holds; its exit code, or None when it stepped aside
+    for a higher-priority job and has gone back in line."""
+    print(f"simq: #{job['id']} running" + (f", {job['quiet']}" if job.get("quiet") else ""), file=sys.stderr)
+    child = subprocess.Popen(argv, start_new_session=True,
+                             env={**os.environ, "SIMQ_JOB": str(job["id"])})
+
+    def forward(sig, _):
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            pass
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, forward)
+    with locked():
+        heed_priority(job, path)
+        job["pgid"] = child.pid
+        write(job)
+    warned = False
+    while True:
+        ran = time.time() - job["started"]
+        try:
+            code = child.wait(timeout=max(1, min(POLL * 5, timeout * 60 - ran)))
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        with locked():
+            asked = json.loads(path.read_text()).get("yield") if path.exists() else None
+        if asked:
+            print(f"simq: #{job['id']} steps aside for high-priority #{asked}; it runs again when a slot frees",
+                  file=sys.stderr)
+            forward(signal.SIGTERM, None)
+            try:
+                child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                forward(signal.SIGKILL, None)
+                child.wait()
+            with locked():
+                ended(job)
+                heed_priority(job, path)
+                job["state"] = "waiting"
+                job.pop("started", None)
+                job.pop("pgid", None)
+                job.pop("yield", None)
+                write(job)
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+            return None
+        ran = time.time() - job["started"]
+        if ran >= timeout * 60:
+            print(f"simq: #{job['id']} ran past {timeout:g} minutes; stopping it", file=sys.stderr)
+            forward(signal.SIGTERM, None)
+            try:
+                child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                forward(signal.SIGKILL, None)
+                child.wait()
+            code = TIMED_OUT
+            break
+        if not warned and ran > run_limit:
+            print(f"simq: #{job['id']} warning: has run {seconds(ran)}, past its limit of "
+                  f"{seconds(run_limit)} from earlier runs of `{job['label'][:80]}`", file=sys.stderr)
+            warned = True
+    return code
+
+
+def _format_cli_policy(policy):
+    cores = f"{policy['cpus']} cores"
+    if policy.get("p_cores"):
+        cores += f": {policy['p_cores']}P+{policy.get('e_cores') or 0}E"
+    return f"{policy['status']} (load {policy['load_1m']:.1f} / auto {policy['load_cap']:g}, {cores})"
+
+
+def ls(args):
+    with locked():
+        everyone = jobs()
+    waiting_count = sum(1 for j in everyone if j.get("state") == "waiting")
+    policy = hardware_load_policy(waiting_count=waiting_count)
+    if "--json" in args:
+        print(json.dumps({
+            "jobs": everyone,
+            **policy,
+        }))
+        return
+    status = _format_cli_policy(policy)
+    if not everyone:
+        print(f"simq: nothing running or waiting ({status})")
+        return
+    print(status)
+    for j in everyone:
+        when = age(j["started"]) if j["state"] == "running" else age(j["enqueued"])
+        print(f"{describe(j)}  [{j['state']} {when}]  in {j['cwd']}")
+
+
+def status_cmd(args):
+    policy = hardware_load_policy()
+    if "--json" in args:
+        print(json.dumps(policy))
+        return
+    print(_format_cli_policy(policy))
+
+
+def rm(ids):
+    if not ids:
+        sys.exit("simq rm: which job? `simq ls` lists them")
+    with locked():
+        everyone = {str(j["id"]): j for j in jobs()}
+        for i in ids:
+            j = everyone.get(i.lstrip("#"))
+            if not j:
+                print(f"simq: no job #{i}", file=sys.stderr)
+            elif j["state"] == "waiting":
+                (JOBS / f"{j['id']}.json").unlink(missing_ok=True)
+                print(f"simq: removed {describe(j)}")
+            else:
+                try:
+                    os.killpg(j.get("pgid", j["pid"]), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                print(f"simq: stopped {describe(j)}")
+
+
+def set_priority(args):
+    if len(args) < 2 or args[-1] not in PRIORITIES:
+        sys.exit(f"simq priority: usage: simq priority ID... ({'|'.join(PRIORITIES)})")
+    level = args[-1]
+    ids = [i.lstrip("#") for i in args[:-1]]
+    with locked():
+        everyone = {str(j["id"]): j for j in jobs()}
+        for i in ids:
+            j = everyone.get(i)
+            if not j:
+                print(f"simq: no job #{i}", file=sys.stderr)
+                continue
+            j["priority"] = level
+            write(j)
+            print(f"simq: {describe(j)} -> {level}")
+
+
+def set_cap(args):
+    LOAD_CAP_FILE.unlink(missing_ok=True)
+    policy = hardware_load_policy()
+    print(f"simq: load admission is automatic — {_format_cli_policy(policy)}")
+
+
+def set_slots(args):
+    if args:
+        DIR.mkdir(parents=True, exist_ok=True)
+        SLOTS.write_text(str(max(1, int(args[0]))))
+    print(f"{slots()} slots")
+
+
+def host_commands():
+    """Command lines of every process on this Mac that is not a simulator's own."""
+    lines = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True).stdout.splitlines()
+    return [l for l in lines if "/CoreSimulator/Devices/" not in l and "launchd_sim" not in l
+            and "simq" not in l]
+
+
+def booted():
+    """{udid: when it booted} for every running simulator, from its launchd_sim process:
+    `simctl list` can take minutes on a loaded Mac."""
+    lines = subprocess.run(["ps", "-axo", "lstart=,command="], capture_output=True, text=True,
+                           env={**os.environ, "LC_ALL": "C"}).stdout.splitlines()
+    found = (re.match(r"(\w+ +\w+ +\d+ [\d:]+ \d+) +launchd_sim .*/CoreSimulator/Devices/([0-9A-F-]{36})/", l) for l in lines)
+    return {m[2]: time.mktime(time.strptime(m[1], "%a %b %d %H:%M:%S %Y")) for m in found if m}
+
+
+def device_name(udid):
+    try:
+        return plistlib.loads((HOME / "Library/Developer/CoreSimulator/Devices" / udid / "device.plist").read_bytes())["name"]
+    except (OSError, ValueError, KeyError):
+        return udid
+
+
+def in_time_of(job, boot):
+    """Whether a simulator booted at BOOT did so while JOB ran; ps gives whole seconds."""
+    return int(job["started"]) <= boot <= job.get("ended", float("inf"))
+
+
+def orphaned(job):
+    """Whether the command of a job whose simq was killed is still going."""
+    try:
+        os.killpg(job["pgid"], 0)
+        return True
+    except (ProcessLookupError, PermissionError, TypeError):
+        return False
+
+
+def finished_with(sims, named, running, over, idle_since, now):
+    """Which of SIMS ({udid: boot time}) to shut down. Never one a process has NAMED, nor
+    one that booted while a RUNNING job ran, which may be that job's. Of the rest, one that
+    booted while a job now OVER ran goes at once; any other after IDLE_MINUTES, and not while
+    a simulator job runs: a job that launches an app and then only watches its files names
+    no simulator for minutes at a time, and a screen recording was interrupted mid-capture
+    that way. A heavy job uses no simulator it did not boot."""
+    out = []
+    for u, boot in sims.items():
+        if u in named or any(in_time_of(j, boot) for j in running):
+            continue
+        left = any(in_time_of(j, boot) for j in over)
+        if left or (now - idle_since.get(u, now) >= IDLE_MINUTES * 60
+                    and all(j.get("kind") == "heavy" for j in running)):
+            out.append(u)
+    return out
+
+
+def reap(_=None):
+    """Shut down every simulator `finished_with` picks."""
+    with locked():
+        running = [j for j in jobs() if j["state"] == "running"]
+        sims, host, now = booted(), host_commands(), time.time()
+        names = {u: device_name(u) for u in sims}
+        named = {u for u, name in names.items() if any(u in l or f"name={name}" in l for l in host)}
+        records = read_json(ENDED, [])
+        over = [j for j in records if not orphaned(j)]
+        seen = read_json(SEEN, {})
+        seen = {u: seen.get(u, now) for u in sims if u not in named}
+        if any(j.get("kind") != "heavy" for j in running):
+            seen = {}
+        done = finished_with(sims, named, running + [j for j in records if j not in over], over, seen, now)
+        SEEN.write_text(json.dumps({u: t for u, t in seen.items() if u not in done}))
+    # All at once: one at a time took two minutes each under load.
+    stopping = {u: subprocess.Popen(["xcrun", "simctl", "shutdown", u], stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL) for u in done}
+    for u, p in stopping.items():
+        code = p.wait()
+        print(f"simq: shut down {names[u]} ({u}), nobody is using it" if code == 0
+              else f"simq: could not shut down {names[u]} ({u}); the next reap tries again", file=sys.stderr)
+    # A record stays until every simulator of its time is down, so a failed shutdown is tried again.
+    with locked():
+        sims = booted()
+        ENDED.write_text(json.dumps([j for j in read_json(ENDED, [])
+                                     if orphaned(j) or any(in_time_of(j, b) for b in sims.values())]))
+
+
+def calm(args):
+    """Waits until the Mac has room for a recording (quiet); exit 76 if it has not within
+    MIN minutes."""
+    minutes = float(args[0]) if args else CALM_MINUTES
+    deadline = time.time() + minutes * 60
+    said = None
+    while True:
+        ok, measured = quiet()
+        if ok:
+            print(f"simq: calm, {measured}", file=sys.stderr)
+            return
+        if time.time() > deadline:
+            print(f"simq: not calm in {minutes:g} minutes ({measured}); a recording now would stutter",
+                  file=sys.stderr)
+            sys.exit(NOT_CALM)
+        if said is None or time.time() - said > 300:
+            print(f"simq: waiting for calm, {measured}", file=sys.stderr)
+            said = time.time()
+
+
+def set_due(args):
+    if len(args) < 2:
+        sys.exit("simq due: usage: simq due ID... (SPEC|--clear)")
+    spec = args[-1]
+    ids = [i.lstrip("#") for i in args[:-1]]
+    if spec == "--clear":
+        due_at = ""
+    else:
+        try:
+            due_at = deadlines.parse_deadline(spec)
+        except ValueError as exc:
+            sys.exit(f"simq due: {exc}")
+    with locked():
+        everyone = {str(j["id"]): j for j in jobs()}
+        for i in ids:
+            j = everyone.get(i)
+            if not j:
+                print(f"simq: no job #{i}", file=sys.stderr)
+                continue
+            if due_at:
+                j["due_at"] = due_at
+            else:
+                j.pop("due_at", None)
+            write(j)
+            print(f"simq: {describe(j)} -> {due_at or 'no deadline'}")
+
+
+COMMANDS = {"run": run, "hold": hold, "ls": ls, "status": status_cmd, "rm": rm, "priority": set_priority, "due": set_due, "cap": set_cap, "slots": set_slots, "reap": reap, "calm": calm}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        sys.exit(__doc__)
+    COMMANDS[sys.argv[1]](sys.argv[2:])

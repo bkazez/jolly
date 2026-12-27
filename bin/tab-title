@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Set the current iTerm2 tab title to '<repo> <word>' (1-word task).
+
+    tab-title <word>            # active repo from cwd + 1-word task
+    tab-title <repo> <word>     # explicit repo + 1-word task
+    tab-title --clear           # restore iTerm2's default tab title
+
+Works inside sandboxed agents too: writes per-session state under /tmp so the
+next unsandboxed PostToolUse hook applies it if the direct iTerm2 socket is
+blocked in the sandbox.
+"""
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import iterm_tab_title as lib
+
+
+def main():
+    args = sys.argv[1:]
+    if args in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+
+    uuid = lib.session_uuid(os.environ)
+    cwd = os.getcwd()
+    path = lib.state_path(uuid, os.environ) if uuid else None
+
+    if not args:
+        if path:
+            state = lib.read_state(path)
+            if state.get("desired"):
+                print(state["desired"])
+                return 0
+        print(lib.repo_name(cwd))
+        return 0
+
+    if not uuid:
+        return 0
+
+    prev = lib.read_state(path)
+    if args == ["--clear"]:
+        state = {
+            "repo": "",
+            "task": "",
+            "desired": "",
+            "explicit": True,
+            "explicit_repo": False,
+            "cwd": cwd,
+            "applied": prev.get("applied"),
+        }
+    elif len(args) == 1:
+        repo = lib.repo_name(cwd)
+        task = lib.sanitize_word(args[0])
+        state = {
+            "repo": repo,
+            "task": task,
+            "desired": lib.format_title(repo, task),
+            "explicit": True,
+            "explicit_repo": False,
+            "cwd": cwd,
+            "applied": prev.get("applied"),
+        }
+    else:
+        repo = lib.sanitize_word(args[0])
+        task = lib.sanitize_word(args[1])
+        state = {
+            "repo": repo,
+            "task": task,
+            "desired": lib.format_title(repo, task),
+            "explicit": True,
+            "explicit_repo": True,
+            "cwd": cwd,
+            "applied": prev.get("applied"),
+        }
+
+    lib.write_state(path, state)
+    lib.trigger_apply(uuid, path, os.environ, preserve_existing=False, sync=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,917 @@
+#!/usr/bin/env python3
+"""Close iTerm2 sessions/tabs cleanly without confirmation prompts, or prune retired agent tabs.
+
+Usage:
+  close-tab                           close current iTerm2 session ($ITERM_SESSION_ID) after 3s delay
+  close-tab --dry-run                 print current session name (or planned targets with --prune-retired)
+  close-tab --session UUID [...]      close specific iTerm2 session UUID(s)
+  close-tab --tty /dev/ttys003 [...]  close iTerm2 session(s) on given tty
+  close-tab --worker NAME [...]       close iTerm2 session(s) attached to worker/tmux session NAME
+  close-tab --prune-retired           safely close ONLY stray retired/done agent tabs (protects live & manual tabs)
+
+Uses iTerm2's native Python API (`session.async_close(force=True)`) first so iTerm2 never pops up a
+"Close Session?" confirmation dialog. Falls back to terminating tty processes cleanly (catching any
+respawned login shell) and closing via AppleScript only once zero jobs remain on the tty.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+LIB_DIR = BIN_DIR.parent / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import iterm_tab_title  # noqa: E402
+
+DEFAULT_SELF_DELAY = 3.0
+PROTECTED_EXACT = tuple(x.strip() for x in os.environ.get("JOLLY_PROTECTED_TABS", "release-build").split(",") if x.strip())
+PROTECTED_COLOR_RE = re.compile(r"(?:^|[/\s._:-])colou?r(?:$|[/\s._:-])", re.I)
+
+BARE_SHELL_BINS = {"login", "zsh", "-zsh", "bash", "-bash", "fish", "-fish", "sh", "-sh", "tcsh", "-tcsh"}
+AGENT_BINS = {"agy", "antigravity", "claude", "codex", "gemini", "aider"}
+AGENT_TMUX_PREFIXES = ("w-", "hb-", "rs-", "agy-", "ragy-", "board-")
+AGENT_TMUX_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9._-])((?:w|hb|rs|agy|ragy|board)-[A-Za-z0-9][A-Za-z0-9._-]{1,48})(?![A-Za-z0-9._-])")
+
+HANDOFF_BANNER_RES = (
+    re.compile(r"self-resume:\s+closing old iTerm2 tab", re.I),
+    re.compile(r"self-resume:\s+handed off (?:agy|claude) session to homebase", re.I),
+    re.compile(r"self-resume:\s+new (?:agy|claude) tab \([^)]+\) started and took the prompt", re.I),
+    re.compile(r"Closing old iTerm2 tab in \S+ without confirmation", re.I),
+)
+TO_HOMEBASE_DONE_RE = re.compile(r"Transferred (?:agy|claude) session (\S+) -> \S+ tmux:([A-Za-z0-9._-]+)", re.I)
+ATTACH_HEADER_RE = re.compile(r"Attaching to ((?:w|hb|rs|agy|ragy|board)-[A-Za-z0-9._-]+) on ", re.I)
+ATTACH_ENDED_RE = re.compile(
+    r"(\[exited\]|can't find session|session not found|board worker attach: w-\S+ not running|"
+    r"to-homebase: no session matching|Connection to \S+ closed)",
+    re.I,
+)
+CLI_EXITED_RE = re.compile(
+    r"(Resume this session with:\s*claude --resume|Resume this conversation with:\s*agy --resume|"
+    r"Total cost:.*Total duration \(API\):|Goodbye!\s*$)",
+    re.I | re.S,
+)
+
+ITERM_LIST_APPLESCRIPT = r'''
+if application "iTerm2" is not running then
+  return ""
+end if
+tell application "iTerm2"
+  set outLines to {}
+  set recSep to ASCII character 30
+  set fieldSep to ASCII character 31
+  repeat with w in windows
+    repeat with t in tabs of w
+      set paneCount to count of sessions of t
+      repeat with s in sessions of t
+        set sid to ""
+        set stty to ""
+        set sname to ""
+        set stail to ""
+        try
+          set sid to unique id of s
+        end try
+        try
+          set stty to tty of s
+        end try
+        try
+          set sname to name of s
+        end try
+        try
+          set rawc to contents of s
+          if (length of rawc) > 4000 then
+            set stail to text -4000 thru -1 of rawc
+          else
+            set stail to rawc
+          end if
+        end try
+        set end of outLines to sid & fieldSep & stty & fieldSep & sname & fieldSep & (paneCount as text) & fieldSep & stail
+      end repeat
+    end repeat
+  end repeat
+  set AppleScript's text item delimiters to recSep
+  return outLines as text
+end tell
+'''
+
+ITERM_CLOSE_APPLESCRIPT = r'''
+on run argv
+  set target to item 1 of argv
+  if application "iTerm2" is not running then
+    return "not running"
+  end if
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if unique id of s is target then
+            close s
+            return "closed"
+          end if
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return "not found"
+end run
+'''
+
+ITERM_EXISTS_APPLESCRIPT = r'''
+on run argv
+  set target to item 1 of argv
+  if application "iTerm2" is not running then
+    return "no"
+  end if
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if unique id of s is target then
+            return "yes"
+          end if
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return "no"
+end run
+'''
+
+
+def norm_session_id(raw: str | None) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    return s.split(":", 1)[1].strip() if ":" in s else s
+
+
+def norm_tty(raw: str | None) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    return s if s.startswith("/dev/") else f"/dev/{s}"
+
+
+def short_tty(raw: str | None) -> str:
+    s = (raw or "").strip()
+    return s[len("/dev/"):] if s.startswith("/dev/") else s
+
+
+def is_iterm_running(env: dict[str, str] | None = None) -> bool:
+    env = os.environ if env is None else env
+    if env.get("CLOSE_TAB_ITERM_HELPER"):
+        return True
+    try:
+        return subprocess.run(["pgrep", "-x", "iTerm2"], capture_output=True, timeout=2).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def iterm_helper_path(env: dict[str, str] | None = None) -> str | None:
+    env = os.environ if env is None else env
+    override = (env.get("CLOSE_TAB_ITERM_HELPER") or "").strip()
+    if override:
+        return override if os.path.isfile(override) and os.access(override, os.X_OK) else None
+    cand = LIB_DIR / "iterm-close-sessions"
+    if cand.is_file() and os.access(cand, os.X_OK) and shutil.which("uv"):
+        return str(cand)
+    return None
+
+
+def _parse_applescript_list(raw: str) -> list[dict]:
+    sessions: list[dict] = []
+    if not raw:
+        return sessions
+    for rec in raw.split("\x1e"):
+        if not rec:
+            continue
+        parts = rec.split("\x1f", 4)
+        if len(parts) < 5:
+            continue
+        sid, tty, name, pane_s, tail = parts
+        sid = norm_session_id(sid)
+        if not sid:
+            continue
+        try:
+            pane_count = int(pane_s)
+        except ValueError:
+            pane_count = 1
+        lines = [ln.rstrip() for ln in tail.splitlines() if ln.strip()]
+        sessions.append({
+            "session_id": sid,
+            "tab_id": "",
+            "window_id": "",
+            "pane_count": pane_count,
+            "tty": tty.strip(),
+            "name": name.strip(),
+            "job": "",
+            "path": "",
+            "title": name.strip(),
+            "screen_tail": "\n".join(lines[-35:]),
+        })
+    return sessions
+
+
+def list_iterm_sessions(env: dict[str, str] | None = None) -> list[dict]:
+    env = os.environ if env is None else env
+    if not is_iterm_running(env):
+        return []
+    helper = iterm_helper_path(env)
+    if helper:
+        try:
+            res = subprocess.run([helper, "list"], capture_output=True, text=True, timeout=8, env=env)
+            if res.returncode == 0 and res.stdout.strip():
+                data = json.loads(res.stdout)
+                if isinstance(data, list):
+                    return data
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    if env.get("CLOSE_TAB_NO_APPLESCRIPT") == "1":
+        return []
+    try:
+        res = subprocess.run(["osascript", "-e", ITERM_LIST_APPLESCRIPT], capture_output=True, text=True, timeout=8)
+        if res.returncode == 0:
+            return _parse_applescript_list(res.stdout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return []
+
+
+def read_tty_processes(tty: str) -> list[dict]:
+    stty = short_tty(tty)
+    if not stty:
+        return []
+    try:
+        res = subprocess.run(
+            ["ps", "-t", stty, "-o", "pid=,ppid=,stat=,command="],
+            capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+    procs: list[dict] = []
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        procs.append({"pid": pid, "ppid": ppid, "stat": parts[2], "cmd": parts[3]})
+    return procs
+
+
+def _cmd_tokens(cmd: str) -> list[str]:
+    return (cmd or "").strip().split()
+
+
+def _is_bare_shell(cmd: str) -> bool:
+    toks = _cmd_tokens(cmd)
+    if not toks:
+        return False
+    exe = os.path.basename(toks[0]).lower()
+    if exe == "login":
+        return True
+    if exe not in BARE_SHELL_BINS:
+        return False
+    # Interactive login shells have no script or -c/-ic/-lic command argument.
+    rest = toks[1:]
+    for arg in rest:
+        if arg in ("-c", "-ic", "-lic", "-lc", "-ilc"):
+            return False
+        if not arg.startswith("-"):
+            return False
+    return True
+
+
+def _is_agent_process(cmd: str) -> str:
+    toks = _cmd_tokens(cmd)
+    if not toks:
+        return ""
+    exe = os.path.basename(toks[0]).lower()
+    if exe in AGENT_BINS:
+        return exe
+    if exe in ("node", "bun", "deno", "python", "python3"):
+        for t in toks[1:4]:
+            base = os.path.basename(t).lower()
+            if base in AGENT_BINS or "antigravity" in base or base == "claude":
+                return base
+    return ""
+
+
+def _extract_agent_attach(cmd: str) -> tuple[str, bool] | None:
+    """Return (tmux_session_name, is_remote) if cmd attaches to a managed agent/worker tmux session."""
+    s = (cmd or "").strip()
+    if not s:
+        return None
+    # to-homebase attach <name>
+    m = re.search(r"\bto-homebase\b.*\battach\s+(['\"]?)([A-Za-z0-9._-]+)\1", s)
+    if m:
+        return m.group(2), True
+    # board worker attach <name>
+    m = re.search(r"\bboard\b.*\bworker\s+attach\s+(['\"]?)([A-Za-z0-9._-]+)\1", s)
+    if m:
+        raw = m.group(2)
+        return (raw if raw.startswith("w-") else f"w-{raw}"), False
+    # ssh ... tmux attach(-session)? -t [=]<target>
+    is_ssh = bool(re.match(r"^(?:/\S*/)?ssh\b", s))
+    m = re.search(r"\btmux\b.*\battach(?:-session)?\b.*?(?:-t\s+)(['\"]?)=?([A-Za-z0-9._-]+):?\1", s)
+    if m:
+        target = m.group(2)
+        if target.startswith(AGENT_TMUX_PREFIXES):
+            return target, is_ssh
+    return None
+
+
+def _extract_cmdline_session_ids(cmd: str) -> list[str]:
+    out: list[str] = []
+    for m in re.finditer(r"(?:--resume|--conversation|--session-id)\s+([0-9a-fA-F-]{8,36})", cmd or ""):
+        out.append(m.group(1))
+    return out
+
+
+def _is_protected(sess: dict, procs: list[dict], extra_protected: tuple[str, ...] = ()) -> str:
+    fields = [
+        str(sess.get("title") or ""),
+        str(sess.get("name") or ""),
+        str(sess.get("path") or ""),
+        *(str(p.get("cmd") or "") for p in procs),
+    ]
+    joined = "\n".join(fields)
+    low = joined.lower()
+    for pat in PROTECTED_EXACT:
+        if pat in low:
+            return pat
+    for pat in extra_protected:
+        p = pat.strip().lower()
+        if p and p in low:
+            return p
+    if PROTECTED_COLOR_RE.search(joined):
+        return "color"
+    return ""
+
+
+def _read_retired_markers(env: dict[str, str] | None = None) -> set[str]:
+    sdir = iterm_tab_title.state_dir(env)
+    if not sdir.is_dir():
+        return set()
+    out: set[str] = set()
+    with contextlib.suppress(OSError):
+        for p in sdir.glob("*.retired.json"):
+            out.add(p.name[:-len(".retired.json")])
+    return out
+
+
+def _read_moved_sessions(env: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ if env is None else env
+    dbp = Path(env.get("BOARD_DB") or (Path.home() / ".local" / "state" / "board" / "board.db")).expanduser()
+    if not dbp.is_file():
+        return {}
+    out: dict[str, str] = {}
+    with contextlib.suppress(sqlite3.Error, OSError), contextlib.closing(
+        sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.5)
+    ) as conn:
+        for sid, host in conn.execute("SELECT session_id, host FROM moved").fetchall():
+            if sid:
+                out[str(sid)] = str(host or "homebase")
+    return out
+
+
+def _live_local_tmux() -> set[str] | None:
+    tmux_bin = shutil.which("tmux") or "/opt/homebrew/bin/tmux"
+    if not os.path.isfile(tmux_bin):
+        return set()
+    try:
+        res = subprocess.run([tmux_bin, "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        if "no server running" in (res.stderr or "").lower() or "no current client" in (res.stderr or "").lower():
+            return set()
+        return set()
+    return {ln.strip() for ln in res.stdout.splitlines() if ln.strip()}
+
+
+def _live_remote_tmux(env: dict[str, str] | None = None) -> set[str] | None:
+    env = os.environ if env is None else env
+    host = (env.get("HOMEBASE_HOST") or "homebase").strip()
+    if not host:
+        return None
+    hb_up = Path(env.get("HOMEBASE_UP") or (BIN_DIR / "homebase-up"))
+    if hb_up.is_file() and os.access(hb_up, os.X_OK):
+        try:
+            if subprocess.run([str(hb_up), "-q", host], capture_output=True, timeout=3).returncode != 0:
+                return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    try:
+        res = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", host,
+             "export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; tmux list-sessions -F '#{session_name}' 2>/dev/null || true"],
+            capture_output=True, text=True, timeout=6,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return {ln.strip() for ln in res.stdout.splitlines() if ln.strip()}
+
+
+def classify_session(
+    sess: dict,
+    procs: list[dict],
+    *,
+    current_session_id: str = "",
+    live_local_tmux: set[str] | None = None,
+    live_remote_tmux: set[str] | None = None,
+    moved_sessions: dict[str, str] | None = None,
+    retired_marker_ids: set[str] | None = None,
+    extra_protected: tuple[str, ...] = (),
+) -> tuple[str, str]:
+    """Deterministically classify an iTerm2 session as ('retired'|'keep', reason).
+
+    Strictly protects the current session, protected tabs (color, JOLLY_PROTECTED_TABS),
+    any live agent or user command, and manual bare shells with no retired-agent evidence.
+    """
+    sid = norm_session_id(sess.get("session_id"))
+    if current_session_id and sid == norm_session_id(current_session_id):
+        return "keep", "current session"
+
+    prot = _is_protected(sess, procs, extra_protected=extra_protected)
+    if prot:
+        return "keep", f"protected ({prot})"
+
+    moved = moved_sessions or {}
+    retired_markers = retired_marker_ids or set()
+    tail = str(sess.get("screen_tail") or "")
+    tail_lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    bottom_text = "\n".join(tail_lines[-10:])
+
+    agents: list[tuple[str, str]] = []
+    attaches: list[tuple[str, bool]] = []
+    others: list[str] = []
+
+    # First pass: detect agents and agent-attaches so their wrapper shells (`zsh -lic ...`) aren't miscounted as `others`.
+    has_agent_or_attach = False
+    for p in procs:
+        cmd = str(p.get("cmd") or "")
+        ag = _is_agent_process(cmd)
+        if ag:
+            agents.append((ag, cmd))
+            has_agent_or_attach = True
+            continue
+        att = _extract_agent_attach(cmd)
+        if att:
+            attaches.append(att)
+            has_agent_or_attach = True
+
+    for p in procs:
+        cmd = str(p.get("cmd") or "")
+        if _is_bare_shell(cmd):
+            continue
+        if _is_agent_process(cmd) or _extract_agent_attach(cmd):
+            continue
+        # Ignore the login-shell wrapper (`zsh -lic ...`) or ssh parent when its child is an agent/attach we already classified.
+        if has_agent_or_attach:
+            toks = _cmd_tokens(cmd)
+            exe = os.path.basename(toks[0]).lower() if toks else ""
+            if exe in BARE_SHELL_BINS and any(t in ("-c", "-ic", "-lic", "-lc", "-ilc") for t in toks[1:3]):
+                continue
+        others.append(cmd[:80])
+
+    if others:
+        return "keep", f"live process: {others[0]}"
+
+    if agents:
+        for _ag, cmd in agents:
+            for csid in _extract_cmdline_session_ids(cmd):
+                if csid in moved:
+                    return "retired", f"agent session moved to {moved[csid]}"
+        if any(rx.search(bottom_text) for rx in HANDOFF_BANNER_RES):
+            return "retired", "completed handoff (close-tab banner at end of screen)"
+        m_hb = TO_HOMEBASE_DONE_RE.search(bottom_text)
+        if m_hb:
+            sid_prefix, remote_sess = m_hb.group(1), m_hb.group(2)
+            in_moved = any(k.startswith(sid_prefix) for k in moved)
+            on_remote = live_remote_tmux is not None and remote_sess in live_remote_tmux
+            if in_moved or on_remote:
+                return "retired", f"transferred to homebase ({remote_sess})"
+        return "keep", f"live agent: {agents[0][0]}"
+
+    if attaches:
+        for target, is_remote in attaches:
+            if is_remote:
+                if live_remote_tmux is None:
+                    return "keep", f"remote tmux unreachable ({target})"
+                if target in live_remote_tmux:
+                    return "keep", f"attached to live remote session {target}"
+            else:
+                if live_local_tmux is None:
+                    return "keep", f"local tmux unknown ({target})"
+                if target in live_local_tmux:
+                    return "keep", f"attached to live local session {target}"
+        return "retired", f"attached to dead session {attaches[0][0]}"
+
+    # Zero non-shell processes remain on the tty (either dead pane or bare shell).
+    tty = str(sess.get("tty") or "").strip()
+    if not tty or not procs:
+        return "retired", "session ended (no processes on tty)"
+
+    if sid and sid in retired_markers:
+        return "retired", "agent session ended (SessionEnd marker)"
+
+    title_and_name = f"{sess.get('title') or ''} {sess.get('name') or ''}".strip()
+    tm = AGENT_TMUX_TOKEN_RE.search(title_and_name)
+    if tm:
+        target = tm.group(1)
+        is_remote_pref = target.startswith(("hb-", "rs-", "agy-", "ragy-", "board-"))
+        if is_remote_pref:
+            if live_remote_tmux is None:
+                return "keep", f"remote tmux unreachable ({target})"
+            if target in live_remote_tmux:
+                return "keep", f"detached from live remote session {target}"
+            return "retired", f"exited dead remote session {target}"
+        if live_local_tmux is not None and target in live_local_tmux:
+            return "keep", f"detached from live local session {target}"
+        if live_remote_tmux is not None and target in live_remote_tmux:
+            return "keep", f"detached from live remote session {target}"
+        if live_local_tmux is not None and (live_remote_tmux is not None or not ATTACH_HEADER_RE.search(tail)):
+            return "retired", f"exited dead worker session {target}"
+
+    if any(rx.search(tail) for rx in HANDOFF_BANNER_RES):
+        return "retired", "completed self-resume handoff"
+    if TO_HOMEBASE_DONE_RE.search(tail):
+        return "retired", "completed to-homebase transfer"
+    if ATTACH_HEADER_RE.search(tail) and ATTACH_ENDED_RE.search(tail):
+        return "retired", "exited remote/worker attach"
+    if CLI_EXITED_RE.search(tail):
+        return "retired", "exited agent CLI session"
+
+    return "keep", "manual shell"
+
+
+def match_worker_session(sess: dict, procs: list[dict], worker_name: str, extra_protected: tuple[str, ...] = ()) -> bool:
+    """Return True if an iTerm2 session belongs to worker/tmux session `worker_name` (safely)."""
+    raw = (worker_name or "").strip()
+    if not raw:
+        return False
+    if _is_protected(sess, procs, extra_protected=extra_protected):
+        return False
+    candidates = {raw}
+    if raw.startswith("w-"):
+        candidates.add(raw[2:])
+    else:
+        candidates.add(f"w-{raw}")
+
+    # Direct attach process match (exact tmux session target)
+    for p in procs:
+        att = _extract_agent_attach(str(p.get("cmd") or ""))
+        if att:
+            target, _ = att
+            if target in candidates or (target.startswith("w-") and target[2:] in candidates):
+                return True
+
+    # If a live unrelated process or agent is running, do not match by title/screen alone.
+    for p in procs:
+        cmd = str(p.get("cmd") or "")
+        if not _is_bare_shell(cmd) and not _extract_agent_attach(cmd):
+            return False
+
+    # Title/name or attach screen tail match (whole token)
+    haystack = "\n".join([
+        str(sess.get("title") or ""),
+        str(sess.get("name") or ""),
+        str(sess.get("screen_tail") or ""),
+    ])
+    for cand in sorted(candidates, key=len, reverse=True):
+        if len(cand) < 3:
+            continue
+        # Only match full prefixed names in title/screen to avoid short generic word collisions.
+        if not cand.startswith(AGENT_TMUX_PREFIXES):
+            continue
+        if re.search(rf"(?<![A-Za-z0-9._-]){re.escape(cand)}(?![A-Za-z0-9._-])", haystack):
+            return True
+    return False
+
+
+def _kill_tty_processes(tty: str) -> bool:
+    """Terminate all processes on `tty` cleanly without prompting. Returns True when tty is empty."""
+    stty = short_tty(tty)
+    if not stty:
+        return True
+    me = os.getpid()
+    # Multiple rounds catch a login shell respawned by `; exec $SHELL -l`.
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGKILL, signal.SIGKILL):
+        procs = read_tty_processes(stty)
+        pids = [p["pid"] for p in procs if p["pid"] != me]
+        if not pids:
+            return True
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, sig)
+        time.sleep(0.3)
+    return not [p for p in read_tty_processes(stty) if p["pid"] != me]
+
+
+def _applescript_session_exists(sid: str) -> bool:
+    try:
+        res = subprocess.run(["osascript", "-e", ITERM_EXISTS_APPLESCRIPT, sid], capture_output=True, text=True, timeout=5)
+        return res.returncode == 0 and res.stdout.strip() == "yes"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _applescript_close_if_empty(sid: str, tty: str) -> bool:
+    if not _applescript_session_exists(sid):
+        return True
+    if tty and [p for p in read_tty_processes(tty) if p["pid"] != os.getpid()]:
+        return False
+    try:
+        res = subprocess.run(["osascript", "-e", ITERM_CLOSE_APPLESCRIPT, sid], capture_output=True, text=True, timeout=5)
+        return res.returncode == 0 and res.stdout.strip() in ("closed", "not found")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def close_sessions_now(targets: list[dict], env: dict[str, str] | None = None) -> dict:
+    """Close target iTerm2 sessions immediately with zero confirmation dialogs."""
+    env = os.environ if env is None else env
+    if not targets:
+        return {"ok": True, "closed": [], "failed": [], "method": "none"}
+    if not is_iterm_running(env):
+        return {"ok": True, "iterm_running": False, "closed": [], "failed": [], "method": "none"}
+
+    closed: list[str] = []
+    remaining = list(targets)
+    method = "none"
+
+    # Layer 1: Native iTerm2 Python API `async_close(force=True)` — guaranteed zero confirmation.
+    helper = iterm_helper_path(env)
+    if helper:
+        ids = [norm_session_id(t.get("session_id")) for t in remaining if norm_session_id(t.get("session_id"))]
+        if ids:
+            try:
+                res = subprocess.run([helper, "close", *ids], capture_output=True, text=True, timeout=10, env=env)
+                if res.returncode == 0 and res.stdout.strip():
+                    data = json.loads(res.stdout)
+                    api_closed = set(data.get("closed") or []) | set(data.get("not_found") or [])
+                    if api_closed:
+                        method = "iterm2-api"
+                        closed.extend([sid for sid in ids if sid in api_closed])
+                        remaining = [t for t in remaining if norm_session_id(t.get("session_id")) not in api_closed]
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+
+    # Layer 2: Fallback — terminate tty processes cleanly, then AppleScript close ONLY once tty is empty.
+    failed: list[str] = []
+    if remaining and env.get("CLOSE_TAB_NO_APPLESCRIPT") != "1":
+        for t in remaining:
+            sid = norm_session_id(t.get("session_id"))
+            tty = str(t.get("tty") or "")
+            empty = _kill_tty_processes(tty)
+            if empty and _applescript_close_if_empty(sid, tty):
+                closed.append(sid)
+                method = "tty+applescript" if method == "none" else f"{method}+fallback"
+            else:
+                failed.append(sid)
+    elif remaining:
+        failed.extend(norm_session_id(t.get("session_id")) for t in remaining)
+
+    return {"ok": not failed, "closed": closed, "failed": failed, "method": method}
+
+
+def schedule_delayed_close(targets: list[dict], delay: float, env: dict[str, str] | None = None) -> None:
+    """Spawn a detached worker that waits `delay` seconds and force-closes `targets`."""
+    env = os.environ if env is None else env
+    ids = [norm_session_id(t.get("session_id")) for t in targets if norm_session_id(t.get("session_id"))]
+    if not ids:
+        return
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--delay", "0", "--exec-after", str(max(0.0, float(delay)))]
+    for sid in ids:
+        cmd.extend(["--session", sid])
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=dict(env),
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Close iTerm2 sessions cleanly without confirmation, or prune retired agent tabs.")
+    ap.add_argument("--session", action="append", default=[], help="iTerm2 session UUID to close (repeatable)")
+    ap.add_argument("--tty", action="append", default=[], help="tty path or name (e.g. /dev/ttys003) to close (repeatable)")
+    ap.add_argument("--worker", action="append", default=[], help="worker/tmux session name (e.g. w-foo, hb-bar) to close (repeatable)")
+    ap.add_argument("--prune-retired", action="store_true", help="close ONLY stray retired/done agent tabs (strictly protects live & manual tabs)")
+    ap.add_argument("--delay", type=float, default=None, help="seconds to wait before closing (default 3s for current tab, 0s for other tabs)")
+    ap.add_argument("--dry-run", action="store_true", help="report what would be closed without closing anything")
+    ap.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+    ap.add_argument("--exec-after", type=float, default=0.0, help=argparse.SUPPRESS)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.exec_after > 0:
+        time.sleep(args.exec_after)
+
+    env = dict(os.environ)
+    cur_sid = norm_session_id(env.get("ITERM_SESSION_ID"))
+    extra_prot = tuple(x.strip() for x in (env.get("CLOSE_TAB_PROTECT") or "").split(",") if x.strip())
+
+    has_explicit_target = bool(args.session or args.tty or args.worker or args.prune_retired)
+
+    if not has_explicit_target:
+        if not cur_sid:
+            sys.stderr.write("close-tab: not running inside iTerm2\n")
+            return 1
+        sessions = list_iterm_sessions(env)
+        match = next((s for s in sessions if norm_session_id(s.get("session_id")) == cur_sid), None)
+        if not match:
+            sys.stderr.write(f"close-tab: session {cur_sid} not found\n")
+            return 1
+        if args.dry_run:
+            if args.json:
+                print(json.dumps({"ok": True, "dry_run": True, "targets": [{"session_id": cur_sid, "name": match.get("name", ""), "tty": match.get("tty", "")}]}))
+            else:
+                print(match.get("name") or cur_sid)
+            return 0
+        delay = DEFAULT_SELF_DELAY if args.delay is None else max(0.0, args.delay)
+        if delay > 0:
+            schedule_delayed_close([match], delay, env)
+            if args.json:
+                print(json.dumps({"ok": True, "scheduled": True, "delay": delay, "targets": [cur_sid]}))
+            return 0
+        res = close_sessions_now([match], env)
+        if args.json:
+            print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    if not is_iterm_running(env):
+        out = {"ok": True, "iterm_running": False, "closed": [], "kept": []}
+        if args.json:
+            print(json.dumps(out))
+        elif args.prune_retired or args.dry_run:
+            print("close-tab: iTerm2 is not running")
+        return 0
+
+    sessions = list_iterm_sessions(env)
+    procs_by_sid = {norm_session_id(s.get("session_id")): read_tty_processes(str(s.get("tty") or "")) for s in sessions}
+
+    targets: list[dict] = []
+    kept: list[dict] = []
+    seen_ids: set[str] = set()
+
+    if args.prune_retired:
+        live_local = _live_local_tmux()
+        live_remote = _live_remote_tmux(env)
+        moved = _read_moved_sessions(env)
+        retired_markers = _read_retired_markers(env)
+        for s in sessions:
+            sid = norm_session_id(s.get("session_id"))
+            verdict, reason = classify_session(
+                s,
+                procs_by_sid.get(sid, []),
+                current_session_id=cur_sid,
+                live_local_tmux=live_local,
+                live_remote_tmux=live_remote,
+                moved_sessions=moved,
+                retired_marker_ids=retired_markers,
+                extra_protected=extra_prot,
+            )
+            entry = {
+                "session_id": sid,
+                "name": s.get("name") or "",
+                "title": s.get("title") or "",
+                "tty": s.get("tty") or "",
+                "reason": reason,
+            }
+            if verdict == "retired":
+                if sid not in seen_ids:
+                    targets.append(entry)
+                    seen_ids.add(sid)
+            else:
+                kept.append(entry)
+
+    want_sids = {norm_session_id(x) for x in args.session if norm_session_id(x)}
+    want_ttys = {norm_tty(x) for x in args.tty if norm_tty(x)}
+    want_workers = [x.strip() for x in args.worker if x.strip()]
+
+    for s in sessions:
+        sid = norm_session_id(s.get("session_id"))
+        if sid in seen_ids:
+            continue
+        tty_n = norm_tty(s.get("tty"))
+        reason = ""
+        if sid in want_sids:
+            reason = f"matched --session {sid}"
+        elif tty_n and tty_n in want_ttys:
+            reason = f"matched --tty {tty_n}"
+        else:
+            for w in want_workers:
+                if match_worker_session(s, procs_by_sid.get(sid, []), w, extra_protected=extra_prot):
+                    reason = f"matched --worker {w}"
+                    break
+        if reason:
+            targets.append({
+                "session_id": sid,
+                "name": s.get("name") or "",
+                "title": s.get("title") or "",
+                "tty": s.get("tty") or "",
+                "reason": reason,
+            })
+            seen_ids.add(sid)
+
+    if args.dry_run:
+        payload = {"ok": True, "dry_run": True, "would_close": targets, "kept": kept}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            if not targets:
+                print(f"close-tab: 0 retired tabs to close ({len(kept)} kept)")
+            else:
+                for t in targets:
+                    print(f"would close {t['session_id']} ({t['title'] or t['name'] or t['tty']}): {t['reason']}")
+                if kept:
+                    print(f"kept {len(kept)} active/manual tab(s)")
+        return 0
+
+    self_targets = [t for t in targets if norm_session_id(t.get("session_id")) == cur_sid]
+    other_targets = [t for t in targets if norm_session_id(t.get("session_id")) != cur_sid]
+
+    closed_ids: list[str] = []
+    failed_ids: list[str] = []
+    scheduled_ids: list[str] = []
+    method = "none"
+
+    if other_targets:
+        other_delay = 0.0 if args.delay is None else max(0.0, args.delay)
+        if other_delay > 0:
+            schedule_delayed_close(other_targets, other_delay, env)
+            scheduled_ids.extend(t["session_id"] for t in other_targets)
+            method = "scheduled"
+        else:
+            res = close_sessions_now(other_targets, env)
+            closed_ids.extend(res.get("closed") or [])
+            failed_ids.extend(res.get("failed") or [])
+            method = res.get("method") or method
+
+    if self_targets:
+        self_delay = DEFAULT_SELF_DELAY if args.delay is None else max(0.0, args.delay)
+        if self_delay > 0:
+            schedule_delayed_close(self_targets, self_delay, env)
+            scheduled_ids.extend(t["session_id"] for t in self_targets)
+            method = "scheduled" if method == "none" else f"{method}+scheduled"
+        else:
+            res = close_sessions_now(self_targets, env)
+            closed_ids.extend(res.get("closed") or [])
+            failed_ids.extend(res.get("failed") or [])
+            method = res.get("method") or method
+
+    # Clean up retired marker files for closed sessions.
+    sdir = iterm_tab_title.state_dir(env)
+    for sid in closed_ids:
+        with contextlib.suppress(OSError):
+            (sdir / f"{sid}.retired.json").unlink(missing_ok=True)
+
+    payload = {
+        "ok": not failed_ids,
+        "closed": [t for t in targets if t["session_id"] in set(closed_ids)],
+        "scheduled": [t for t in targets if t["session_id"] in set(scheduled_ids)],
+        "failed": failed_ids,
+        "kept": kept,
+        "method": method,
+    }
+    if args.json:
+        print(json.dumps(payload))
+    else:
+        n_closed = len(closed_ids) + len(scheduled_ids)
+        if args.prune_retired:
+            print(f"close-tab: closed {n_closed} retired tab(s), kept {len(kept)} active/manual tab(s)")
+            for t in payload["closed"]:
+                print(f"  closed {t['title'] or t['name'] or t['session_id']} ({t['reason']})")
+        elif n_closed:
+            for t in payload["closed"]:
+                print(f"closed {t['title'] or t['name'] or t['session_id']} ({t['reason']})")
+            for t in payload["scheduled"]:
+                print(f"closing {t['title'] or t['name'] or t['session_id']} in {args.delay if args.delay is not None else DEFAULT_SELF_DELAY:g}s")
+    return 0 if not failed_ids else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
