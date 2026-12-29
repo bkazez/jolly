@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """The page's server (front/front.py) with a throwaway board behind it: who gets in, what reaches it, and what
 happens to Ben's words when homebase is away."""
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -69,7 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
     run = lambda *a, **e: subprocess.Popen([sys.executable, *a], env=dict(env, **e), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     def start_front():
         with front_log.open("ab") as lf:
-            return subprocess.Popen([sys.executable, ROOT / "front/front.py"], env=dict(env, HOST="127.0.0.1", PORT=str(there), BOARD_DATA=f"{tmp}/data", BOARD_NO_FFMPEG="1"), stdout=subprocess.DEVNULL, stderr=lf)
+            return subprocess.Popen([sys.executable, ROOT / "front/front.py"], env=dict(env, HOST="127.0.0.1", PORT=str(there), BOARD_DATA=f"{tmp}/data", BOARD_NO_FFMPEG="1", REVIEW_WEBHOOK_SECRET="front-att-secret-123"), stdout=subprocess.DEVNULL, stderr=lf)
     def stop_proc(p):
         p.terminate()
         try:
@@ -417,6 +419,29 @@ with tempfile.TemporaryDirectory() as tmp:
         check("Board.answer preserves X-Dictation-Status header for front pass_on",
               bool(ans_holder) and ans_holder[0] and ans_holder[0].get("headers") == {"X-Dictation-Status": "silent-mic"},
               ans_holder)
+
+        # Signed /api/attention/events webhook through front -> publish -> homebase board
+        att_body = json.dumps({
+            "event_type": "item.opened",
+            "item": {
+                "uid": "front-rev-1",
+                "kind": "audio_review",
+                "subject_key": "mix:front-test",
+                "owner": "continuo.fm",
+                "title": "Front pub-sub round trip",
+                "summary": "Delivered via front.py HMAC bridge",
+                "payload": {"choices": ["A", "B"]},
+            },
+        }).encode("utf-8")
+        att_sig = "sha256=" + hmac.new(b"front-att-secret-123", att_body, hashlib.sha256).hexdigest()
+        r_att_no, _ = ask(there, "POST", "/api/attention/events", att_body, {"Content-Type": "application/json"})
+        r_att_bad, _ = ask(there, "POST", "/api/attention/events", att_body, {"Content-Type": "application/json", "X-Continuo-Signature": "sha256=" + "0" * 64})
+        r_att_ok, b_att_ok = ask(there, "POST", "/api/attention/events", att_body, {"Content-Type": "application/json", "X-Continuo-Signature": att_sig, "X-Continuo-Event": "item.opened"})
+        att_home = json.loads(board("attention", "ls", "--source", "continuo.fm", "--json")).get("items", [])
+        check("front verifies X-Continuo-Signature on POST /api/attention/events and forwards to homebase board",
+              r_att_no.status == 403 and r_att_bad.status == 403 and r_att_ok.status == 200
+              and any(it["uid"] == "cnt-front-rev-1" and it["title"] == "Front pub-sub round trip" for it in att_home),
+              {"no": r_att_no.status, "bad": r_att_bad.status, "ok": (r_att_ok.status, b_att_ok[:160]), "home": att_home})
 
         stop_proc(home)
         stop_proc(front); front = start_front()

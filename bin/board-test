@@ -11,6 +11,7 @@ import concurrent.futures
 import contextlib
 import gzip
 import hashlib
+import hmac
 import importlib.machinery
 import importlib.util
 import json
@@ -6036,5 +6037,294 @@ with tempfile.TemporaryDirectory() as qtmp:
                     with contextlib.suppress(OSError):
                         if p.stat().st_mtime > time.time() - 120:
                             p.unlink(missing_ok=True)
+
+# 31. Canonical attention_items state machine: subject_key auto-supersede, owner-scoped write guard,
+#     source isolation, signed /api/attention/events webhook, SessionStart [PLATE] hook,
+#     JSONL cross-host sync, backfill-posts, and HTTP /resolve + /dismiss (#6586/#6592)
+with tempfile.TemporaryDirectory() as atmp:
+    a_dir = Path(atmp)
+    a_secret = "att-test-webhook-secret-998877"
+    a_env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("ANTIGRAVITY_", "AGY_"))
+        and k not in ("CLAUDE_CODE_SESSION_ID", "LC_CLAUDE_SESSION_ID", "BOARD_TOOL", "BOARD_START", "BOARD_WORKER", "BOARD_CAPTURE_CHAT", "TMUX", "TMUX_PANE")
+    }
+    a_env.update(
+        BOARD_DB=str(a_dir / "att.db"),
+        BOARD_SHARE_DIR=str(a_dir / "share"),
+        BOARD_HOST="homebase",
+        BOARD_AGENT="att-tester",
+        BOARD_WAKE="off",
+        BOARD_NO_OPEN="1",
+        BOARD_NO_OS_SCAN="1",
+        BOARD_NO_TMUX="1",
+        BOARD_NO_SYNC="1",
+        BOARD_NO_CONTINUO="1",
+        BOARD_NO_SCRIPTS="1",
+        BOARD_NO_AUTO_REAP="1",
+        BOARD_NO_OPS_PROBE="1",
+        BOARD_NO_REMOTE_PROBE="1",
+        DISPATCH_IGNORE_LOAD="1",
+        BOARD_REVIEW_WEBHOOK_SECRET=a_secret,
+        TMUX_TMPDIR=str(a_dir / "tmux"),
+    )
+    a_peer_env = {
+        **a_env,
+        "BOARD_DB": str(a_dir / "att-peer.db"),
+        "BOARD_HOST": "peer-laptop",
+    }
+    (a_dir / "tmux").mkdir(parents=True, exist_ok=True)
+
+    # 31a. open + subject_key auto-supersede by same owner
+    a1 = json.loads(run(
+        a_env, "attention", "open", "--title", "Mix balance v1 for Tommy",
+        "--kind", "audio_review", "--subject-key", "mix:tommy:v1",
+        "--owner", "mix-agent", "--priority", "normal",
+        "--summary", "First balance pass", "--json",
+    ).stdout)
+    a2 = json.loads(run(
+        a_env, "attention", "open", "--title", "Mix balance v2 for Tommy",
+        "--kind", "audio_review", "--subject-key", "mix:tommy:v1",
+        "--owner", "mix-agent", "--priority", "urgent",
+        "--due", "2026-12-30T18:00:00Z", "--summary", "Updated balance pass", "--json",
+    ).stdout)
+    a1_after = json.loads(run(a_env, "attention", "show", a1["uid"], "--json").stdout)
+    open_list = json.loads(run(a_env, "attention", "ls", "--json").stdout)["items"]
+    check(
+        "attention open auto-supersedes prior open item with same subject_key by same owner",
+        a1["created"] is True
+        and a2["created"] is True
+        and a1["uid"] in a2["superseded"]
+        and a1_after["status"] == "superseded"
+        and a1_after["superseded_by"] == a2["uid"]
+        and [it["uid"] for it in open_list] == [a2["uid"]],
+        {"a1": a1_after["status"], "sup": a2["superseded"], "open": [it["uid"] for it in open_list]},
+    )
+
+    # 31b. Owner-scoped write guard: cross-owner withdraw / update / supersede MUST be refused;
+    #      same owner and ben succeed.
+    bad_wd = run(a_env, "attention", "withdraw", a2["uid"], "--as", "rogue-agent", "--reason", "steal", expect_ok=False)
+    bad_up = run(a_env, "attention", "update", a2["uid"], "--as", "rogue-agent", "--title", "Hijacked", expect_ok=False)
+    bad_sup = run(
+        a_env, "attention", "open", "--title", "Hijack subject",
+        "--subject-key", "mix:tommy:v1", "--owner", "rogue-agent", "--as", "rogue-agent",
+        expect_ok=False,
+    )
+    ok_up = json.loads(run(a_env, "attention", "update", a2["uid"], "--as", "mix-agent", "--summary", "Owner edited summary", "--json").stdout)
+    a3 = json.loads(run(a_env, "attention", "open", "--title", "Owner withdraw test", "--owner", "mix-agent", "--json").stdout)
+    ok_wd_ben = json.loads(run(a_env, "attention", "withdraw", a3["uid"], "--as", "ben", "--reason", "Ben dismissed", "--json").stdout)
+    check(
+        "attention ownership guard refuses cross-owner withdraw/update/supersede while allowing owner and ben",
+        bad_wd.returncode != 0 and "ownership guard" in bad_wd.stderr
+        and bad_up.returncode != 0 and "ownership guard" in bad_up.stderr
+        and bad_sup.returncode != 0 and "ownership guard" in bad_sup.stderr
+        and ok_up["summary"] == "Owner edited summary"
+        and ok_wd_ben["status"] == "withdrawn" and ok_wd_ben["resolved_by"] == "ben",
+        {"wd": bad_wd.stderr, "up": bad_up.stderr, "sup": bad_sup.stderr},
+    )
+
+    # 31c. sync-source isolation across sources (tournee prune-missing never touches jolly/manager)
+    run(a_env, "attention", "sync-source", "--source", "manager", "--owner", "manager", "--prune-missing",
+        stdin=json.dumps([{"title": "Sign SI-550 filing", "subject_key": "manager:issue:42", "source_ref": "https://github.com/bkazez/manager/issues/42", "kind": "venture"}]))
+    s_t1 = json.loads(run(
+        a_env, "attention", "sync-source", "--source", "tournee", "--owner", "tournee", "--prune-missing", "--json",
+        stdin=json.dumps([
+            {"title": "Confirm Bologna hotel", "subject_key": "travel:due:bologna", "source_ref": "tournee:due:bologna", "kind": "travel", "due_at": "2026-12-31T12:00:00Z"},
+            {"title": "Pick Zurich train", "subject_key": "travel:due:zurich", "source_ref": "tournee:due:zurich", "kind": "travel"},
+        ]),
+    ).stdout)
+    s_t2 = json.loads(run(
+        a_env, "attention", "sync-source", "--source", "tournee", "--owner", "tournee", "--prune-missing", "--json",
+        stdin=json.dumps([
+            {"title": "Confirm Bologna hotel", "subject_key": "travel:due:bologna", "source_ref": "tournee:due:bologna", "kind": "travel", "due_at": "2026-12-31T12:00:00Z"},
+        ]),
+    ).stdout)
+    open_after_sync = json.loads(run(a_env, "attention", "ls", "--json").stdout)["items"]
+    open_sources = sorted(it["source_system"] for it in open_after_sync)
+    open_titles = {it["title"] for it in open_after_sync}
+    check(
+        "attention sync-source prunes only its own source_system and never touches other sources",
+        s_t1["opened"] == 2 and s_t2["updated"] == 1 and s_t2["withdrawn"] == 1
+        and open_sources == ["jolly", "manager", "tournee"]
+        and "Sign SI-550 filing" in open_titles
+        and "Confirm Bologna hotel" in open_titles
+        and "Pick Zurich train" not in open_titles
+        and "Mix balance v2 for Tommy" in open_titles,
+        {"s_t1": s_t1, "s_t2": s_t2, "sources": open_sources, "titles": sorted(open_titles)},
+    )
+
+    # 31d. SessionStart [PLATE] hook surfaces open plate with source counts
+    ss_out = json.loads(run(
+        a_env, "hook", "--event", "SessionStart",
+        stdin=json.dumps({"session_id": "att-sess-1", "cwd": "/tmp/tournee", "hook_event_name": "SessionStart"}),
+    ).stdout)
+    ss_ctx = ss_out.get("hookSpecificOutput", {}).get("additionalContext", "")
+    plate_txt = run(a_env, "attention", "plate", "--compact").stdout
+    check(
+        "SessionStart hook injects [PLATE] summary across all sources and `board attention plate` lists open items",
+        "[PLATE] 3 open item(s) on Ben's plate" in ss_ctx
+        and "jolly:1" in ss_ctx and "manager:1" in ss_ctx and "tournee:1" in ss_ctx
+        and "never withdraw another agent's live item" in ss_ctx
+        and "Mix balance v2 for Tommy" in plate_txt
+        and "Confirm Bologna hotel" in plate_txt,
+        {"ctx": ss_ctx[:300], "plate": plate_txt[:300]},
+    )
+
+    # 31e. backfill-posts retires stale pre-cutoff posts and opens live recent posts
+    bf_db = a_dir / "backfill.db"
+    bf_env = {**a_env, "BOARD_DB": str(bf_db)}
+    p_old = json.loads(run(bf_env, "post", "-b", "team", "--from", "old-bot", "--plan", "--json", "@ben stale Dec 23 plan").stdout)
+    p_ans = json.loads(run(bf_env, "post", "-b", "team", "--from", "old-bot", "--needs-reply", "--json", "@ben old question answered later").stdout)
+    p_ben_later = json.loads(run(bf_env, "post", "-b", "team", "--from", "ben", "--reply", str(p_ans["id"]), "--json", "already handled").stdout)
+    p_live = json.loads(run(bf_env, "post", "-b", "team", "--from", "live-bot", "--needs-reply", "--json", "@ben live question today").stdout)
+    # Clear auto-created attention_items and backdate old posts to simulate pre-attention DB
+    with contextlib.closing(sqlite3.connect(bf_db)) as bc:
+        bc.execute("DELETE FROM attention_items")
+        bc.execute("UPDATE posts SET created_at = '2026-12-23T12:00:00Z' WHERE id IN (?, ?)", (p_old["id"], p_ans["id"]))
+        bc.execute("UPDATE posts SET parent_id = NULL WHERE id = ?", (p_ben_later["id"],))
+        bc.commit()
+    bf_dry = json.loads(run(bf_env, "attention", "backfill-posts", "--stale-before", "2026-12-25T00:00:00Z", "--dry-run", "--json").stdout)
+    bf_live = json.loads(run(bf_env, "attention", "backfill-posts", "--stale-before", "2026-12-25T00:00:00Z", "--json").stdout)
+    bf_open = json.loads(run(bf_env, "attention", "ls", "--json").stdout)["items"]
+    bf_all = {it["source_ref"]: it["status"] for it in json.loads(run(bf_env, "attention", "ls", "--all", "--json").stdout)["items"]}
+    check(
+        "attention backfill-posts retires stale Dec 23-24 asks (expired/superseded) while opening live recent asks",
+        bf_dry["dry_run"] is True and bf_dry["cleaned_count"] == 2 and bf_dry["opened_count"] == 1
+        and bf_live["cleaned_count"] == 2 and bf_live["opened_count"] == 1
+        and [it["source_ref"] for it in bf_open] == [f"post:{p_live['id']}"]
+        and bf_all.get(f"post:{p_old['id']}") == "expired"
+        and bf_all.get(f"post:{p_ans['id']}") == "superseded",
+        {"dry": bf_dry, "live": bf_live, "all": bf_all},
+    )
+
+    # 31f. JSONL cross-host sync propagates attention_items (open + updates + resolutions)
+    run(a_peer_env, "import", stdin=run(a_env, "export").stdout)
+    peer_open_1 = json.loads(run(a_peer_env, "attention", "ls", "--json").stdout)["items"]
+    peer_all_1 = {it["uid"]: it["status"] for it in json.loads(run(a_peer_env, "attention", "ls", "--all", "--json").stdout)["items"]}
+    check(
+        "cross-host JSONL export/import propagates attention_items and statuses cleanly",
+        len(peer_open_1) == 3
+        and peer_all_1.get(a1["uid"]) == "superseded"
+        and peer_all_1.get(a3["uid"]) == "withdrawn"
+        and peer_all_1.get(a2["uid"]) == "open",
+        {"open": len(peer_open_1), "all": peer_all_1},
+    )
+
+    # 31g. HTTP server: signed /api/attention/events webhook (valid accepted, bad/missing rejected 403),
+    #      GET /api/attention, POST /api/attention/<uid>/resolve (including linked board post reply),
+    #      and POST /api/attention/<uid>/dismiss (plus unauthorized 403 and missing 404).
+    linked_post = json.loads(run(a_env, "post", "-b", "team", "--from", "mix-agent", "--needs-reply", "--json", "@ben Approve hall tail?").stdout)
+    linked_att = [it for it in json.loads(run(a_env, "attention", "ls", "--json").stdout)["items"] if it["source_ref"] == f"post:{linked_post['id']}"][0]
+    with socket.create_server(("127.0.0.1", 0)) as _as:
+        a_port = _as.getsockname()[1]
+    a_srv = subprocess.Popen(
+        [sys.executable, str(BOARD), "serve", "--port", str(a_port), "--no-open"],
+        env=a_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        a_ready = False
+        for _ in range(100):
+            if a_srv.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{a_port}/api/version", timeout=2) as r:
+                    if r.status == 200:
+                        a_ready = True
+                        break
+            except Exception:
+                time.sleep(0.1)
+        if not a_ready:
+            a_srv.terminate()
+            _, err_a = a_srv.communicate(timeout=5)
+            raise RuntimeError(f"a_srv failed to become ready on port {a_port}: rc={a_srv.returncode} stderr={err_a[-400:]!r}")
+
+        def a_req(method, path, payload=None, extra_headers=None, raw_body=None):
+            data = raw_body if raw_body is not None else (json.dumps(payload).encode("utf-8") if payload is not None else None)
+            hdrs = {"Origin": f"http://127.0.0.1:{a_port}"}
+            if data is not None:
+                hdrs["Content-Type"] = "application/json"
+            if extra_headers:
+                hdrs.update(extra_headers)
+            req = urllib.request.Request(f"http://127.0.0.1:{a_port}{path}", data=data, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode("utf-8") or "{}")
+
+        ev_open_body = json.dumps({
+            "event_type": "item.opened",
+            "item": {
+                "uid": "rev-42",
+                "kind": "audio_review",
+                "subject_key": "mix:scarlatti:take1",
+                "owner": "continuo.fm",
+                "source_ref": "continuo:rev-42",
+                "priority": "urgent",
+                "title": "Scarlatti blind A/B",
+                "summary": "Pick warmer hall at 0:18",
+                "payload": {"choices": ["Take A", "Take B"], "url": "https://continuo.fm/benkazez/review"},
+            },
+        }).encode("utf-8")
+        good_sig = "sha256=" + hmac.new(a_secret.encode("utf-8"), ev_open_body, hashlib.sha256).hexdigest()
+        bad_sig = "sha256=" + ("0" * 64)
+
+        st_nosig, _ = a_req("POST", "/api/attention/events", raw_body=ev_open_body, extra_headers={"User-Agent": "continuo-attention-pubsub/1"})
+        st_badsig, _ = a_req("POST", "/api/attention/events", raw_body=ev_open_body, extra_headers={"User-Agent": "continuo-attention-pubsub/1", "X-Continuo-Signature": bad_sig})
+        st_oksig, d_oksig = a_req("POST", "/api/attention/events", raw_body=ev_open_body, extra_headers={"User-Agent": "continuo-attention-pubsub/1", "X-Continuo-Signature": good_sig, "X-Continuo-Event": "item.opened"})
+
+        st_get, d_get = a_req("GET", "/api/attention?source=continuo.fm")
+        cnt_uid = d_oksig.get("item", {}).get("uid", "")
+
+        # Signed item.resolved event closes the continuo.fm item cleanly
+        ev_res_body = json.dumps({
+            "event_type": "item.resolved",
+            "item": {"uid": "rev-42", "resolved_by": "ben"},
+            "resolution": {"choice": "Take B", "answer": "Take B feels closer"},
+        }).encode("utf-8")
+        good_res_sig = "sha256=" + hmac.new(a_secret.encode("utf-8"), ev_res_body, hashlib.sha256).hexdigest()
+        st_ev_res, d_ev_res = a_req("POST", "/api/attention/events", raw_body=ev_res_body, extra_headers={"User-Agent": "continuo-attention-pubsub/1", "X-Continuo-Signature": good_res_sig})
+
+        # HTTP /resolve on linked board post creates Ben's reply post and marks attention item answered
+        st_res, d_res = a_req("POST", f"/api/attention/{linked_att['uid']}/resolve", {"answer": "Yes, ship the hall tail", "choice": "Approve"})
+        # HTTP /dismiss enforces ownership guard (403 for rogue actor), allows ben (200), 404 on unknown uid
+        st_dis_403, _ = a_req("POST", f"/api/attention/{a2['uid']}/dismiss", {"actor": "rogue-agent", "reason": "nope"})
+        st_dis_200, d_dis_200 = a_req("POST", f"/api/attention/{a2['uid']}/dismiss", {"actor": "ben", "reason": "not needed"})
+        st_dis_404, _ = a_req("POST", "/api/attention/att-does-not-exist/dismiss", {"actor": "ben"})
+
+        check(
+            "HTTP /api/attention/events enforces HMAC-SHA256 signatures and applies opened/resolved events",
+            st_nosig == 403 and st_badsig == 403 and st_oksig == 200
+            and cnt_uid == "cnt-rev-42"
+            and st_get == 200 and any(it["uid"] == "cnt-rev-42" for it in d_get.get("items", []))
+            and st_ev_res == 200 and d_ev_res.get("item", {}).get("status") == "answered"
+            and d_ev_res.get("item", {}).get("resolution", {}).get("choice") == "Take B",
+            {"nosig": st_nosig, "badsig": st_badsig, "ok": (st_oksig, cnt_uid), "ev_res": (st_ev_res, d_ev_res)},
+        )
+        check(
+            "HTTP /api/attention/<uid>/resolve posts reply on linked board thread and /dismiss enforces ownership + 404",
+            st_res == 200 and d_res.get("item", {}).get("status") == "answered"
+            and d_res.get("reply_post") is not None
+            and d_res["reply_post"]["parent_id"] == linked_post["id"]
+            and "Approve" in d_res["reply_post"]["body"]
+            and st_dis_403 == 403
+            and st_dis_200 == 200 and d_dis_200.get("item", {}).get("status") == "withdrawn"
+            and st_dis_404 == 404,
+            {"res": (st_res, d_res), "dis": (st_dis_403, st_dis_200, st_dis_404)},
+        )
+    finally:
+        a_srv.terminate()
+        a_srv.wait(timeout=5)
+
+    # Re-sync updated resolutions/withdrawals to peer and verify LWW propagation
+    run(a_peer_env, "import", stdin=run(a_env, "export").stdout)
+    peer_all_2 = {it["uid"]: it["status"] for it in json.loads(run(a_peer_env, "attention", "ls", "--all", "--json").stdout)["items"]}
+    check(
+        "cross-host JSONL sync propagates HTTP-driven webhook and dismiss transitions via LWW updated_at",
+        peer_all_2.get("cnt-rev-42") == "answered"
+        and peer_all_2.get(a2["uid"]) == "withdrawn"
+        and peer_all_2.get(linked_att["uid"]) == "answered",
+        peer_all_2,
+    )
 
 sys.exit(1 if failures else 0)

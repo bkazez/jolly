@@ -4600,8 +4600,8 @@ function attentionItemHtml(it, byId) {
   const postId = Number(payload.post_id || 0);
   const linkedPost = postId > 0 ? byId.get(postId) : null;
   const channel = String(payload.channel || linkedPost?.channel || '').trim();
-  const roomJump = (postId > 0 && channel)
-    ? `<button type="button" class="msg-room" data-go="${postId}" title="Open in #${esc(channel)}">#${esc(channel)}</button>`
+  const roomAction = (postId > 0 && channel)
+    ? `<button type="button" class="att-btn att-btn-quiet" data-go="${postId}" title="Open in #${esc(channel)}">#${esc(channel)}</button>`
     : '';
   const ownerBit = it.owner && it.owner !== srcRaw && it.owner !== 'jolly'
     ? `<span class="att-owner">${shortName(it.owner)}</span>`
@@ -4638,6 +4638,7 @@ function attentionItemHtml(it, byId) {
     ? `<div class="att-actions">
         <button type="button" class="att-btn" data-att-reply-toggle="${esc(it.uid)}">Reply</button>
         <button type="button" class="att-btn att-btn-quiet" data-att-dismiss="${esc(it.uid)}">Dismiss</button>
+        ${roomAction}
         ${extLinkHtml}
       </div>
       <form class="att-reply-form" data-att-reply-form="${esc(it.uid)}" hidden>
@@ -4647,7 +4648,7 @@ function attentionItemHtml(it, byId) {
           <button type="button" class="att-btn att-btn-quiet" data-att-reply-cancel="${esc(it.uid)}">Cancel</button>
         </div>
       </form>`
-    : (extLinkHtml ? `<div class="att-actions">${extLinkHtml}</div>` : '');
+    : ((roomAction || extLinkHtml) ? `<div class="att-actions">${roomAction}${extLinkHtml}</div>` : '');
 
   return `<li class="att-item" data-id="att:${esc(it.uid)}" data-att-uid="${esc(it.uid)}">
     <div class="att-head">
@@ -4655,7 +4656,6 @@ function attentionItemHtml(it, byId) {
         <span class="att-src">${esc(srcLabel)}</span>
         <span class="att-kind">${esc(kindLabel)}</span>
         ${ownerBit}
-        ${roomJump}
       </span>
       <span class="att-head-right">
         ${dueHtml}
