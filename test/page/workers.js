@@ -485,6 +485,58 @@ const assert = require('assert');
     ]);
     await page.waitForFunction(() => document.getElementById('worker-tail').textContent.includes('ECHO:ping direct from browser'), { timeout: 5000 });
 
+    // Worker tail bidirectional scroll check (#7174): sending while scrolled up keeps scrollTop; sending at bottom follows end
+    const workerScroll = await page.evaluate(async () => {
+      const origFetch = window.fetch.bind(window);
+      const filler = Array.from({ length: 80 }, (_, i) => `history line ${i + 1}`).join('\n');
+      window.fetch = async (...args) => {
+        const res = await origFetch(...args);
+        const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
+        if (url.includes('/api/workers/demo/tail') && res.ok) {
+          const d = await res.json();
+          d.tail = `${filler}\n${d.tail || ''}`;
+          return new Response(JSON.stringify(d), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return res;
+      };
+      try {
+        await refreshWorkerTail(true);
+        const tail = document.getElementById('worker-tail');
+        tail.scrollTop = 120;
+        const beforeUp = Math.round(tail.scrollTop);
+        const waitForText = async (needle) => {
+          const deadline = Date.now() + 4000;
+          while (Date.now() < deadline) {
+            if (tail.textContent.includes(needle)) return true;
+            await new Promise((r) => setTimeout(r, 150));
+          }
+          return tail.textContent.includes(needle);
+        };
+        const ta = document.getElementById('msg-input');
+        ta.value = 'scrolled-up-worker-ping';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('compose-bar').requestSubmit();
+        const hasUp = await waitForText('ECHO:scrolled-up-worker-ping');
+        const afterUp = Math.round(tail.scrollTop);
+        const upGap = Math.round(tail.scrollHeight - tail.scrollTop - tail.clientHeight);
+        // Now scroll to bottom and send again -> should stay at bottom
+        tail.scrollTop = tail.scrollHeight;
+        await new Promise((r) => setTimeout(r, 60));
+        ta.value = 'at-bottom-worker-ping';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('compose-bar').requestSubmit();
+        const hasBottom = await waitForText('ECHO:at-bottom-worker-ping');
+        const bottomGap = Math.round(tail.scrollHeight - tail.scrollTop - tail.clientHeight);
+        return { beforeUp, afterUp, upGap, bottomGap, hasUp, hasBottom };
+      } finally {
+        window.fetch = origFetch;
+      }
+    });
+    assert(workerScroll.hasUp && workerScroll.hasBottom
+      && Math.abs(workerScroll.afterUp - workerScroll.beforeUp) <= 2 && workerScroll.upGap > 100
+      && workerScroll.bottomGap < 40,
+      `worker tail scroll preservation failed: ${JSON.stringify(workerScroll)}`);
+
     // Clicking "Post in #team" switches cleanly to #team, preserves unsent draft, and clears worker composer styling
     await page.type('#msg-input', 'draft meant for room');
     await page.click('#compose-to-room');

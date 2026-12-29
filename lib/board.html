@@ -4323,7 +4323,18 @@ const waits = (p) => (DATA.waiting || []).includes(p.id)
   && !(DATA.posts || []).some((b) => b.parent_id === p.id && (b.author || '').toLowerCase() === ME_LOWER);
 // Drawing all of a room's thousand messages again for each new one took a Mac two seconds, and a phone longer.
 const SHOWN = 60;
-let shown = SHOWN, shownIn = '', earlier = false, goingToEnd = false;
+let shown = SHOWN, shownIn = '', earlier = false, goingToEnd = false, goingToEndRaf = 0;
+function cancelGoingToEnd() {
+  goingToEnd = false;
+  if (goingToEndRaf) {
+    cancelAnimationFrame(goingToEndRaf);
+    goingToEndRaf = 0;
+  }
+}
+function isNearBottom(el = $('stream'), threshold = 30) {
+  if (!el || !el.clientHeight) return true;
+  return (el.scrollHeight - el.scrollTop - el.clientHeight) < threshold;
+}
 function showEarlier() {
   if (!earlier || goingToEnd || state.query) return;
   const stream = $('stream'), fromEnd = stream.scrollHeight - stream.scrollTop;
@@ -4446,7 +4457,7 @@ function renderChat(posts, scrollToBottom) {
   }
 
   const stream = $('stream');
-  const nearBottom = (stream.scrollHeight - stream.scrollTop - stream.clientHeight) < 30;
+  const nearBottom = isNearBottom(stream, 30);
 
   renderScope(posts);
   renderBenFilter(posts);
@@ -4467,12 +4478,27 @@ function renderChat(posts, scrollToBottom) {
   highlightFound();
 
   if (state.room === FOR_YOU && state.benFilter === 'needs-reply' && !state.query) {
-    if (scrollToBottom) stream.scrollTop = 0;
+    if (scrollToBottom === true) stream.scrollTop = 0;
     return;
   }
-  if (scrollToBottom || (nearBottom && !scrolling() && !isMediaPlaying() && !(state.replyTo && !state.replyTo.auto))) {
+  if (scrollToBottom === 'keep') {
+    cancelGoingToEnd();
+    return;
+  }
+  if (scrollToBottom === true || (nearBottom && !scrolling() && !isMediaPlaying() && !(state.replyTo && !state.replyTo.auto))) {
+    cancelGoingToEnd();
     goingToEnd = true;
-    requestAnimationFrame(() => { stream.scrollTop = stream.scrollHeight; notePlace(); requestAnimationFrame(() => { goingToEnd = false; }); });
+    goingToEndRaf = requestAnimationFrame(() => {
+      goingToEndRaf = 0;
+      stream.scrollTop = stream.scrollHeight;
+      notePlace();
+      goingToEndRaf = requestAnimationFrame(() => {
+        goingToEndRaf = 0;
+        goingToEnd = false;
+      });
+    });
+  } else if (stream.clientHeight && (!place.height || stream.clientHeight === place.height)) {
+    notePlace();
   }
 }
 
@@ -6212,7 +6238,7 @@ function openWorker(name, host = '', { push = true, from = '' } = {}) {
   refreshWorkerTail(true);
   if (workerPoll) clearInterval(workerPoll);
   workerPoll = setInterval(() => { if (state.worker && document.visibilityState === 'visible') refreshWorkerTail(false); }, 2000);
-  if (LIVE && !isMobileDevice()) $('msg-input').focus();
+  if (LIVE && !isMobileDevice()) $('msg-input').focus({ preventScroll: true });
 }
 
 const WIDE_2_MQ = matchMedia('(min-width: 1100px)');
@@ -6319,7 +6345,7 @@ function render(scrollToBottom = false) {
   }
   if (LIVE) composeBar.hidden = false;
   renderReplyBanner();
-  renderChat(posts, scrollToBottom && state.view === 'room');
+  renderChat(posts, scrollToBottom === 'keep' ? 'keep' : (Boolean(scrollToBottom) && state.view === 'room'));
 }
 
 let lastVersion = DATA.version || '';
@@ -6431,15 +6457,17 @@ function startReply(id, author, { fromBottom = false } = {}) {
   requestAnimationFrame(() => ensureReplyVisible());
 }
 
-$('stream').addEventListener('touchstart', () => { touching = true; clearReplyVisibility(); }, { passive: true });
-$('stream').addEventListener('wheel', clearReplyVisibility, { passive: true });
+$('stream').addEventListener('touchstart', () => { touching = true; clearReplyVisibility(); cancelGoingToEnd(); }, { passive: true });
+$('stream').addEventListener('wheel', () => { clearReplyVisibility(); cancelGoingToEnd(); }, { passive: true });
 for (const end of ['touchend', 'touchcancel']) $('stream').addEventListener(end, () => { touching = false; movedAt = Date.now(); }, { passive: true });
 $('stream').addEventListener('scroll', () => { movedAt = Date.now(); }, { passive: true });
 
 // Whatever makes the list taller or shorter (the text box, the reply line, the keyboard), its end stays in view, and a line he scrolled back to stays put.
-const place = { top: 0, height: 0 };
+const place = { top: 0, height: 0, scrollHeight: 0 };
 function notePlace() {
-  Object.assign(place, { top: $('stream').scrollTop, height: $('stream').clientHeight });
+  const stream = $('stream');
+  if (!stream || !stream.clientHeight) return;
+  Object.assign(place, { top: stream.scrollTop, height: stream.clientHeight, scrollHeight: stream.scrollHeight });
 }
 function holdPlace() {
   const stream = $('stream');
@@ -6449,12 +6477,26 @@ function holdPlace() {
   if (replyKeepVisible && !touching && ensureReplyVisible()) return;
   const replyEl = (state.replyTo && !state.replyTo.auto) ? document.querySelector(`#msgs > .msg[data-id="${state.replyTo.id}"]`) : null;
   const holdReply = !!(replyEl && replyEl !== $('msgs')?.lastElementChild);
-  const atEnd = goingToEnd || (!holdReply && stream.scrollHeight - place.top - place.height < 40);
+  const refScrollHeight = place.scrollHeight || stream.scrollHeight;
+  const atEnd = goingToEnd || (!holdReply && place.height > 0 && (refScrollHeight - place.top - place.height) < 30);
   if (place.height && !touching) stream.scrollTop = atEnd ? stream.scrollHeight : place.top;
   notePlace();
 }
 // A list that just grew is moved to its new end before holdPlace hears of it; that is not him scrolling.
-$('stream').addEventListener('scroll', () => { if ($('stream').clientHeight === place.height) notePlace(); }, { passive: true });
+$('stream').addEventListener('scroll', () => {
+  const stream = $('stream');
+  if (!stream.clientHeight) return;
+  if (!place.height || stream.clientHeight === place.height) {
+    notePlace();
+    return;
+  }
+  const clampedAtEnd = stream.clientHeight > place.height
+    && (stream.scrollHeight - stream.scrollTop - stream.clientHeight) < 2
+    && stream.scrollTop <= place.top;
+  if (!clampedAtEnd && Math.abs(stream.scrollTop - place.top) > 1) {
+    notePlace();
+  }
+}, { passive: true });
 for (const [ev, tag] of [['load', 'IMG'], ['loadedmetadata', 'VIDEO']]) {
   $('msgs').addEventListener(ev, (e) => {
     if (e.target?.tagName !== tag) return;
@@ -6557,7 +6599,7 @@ function openRoom(name, { type = true, push = true } = {}) {
   syncRoomSearch();
   syncHash(name === FOR_YOU ? '' : name, { push });
   render(true);
-  if (LIVE && type && !isMobileDevice()) $('msg-input').focus();
+  if (LIVE && type && !isMobileDevice()) $('msg-input').focus({ preventScroll: true });
 }
 
 let dropSwipe = () => {};
@@ -6877,7 +6919,7 @@ document.addEventListener('click', async (e) => {
       const pad = ta.value && !/\s$/.test(ta.value) ? ' ' : '';
       ta.value += `${pad}@${who} `;
       ta.dispatchEvent(new Event('input', { bubbles: true }));
-      ta.focus();
+      ta.focus({ preventScroll: true });
     } else {
       state.person = state.person.toLowerCase() === who.toLowerCase() ? '' : who;
       render(false);
@@ -7445,7 +7487,7 @@ function applyMention(handle) {
   ta.value = before + ins + after;
   const pos = before.length + ins.length;
   ta.setSelectionRange(pos, pos);
-  ta.focus();
+  ta.focus({ preventScroll: true });
   hideMentionMenu();
   ta.dispatchEvent(new Event('input', { bubbles: true }));
 }
@@ -7699,7 +7741,15 @@ if (LIVE) {
     if (state.worker || state.view !== 'room' || state.room !== FOR_YOU) return;
     renderReplyBanner();
   };
+  const syncPlaceBeforeComposeChange = () => {
+    const stream = $('stream');
+    if (!goingToEnd && stream && stream.clientHeight && (!place.height || stream.clientHeight === place.height)) {
+      notePlace();
+    }
+  };
+  $('msg-input').addEventListener('focus', syncPlaceBeforeComposeChange);
   $('msg-input').addEventListener('input', () => {
+    syncPlaceBeforeComposeChange();
     syncComposeAction();
     syncForYouTarget();
   });
@@ -7720,9 +7770,11 @@ if (LIVE) {
     if (state.worker) {
       const targetWorker = state.worker;
       const targetHost = state.workerHost || '';
+      const tailEl = $('worker-tail');
+      const workerNearBottom = !tailEl || isNearBottom(tailEl, 40);
       ta.value = '';
       syncComposeAction();
-      if (keepFocus) ta.focus();
+      if (keepFocus) ta.focus({ preventScroll: true });
       try {
         const r = await fetch(`/api/workers/${encodeURIComponent(targetWorker)}/send`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -7733,10 +7785,10 @@ if (LIVE) {
         if (res.queued) {
           $('said').textContent = `Queued for ${hostLabel(res.host || targetHost || 'remote')} (~5s)`;
           setTimeout(() => { if ($('said').textContent.startsWith('Queued for ')) $('said').textContent = ''; }, 6000);
-          setTimeout(() => refreshWorkerTail(true), 2500);
-          setTimeout(() => refreshWorkerTail(true), 6000);
+          setTimeout(() => refreshWorkerTail(workerNearBottom), 2500);
+          setTimeout(() => refreshWorkerTail(workerNearBottom), 6000);
         } else {
-          setTimeout(() => refreshWorkerTail(true), 250);
+          setTimeout(() => refreshWorkerTail(workerNearBottom), 250);
         }
       } catch {
         ta.value = body;
@@ -7744,7 +7796,14 @@ if (LIVE) {
       }
       return;
     }
+    const stream = $('stream');
     const inForYou = state.room === FOR_YOU;
+    const inNeedsReply = inForYou && state.benFilter === 'needs-reply' && !state.query;
+    const wasNearBottom = !inNeedsReply && (!stream || isNearBottom(stream, 30));
+    if (!wasNearBottom) {
+      cancelGoingToEnd();
+      syncPlaceBeforeComposeChange();
+    }
     const mRoom = inForYou ? explicitMentionRoom(body) : '';
     const target = inForYou && state.replyTo ? activePosts().find((p) => p.id === state.replyTo.id) : null;
     const room = inForYou ? (target?.channel || mRoom || DATA.home) : state.room;
@@ -7757,7 +7816,7 @@ if (LIVE) {
     // Clear input and show message immediately so Send feels instant and never double-posts
     ta.value = '';
     syncComposeAction();
-    if (keepFocus) ta.focus();
+    if (keepFocus) ta.focus({ preventScroll: true });
     hideMentionMenu();
     const tempId = Date.now() * 1000;
     const optimistic = {
@@ -7775,6 +7834,7 @@ if (LIVE) {
       status: 'open',
     };
     DATA.posts = [...(DATA.posts || []), optimistic];
+    if (earlier && !wasNearBottom) shown += 1;
     const prevAttention = Array.isArray(DATA.attention) ? [...DATA.attention] : [];
     if (replyId && Array.isArray(DATA.attention) && DATA.attention.length) {
       const repliedPost = activePosts().find((p) => p.id === replyId);
@@ -7790,7 +7850,7 @@ if (LIVE) {
     if (inForYou) state.forYouSent.add(tempId);
     markRoomRead(state.room, activePosts());
     viewReadSnap = { ...state.read };
-    render(true);
+    render(wasNearBottom ? true : 'keep');
     try {
       const r = await fetch('/api/posts', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -7808,9 +7868,9 @@ if (LIVE) {
       DATA.posts = mergePosts(DATA.posts.filter((p) => p.id !== tempId), [saved]);
       // The board opens a thread that tags another project in that project's room: follow it there.
       if (saved.channel !== room && state.room === room) {
-        if (!ta.value) openRoom(saved.channel);
-        else render(false);
-      } else render(false);
+        if (!ta.value && wasNearBottom && isNearBottom(stream, 30)) openRoom(saved.channel);
+        else render(wasNearBottom ? false : 'keep');
+      } else render(wasNearBottom ? false : 'keep');
     } catch {
       DATA.posts = DATA.posts.filter((p) => p.id !== tempId);
       DATA.attention = prevAttention;
@@ -7819,7 +7879,7 @@ if (LIVE) {
       syncComposeAction();
       state.replyTo = state.replyTo || replyTo;
       renderReplyBanner();
-      render(false);
+      render(wasNearBottom ? false : 'keep');
     }
   };
   document.addEventListener('visibilitychange', () => {
@@ -7918,6 +7978,6 @@ window.addEventListener('resize', () => {
   else fitScreen();
 });
 
-if (LIVE && !isMobileDevice()) $('msg-input').focus();
+if (LIVE && !isMobileDevice()) $('msg-input').focus({ preventScroll: true });
 </script>
 </body></html>

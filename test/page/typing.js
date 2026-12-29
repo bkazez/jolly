@@ -31,8 +31,127 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
     await page.evaluate(() => { const p = DATA.posts.find((x) => x.channel === 'long'); state.replyTo = { id: p.id, author: p.author }; renderReplyBanner(); }); await pause(200);
     const reply = await at();
     check(`${screen}: the reply line keeps the end in view too`, reply.height < plain.height && reply.gap < 3, { plain, reply });
-    await page.setViewport({ ...viewport, height: viewport.height - 200 }); await pause(400);
-    check(`${screen}: so does a shorter window`, (await at()).gap < 3, await at());
+    await page.evaluate(() => { state.replyTo = null; state.replyCleared = false; renderReplyBanner(); }); await pause(200);
+
+    // Order #231 (#7174): bidirectional scroll-on-write & scroll-on-send checks (scrolled up vs at bottom)
+    // 1. Stale place.height === 0 while scrolled up: focusing + typing multi-line + @mention + sending must NEVER jump to bottom.
+    await page.evaluate(() => { place.height = 0; place.top = 0; place.scrollHeight = 0; });
+    await back(850);
+    const beforeUp = await at();
+    await page.evaluate(() => { document.getElementById('msg-input').blur(); });
+    await pause(60);
+    await page.click('#msg-input');
+    await pause(80);
+    const afterFocus = await at();
+    check(`${screen}: focusing composer while scrolled up (even with uninitialized place) does not jump`, Math.abs(afterFocus.top - beforeUp.top) <= 2 && afterFocus.gap > 500, { beforeUp, afterFocus });
+
+    // Type an @mention, pick from autocomplete menu, add multi-line text
+    await page.keyboard.type('@te');
+    await pause(120);
+    const mentionPicked = await page.evaluate(() => {
+      const opt = document.querySelector('#mention-menu [data-pick-mention]');
+      if (!opt) return false;
+      opt.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      return document.getElementById('msg-input').value.includes('@');
+    });
+    await pause(80);
+    await lines(4);
+    const beforeSendUp = await at();
+    check(`${screen}: picking @mention and typing multi-line while scrolled up stays put`, mentionPicked && Math.abs(beforeSendUp.top - beforeUp.top) <= 2 && beforeSendUp.gap > 500, { mentionPicked, beforeUp, beforeSendUp });
+
+    // Submit message while scrolled up (note: @team cross-channel mention or normal room post)
+    const msgUp = `scrolled-up-${screen}-${Date.now()}`;
+    await page.evaluate((txt) => {
+      const ta = document.getElementById('msg-input');
+      ta.value = `Line 1\nLine 2\nLine 3\n${txt}`;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }, msgUp);
+    await pause(120);
+    const preSubmitUp = await at();
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/posts') && r.request().method() === 'POST' && r.ok()),
+      page.evaluate(() => document.getElementById('compose-bar').requestSubmit()),
+    ]);
+    await pause(250);
+    const afterSendUp = await at();
+    const sentUpStored = await page.evaluate((txt) => DATA.posts.some((p) => p.body.includes(txt)), msgUp);
+    check(`${screen}: sending a multi-line message while scrolled up never jumps to bottom`,
+      sentUpStored && Math.abs(afterSendUp.top - preSubmitUp.top) <= 2 && afterSendUp.gap > 500,
+      { sentUpStored, preSubmitUp, afterSendUp });
+
+    // 2. Subtle edge case: scrolled up only 45px with #reply-bar open -> submitting hides #reply-bar & clears textarea, still must NOT jump to bottom
+    await page.evaluate(() => {
+      const p = DATA.posts.find((x) => x.channel === 'long');
+      state.replyTo = { id: p.id, author: p.author, auto: false };
+      renderReplyBanner();
+    });
+    await pause(150);
+    await back(45);
+    const preReplySend = await at();
+    const msgReplyUp = `reply-45px-up-${screen}-${Date.now()}`;
+    await page.evaluate((txt) => {
+      const ta = document.getElementById('msg-input');
+      ta.value = txt;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }, msgReplyUp);
+    await pause(100);
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/posts') && r.request().method() === 'POST' && r.ok()),
+      page.evaluate(() => document.getElementById('compose-bar').requestSubmit()),
+    ]);
+    await pause(250);
+    const afterReplySend = await at();
+    check(`${screen}: sending 45px scrolled up with reply bar open never flips to bottom`,
+      Math.abs(afterReplySend.top - preReplySend.top) <= 2 && afterReplySend.gap >= 30,
+      { preReplySend, afterReplySend });
+
+    // 3. Clicking an author [data-agent] tag while scrolled up must NOT jump to bottom
+    await back(700);
+    const beforeAgentClick = await at();
+    await page.evaluate(() => {
+      const btn = document.querySelector('#msgs [data-agent]');
+      if (btn) btn.click();
+    });
+    await pause(120);
+    const afterAgentClick = await at();
+    check(`${screen}: clicking author tag to mention while scrolled up stays put`,
+      Math.abs(afterAgentClick.top - beforeAgentClick.top) <= 2 && afterAgentClick.gap > 400,
+      { beforeAgentClick, afterAgentClick });
+    await empty();
+
+    // 4. Opposite direction (at bottom): typing and sending DOES follow to bottom so the new message is visible
+    await back(0);
+    const beforeSendBottom = await at();
+    const msgBottom = `at-bottom-${screen}-${Date.now()}`;
+    await page.evaluate((txt) => {
+      const ta = document.getElementById('msg-input');
+      ta.value = `Bottom line 1\nBottom line 2\n${txt}`;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }, msgBottom);
+    await pause(150);
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/posts') && r.request().method() === 'POST' && r.ok()),
+      page.evaluate(() => document.getElementById('compose-bar').requestSubmit()),
+    ]);
+    await pause(250);
+    const afterSendBottom = await at();
+    const lastBody = await page.evaluate(() => document.querySelector('#msgs > li:last-child')?.textContent || '');
+    check(`${screen}: sending a message while already at bottom follows to bottom`,
+      beforeSendBottom.gap < 3 && afterSendBottom.gap < 3 && lastBody.includes(msgBottom),
+      { beforeSendBottom, afterSendBottom, lastBody: lastBody.slice(-80) });
+
+    // 5. Shorter window (e.g. mobile keyboard opening) keeps end when at bottom AND stays put when scrolled up
+    await back(750);
+    const beforeKbUp = await at();
+    await page.setViewport({ ...viewport, height: viewport.height - 200 }); await pause(350);
+    const afterKbUp = await at();
+    check(`${screen}: shorter window while scrolled up keeps reading position`,
+      Math.abs(afterKbUp.top - beforeKbUp.top) <= 2 && afterKbUp.gap > 400,
+      { beforeKbUp, afterKbUp });
+    await page.setViewport(viewport); await pause(350);
+    await back(0);
+    await page.setViewport({ ...viewport, height: viewport.height - 200 }); await pause(350);
+    check(`${screen}: shorter window while at bottom keeps end in view`, (await at()).gap < 3, await at());
     await page.close();
   };
   try {
