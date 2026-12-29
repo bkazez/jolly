@@ -230,6 +230,7 @@ def read_json(path, empty):
 def ended(job):
     """Leaves JOB's running time for `reap`, which shuts down what it booted. Call it locked."""
     if job.get("started"):
+        ENDED.parent.mkdir(parents=True, exist_ok=True)
         ENDED.write_text(json.dumps(read_json(ENDED, []) + [
             {"started": job["started"], "ended": time.time(), "pgid": job.get("pgid")}]))
 
@@ -1712,7 +1713,10 @@ def set_slots(args):
 
 def host_commands():
     """Command lines of every process on this Mac that is not a simulator's own."""
-    lines = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True).stdout.splitlines()
+    try:
+        lines = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True).stdout.splitlines()
+    except OSError:
+        return []
     return [l for l in lines if "/CoreSimulator/Devices/" not in l and "launchd_sim" not in l
             and "simq" not in l]
 
@@ -1720,8 +1724,11 @@ def host_commands():
 def booted():
     """{udid: when it booted} for every running simulator, from its launchd_sim process:
     `simctl list` can take minutes on a loaded Mac."""
-    lines = subprocess.run(["ps", "-axo", "lstart=,command="], capture_output=True, text=True,
-                           env={**os.environ, "LC_ALL": "C"}).stdout.splitlines()
+    try:
+        lines = subprocess.run(["ps", "-axo", "lstart=,command="], capture_output=True, text=True,
+                               env={**os.environ, "LC_ALL": "C"}).stdout.splitlines()
+    except OSError:
+        return {}
     found = (re.match(r"(\w+ +\w+ +\d+ [\d:]+ \d+) +launchd_sim .*/CoreSimulator/Devices/([0-9A-F-]{36})/", l) for l in lines)
     return {m[2]: time.mktime(time.strptime(m[1], "%a %b %d %H:%M:%S %Y")) for m in found if m}
 

@@ -261,8 +261,8 @@ check("same-checkout wait never preempts any running job",
       simq.preempt_candidate(high_focus, [norm_plain], 0, "another job is running in this checkout") is None)
 # A waiting job raised by `simq priority` keeps its new priority once it starts: it wrote its old one back.
 with tempfile.TemporaryDirectory() as tmp:
-    kept = {name: getattr(simq, name) for name in ("JOBS", "locked", "slot_available", "jobs", "POLL")}
-    simq.JOBS, simq.locked = Path(tmp), contextlib.nullcontext
+    kept = {name: getattr(simq, name) for name in ("JOBS", "ENDED", "locked", "slot_available", "jobs", "POLL")}
+    simq.JOBS, simq.ENDED, simq.locked = Path(tmp), Path(tmp) / "ended.json", contextlib.nullcontext
     simq.slot_available = lambda *_: (True, None)
     mine = {"id": 31, "pid": os.getpid(), "state": "waiting", "priority": "normal", "kind": "heavy",
             "label": "raised", "cwd": "", "session": "", "enqueued": time.time(), "est_sec": 60}
