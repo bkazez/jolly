@@ -2422,6 +2422,42 @@ with tempfile.TemporaryDirectory() as stmp:
                       "ci_owner_eta": ci_owner_eta_m.group(1) if ci_owner_eta_m else None,
                       "simq_eta_accent": simq_eta_accent}))
 
+    # Mobile Active tab ETA + running time invariant (#7250, bidirectional): never display:none on .simq-col-elapsed/.simq-col-eta,
+    # uniform header/row mobile grid including button.act-row.worker-summary, --font-size-sm compact columns, >=44px sort headers,
+    # live tickActiveTimes + worker-meta ETA/elapsed + running-order ETA support
+    def _check_mobile_active_eta_css(src: str) -> dict:
+        mob_m = re.search(r"@media \(max-width: 780px\)[^{]*\{(.*?)^\}", src, re.DOTALL | re.MULTILINE)
+        mob_css = mob_m.group(1) if mob_m else ""
+        hides_cols = bool(re.search(r"\.simq-col-(?:elapsed|eta)\b[^{]*\{[^}]*display\s*:\s*none", mob_css))
+        uniform_grid = bool(re.search(
+            r"\.simq-col-head,\s*\.simq-summary,\s*\.order-summary,\s*\.worker-summary,\s*button\.act-row\.worker-summary\s*\{[^}]*grid-template-columns\s*:\s*minmax\(0,\s*1fr\)\s+\d+px\s+\d+px[^}]*padding-inline\s*:\s*2px",
+            mob_css, re.DOTALL,
+        ))
+        compact_cols = bool(re.search(r"\.simq-col-elapsed,\s*\.simq-col-eta\s*\{[^}]*font-size\s*:\s*var\(--font-size-sm\)", mob_css, re.DOTALL))
+        sort_44 = bool(re.search(r"\.simq-sort-btn\s*\{[^}]*min-height\s*:\s*44px", mob_css))
+        worker_meta_eta_blocks = re.findall(r"\.worker-meta-eta\s*\{([^}]*)\}", src)
+        worker_meta_eta_grey = any("color: var(--dim)" in b for b in worker_meta_eta_blocks)
+        return {
+            "hides_cols": hides_cols,
+            "uniform_grid": uniform_grid,
+            "compact_cols": compact_cols,
+            "sort_44": sort_44,
+            "worker_meta_eta_grey": worker_meta_eta_grey,
+            "has_live_tick": "function tickActiveTimes(" in src and "tickActiveTimes(nowMs)" in src,
+            "has_worker_meta": "function renderWorkerMeta(" in src and "worker-meta-elapsed" in src and "worker-meta-eta" in src,
+            "has_running_order_eta": "const oEta = isStarted ? orderEtaMs(" in src,
+        }
+    mob_eta_real = _check_mobile_active_eta_css(board_html_src)
+    mob_eta_planted = _check_mobile_active_eta_css(
+        "@media (max-width: 780px) {\n  .simq-col-eta { display: none; }\n  .simq-sort-btn { min-height: 36px; }\n}\n"
+    )
+    check("lib/board.html keeps mobile Active ETA & running time visible, aligned, compact, >=44px, and live-ticking (bidirectional #7250)",
+          (not mob_eta_real["hides_cols"] and mob_eta_real["uniform_grid"] and mob_eta_real["compact_cols"]
+           and mob_eta_real["sort_44"] and mob_eta_real["worker_meta_eta_grey"]
+           and mob_eta_real["has_live_tick"] and mob_eta_real["has_worker_meta"] and mob_eta_real["has_running_order_eta"]
+           and mob_eta_planted["hides_cols"] and not mob_eta_planted["uniform_grid"] and not mob_eta_planted["sort_44"]),
+          json.dumps({"real": mob_eta_real, "planted": mob_eta_planted}))
+
     # Mix CI external seed loader parity: BOARD_CI_SEED_FILE loads JSON catalog cleanly without hardcoded private projects
     sys.path.insert(0, str(repo_root / "lib"))
     import mix_ci as _mci_seed_check

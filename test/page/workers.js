@@ -346,36 +346,114 @@ const assert = require('assert');
     assert(opsAndConsolidation.stateC.reachableAttr === '0' && opsAndConsolidation.stateC.unreachEl === 'unreachable',
       `stateC failed: ${JSON.stringify(opsAndConsolidation.stateC)}`);
 
-    // Mobile 390x844 overflow check with populated #active-hosts and #active-workers
-    await page.setViewport({ width: 390, height: 844 });
-    const mobHosts = await page.evaluate(() => {
-      const savedAw = structuredClone(DATA.active_work);
-      try {
-        const nowIso = new Date().toISOString();
-        DATA.active_work = {
-          ...savedAw,
-          ops_worker: {
-            updated_at: nowIso,
-            origin: { sha: 'b43bc1b', short_sha: 'b43bc1b', build: 4147 },
-            homebase: { sha: '464e5a4', short_sha: '464e5a4', build: 4145, current: false, stale: true },
-            ops: { runner_id: 'ops-cno-worker', machine_type: 'c4a-standard-2', arch: 'linux/arm64', vcpus: 2, reachable: true, cno_build: 4013, cno_sha: '1c0eff6', current: false, load_1m: 0.18, mem_avail_mb: 6866, srv_avail_gb: 20 },
-            jobs: { ok: true, active: [{ id: 'cloud-m1', project: 'demo-album-mix', state: 'running', label: 'cno render /Users/demo/Music/long_take_file_name_v4.cno', started_at: nowIso }] },
-          },
-        };
-        renderWorkers();
-        const hostsEl = document.getElementById('active-hosts');
-        const avEl = document.getElementById('active-view');
-        return {
-          hostsOverflow: hostsEl.scrollWidth > hostsEl.clientWidth + 1,
-          viewOverflow: avEl.scrollWidth > avEl.clientWidth + 1,
-          docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
-        };
-      } finally {
-        DATA.active_work = savedAw;
-        renderWorkers();
-      }
-    });
-    assert(!mobHosts.hostsOverflow && !mobHosts.viewOverflow && !mobHosts.docOverflow, `mobile 390px overflow in Active hosts: ${JSON.stringify(mobHosts)}`);
+    // Mobile 375x812 + 390x844 check (#7250): Active tab renders both ETA and live running time cleanly without clipping, hiding, or header misalignment, plus live worker-meta timing
+    for (const vp of [{ width: 375, height: 812, isMobile: true, hasTouch: true }, { width: 390, height: 844, isMobile: true, hasTouch: true }]) {
+      await page.setViewport(vp);
+      const mobActive = await page.evaluate(() => {
+        const savedWorkers = structuredClone(DATA.workers);
+        const savedOrders = structuredClone(DATA.orders);
+        const savedAw = structuredClone(DATA.active_work);
+        try {
+          const now = Date.now();
+          const nowIso = new Date(now).toISOString();
+          const longAgoIso = new Date(now - (19 * 3600 + 35 * 60) * 1000).toISOString();
+          const medAgoIso = new Date(now - (14 * 3600 + 22 * 60) * 1000).toISOString();
+          const futureLongIso = new Date(now + (1 * 3600 + 45 * 60 + 30) * 1000).toISOString();
+          const futureShortIso = new Date(now + 135 * 1000).toISOString();
+          const futureOrderIso = new Date(now + (35 * 60 + 30) * 1000).toISOString();
+          DATA.orders = [
+            ...structuredClone(savedOrders),
+            { id: 955, title: 'Remote running order with live ETA', status: 'running', worker: 'w-unlisted-remote', started_at: medAgoIso, eta_at: futureOrderIso, host: 'homebase', room: 'team' },
+          ];
+          const demoW = DATA.workers.find((w) => w.name === 'demo');
+          if (demoW) {
+            demoW.created_at = longAgoIso;
+            demoW.eta_at = futureLongIso;
+            if (demoW.order) demoW.order.started_at = longAgoIso;
+          }
+          const demoOrd = DATA.orders.find((o) => o && (o.worker === 'w-demo' || o.id === demoW?.order?.id));
+          if (demoOrd) demoOrd.started_at = longAgoIso;
+          const lapW = DATA.workers.find((w) => w.name === 'lap-demo');
+          if (lapW) {
+            lapW.created_at = new Date(now - 20 * 1000).toISOString();
+            lapW.eta_at = futureShortIso;
+            if (lapW.order) lapW.order.started_at = lapW.created_at;
+          }
+          const lapOrd = DATA.orders.find((o) => o && (o.worker === 'w-lap-demo' || o.id === lapW?.order?.id));
+          if (lapOrd) lapOrd.started_at = lapW.created_at;
+          DATA.active_work = {
+            ...savedAw,
+            ops_worker: {
+              updated_at: nowIso,
+              origin: { sha: 'b43bc1b', short_sha: 'b43bc1b', build: 4147 },
+              homebase: { sha: '464e5a4', short_sha: '464e5a4', build: 4145, current: false, stale: true },
+              ops: { runner_id: 'ops-cno-worker', machine_type: 'c4a-standard-2', arch: 'linux/arm64', vcpus: 2, reachable: true, cno_build: 4013, cno_sha: '1c0eff6', current: false, load_1m: 0.18, mem_avail_mb: 6866, srv_avail_gb: 20 },
+              jobs: { ok: true, active: [{ id: 'cloud-m1', project: 'demo-album-mix', state: 'running', label: 'cno render /Users/demo/Music/long_take_file_name_v4.cno', started_at: nowIso }] },
+            },
+          };
+          renderWorkers();
+          const hostsEl = document.getElementById('active-hosts');
+          const avEl = document.getElementById('active-view');
+          const wHead = [...document.querySelectorAll('#active-workers .simq-col-head > *')].map((c) => c.getBoundingClientRect());
+          const tHead = [...document.querySelectorAll('#active-tasks .simq-col-head > *')].map((c) => c.getBoundingClientRect());
+          const demoRow = document.querySelector('#active-workers .worker-btn[data-worker="demo"]');
+          const demoEl = demoRow.querySelector('.simq-col-elapsed');
+          const demoEta = demoRow.querySelector('.simq-col-eta');
+          const lapRow = document.querySelector('#active-workers .worker-btn[data-worker="lap-demo"]');
+          const lapElBefore = lapRow.querySelector('.simq-col-elapsed').textContent.trim();
+          const lapEtaBefore = lapRow.querySelector('.simq-col-eta').textContent.trim();
+          tickActiveTimes(now + 2000);
+          const lapElAfter = lapRow.querySelector('.simq-col-elapsed').textContent.trim();
+          const lapEtaAfter = lapRow.querySelector('.simq-col-eta').textContent.trim();
+          const ordRow = document.querySelector('#active-tasks [data-order="955"] .order-summary');
+          const ordEl = ordRow.querySelector('.simq-col-elapsed');
+          const ordEta = ordRow.querySelector('.simq-col-eta');
+          const openEta = document.querySelector('#active-tasks [data-order="90"] .simq-col-eta')?.textContent.trim() || '';
+          const checkCell = (node, headR) => {
+            const r = node.getBoundingClientRect();
+            return {
+              txt: node.textContent.trim(),
+              disp: getComputedStyle(node).display,
+              w: Math.round(r.width),
+              h: Math.round(r.height),
+              clipped: node.scrollWidth > node.clientWidth + 1 || r.right > window.innerWidth + 1,
+              headDelta: Math.abs(Math.round(r.right) - Math.round(headR.right)),
+            };
+          };
+          return {
+            hostsOverflow: hostsEl.scrollWidth > hostsEl.clientWidth + 1,
+            viewOverflow: avEl.scrollWidth > avEl.clientWidth + 1,
+            docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+            wHeadH: Math.min(...wHead.map((r) => Math.round(r.height))),
+            wHeadGap1: Math.round(wHead[1].left - wHead[0].right),
+            wHeadGap2: Math.round(wHead[2].left - wHead[1].right),
+            demoEl: checkCell(demoEl, wHead[1]),
+            demoEta: checkCell(demoEta, wHead[2]),
+            ordEl: checkCell(ordEl, tHead[1]),
+            ordEta: checkCell(ordEta, tHead[2]),
+            openEta,
+            lapElBefore,
+            lapElAfter,
+            lapEtaBefore,
+            lapEtaAfter,
+          };
+        } finally {
+          DATA.workers = savedWorkers;
+          DATA.orders = savedOrders;
+          DATA.active_work = savedAw;
+          renderWorkers();
+        }
+      });
+      assert(!mobActive.hostsOverflow && !mobActive.viewOverflow && !mobActive.docOverflow
+        && mobActive.wHeadH >= 44 && mobActive.wHeadGap1 >= 16 && mobActive.wHeadGap2 >= 16
+        && mobActive.demoEl.disp !== 'none' && !mobActive.demoEl.clipped && mobActive.demoEl.headDelta <= 1 && mobActive.demoEl.txt === '19h 35m'
+        && mobActive.demoEta.disp !== 'none' && !mobActive.demoEta.clipped && mobActive.demoEta.headDelta <= 1 && mobActive.demoEta.txt === '1h 45m'
+        && mobActive.ordEl.disp !== 'none' && !mobActive.ordEl.clipped && mobActive.ordEl.headDelta <= 1 && mobActive.ordEl.txt === '14h 22m'
+        && mobActive.ordEta.disp !== 'none' && !mobActive.ordEta.clipped && mobActive.ordEta.headDelta <= 1 && mobActive.ordEta.txt === '35m'
+        && mobActive.openEta === '—'
+        && mobActive.lapElBefore !== mobActive.lapElAfter && mobActive.lapEtaBefore !== mobActive.lapEtaAfter,
+        `mobile ${vp.width}px Active ETA/running time check failed: ${JSON.stringify(mobActive)}`);
+    }
     await page.setViewport({ width: 1280, height: 800 });
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
@@ -457,9 +535,37 @@ const assert = require('assert');
       inp.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-    // Mobile 390x844 geometry check: >=44px touch target, >=16px gap to textarea/mic, zero horizontal overflow
+    // Mobile 390x844 geometry check: >=44px touch target, >=16px gap to textarea/mic, zero horizontal overflow, plus live running time & ETA in #worker-meta (#7250)
     await page.setViewport({ width: 390, height: 844 });
     const mobComp = await page.evaluate(() => {
+      const demoW = DATA.workers.find((w) => w.name === 'demo');
+      const demoOrd = DATA.orders.find((o) => o && (o.worker === 'w-demo' || o.id === demoW?.order?.id));
+      const prevEta = demoW ? demoW.eta_at : '';
+      const prevCreated = demoW ? demoW.created_at : '';
+      const prevOrdStarted = demoOrd ? demoOrd.started_at : '';
+      if (demoW) {
+        demoW.created_at = new Date(Date.now() - 420_000).toISOString();
+        demoW.eta_at = new Date(Date.now() + 930_000).toISOString();
+        if (demoOrd) demoOrd.started_at = demoW.created_at;
+        renderWorkerMeta();
+      }
+      const wm = document.getElementById('worker-meta');
+      const wmR = wm.getBoundingClientRect();
+      const wmEl = wm.querySelector('.worker-meta-elapsed');
+      const wmEta = wm.querySelector('.worker-meta-eta');
+      const wmRes = {
+        metaH: Math.round(wmR.height),
+        elTxt: wmEl?.textContent.trim() || '',
+        elVis: !!wmEl && getComputedStyle(wmEl).display !== 'none' && wmEl.getBoundingClientRect().right <= window.innerWidth,
+        etaTxt: wmEta?.textContent.trim() || '',
+        etaVis: !!wmEta && getComputedStyle(wmEta).display !== 'none' && wmEta.getBoundingClientRect().right <= window.innerWidth,
+      };
+      if (demoW) {
+        demoW.eta_at = prevEta;
+        demoW.created_at = prevCreated;
+        if (demoOrd) demoOrd.started_at = prevOrdStarted;
+        renderWorkerMeta();
+      }
       const tgt = document.getElementById('compose-target');
       const sw = document.getElementById('compose-to-room').getBoundingClientRect();
       const ta = document.getElementById('msg-input').getBoundingClientRect();
@@ -470,10 +576,13 @@ const assert = require('assert');
         swH: sw.height,
         gapToTa: ta.top - sw.bottom,
         gapToMic: mic.top - sw.bottom,
+        wmRes,
       };
     });
     assert(!mobComp.overflow && mobComp.swW >= 44 && mobComp.swH >= 44
-      && mobComp.gapToTa >= 15.5 && mobComp.gapToMic >= 15.5,
+      && mobComp.gapToTa >= 15.5 && mobComp.gapToMic >= 15.5
+      && mobComp.wmRes.metaH <= 44 && mobComp.wmRes.elVis && /^\d+m$/.test(mobComp.wmRes.elTxt)
+      && mobComp.wmRes.etaVis && /^ETA \d+m$/.test(mobComp.wmRes.etaTxt),
       JSON.stringify(mobComp));
     await page.setViewport({ width: 1280, height: 800 });
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
