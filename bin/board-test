@@ -4346,6 +4346,50 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                       and Path(ops_res["wav_path"]).is_file(),
                       json.dumps({"cmd": seen_ops_cmd, "res": ops_res}))
 
+                # _run_project_on_ops refreshes an existing cached clone against origin/main before dispatching --commit
+                bare_remote = ci_tmp / "ops_bare_remote.git"
+                seed_work = ci_tmp / "ops_seed_work"
+                subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, capture_output=True)
+                subprocess.run(["git", "clone", str(bare_remote), str(seed_work)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(seed_work), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(seed_work), "config", "user.name", "Test"], check=True, capture_output=True)
+                (seed_work / "demo.cno").write_bytes(b"v1")
+                subprocess.run(["git", "-C", str(seed_work), "add", "demo.cno"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(seed_work), "commit", "-m", "v1"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(seed_work), "push", "origin", "HEAD:main"], check=True, capture_output=True)
+                sha_v1 = subprocess.run(["git", "-C", str(seed_work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+                ops_git_proj = {"slug": "demo-ops-git", "repo": str(bare_remote), "local_dir": "", "project_file": "demo.cno", "sequence": "Main", "stage_a_region": "T1", "stage_a_from_s": 10.0, "stage_a_to_s": 40.0}
+                seen_git_cmds: list[list[str]] = []
+                def _fake_ops_git_subproc(cmd, *a, **kw):
+                    if isinstance(cmd, list) and len(cmd) >= 2 and cmd[1] == "run":
+                        seen_git_cmds.append(list(cmd))
+                        dl_idx = cmd.index("--download") + 1
+                        dl_out = Path(cmd[dl_idx]) / "renders" / "ci-sentinel.wav"
+                        dl_out.parent.mkdir(parents=True, exist_ok=True)
+                        dl_out.write_bytes(b"RIFF")
+                        return subprocess.CompletedProcess(cmd, 0, wrapped_cloud_log, "")
+                    return orig_subproc_run(cmd, *a, **kw)
+                mci.subprocess.run = _fake_ops_git_subproc
+                mci.shutil.which = lambda name, *a, **kw: str(fake_ar) if name == "audio-route" else orig_shutil_which(name, *a, **kw)
+                try:
+                    res_v1 = mci._run_project_on_ops(ops_git_proj, "a", cno_info={"installed_sha": "abc1234", "installed_build": "cno 4190 (abc1234)"}, cache_root=ops_mock_dir)
+                    (seed_work / "demo.cno").write_bytes(b"v2-hall")
+                    subprocess.run(["git", "-C", str(seed_work), "add", "demo.cno"], check=True, capture_output=True)
+                    subprocess.run(["git", "-C", str(seed_work), "commit", "-m", "v2"], check=True, capture_output=True)
+                    subprocess.run(["git", "-C", str(seed_work), "push", "origin", "HEAD:main"], check=True, capture_output=True)
+                    sha_v2 = subprocess.run(["git", "-C", str(seed_work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+                    res_v2 = mci._run_project_on_ops(ops_git_proj, "a", cno_info={"installed_sha": "abc1234", "installed_build": "cno 4190 (abc1234)"}, cache_root=ops_mock_dir)
+                finally:
+                    mci.subprocess.run = orig_subproc_run
+                    mci.shutil.which = orig_shutil_which
+                cmd_v1_sha = seen_git_cmds[0][seen_git_cmds[0].index("--commit") + 1] if len(seen_git_cmds) >= 1 and "--commit" in seen_git_cmds[0] else ""
+                cmd_v2_sha = seen_git_cmds[1][seen_git_cmds[1].index("--commit") + 1] if len(seen_git_cmds) >= 2 and "--commit" in seen_git_cmds[1] else ""
+                check("_run_project_on_ops fetches new origin/main commits instead of dispatching stale cached HEAD",
+                      cmd_v1_sha == sha_v1 and cmd_v2_sha == sha_v2 and sha_v1 != sha_v2
+                      and isinstance(res_v1, dict) and res_v1.get("project_sha") == sha_v1[:12]
+                      and isinstance(res_v2, dict) and res_v2.get("project_sha") == sha_v2[:12],
+                      json.dumps({"sha_v1": sha_v1, "sha_v2": sha_v2, "cmd_v1": cmd_v1_sha, "cmd_v2": cmd_v2_sha, "res_v2": res_v2}))
+
             # 7. --needs-reply / --no-reply flags on post, reply, share + waiting_for_ben + tidy-rooms (#5936)
             nr_db = ci_tmp / "needs_reply.db"
             nr_env = {**env, "BOARD_DB": str(nr_db), "BOARD_SHARE_DIR": str(ci_tmp / "nr_share"), "BOARD_NO_OPEN": "1"}

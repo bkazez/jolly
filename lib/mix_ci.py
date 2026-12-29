@@ -3160,22 +3160,24 @@ def _run_project_on_ops(
     seq = proj["stage_c_sequence"] if stage == "c" and proj.get("stage_c_sequence") else (proj.get("sequence") or "")
     region = proj.get("stage_a_region") if stage == "a" else (proj.get("stage_b_region") or proj.get("stage_a_region") or "")
 
-    # Resolve real .cno/.arc filename, HEAD commit, and minimal region media filter from local isolated clone.
+    # Refresh the isolated clone against origin/main so ops-cno-worker never runs a stale commit.
     proj_sha = ""
     file_filters: list[str] = []
-    local_proj = _locate_existing_isolated_project(proj, cache_root)
-    if local_proj is None:
+    local_proj: Path | None = None
+    if proj.get("repo") or proj.get("local_dir"):
         local_proj, proj_sha, _, _ = prepare_isolated_project(proj, cache_root)
-    elif (local_proj.parent / ".git").exists():
+    if local_proj is None:
+        local_proj = _locate_existing_isolated_project(proj, cache_root)
+    work_dir = cache_root / "repos" / slug
+    if local_proj is not None and (work_dir / ".git").exists():
         with contextlib.suppress(Exception):
             r_sha = subprocess.run(
-                ["git", "-C", str(local_proj.parent), "rev-parse", "HEAD"],
+                ["git", "-C", str(work_dir), "rev-parse", "HEAD"],
                 capture_output=True, text=True, timeout=10,
             )
-            if r_sha.returncode == 0:
+            if r_sha.returncode == 0 and r_sha.stdout.strip():
                 proj_sha = r_sha.stdout.strip()
     if local_proj is not None:
-        work_dir = cache_root / "repos" / slug
         with contextlib.suppress(ValueError):
             pfile = str(local_proj.relative_to(work_dir))
         file_filters = _region_media_files(local_proj, seq, region)
