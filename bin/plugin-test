@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Exercise plugin configuration without using the developer's home directory."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import jolly_plugins as plugins
+
+
+class RegistryTests(unittest.TestCase):
+    def test_project_focus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "manage"
+            tool.write_text("""#!/bin/sh
+test "$1" = --of && test "$2" = "/a b" && echo '{"focus": true}'
+""")
+            tool.chmod(0o755)
+            with patch.dict("os.environ", BOARD_MANAGE=str(tool), SIMQ_MANAGE=str(tool)):
+                for client in ("board", "simq"):
+                    self.assertTrue(plugins.load(["project-focus"]).focused("/a b", client))
+                    self.assertFalse(plugins.load([]).focused("/a b", client))
+
+    def test_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "provider.py"
+            path.write_text("def simq_limits(label): return (5, 9)\ndef record_simq(job, code, ended): job['exit'] = code")
+            with patch.dict("os.environ", SIMQ_SESSION_PROFILE=str(path)):
+                r = plugins.load(["session-profile"])
+                self.assertEqual(r.limits("build"), (5, 9))
+                job = {}
+                r.finished(job, 3, 123)
+                self.assertEqual(job["exit"], 3)
+                self.assertEqual(plugins.load([]).limits("build"), (float("inf"),) * 2)
+
+    def test_config(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            (Path(tmp) / "env").write_text("JOLLY_PLUGINS=project-focus\n")
+            os.environ.update(JOLLY_CONFIG_DIR=tmp, BOARD_DB=tmp+"/test.db")
+            self.assertEqual(plugins.selection(), ["project-focus"])
+            os.environ["JOLLY_PLUGINS"] = ""
+            self.assertEqual(plugins.selection(), [])
+            for bad in ("../project-focus", "other", "project-focus,project-focus"):
+                os.environ["JOLLY_PLUGINS"] = bad
+                with self.assertRaises(SystemExit):
+                    plugins.selection()
+
+    def test_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            config = Path(tmp) / ".config/jolly"
+            config.mkdir(parents=True)
+            (config / "env").write_text("JOLLY_PLUGINS=unknown\n")
+            for key in ("BOARD_DB", "SIMQ_DIR", "JOLLY_NO_CONFIG"):
+                with patch.dict(os.environ, {"HOME": tmp, key: "1"}):
+                    self.assertEqual(plugins.selection(), list(plugins.BUNDLED))
+
+    def test_advisory(self):
+        def broken(*args):
+            raise ValueError("unavailable")
+        registry = plugins.Registry(job_limits=[broken], project_priority=[broken], job_finished=[broken])
+        with patch("sys.stderr") as stderr:
+            self.assertFalse(registry.focused(".", "board"))
+            self.assertEqual(registry.limits("job"), (float("inf"),) * 2)
+            registry.finished({}, 0, 1)
+            self.assertTrue(stderr.write.called)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -89,6 +89,7 @@ PAGE_SCRIPTS = {
 sys.path.insert(0, str(TEMPLATE_PATH.parent))
 import jolly_config
 jolly_config.load_local_env()
+import jolly_plugins
 import agy_tokens
 import attention
 import continuo_review
@@ -2707,17 +2708,6 @@ def check_verbatim_handoff_gate(payload: dict, *, dbp: Path | None = None, calle
 LIGHTWEIGHT_TOOLS = frozenset({"Read", "Edit", "Write", "MultiEdit", "Grep", "Glob", "LS", "NotebookEdit", "TodoWrite", "read_file", "edit_file", "write_file"})
 
 
-def manage(*args: str, timeout: float = 5.0) -> dict | None:
-    tool = Path(os.environ.get("BOARD_MANAGE", "~/Projects/manager/bin/manage")).expanduser()
-    if not tool.is_file():
-        return None
-    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-        res = subprocess.run([str(tool), *args], capture_output=True, text=True, timeout=timeout)
-        if res.returncode == 0 and res.stdout.strip():
-            return json.loads(res.stdout)
-    return None
-
-
 def host_resources() -> dict:
     cpus = os.cpu_count() or 4
     try:
@@ -2863,7 +2853,7 @@ def load_notice(cwd: str) -> str:
     full = host_resources()["spawn_blocked_reason"]
     if not full:
         return ""
-    if (manage("--of", cwd, timeout=2) or {}).get("focus"):
+    if jolly_plugins.active().focused(cwd, "board"):
         turn = "Your project is Ben's top priority, so it goes first: run heavy work one job at a time through `simq run --heavy`."
     else:
         turn = "Work Ben ranks higher goes first: start nothing heavy now, or queue it with `simq run --heavy --priority low`."

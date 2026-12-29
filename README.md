@@ -89,3 +89,8 @@ Every test script runs standalone with isolated temp state and zero external ser
 ## License
 
 MIT
+
+## Scheduler integrations
+
+See [bundled plugins](plugins/README.md) for configuration of project focus
+and session profiling. Both retain their existing defaults.

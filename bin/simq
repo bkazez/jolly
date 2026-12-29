@@ -80,8 +80,6 @@ behind itself. The queue lives in ~/.cache/simq; `SIMQ=off` runs CMD at once.
 """
 import ctypes
 import fcntl
-import importlib.machinery
-import importlib.util
 import json
 import os
 import plistlib
@@ -99,6 +97,7 @@ _LIB_DIR = Path(__file__).resolve().parent.parent / "lib"
 if str(_LIB_DIR) not in sys.path:
     sys.path.insert(0, str(_LIB_DIR))
 import deadlines
+import jolly_plugins
 
 HOME = Path.home()
 DIR = Path(os.environ.get("SIMQ_DIR", str(HOME / ".cache/simq"))).expanduser()
@@ -150,7 +149,6 @@ AGING_FACTOR = 2.0            # each second waited reduces effective job size by
 FOCUS_HEAD_START_MINUTES = 15 # bounded focus preference: equal-size non-focus overtakes fresh focus after 15m
 FOCUS_BONUS_SEC = FOCUS_HEAD_START_MINUTES * 60 * AGING_FACTOR  # finite effective-size head start for focus jobs
 PRIORITY_AGE_MINUTES = 20     # waiting minutes per cross-tier escalation (low->normal, normal->high; capped at high)
-PROFILE = HOME / "Projects/dotfiles/lib/session_profile.py"
 HOST = os.uname().nodename.split(".")[0]
 _SCRIPT_PATH = Path(__file__).resolve()
 try:
@@ -169,17 +167,6 @@ def script_changed(path=_SCRIPT_PATH, loaded_mtime=_SCRIPT_MTIME, now=None):
         return False
     now = time.time() if now is None else now
     return st_mtime > loaded_mtime and (now - st_mtime) >= 1.0
-
-
-def profiler():
-    """session-profile as a module, or None: simq runs without it."""
-    try:
-        loader = importlib.machinery.SourceFileLoader("session_profile", str(PROFILE))
-        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-        loader.exec_module(module)
-        return module
-    except Exception:
-        return None
 
 
 def seconds(s):
@@ -1079,18 +1066,6 @@ def describe(job, now=None):
 CALM_AGES = 30            # minutes a calm job waits before it goes ahead of later high-priority ones
 
 
-def is_focus_cwd(cwd):
-    """Whether CWD belongs to Ben's #1 ranked venture (`manage --of`), so focus work outranks background repos automatically."""
-    exe = os.environ.get("SIMQ_MANAGE") or (None if os.environ.get("SIMQ_DIR") else str(HOME / "Projects/manager/bin/manage"))
-    if not exe or not Path(exe).is_file():
-        return False
-    try:
-        out = subprocess.run([exe, "--of", str(cwd)], capture_output=True, text=True, timeout=2).stdout
-        return bool((json.loads(out) or {}).get("focus"))
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return False
-
-
 def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_gb=None, cpus=None, cap=None, hw=None):
     """Whether this Mac has headroom to admit another job (simulator or heavy) right now.
 
@@ -1455,14 +1430,10 @@ def run(argv):
     if preflight_rc is not None:
         sys.exit(preflight_rc)
     job_label = label or " ".join(argv)[:160]
-    profile = profiler()
-    try:
-        wait_limit, run_limit = profile.simq_limits(job_label)
-    except Exception:
-        wait_limit = run_limit = float("inf")
+    wait_limit, run_limit = jolly_plugins.active().limits(job_label)
     # Estimated duration for Shortest-Job-First ordering: use historical run limit when known, else timeout hint.
     est_sec = min(float(timeout) * 60.0, run_limit) if run_limit < float("inf") else float(timeout) * 60.0
-    focus = is_focus_cwd(cwd)
+    focus = jolly_plugins.active().focused(cwd, "simq")
 
     resume_id = os.environ.pop("SIMQ_RESUME_ID", None)
     with locked():
@@ -1498,10 +1469,7 @@ def run(argv):
         started = job.get("started", ended)
         print(f"simq: #{job['id']} on {HOST} done: waited {int(started - job['enqueued'])}s, "
               f"ran {int(ended - started)}s, exit {code}", file=sys.stderr)
-        try:
-            profile.record_simq(job, code, ended)
-        except Exception:
-            pass
+        jolly_plugins.active().finished(job, code, ended)
 
     nice_level = "15" if (kind == "heavy" and hardware_load_policy().get("user_active")) else "10"
     cmd = ["nice", "-n", nice_level, *argv] if kind == "heavy" and argv[0] != "nice" else argv
