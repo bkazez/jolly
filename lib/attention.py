@@ -1364,53 +1364,113 @@ def sync_from_continuo(
     return {"ok": len(errors) == 0, "drained_events": drained, **synced, "errors": errors}
 
 
-def sync_manager(conn: sqlite3.Connection, *, repo: str = "bkazez/manager", timeout: float = 15.0) -> dict:
-    """Pull open `for-ben` tickets from `bkazez/manager` into `attention_items`."""
-    try:
-        proc = subprocess.run(
-            [
-                "gh", "issue", "list", "-R", repo,
-                "--label", "for-ben", "--state", "open", "--limit", "50",
-                "--json", "number,title,url,labels,updatedAt,createdAt",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "error": str(exc)}
-    if proc.returncode != 0:
-        return {"ok": False, "error": (proc.stderr or proc.stdout or f"gh exit {proc.returncode}").strip()}
-    try:
-        issues = json.loads(proc.stdout or "[]")
-    except ValueError as exc:
-        return {"ok": False, "error": str(exc)}
+def _safe_audio_ext(filename: str, content_type: str = "") -> str:
+    ext = Path(str(filename or "")).suffix.lower()
+    if ext in {".flac", ".wav", ".aiff", ".aif", ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus"}:
+        return ext
+    ct = str(content_type or "").lower()
+    for token, mapped in (
+        ("flac", ".flac"),
+        ("wav", ".wav"),
+        ("aiff", ".aiff"),
+        ("mpeg", ".mp3"),
+        ("mp4", ".m4a"),
+        ("aac", ".aac"),
+        ("ogg", ".ogg"),
+        ("opus", ".opus"),
+    ):
+        if token in ct:
+            return mapped
+    return ".flac"
 
-    items: list[dict] = []
-    for iss in issues:
-        num = iss.get("number")
-        if not num:
-            continue
-        labels = [str(lb.get("name") or "") for lb in (iss.get("labels") or []) if isinstance(lb, dict)]
-        priority = "urgent" if any(l.upper() in ("P0", "P1", "URGENT") for l in labels) else (
-            "low" if any(l.upper() == "P3" for l in labels) else "normal"
-        )
-        items.append({
-            "kind": "venture",
-            "subject_key": f"manager:issue:{num}",
-            "owner": "manager",
-            "source_ref": str(iss.get("url") or f"https://github.com/{repo}/issues/{num}"),
-            "priority": priority,
-            "title": str(iss.get("title") or f"Manager #{num}"),
-            "summary": f"{repo}#{num}" + (f" ({', '.join(labels)})" if labels else ""),
-            "payload": {"url": iss.get("url") or "", "issue_number": num, "repo": repo, "labels": labels},
-            "created_at": str(iss.get("createdAt") or ""),
-        })
-    return sync_source(conn, source_system="manager", items=items, default_owner="manager", prune_missing=True)
+
+def resolve_attention_audio_path(
+    conn: sqlite3.Connection,
+    uid: str,
+    track_index: int = 0,
+    *,
+    cfg: dict[str, str] | None = None,
+    timeout: float = 30.0,
+) -> tuple[Path | None, str | None, str | None]:
+    """Resolve and locally cache a playable audio track for an attention item.
+
+    Prefers the authenticated `continuo.fm` `/api/v1/attention/items/<uid>/audio/<idx>`
+    endpoint (never expires), falling back to a direct track `url` (e.g. signed CDN
+    or local test URL).
+    """
+    item = get_item(conn, uid)
+    if not item:
+        return None, None, "attention item not found"
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+    tracks = payload.get("tracks")
+    if not isinstance(tracks, list) or track_index < 0 or track_index >= len(tracks):
+        return None, None, "audio track not found"
+    track = tracks[track_index]
+    if not isinstance(track, dict):
+        return None, None, "invalid audio track"
+
+    filename = str(track.get("filename") or track.get("label") or f"{uid}-{track_index}.flac")
+    ext = _safe_audio_ext(filename)
+    cache_dir = Path(os.environ.get("BOARD_ATT_AUDIO_CACHE") or "~/.cache/board/att-audio").expanduser()
+    key_material = f"{uid}:{track_index}:{track.get('content_hash') or ''}:{filename}:{track.get('stream_path') or track.get('url') or ''}"
+    cache_key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:24]
+    cached = cache_dir / f"{cache_key}{ext}"
+    if cached.is_file() and cached.stat().st_size > 0:
+        return cached, filename, None
+
+    candidates: list[tuple[str, dict[str, str]]] = []
+    if item.get("source_system") == "continuo.fm":
+        import continuo_review
+
+        c = cfg if cfg is not None else continuo_review.load_config()
+        stream_path = str(track.get("stream_path") or "").strip()
+        stream_url = str(track.get("stream_url") or "").strip()
+        if continuo_review.is_enabled(c):
+            target = f"{c['url']}{stream_path}" if stream_path.startswith("/") else stream_url
+            if target:
+                candidates.append((target, {"Authorization": f"Bearer {c['token']}", "User-Agent": "jolly-attention/1"}))
+        elif stream_url.startswith(("http://", "https://")):
+            candidates.append((stream_url, {"User-Agent": "jolly-attention/1"}))
+
+    direct_url = str(track.get("url") or "").strip()
+    if direct_url.startswith(("http://", "https://")):
+        candidates.append((direct_url, {"User-Agent": "jolly-attention/1"}))
+
+    if not candidates:
+        return None, None, "no playable audio url"
+
+    last_err = "download failed"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for target_url, hdrs in candidates:
+        req = urllib.request.Request(target_url, headers=hdrs, method="GET")
+        tmp_path = cache_dir / f".{cache_key}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if not (200 <= resp.status < 300):
+                    last_err = f"HTTP {resp.status}"
+                    continue
+                ct = resp.headers.get("Content-Type", "")
+                final_ext = _safe_audio_ext(filename, ct)
+                final_path = cache_dir / f"{cache_key}{final_ext}"
+                with tmp_path.open("wb") as out_f:
+                    while chunk := resp.read(65536):
+                        out_f.write(chunk)
+                if tmp_path.stat().st_size > 0:
+                    os.replace(tmp_path, final_path)
+                    return final_path, filename, None
+                tmp_path.unlink(missing_ok=True)
+                last_err = "empty audio response"
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            last_err = str(exc)
+    return None, None, last_err
 
 
 def sync_tournee(conn: sqlite3.Connection, *, timeout: float = 12.0) -> dict:
-    """Pull open Tournee DUE LIST / pending decisions into `attention_items`."""
+    """Pull ONLY the single top due Tournee decision/action into `attention_items`.
+
+    Never dumps the full list of travel rows or decisions onto Ben's plate.
+    """
     tournee_bin = Path(os.environ.get("TOURNEE_ITIN_BIN", "~/Projects/tournee/bin/itin")).expanduser()
     if not tournee_bin.is_file():
         return {"ok": False, "skipped": "tournee_not_installed"}
@@ -1430,9 +1490,9 @@ def sync_tournee(conn: sqlite3.Connection, *, timeout: float = 12.0) -> dict:
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
 
-    items: list[dict] = []
-    # Collect open due items / decisions from `itin brief --json`
-    for entry in (data.get("due") or data.get("due_list") or []):
+    candidates: list[tuple[tuple[int, str, int], dict]] = []
+    # Collect open due items / decisions from `itin brief --json`, then pick ONLY the single top action.
+    for idx, entry in enumerate(data.get("due") or data.get("due_list") or []):
         if not isinstance(entry, dict):
             continue
         eid = str(entry.get("id") or entry.get("slug") or entry.get("what") or "").strip()
@@ -1440,18 +1500,22 @@ def sync_tournee(conn: sqlite3.Connection, *, timeout: float = 12.0) -> dict:
         if not title:
             continue
         due_at = str(entry.get("cancel_by") or entry.get("due_at") or entry.get("date") or "").strip()
-        items.append({
-            "kind": "travel",
-            "subject_key": f"travel:due:{eid}",
-            "owner": "tournee",
-            "source_ref": str(entry.get("url") or f"tournee:due:{eid}"),
-            "priority": "urgent" if entry.get("urgent") or entry.get("overdue") else "normal",
-            "due_at": due_at,
-            "title": title,
-            "summary": str(entry.get("note") or entry.get("summary") or "").strip(),
-            "payload": {"url": entry.get("url") or "https://tournee.impulsearc.com/", "entry": entry},
-        })
-    for dec in (data.get("decisions") or []):
+        urgent = bool(entry.get("urgent") or entry.get("overdue"))
+        candidates.append((
+            (0 if urgent else 1, due_at or "9999-99-99", idx),
+            {
+                "kind": "travel",
+                "subject_key": "tournee:next",
+                "owner": "tournee",
+                "source_ref": str(entry.get("url") or f"tournee:due:{eid}"),
+                "priority": "urgent" if urgent else "normal",
+                "due_at": due_at,
+                "title": title,
+                "summary": str(entry.get("note") or entry.get("summary") or "").strip(),
+                "payload": {"url": entry.get("url") or "https://tournee.impulsearc.com/", "entry": entry},
+            },
+        ))
+    for idx, dec in enumerate(data.get("decisions") or []):
         if not isinstance(dec, dict):
             continue
         if str(dec.get("status") or "open").lower() not in ("open", "pending"):
@@ -1460,18 +1524,24 @@ def sync_tournee(conn: sqlite3.Connection, *, timeout: float = 12.0) -> dict:
         title = str(dec.get("title") or dec.get("question") or did).strip()
         if not title:
             continue
-        items.append({
-            "kind": "travel",
-            "subject_key": f"travel:decision:{did or title.lower()[:40]}",
-            "owner": "tournee",
-            "source_ref": f"https://tournee.impulsearc.com/#decision-{did}" if did else "https://tournee.impulsearc.com/",
-            "priority": "normal",
-            "due_at": str(dec.get("by") or dec.get("due_at") or ""),
-            "title": title,
-            "summary": str(dec.get("summary") or dec.get("note") or "").strip(),
-            "payload": {"url": "https://tournee.impulsearc.com/", "decision_id": did},
-        })
-    return sync_source(conn, source_system="tournee", items=items, default_owner="tournee", prune_missing=True)
+        due_at = str(dec.get("by") or dec.get("due_at") or "").strip()
+        candidates.append((
+            (1, due_at or "9999-99-99", 1000 + idx),
+            {
+                "kind": "travel",
+                "subject_key": "tournee:next",
+                "owner": "tournee",
+                "source_ref": f"https://tournee.impulsearc.com/#decision-{did}" if did else "https://tournee.impulsearc.com/",
+                "priority": "normal",
+                "due_at": due_at,
+                "title": title,
+                "summary": str(dec.get("summary") or dec.get("note") or "").strip(),
+                "payload": {"url": "https://tournee.impulsearc.com/", "decision_id": did},
+            },
+        ))
+    candidates.sort(key=lambda pair: pair[0])
+    top_items = [candidates[0][1]] if candidates else []
+    return sync_source(conn, source_system="tournee", items=top_items, default_owner="tournee", prune_missing=True)
 
 
 # ---- Cross-host JSONL sync helpers

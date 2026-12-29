@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "front"))
 from front import is_web_playable_mp4, web_preview_rel, web_video_path
 
 CHUNK = 8 << 20  # Cloudflare takes no request over 100 MB
-MAY = re.compile(r"POST /api/(posts|boards|status|settings|transcribe|self-update|attention(/events|/[A-Za-z0-9._-]+/(resolve|dismiss))?|workers/spawn|workers/[A-Za-z0-9._-]+/(send|migrate|kill)|orders/[0-9]+/migrate|tabs/(close|prune)|simq/(priority|due|rm|slots|cap)|ci/(seed|promote|deliver|fix|sweep|run|tick))$|GET /files/|GET /api/(attention|orders|workers|simq|workers/[A-Za-z0-9._-]+/tail|ci(/runs/[A-Za-z0-9._-]+|/audio/[A-Za-z0-9._-]+)?)(\?.*)?$")
+MAY = re.compile(r"POST /api/(posts|boards|status|settings|transcribe|self-update|attention(/events|/[A-Za-z0-9._-]+/(resolve|dismiss))?|workers/spawn|workers/[A-Za-z0-9._-]+/(send|migrate|kill)|orders/[0-9]+/migrate|tabs/(close|prune)|simq/(priority|due|rm|slots|cap)|ci/(seed|promote|deliver|fix|sweep|run|tick))$|GET /files/|GET /api/(attention(/[A-Za-z0-9._-]+/audio/[0-9]+)?|orders|workers|simq|workers/[A-Za-z0-9._-]+/tail|ci(/runs/[A-Za-z0-9._-]+|/audio/[A-Za-z0-9._-]+)?)(\?.*)?$")
 FULL_SECONDS = 20  # who is online takes a scan of every program running here
 
 
@@ -38,11 +38,12 @@ def fetch(url, data=None, headers=None, timeout=60):
 class Publisher:
     FILE_WAIT_SECONDS = 5.0
 
-    def __init__(self, front, key, here, state, posts_mark, template, find_file, on_activity=None, find_ci_audio=None):
+    def __init__(self, front, key, here, state, posts_mark, template, find_file, on_activity=None, find_ci_audio=None, find_attention_audio=None):
         self.front, self.key, self.here = front, key, here
         self.state, self.posts_mark, self.template, self.find_file = state, posts_mark, template, find_file
         self.on_activity = on_activity
         self.find_ci_audio = find_ci_audio
+        self.find_attention_audio = find_attention_audio
         self.ok_at = 0.0       # when the front last took a push
         self.done = {}         # answers it may not have heard
         self._missing_lock = threading.Lock()
@@ -121,7 +122,7 @@ class Publisher:
                 now_mark, now_template, full = self.posts_mark(), self.template(), time.time() - full_at > FULL_SECONDS
                 if full or now_mark != mark:
                     state = self.state(after, since, full)
-                    payload = {"state": state if full else {"posts": state["posts"], "generated_at": state["generated_at"]}}
+                    payload = {"state": state if full else {"posts": state["posts"], "attention": state.get("attention", []), "generated_at": state["generated_at"]}}
                     if now_template != template:
                         payload["template"], payload["state"] = now_template, state
                     got = self.push(payload)
@@ -167,6 +168,13 @@ class Publisher:
                 uid = m_ci.group(1)
                 wav_path = self.find_ci_audio(uid) if (self.find_ci_audio and ".." not in uid) else None
                 if wav_path and wav_path.is_file() and self._upload_path(f"_ci_audio/{uid}.wav", wav_path):
+                    answer = 200, "text/plain", b"sent", {}
+                else:
+                    answer = 404, "application/json", b'{"error":"audio not found"}', {}
+            elif job["method"] == "GET" and (m_att := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/audio/([0-9]+)", job["path"].split("?", 1)[0])):
+                uid, idx_str = m_att.group(1), m_att.group(2)
+                aud_path = self.find_attention_audio(uid, int(idx_str)) if (self.find_attention_audio and ".." not in uid) else None
+                if aud_path and aud_path.is_file() and self._upload_path(f"_att_audio/{uid}__{idx_str}.audio", aud_path):
                     answer = 200, "text/plain", b"sent", {}
                 else:
                     answer = 404, "application/json", b'{"error":"audio not found"}', {}

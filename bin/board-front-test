@@ -443,6 +443,154 @@ with tempfile.TemporaryDirectory() as tmp:
               and any(it["uid"] == "cnt-front-rev-1" and it["title"] == "Front pub-sub round trip" for it in att_home),
               {"no": r_att_no.status, "bad": r_att_bad.status, "ok": (r_att_ok.status, b_att_ok[:160]), "home": att_home})
 
+        # Front attention audio proxy (/api/attention/<uid>/audio/0) + immediate front state update on
+        # POST /resolve (choice) and POST /dismiss + real headless-browser click persistence (#7096, #7102, #7120)
+        import http.server as _hs
+        att_wav = b"RIFF" + (44).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + (44100).to_bytes(4, "little") + (88200).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little") + b"data" + (8).to_bytes(4, "little") + b"\x00\x01\x02\x03\x04\x05\x06\x07"
+        class _FrontAudioStub(_hs.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(att_wav)))
+                self.end_headers()
+                self.wfile.write(att_wav)
+        fa_srv = _hs.HTTPServer(("127.0.0.1", 0), _FrontAudioStub)
+        fa_port = fa_srv.server_address[1]
+        threading.Thread(target=fa_srv.serve_forever, daemon=True).start()
+        try:
+            att_ab = json.loads(board(
+                "attention", "open",
+                "--source", "continuo.fm",
+                "--owner", "mix-ci",
+                "--kind", "mix_sentinel",
+                "--subject-key", "mix-ci:front-ab",
+                "--title", "Front inline A/B audio card",
+                "--summary", "Listen to 0:00.1 for room tail",
+                "--payload", json.dumps({
+                    "choices": ["Sounds good", "Needs work"],
+                    "cues": [{"t": 0.1, "label": "Room tail"}],
+                    "tracks": [
+                        {"index": 0, "label": "Previous mix", "filename": "01-prev.wav", "duration": 0.25, "url": f"http://127.0.0.1:{fa_port}/a.wav"},
+                        {"index": 1, "label": "Latest mix", "filename": "02-latest.wav", "duration": 0.25, "url": f"http://127.0.0.1:{fa_port}/b.wav"},
+                    ],
+                }),
+                "--json",
+            ))
+            att_dis = json.loads(board(
+                "attention", "open",
+                "--source", "continuo.fm",
+                "--owner", "mix-ci",
+                "--kind", "mix_sentinel",
+                "--subject-key", "mix-ci:front-dismiss",
+                "--title", "Front dismiss card",
+                "--payload", json.dumps({
+                    "choices": ["Sounds good", "Needs work"],
+                    "tracks": [{"index": 0, "label": "Single clip", "filename": "single.wav", "duration": 0.25, "url": f"http://127.0.0.1:{fa_port}/s.wav"}],
+                }),
+                "--json",
+            ))
+            # Wait for front to sync the new attention items via incremental push
+            synced_att = until(lambda: (
+                (st := json.loads(ask(there, "GET", "/api/state", headers=me)[1]))
+                and any(it["uid"] == att_ab["uid"] for it in st.get("attention", []))
+                and any(it["uid"] == att_dis["uid"] for it in st.get("attention", []))
+                and st
+            ), seconds=20)
+            r_ga, b_ga = ask(there, "GET", "/api/attention", headers=me)
+            r_au_h, b_au_h = ask(there, "HEAD", f"/api/attention/{att_ab['uid']}/audio/0", headers=me)
+            r_au_r, b_au_r = ask(there, "GET", f"/api/attention/{att_ab['uid']}/audio/0", headers={**me, "Range": "bytes=0-11"})
+            check("front proxies GET /api/attention and streams /api/attention/<uid>/audio/0 with Range 206 + audio/wav (#7096)",
+                  bool(synced_att)
+                  and r_ga.status == 200 and any(it["uid"] == att_ab["uid"] for it in json.loads(b_ga).get("items", []))
+                  and r_au_h.status == 200 and r_au_h.headers.get("Content-Type") == "audio/wav" and b_au_h == b""
+                  and r_au_r.status == 206 and b_au_r == att_wav[:12] and r_au_r.headers.get("Accept-Ranges") == "bytes",
+                  {"synced": bool(synced_att), "ga": r_ga.status, "h": (r_au_h.status, r_au_h.headers.get("Content-Type")), "r": (r_au_r.status, len(b_au_r))})
+
+            # Real headless-browser click test through front (if puppeteer/node available), else direct HTTP test
+            vtt_root = Path.home() / "Projects/visual-test-tools"
+            vtt_chrome = vtt_root / "lib/chrome.mjs"
+            vtt_mods = vtt_root / "node_modules"
+            node_bin = shutil.which("node")
+            if node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir():
+                browser_js = f"""
+const puppeteer = require("puppeteer");
+const base = {json.dumps(f"http://127.0.0.1:{there}")};
+const abUid = {json.dumps(att_ab["uid"])};
+const disUid = {json.dumps(att_dis["uid"])};
+const cookieHeader = {json.dumps(me["Cookie"])};
+(async () => {{
+  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
+  const browser = await puppeteer.launch({{ headless: "shell", args: CHROME_LAUNCH_ARGS }});
+  try {{
+    const page = await browser.newPage();
+    await page.setViewport({{ width: 1280, height: 800 }});
+    await page.setExtraHTTPHeaders({{ Cookie: cookieHeader }});
+    await page.goto(base + "/", {{ waitUntil: "networkidle0" }});
+    await page.click("#ben-filter-reply");
+    await page.waitForSelector(`[data-att-uid="${{abUid}}"] .mix audio`, {{ timeout: 10000 }});
+    const beforeInfo = await page.evaluate((u1, u2) => {{
+      const c1 = document.querySelector(`[data-att-uid="${{u1}}"]`);
+      const c2 = document.querySelector(`[data-att-uid="${{u2}}"]`);
+      return {{
+        abAudioCount: c1 ? c1.querySelectorAll(".mix audio").length : 0,
+        abTakeBtns: c1 ? c1.querySelectorAll(".mix .mix-take").length : 0,
+        abCueBtns: c1 ? c1.querySelectorAll(".mix .mix-at").length : 0,
+        abSrc0: c1?.querySelector(".mix audio")?.getAttribute("src") || "",
+        hasDis: !!c2,
+      }};
+    }}, abUid, disUid);
+    // Click "Sounds good" on abUid
+    await page.click(`[data-att-uid="${{abUid}}"] [data-att-choice="Sounds good"]`);
+    await page.waitForFunction((u) => !document.querySelector(`[data-att-uid="${{u}}"]`), {{ timeout: 10000 }}, abUid);
+    // Click "Dismiss" on disUid
+    await page.click(`[data-att-uid="${{disUid}}"] [data-att-dismiss="${{disUid}}"]`);
+    await page.waitForFunction((u) => !document.querySelector(`[data-att-uid="${{u}}"]`), {{ timeout: 10000 }}, disUid);
+    // Reload page immediately and prove neither item pops back!
+    await new Promise((r) => setTimeout(r, 600));
+    await page.reload({{ waitUntil: "networkidle0" }});
+    await page.click("#ben-filter-reply");
+    await new Promise((r) => setTimeout(r, 400));
+    const afterReload = await page.evaluate((u1, u2) => ({{
+      abStillGone: !document.querySelector(`[data-att-uid="${{u1}}"]`),
+      disStillGone: !document.querySelector(`[data-att-uid="${{u2}}"]`),
+    }}), abUid, disUid);
+    console.log(JSON.stringify({{ beforeInfo, afterReload }}));
+  }} finally {{
+    await browser.close();
+  }}
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+                b_script = Path(tmp) / "att_browser_test.cjs"
+                b_script.write_text(browser_js, encoding="utf-8")
+                b_env = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
+                bp = subprocess.run([node_bin, str(b_script)], env=b_env, capture_output=True, text=True, timeout=60)
+                b_out = json.loads(bp.stdout.strip().splitlines()[-1]) if bp.returncode == 0 and bp.stdout.strip() else {}
+                ab_db = json.loads(board("attention", "show", att_ab["uid"], "--json"))
+                dis_db = json.loads(board("attention", "show", att_dis["uid"], "--json"))
+                check("headless browser through front: inline A/B player renders, Sounds good & Dismiss submit cleanly and persist across reload (#7096, #7102, #7120)",
+                      bp.returncode == 0
+                      and b_out.get("beforeInfo", {}).get("abAudioCount") == 2
+                      and b_out.get("beforeInfo", {}).get("abTakeBtns") == 2
+                      and b_out.get("beforeInfo", {}).get("abCueBtns") == 1
+                      and b_out.get("beforeInfo", {}).get("abSrc0", "").endswith(f"/api/attention/{att_ab['uid']}/audio/0")
+                      and b_out.get("afterReload", {}).get("abStillGone") is True
+                      and b_out.get("afterReload", {}).get("disStillGone") is True
+                      and ab_db.get("status") == "answered"
+                      and (ab_db.get("resolution") or {}).get("choice") == "Sounds good"
+                      and dis_db.get("status") == "withdrawn",
+                      {"rc": bp.returncode, "stderr": bp.stderr[-400:], "b_out": b_out, "ab_db": ab_db.get("status"), "dis_db": dis_db.get("status")})
+            else:
+                r_res, _ = ask(there, "POST", f"/api/attention/{att_ab['uid']}/resolve", {"choice": "Sounds good"}, me)
+                r_dis, _ = ask(there, "POST", f"/api/attention/{att_dis['uid']}/dismiss", {"reason": "dismissed"}, me)
+                st_after = json.loads(ask(there, "GET", "/api/state", headers=me)[1]).get("attention", [])
+                check("front POST /resolve & /dismiss immediately prune front state without snap-back (#7102, #7120)",
+                      r_res.status == 200 and r_dis.status == 200
+                      and not any(it["uid"] in (att_ab["uid"], att_dis["uid"]) for it in st_after),
+                      {"res": r_res.status, "dis": r_dis.status, "remaining": [it["uid"] for it in st_after]})
+        finally:
+            fa_srv.shutdown()
+
         stop_proc(home)
         stop_proc(front); front = start_front()
         wait_front(front)

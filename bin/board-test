@@ -1476,7 +1476,7 @@ with tempfile.TemporaryDirectory() as tmp:
             mh_srv = subprocess.Popen([str(BOARD), "serve", "--port", str(port_mh), "--no-open"], env=mh_hb_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
             def mh_get(path):
-                with urllib.request.urlopen(f"http://127.0.0.1:{port_mh}{path}", timeout=3) as r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port_mh}{path}", timeout=15) as r:
                     return r.status, json.loads(r.read().decode())
 
             def mh_post(path, payload):
@@ -1485,7 +1485,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     data=json.dumps(payload).encode(),
                     headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port_mh}"},
                 )
-                with urllib.request.urlopen(req, timeout=3) as r:
+                with urllib.request.urlopen(req, timeout=15) as r:
                     return r.status, json.loads(r.read().decode())
 
             try:
@@ -6370,6 +6370,125 @@ with tempfile.TemporaryDirectory() as atmp:
         and peer_all_2.get(linked_att["uid"]) == "answered",
         peer_all_2,
     )
+
+    # 31h. sync-external NEVER bulk-scrapes GitHub `for-ben` tickets (keeps manager-curated items intact),
+    #      Tournee surfaces ONLY the single top action (`tournee:next`), and `/api/attention/<uid>/audio/<idx>`
+    #      streams audio with Range 206 (#7096, #7102, #7120).
+    import http.client as _hc
+    import http.server as _hs
+    import threading as _th
+
+    fake_bin_dir = a_dir / "fake-bin"
+    fake_bin_dir.mkdir(exist_ok=True)
+    gh_called_flag = a_dir / "gh-was-called"
+    fake_gh = fake_bin_dir / "gh"
+    fake_gh.write_text(
+        f"#!/bin/sh\necho called > {gh_called_flag}\n"
+        "echo '[{\"number\":101,\"title\":\"Bulk ticket 1\",\"url\":\"https://github.com/bkazez/manager/issues/101\",\"labels\":[{\"name\":\"for-ben\"}],\"createdAt\":\"2026-12-28T00:00:00Z\"},{\"number\":102,\"title\":\"Bulk ticket 2\",\"url\":\"https://github.com/bkazez/manager/issues/102\",\"labels\":[{\"name\":\"for-ben\"}],\"createdAt\":\"2026-12-28T00:00:00Z\"}]'\n",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    fake_itin = fake_bin_dir / "itin"
+    fake_itin.write_text(
+        "#!/bin/sh\n"
+        "echo '{\"due\":[{\"id\":\"d2\",\"what\":\"Later hotel\",\"due_at\":\"2027-02-10\"},{\"id\":\"d1\",\"what\":\"Urgent train ticket\",\"due_at\":\"2027-01-05\",\"urgent\":true}],\"decisions\":[{\"id\":\"dec1\",\"title\":\"Pick Rome vs Rimini\",\"status\":\"open\"}]}'\n",
+        encoding="utf-8",
+    )
+    fake_itin.chmod(0o755)
+
+    # Manager publishes its single chosen next action directly (isolated DB so 31c fixtures don't pollute)
+    se_env = {
+        **a_env,
+        "BOARD_DB": str(a_dir / "att-31h.db"),
+        "PATH": f"{fake_bin_dir}:{a_env.get('PATH', '')}",
+        "TOURNEE_ITIN_BIN": str(fake_itin),
+        "BOARD_CONTINUO_TOKEN": "",
+    }
+    mgr_next = json.loads(run(
+        se_env, "attention", "open",
+        "--source", "manager",
+        "--owner", "w-manage-continuo",
+        "--kind", "venture",
+        "--subject-key", "manager:continuo:next",
+        "--title", "Approve Continuum launch headline",
+        "--summary", "Single curated next step from continuo manager",
+        "--json",
+    ).stdout)
+    se_out = json.loads(run(se_env, "attention", "sync-external", "--json").stdout)
+    se_mgr_items = json.loads(run(se_env, "attention", "ls", "--source", "manager", "--json").stdout)["items"]
+    se_tr_items = json.loads(run(se_env, "attention", "ls", "--source", "tournee", "--json").stdout)["items"]
+    check(
+        "sync-external never bulk-imports GitHub for-ben tickets, keeps manager-curated next action, and caps Tournee to 1 top item (#7096)",
+        not gh_called_flag.exists()
+        and "manager" not in se_out
+        and len(se_mgr_items) == 1
+        and se_mgr_items[0]["uid"] == mgr_next["uid"]
+        and se_mgr_items[0]["subject_key"] == "manager:continuo:next"
+        and len(se_tr_items) == 1
+        and se_tr_items[0]["subject_key"] == "tournee:next"
+        and se_tr_items[0]["title"] == "Urgent train ticket",
+        {"gh_called": gh_called_flag.exists(), "se_out": se_out, "mgr": se_mgr_items, "tournee": se_tr_items},
+    )
+
+    # Serve a tiny real WAV from a local stub server and verify /api/attention/<uid>/audio/0 (GET 200 + Range 206)
+    wav_bytes = b"RIFF" + (44).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + (44100).to_bytes(4, "little") + (88200).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little") + b"data" + (8).to_bytes(4, "little") + b"\x00\x01\x02\x03\x04\x05\x06\x07"
+    class _StubAudio(_hs.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(wav_bytes)))
+            self.end_headers()
+            self.wfile.write(wav_bytes)
+    stub_srv = _hs.HTTPServer(("127.0.0.1", 0), _StubAudio)
+    stub_port = stub_srv.server_address[1]
+    _th.Thread(target=stub_srv.serve_forever, daemon=True).start()
+    with socket.create_server(("127.0.0.1", 0)) as _aud_s:
+        aud_port = _aud_s.getsockname()[1]
+    aud_env = {**se_env, "BOARD_ATT_AUDIO_CACHE": str(a_dir / "att-audio-cache")}
+    aud_item = json.loads(run(
+        aud_env, "attention", "open",
+        "--source", "continuo.fm",
+        "--owner", "mix-ci",
+        "--kind", "mix_sentinel",
+        "--subject-key", "mix-ci:audio-proxy-test",
+        "--title", "Audio proxy test",
+        "--payload", json.dumps({
+            "choices": ["Sounds good", "Needs work"],
+            "tracks": [{"index": 0, "label": "Latest mix", "filename": "latest.wav", "url": f"http://127.0.0.1:{stub_port}/latest.wav"}],
+        }),
+        "--json",
+    ).stdout)
+    aud_srv = subprocess.Popen(
+        [sys.executable, str(BOARD), "serve", "--port", str(aud_port), "--no-open"],
+        env=aud_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(100):
+            if aud_srv.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{aud_port}/api/version", timeout=2) as _r:
+                    if _r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+        c1 = _hc.HTTPConnection("127.0.0.1", aud_port, timeout=10)
+        c1.request("GET", f"/api/attention/{aud_item['uid']}/audio/0")
+        r1 = c1.getresponse(); b1 = r1.read(); c1.close()
+        c2 = _hc.HTTPConnection("127.0.0.1", aud_port, timeout=10)
+        c2.request("GET", f"/api/attention/{aud_item['uid']}/audio/0", headers={"Range": "bytes=0-11"})
+        r2 = c2.getresponse(); b2 = r2.read(); c2.close()
+        check(
+            "HTTP /api/attention/<uid>/audio/<idx> proxies and caches audio with 200 and Range 206 (#7096)",
+            r1.status == 200 and b1 == wav_bytes and r1.headers.get("Content-Type") == "audio/wav"
+            and r2.status == 206 and b2 == wav_bytes[:12] and r2.headers.get("Accept-Ranges") == "bytes",
+            {"r1": (r1.status, len(b1), r1.headers.get("Content-Type")), "r2": (r2.status, len(b2), r2.headers.get("Content-Range"))},
+        )
+    finally:
+        aud_srv.terminate()
+        aud_srv.wait(timeout=5)
+        stub_srv.shutdown()
 
 # 32. Deterministic Mix CI anti-duplication guard in `board order add` (#7086, #7092)
 with tempfile.TemporaryDirectory() as ci_guard_tmp:

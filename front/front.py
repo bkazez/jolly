@@ -399,6 +399,27 @@ def web_video_path(target: Path) -> Path:
     return target
 
 
+def _sniff_audio_mime(target: Path) -> str:
+    try:
+        with target.open("rb") as f:
+            hdr = f.read(16)
+        if hdr.startswith(b"fLaC"):
+            return "audio/flac"
+        if len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WAVE":
+            return "audio/wav"
+        if len(hdr) >= 12 and hdr[:4] == b"FORM" and hdr[8:12] in (b"AIFF", b"AIFC"):
+            return "audio/aiff"
+        if hdr.startswith(b"OggS"):
+            return "audio/ogg"
+        if hdr.startswith(b"ID3") or (len(hdr) >= 2 and hdr[0] == 0xFF and (hdr[1] & 0xE0) == 0xE0):
+            return "audio/mpeg"
+        if len(hdr) >= 8 and hdr[4:8] == b"ftyp":
+            return "audio/mp4"
+    except OSError:
+        pass
+    return "audio/flac"
+
+
 def send_file(h: BaseHTTPRequestHandler, target: Path, headers: dict | None = None, *, head_only: bool = False) -> None:
     """A file, or the part of it a player asks for."""
     if parse_qs(urlsplit(getattr(h, "path", "")).query).get("web") == ["1"]:
@@ -426,7 +447,12 @@ def send_file(h: BaseHTTPRequestHandler, target: Path, headers: dict | None = No
                 return
             partial = True
     length = 0 if size == 0 else max(0, end - start + 1)
-    ctype = MEDIA_MIME_TYPES.get(target.suffix.lower()) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    suf = target.suffix.lower()
+    ctype = (
+        _sniff_audio_mime(target)
+        if suf == ".audio"
+        else (MEDIA_MIME_TYPES.get(suf) or mimetypes.guess_type(str(target))[0] or "application/octet-stream")
+    )
     h.send_response(206 if partial else 200)
     for k, v in {"Content-Type": ctype, "Accept-Ranges": "bytes",
                  "Content-Length": str(length), **(headers or {})}.items():
@@ -669,6 +695,47 @@ class Board:
                 if self._fetching.get(key) is inflight:
                     self._fetching.pop(key, None)
 
+    def apply_attention_mutation(self, path: str, got: dict | None) -> None:
+        """Keep front's cached attention list immediately consistent after dismiss/resolve/open
+        so an immediate refresh() or reload never resurrects a dismissed/answered item."""
+        if not got or not (200 <= int(got.get("code", 0)) < 300):
+            return
+        m = re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/(dismiss|resolve)", path)
+        if m:
+            uid = m.group(1)
+            body_obj = None
+            try:
+                body_obj = json.loads((got.get("body") or b"").decode("utf-8"))
+            except Exception:
+                body_obj = None
+            with self.lock:
+                cur = self.state.get("attention")
+                if isinstance(cur, list):
+                    nxt = [it for it in cur if not (isinstance(it, dict) and it.get("uid") == uid)]
+                    if len(nxt) != len(cur):
+                        self.state["attention"] = nxt
+                        self.changes += 1
+                rp = body_obj.get("reply_post") if isinstance(body_obj, dict) else None
+                if isinstance(rp, dict) and rp.get("id") is not None:
+                    self.posts[rp["id"]] = rp
+                    self.changes += 1
+                self.save()
+            return
+        if path == "/api/attention":
+            try:
+                body_obj = json.loads((got.get("body") or b"").decode("utf-8"))
+            except Exception:
+                return
+            item = body_obj.get("item") if isinstance(body_obj, dict) else None
+            if isinstance(item, dict) and item.get("uid") and item.get("status") == "open":
+                with self.lock:
+                    cur = list(self.state.get("attention") or [])
+                    cur = [it for it in cur if not (isinstance(it, dict) and it.get("uid") == item["uid"])]
+                    cur.insert(0, item)
+                    self.state["attention"] = cur
+                    self.changes += 1
+                    self.save()
+
     def tidy(self) -> None:
         for f in self.files.rglob("*"):
             if f.is_file() and time.time() - f.stat().st_mtime > FILE_DAYS * 86400:
@@ -744,6 +811,19 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
                 if target.is_file():
                     return send_file(self, target, {"Cache-Control": "private, max-age=86400"}, head_only=True)
                 return self.reply(got["code"] if got else 504, b"", "text/plain")
+            if (m := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/audio/([0-9]+)", u.path)):
+                uid, idx_str = m.group(1), m.group(2)
+                if ".." in uid:
+                    return self.reply(400, b"", "text/plain")
+                target = board.inside(f"_att_audio/{uid}__{idx_str}.audio")
+                if not target:
+                    return self.reply(404, b"", "text/plain")
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=86400"}, head_only=True)
+                got = board.fetch_file(u.path, target, wait=90)
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=86400"}, head_only=True)
+                return self.reply(got["code"] if got else 504, b"", "text/plain")
             if u.path.startswith("/files/"):
                 raw_rel = u.path[len("/files/"):]
                 is_web = parse_qs(u.query).get("web") == ["1"]
@@ -799,7 +879,20 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
                 if target.is_file():
                     return send_file(self, target, {"Cache-Control": "private, max-age=86400"})
                 return self.pass_on(got)
-            if u.path in ("/api/workers", "/api/orders", "/api/simq", "/api/ci") or u.path.startswith(("/api/workers/", "/api/ci/")):
+            if (m := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/audio/([0-9]+)", u.path)):
+                uid, idx_str = m.group(1), m.group(2)
+                if ".." in uid:
+                    return self.reply(400, {"error": "bad uid"})
+                target = board.inside(f"_att_audio/{uid}__{idx_str}.audio")
+                if not target:
+                    return self.reply(404, {"error": "audio not found"})
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=86400"})
+                got = board.fetch_file(u.path, target, wait=90)
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=86400"})
+                return self.pass_on(got)
+            if u.path in ("/api/attention", "/api/workers", "/api/orders", "/api/simq", "/api/ci") or u.path.startswith(("/api/workers/", "/api/ci/")):
                 return self.pass_on(board.ask("GET", self.path, wait=25))
             if u.path.startswith("/files/"):
                 raw_rel = u.path[len("/files/"):]
@@ -918,6 +1011,8 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
             data = self.body()
             # Stay strictly under OFFER_AGAIN (60s) so a slow transcribe never double-dispatches.
             got = board.ask("POST", self.path, self.headers.get("Content-Type", ""), data, wait=55 if u.path == "/api/transcribe" else 25)
+            if u.path == "/api/attention" or u.path.startswith("/api/attention/"):
+                board.apply_attention_mutation(u.path, got)
             if not got and u.path == "/api/posts":
                 return self.reply(202, {"queued": True})
             self.pass_on(got)

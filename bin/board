@@ -9343,8 +9343,12 @@ def cmd_attention(args) -> int:
                 out["continuo.fm"] = attention.sync_from_continuo(conn)
             if want_all or getattr(args, "tournee", False):
                 out["tournee"] = attention.sync_tournee(conn)
-            if want_all or getattr(args, "manager", False):
-                out["manager"] = attention.sync_manager(conn)
+            if getattr(args, "manager", False):
+                out["manager"] = {
+                    "ok": True,
+                    "skipped": "manager_publishes_directly",
+                    "note": "venture managers publish their single chosen next action via board attention open --source manager",
+                }
             refresh_html_snapshot(conn)
             trigger_bg_sync()
             if getattr(args, "json", False):
@@ -11605,9 +11609,20 @@ def publisher(port: int) -> Publisher | None:
 
     def posts_mark() -> tuple:
         with contextlib.closing(connect(readonly=True)) as c:
-            return tuple(c.execute("SELECT MAX(arrived), MAX(updated_at), COUNT(*), (SELECT MAX(id) FROM attachments) FROM posts").fetchone())
+            return tuple(c.execute(
+                """SELECT MAX(arrived), MAX(updated_at), COUNT(*),
+                          (SELECT MAX(id) FROM attachments),
+                          (SELECT MAX(updated_at) FROM attention_items),
+                          (SELECT COUNT(*) FROM attention_items WHERE status = 'open')
+                   FROM posts"""
+            ).fetchone())
 
-    return Publisher(FRONT, key, f"http://127.0.0.1:{port}", state, posts_mark, page_template, resolve_shared_path, on_activity=merge_web_activity, find_ci_audio=_find_ci_audio_for_publisher).start()
+    def _find_attention_audio_for_publisher(uid: str, track_index: int) -> Path | None:
+        with contextlib.closing(connect(readonly=True)) as c:
+            path, _, _ = attention.resolve_attention_audio_path(c, uid, track_index)
+            return path
+
+    return Publisher(FRONT, key, f"http://127.0.0.1:{port}", state, posts_mark, page_template, resolve_shared_path, on_activity=merge_web_activity, find_ci_audio=_find_ci_audio_for_publisher, find_attention_audio=_find_attention_audio_for_publisher).start()
 
 
 # ---- Web activity tracking & local private scripts (~/.config/agent-ops/scripts/)
@@ -11993,6 +12008,16 @@ def cmd_serve(args) -> int:
                 return
             send_file(self, wav, {"Cache-Control": "private, max-age=3600"}, head_only=head_only)
 
+        def send_attention_audio(self, raw_uid: str, track_index: int, *, head_only: bool = False):
+            uid = unquote(raw_uid)
+            with contextlib.closing(connect(readonly=True)) as c:
+                aud, _, err = attention.resolve_attention_audio_path(c, uid, track_index)
+            if not aud:
+                body = b"" if head_only else json.dumps({"error": err or "audio not found"}).encode()
+                self.send_bytes(404, "application/json", body)
+                return
+            send_file(self, aud, {"Cache-Control": "private, max-age=86400"}, head_only=head_only)
+
         def send_shared_file(self, rel_path: str, query: str = "", *, head_only: bool = False):
             target = resolve_shared_path(rel_path)
             if not target and (page := keeper_page()):
@@ -12021,6 +12046,9 @@ def cmd_serve(args) -> int:
                 return
             if u.path.startswith("/api/ci/audio/"):
                 self.send_ci_audio(u.path[len("/api/ci/audio/"):], head_only=True)
+                return
+            if (m := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/audio/([0-9]+)", u.path)):
+                self.send_attention_audio(m.group(1), int(m.group(2)), head_only=True)
                 return
             if u.path == "/files" or u.path.startswith("/files/"):
                 self.send_shared_file(u.path[len("/files"):], u.query, head_only=True)
@@ -12143,6 +12171,9 @@ def cmd_serve(args) -> int:
                 return
             if path_only.startswith("/api/ci/audio/"):
                 self.send_ci_audio(path_only[len("/api/ci/audio/"):], head_only=False)
+                return
+            if (m := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/audio/([0-9]+)", path_only)):
+                self.send_attention_audio(m.group(1), int(m.group(2)), head_only=False)
                 return
             if (m := re.fullmatch(r"/api/ci/runs/([A-Za-z0-9._-]+)", path_only)):
                 with contextlib.closing(connect(readonly=True)) as c:
@@ -13589,7 +13620,7 @@ def build_parser() -> argparse.ArgumentParser:
     att_ss.add_argument("--prune-missing", action="store_true", help="withdraw open items of THIS source absent from the input")
     att_ss.add_argument("--json", action="store_true")
 
-    att_se = asub.add_parser("sync-external", help="pull open items from continuo.fm, Tournee, and bkazez/manager into attention_items")
+    att_se = asub.add_parser("sync-external", help="pull open items from continuo.fm and Tournee into attention_items (venture managers publish their chosen next action directly)")
     att_se.add_argument("--continuo", action="store_true")
     att_se.add_argument("--tournee", action="store_true")
     att_se.add_argument("--manager", action="store_true")

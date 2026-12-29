@@ -824,6 +824,30 @@ h1 {
 }
 .att-summary > :first-child { margin-top: 0; }
 .att-summary > :last-child { margin-bottom: 0; }
+.att-audio {
+  margin: 2px 0 4px;
+}
+.att-audio .mix {
+  margin-top: 0;
+}
+.att-audio-label {
+  font-size: var(--font-size-sm);
+  color: var(--dim);
+  line-height: 1.35;
+}
+.att-cues {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  font-size: var(--font-size-sm);
+  color: var(--dim);
+}
+.att-cue {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
 .att-choices {
   display: flex;
   flex-wrap: wrap;
@@ -835,7 +859,7 @@ h1 {
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 5px 12px;
-  min-height: 32px;
+  min-height: 36px;
   color: var(--fg);
   font-weight: 500;
   cursor: pointer;
@@ -856,7 +880,7 @@ h1 {
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 5px 12px;
-  min-height: 32px;
+  min-height: 36px;
   color: var(--fg);
   font-weight: 500;
   cursor: pointer;
@@ -885,10 +909,29 @@ h1 {
   font-weight: 500;
   display: inline-flex;
   align-items: center;
-  min-height: 32px;
+  min-height: 36px;
   padding: 0 4px;
 }
 .att-ext-link:hover { text-decoration: underline; }
+@media (max-width: 720px), (pointer: coarse) {
+  .att-item { gap: 16px; }
+  .att-audio { margin: 0; }
+  .att-audio .mix { gap: 16px; padding: 0; }
+  .att-audio .mix-takes { gap: 16px; row-gap: 16px; }
+  .att-audio .mix-take { margin-top: 0; align-items: center; }
+  .att-audio .mix-bar { margin-block: 0; }
+  .att-cues { gap: 16px; }
+  .att-cues .mix-at {
+    min-height: 44px;
+    min-width: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .att-choices, .att-actions { gap: 16px; margin-top: 0; }
+  .att-choice-btn, .att-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
+  .att-ext-link { min-height: 44px; padding: 0 6px; }
+}
 .att-reply-form {
   display: flex;
   flex-direction: column;
@@ -4105,6 +4148,62 @@ function fmtAttentionDue(it) {
   return { text: `Due ${due.slice(0, 10)}`, cls: urgent ? 'is-urgent' : '' };
 }
 
+function renderAttentionAudio(it, payload, titleText, rawSummary) {
+  const rawTracks = Array.isArray(payload.tracks) ? payload.tracks : [];
+  const tracks = rawTracks.filter((t) => t && (t.stream_path || t.stream_url || t.url));
+  if (!tracks.length) return '';
+
+  const isMulti = tracks.length > 1;
+  const normCmp = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const cues = Array.isArray(payload.cues)
+    ? payload.cues.filter((c) => c && Number.isFinite(Number(c.t)) && Number(c.t) >= 0)
+    : [];
+
+  const cuesHtml = cues.length
+    ? `<div class="att-cues">${cues.map((c) => {
+      const sec = Number(c.t);
+      const lbl = String(c.label || '').trim();
+      return `<span class="att-cue"><button type="button" class="mix-at" data-at="${sec}">${esc(clock(sec))}</button>${lbl ? `<span>${esc(lbl)}</span>` : ''}</span>`;
+    }).join('')}</div>`
+    : '';
+
+  let topHtml = '';
+  if (isMulti) {
+    const names = tracks.map((t, i) => {
+      const lbl = String(t.label || '').trim();
+      if (lbl) return lbl;
+      const stem = String(t.filename || `Take ${i + 1}`).replace(/\.[^.]+$/, '');
+      return cleanTakeText(stem) || `Take ${i + 1}`;
+    });
+    topHtml = `<div class="mix-takes">${tracks.map((t, i) =>
+      `<button type="button" class="mix-take ${i ? '' : 'on'}" data-take="${i}" title="${esc(t.filename || names[i])}"><span>${esc(names[i])}</span></button>`
+    ).join('')}</div>`;
+  } else {
+    const lbl = String(tracks[0].label || '').trim();
+    const tNorm = normCmp(titleText);
+    const sNorm = normCmp(rawSummary);
+    const lNorm = normCmp(lbl);
+    if (lbl && lNorm && lNorm !== tNorm && lNorm !== sNorm && !tNorm.includes(lNorm) && !sNorm.includes(lNorm)) {
+      topHtml = `<div class="att-audio-label">${esc(lbl)}</div>`;
+    }
+  }
+
+  const firstDur = Number(tracks[0].duration);
+  const initTime = Number.isFinite(firstDur) && firstDur > 0 ? `0:00 / ${clock(firstDur)}` : '';
+  const audiosHtml = tracks.map((t, i) => {
+    const src = LIVE
+      ? `/api/attention/${encodeURIComponent(it.uid)}/audio/${i}`
+      : String(t.url || t.stream_url || '');
+    return `<audio preload="none" src="${esc(src)}"></audio>`;
+  }).join('');
+
+  return `<div class="att-audio"><div class="mix" data-on="0">${cuesHtml}${topHtml}
+    <div class="mix-bar"><button type="button" class="mix-play" aria-label="Play or pause"><span></span></button>
+      <input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Place in the music"><span class="mix-time">${esc(initTime)}</span></div>
+    ${audiosHtml}
+  </div></div>`;
+}
+
 function attentionItemHtml(it, byId) {
   const payload = (it && typeof it.payload === 'object' && it.payload) ? it.payload : {};
   const srcRaw = String(it.source_system || 'jolly').toLowerCase();
@@ -4132,6 +4231,7 @@ function attentionItemHtml(it, byId) {
     const { asked } = takeQuestions(linkedPost.body || '', linkedPost.attachments.flatMap((a) => a.files || []));
     attachmentsHtml = renderAttachments(linkedPost.attachments, asked, linkedPost.id);
   }
+  const inlineAudioHtml = !attachmentsHtml ? renderAttentionAudio(it, payload, titleText, rawSummary) : '';
 
   const choices = Array.isArray(payload.choices) ? payload.choices.filter((c) => String(c || '').trim()) : [];
   const choicesHtml = (LIVE && choices.length)
@@ -4178,6 +4278,7 @@ function attentionItemHtml(it, byId) {
     <div class="att-title">${esc(titleText)}</div>
     ${showSummary ? `<div class="att-summary">${renderMarkdown(rawSummary)}</div>` : ''}
     ${attachmentsHtml}
+    ${inlineAudioHtml}
     ${choicesHtml}
     ${actionsHtml}
   </li>`;
@@ -6400,7 +6501,8 @@ async function refresh(sync = false) {
     const nextPosts = next.posts || [];
     const hasIncoming = nextPosts.some((p) => !p._optimistic && p.arrived > highestSeen && asksBen(p));
     highestSeen = Math.max(highestSeen, lastArrived(nextPosts));
-    DATA = { ...next, posts: mergePosts(DATA.posts || [], nextPosts) };
+    const mergedAttention = Array.isArray(next.attention) ? applyAttentionState(next.attention) : DATA.attention;
+    DATA = { ...next, posts: mergePosts(DATA.posts || [], nextPosts), attention: mergedAttention };
     lastVersion = DATA.version || lastVersion;
     if (DATA.page !== PAGE && !midAction()) {
       sessionStorage.setItem('room', state.room);
@@ -6958,9 +7060,26 @@ $('ben-filter').addEventListener('click', (e) => {
   state.benFilter = next;
   renderChat(activePosts(), true);
 });
+const pendingAttentionDone = new Map();
+function applyAttentionState(incoming) {
+  const list = Array.isArray(incoming) ? incoming : [];
+  const now = Date.now();
+  const liveUids = new Set(list.map((it) => it && it.uid).filter(Boolean));
+  for (const [uid, until] of [...pendingAttentionDone.entries()]) {
+    if (until <= now || !liveUids.has(uid)) pendingAttentionDone.delete(uid);
+  }
+  return list.filter((it) => it && !pendingAttentionDone.has(it.uid));
+}
+function flashAttentionStatus(msg) {
+  const said = $('said');
+  if (!said || !msg) return;
+  said.textContent = msg;
+  setTimeout(() => { if (said.textContent === msg) said.textContent = ''; }, 3500);
+}
 async function resolveAttentionItem(uid, { answer = '', choice = '' } = {}) {
   if (!LIVE || !uid) return;
   const prev = Array.isArray(DATA.attention) ? [...DATA.attention] : [];
+  pendingAttentionDone.set(uid, Date.now() + 20000);
   DATA.attention = prev.filter((it) => it.uid !== uid);
   render(false);
   try {
@@ -6969,28 +7088,30 @@ async function resolveAttentionItem(uid, { answer = '', choice = '' } = {}) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ answer, choice }),
     });
-    if (!r.ok) throw new Error('resolve failed');
+    if (!r.ok) {
+      const errBody = await r.json().catch(() => null);
+      throw new Error(errBody?.error || `HTTP ${r.status}`);
+    }
     const res = await r.json().catch(() => null);
     if (res?.reply_post) {
       state.forYouSent.add(res.reply_post.id);
       DATA.posts = mergePosts(DATA.posts || [], [res.reply_post]);
       render(false);
     }
+    flashAttentionStatus(choice ? `Saved: ${choice}` : 'Reply saved');
     refresh(false);
-  } catch {
+  } catch (err) {
+    pendingAttentionDone.delete(uid);
     DATA.attention = prev;
     render(false);
-    const said = $('said');
-    if (said) {
-      said.textContent = 'Could not save reply';
-      setTimeout(() => { if (said.textContent === 'Could not save reply') said.textContent = ''; }, 4000);
-    }
+    flashAttentionStatus(`Could not save reply${err?.message ? `: ${err.message}` : ''}`);
   }
 }
 
 async function dismissAttentionItem(uid) {
   if (!LIVE || !uid) return;
   const prev = Array.isArray(DATA.attention) ? [...DATA.attention] : [];
+  pendingAttentionDone.set(uid, Date.now() + 20000);
   DATA.attention = prev.filter((it) => it.uid !== uid);
   render(false);
   try {
@@ -6999,16 +7120,17 @@ async function dismissAttentionItem(uid) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason: 'dismissed' }),
     });
-    if (!r.ok) throw new Error('dismiss failed');
+    if (!r.ok) {
+      const errBody = await r.json().catch(() => null);
+      throw new Error(errBody?.error || `HTTP ${r.status}`);
+    }
+    flashAttentionStatus('Dismissed');
     refresh(false);
-  } catch {
+  } catch (err) {
+    pendingAttentionDone.delete(uid);
     DATA.attention = prev;
     render(false);
-    const said = $('said');
-    if (said) {
-      said.textContent = 'Could not dismiss item';
-      setTimeout(() => { if (said.textContent === 'Could not dismiss item') said.textContent = ''; }, 4000);
-    }
+    flashAttentionStatus(`Could not dismiss item${err?.message ? `: ${err.message}` : ''}`);
   }
 }
 
@@ -7702,7 +7824,7 @@ if (LIVE) {
   }, 5000);
   if (DATA.partial) fetch('/api/state').then((r) => r.json()).then((all) => {
     DATA.posts = mergePosts(all.posts, DATA.posts);
-    if (Array.isArray(all.attention)) DATA.attention = all.attention;
+    if (Array.isArray(all.attention)) DATA.attention = applyAttentionState(all.attention);
     render(false);
   }).catch(() => {});
   setInterval(() => { if (document.visibilityState === 'visible') refresh(false); }, 60000);
