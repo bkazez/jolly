@@ -5435,8 +5435,8 @@ function patchMessages(list, htmls) {
     const editing = old && typeof old.querySelector === 'function' && !!old.querySelector('.att-reply-form:not([hidden])');
     if (old && (old._html === html || playing || editing)) {
       if (old && playing) {
-        const nextReveal = li.querySelector('.mix-reveal');
-        const oldVotes = old.querySelector('.mix-votes');
+        const nextReveal = typeof li.querySelector === 'function' ? li.querySelector('.mix-reveal') : null;
+        const oldVotes = typeof old.querySelector === 'function' ? old.querySelector('.mix-votes') : null;
         if (nextReveal && oldVotes) oldVotes.replaceWith(nextReveal.cloneNode(true));
       }
       return old;

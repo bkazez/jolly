@@ -6597,7 +6597,7 @@ def test_queue(qtmp):
     # Laptop [user-active] with 16 cores (12P+4E -> eff 14 -> user-active cap 7) and 6 active -> EXACTLY 1 free slot!
     cap_lap_one_slot = bmod.evaluate_host_capacity(
         "Beethovens-MacBook-Pro",
-        host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": True, "cpu_idle_pct": 55.0, "cpu_cap_pct": 67.5, "at_cap": False},
+        host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": True, "local_hour": 23, "cpu_idle_pct": 55.0, "cpu_cap_pct": 67.5, "at_cap": False},
         active_workers=6, parked_workers=4, disk_free_gb=500.0,
     )
     cap_batt = bmod.evaluate_host_capacity(
@@ -6726,7 +6726,7 @@ def test_queue(qtmp):
             }],
             "active_workers": 1,
             "parked_workers": 1,
-            "host_load": {"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": False, "cpu_idle_pct": 80.0, "cpu_cap_pct": 90.0, "at_cap": False},
+            "host_load": {"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": False, "local_hour": 23, "cpu_idle_pct": 80.0, "cpu_cap_pct": 90.0, "at_cap": False},
             "disk_free_gb": 400.0,
         }),
     ]
