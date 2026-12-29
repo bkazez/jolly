@@ -12038,7 +12038,7 @@ def resolve_ci_sentinel_audio_path(
         return None, 400, "invalid track"
     mix_ci.ensure_ci_schema(conn)
     row = conn.execute(
-        "SELECT * FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?",
+        "SELECT * FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ? AND status != 'pruned'",
         (slug, mix_key),
     ).fetchone()
     if not row:

@@ -4440,14 +4440,50 @@ def _pick_sentinel_region(regions: list[dict[str, Any]], preferred: str = "") ->
     return str(chosen["name"]), 30.0, 60.0
 
 
-def discover_project_mixes(proj_path: Path | None, proj: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return every distinct mix sequence (`sequence.kind = 'mix'`) in a .cno/.arc project
-    with a deterministic sentinel region and 30s span (falling back to the configured
-    primary sequence when a project has no `kind = 'mix'` rows)."""
+_SCRATCH_MIX_RE = re.compile(
+    r"(?:\bcno[\s_-]*mix\b|\b(?:test|scratch|tmp|temp|draft|backup|old|copy|candidate|before|after)\b|\blufs\b)",
+    re.IGNORECASE,
+)
+
+
+def _sibling_project_sequences(conn: sqlite3.Connection, proj: dict[str, Any]) -> set[str]:
+    """Return primary sequence names owned by other active CI projects sharing the same repo/file."""
+    slug = str(proj.get("slug") or "").strip().lower()
+    repo = str(proj.get("repo") or "").strip().lower()
+    pfile = str(proj.get("project_file") or "").strip().lower()
+    own_seq = str(proj.get("sequence") or "").strip().lower()
+    if not repo and not pfile:
+        return set()
+    out: set[str] = set()
+    for other in list_projects(conn):
+        if other.get("status") != "active":
+            continue
+        if str(other.get("slug") or "").strip().lower() == slug:
+            continue
+        o_repo = str(other.get("repo") or "").strip().lower()
+        o_file = str(other.get("project_file") or "").strip().lower()
+        if (repo and o_repo == repo) and (not pfile or not o_file or o_file == pfile):
+            o_seq = str(other.get("sequence") or "").strip().lower()
+            if o_seq and o_seq != own_seq:
+                out.add(o_seq)
+    return out
+
+
+def discover_project_mixes(
+    proj_path: Path | None,
+    proj: dict[str, Any],
+    *,
+    sibling_sequences: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return every distinct real mix sequence (`sequence.kind = 'mix'`) in a .cno/.arc project
+    with a deterministic sentinel region and 30s span (excluding sibling-owned sequences,
+    scratch/candidate/loudness-variant duplicates, and unreferenced subset copies; falling back
+    to the configured primary sequence when a project has no `kind = 'mix'` rows)."""
     cfg_seq = str(proj.get("sequence") or "").strip()
     cfg_reg = str(proj.get("stage_a_region") or proj.get("stage_b_region") or "").strip()
     cfg_from = proj.get("stage_a_from_s")
     cfg_to = proj.get("stage_a_to_s")
+    sib_low = {s.strip().lower() for s in (sibling_sequences or set()) if s and s.strip()}
 
     mixes: list[dict[str, Any]] = []
     if proj_path is not None and proj_path.is_file():
@@ -4461,6 +4497,28 @@ def discover_project_mixes(proj_path: Path | None, proj: dict[str, Any]) -> list
                     rows = c.execute(
                         "SELECT id, name, ord FROM sequence WHERE kind = 'mix' ORDER BY ord ASC, name ASC"
                     ).fetchall()
+                    # Map each mix sequence name (lowercased) -> set of region names explicitly referenced by master sequences.
+                    master_refs: dict[str, set[str]] = {}
+                    if "item" in tables and "track" in tables:
+                        item_cols = {r[1] for r in c.execute("PRAGMA table_info(item)").fetchall()}
+                        if {"ref_sequence", "ref_region"} <= item_cols:
+                            for mr in c.execute(
+                                """SELECT i.ref_sequence, i.ref_region
+                                   FROM item i
+                                   JOIN track t ON i.track_id = t.id
+                                   JOIN sequence s ON t.sequence_id = s.id
+                                   WHERE s.kind = 'master' AND i.ref_sequence IS NOT NULL AND i.ref_sequence != ''"""
+                            ).fetchall():
+                                rseq = str(mr["ref_sequence"] or "").strip().lower()
+                                rreg = str(mr["ref_region"] or "").strip()
+                                if rseq:
+                                    master_refs.setdefault(rseq, set())
+                                    if rreg:
+                                        master_refs[rseq].add(rreg)
+
+                    # First pass: load regions for each mix sequence so we know the primary's region set.
+                    seq_records: list[tuple[sqlite3.Row, str, bool, list[dict[str, Any]]]] = []
+                    primary_reg_names: set[str] = set()
                     for r in rows:
                         seq_name = str(r["name"] or "").strip()
                         if not seq_name:
@@ -4474,15 +4532,42 @@ def discover_project_mixes(proj_path: Path | None, proj: dict[str, Any]) -> list
                                     (r["id"],),
                                 ).fetchall()
                             ]
-                        if not regs and seq_name.lower() != cfg_seq.lower():
-                            continue
                         is_primary = bool(cfg_seq and seq_name.lower() == cfg_seq.lower())
+                        if is_primary:
+                            primary_reg_names = {str(rr.get("name") or "").strip() for rr in regs if str(rr.get("name") or "").strip()}
+                        seq_records.append((r, seq_name, is_primary, regs))
+
+                    for r, seq_name, is_primary, regs in seq_records:
+                        seq_low = seq_name.lower()
+                        if not is_primary:
+                            if not regs:
+                                continue
+                            if seq_low in sib_low:
+                                continue
+                            if _SCRATCH_MIX_RE.search(seq_name):
+                                continue
+                            reg_name_set = {str(rr.get("name") or "").strip() for rr in regs if str(rr.get("name") or "").strip()}
+                            ref_regs = master_refs.get(seq_low, set())
+                            # Skip secondary sequences whose regions are a strict/full subset of the primary mix,
+                            # unless a master sequence explicitly routes distinct regions through a full multi-region mix
+                            # (e.g., Duet + Piano routing a duet song in MASTER) rather than a single-take scratch copy.
+                            if primary_reg_names and reg_name_set and reg_name_set <= primary_reg_names:
+                                if not ref_regs or (len(reg_name_set) <= 1 and len(primary_reg_names) > 1):
+                                    continue
+
                         if is_primary and cfg_reg:
                             reg_name = cfg_reg
                             from_s = float(cfg_from) if cfg_from is not None else 30.0
                             to_s = float(cfg_to) if cfg_to is not None else 60.0
                         else:
-                            reg_name, from_s, to_s = _pick_sentinel_region(regs, preferred=cfg_reg if is_primary else "")
+                            cand_regs = regs
+                            if not is_primary:
+                                ref_regs = master_refs.get(seq_low, set())
+                                if ref_regs:
+                                    matched = [rr for rr in regs if str(rr.get("name") or "").strip() in ref_regs]
+                                    if matched:
+                                        cand_regs = matched
+                            reg_name, from_s, to_s = _pick_sentinel_region(cand_regs, preferred=cfg_reg if is_primary else "")
                         mixes.append({
                             "mix_key": normalize_mix_key(seq_name),
                             "mix_name": seq_name,
@@ -4567,6 +4652,26 @@ def _locate_project_file(proj: dict[str, Any], cache_root: Path | None = None) -
     return None
 
 
+def _render_sentinel_wav(
+    proj_path: Path,
+    span_args: list[str],
+    target: Path,
+    *,
+    cno_bin: str = "cno",
+    run_env: dict[str, str] | None = None,
+    use_simq: bool = False,
+) -> bool:
+    """Render a 30s sentinel WAV via `cno render` without holding any SQLite lock."""
+    r = _run_cmd(
+        [cno_bin, "render", str(proj_path), *span_args, "--no-tests", "--out", str(target)],
+        env=run_env,
+        timeout=300,
+        use_simq=use_simq,
+        heavy=False,
+    )
+    return bool(r.returncode == 0 and target.is_file() and target.stat().st_size > 0)
+
+
 def _dump_stems_dry_run(
     proj_path: Path,
     span_args: list[str],
@@ -4596,16 +4701,19 @@ def _dump_stems_dry_run(
         shutil.rmtree(stems_tmp, ignore_errors=True)
 
 
-def list_mix_sentinels(conn: sqlite3.Connection, project_slug: str = "") -> list[dict[str, Any]]:
+def list_mix_sentinels(conn: sqlite3.Connection, project_slug: str = "", *, include_pruned: bool = False) -> list[dict[str, Any]]:
     ensure_ci_schema(conn)
+    clause = "" if include_pruned else "status != 'pruned'"
     if project_slug:
+        where = f"project_slug = ? AND {clause}" if clause else "project_slug = ?"
         rows = conn.execute(
-            "SELECT * FROM ci_mix_sentinels WHERE project_slug = ? ORDER BY sort_order ASC, mix_key ASC",
+            f"SELECT * FROM ci_mix_sentinels WHERE {where} ORDER BY sort_order ASC, mix_key ASC",
             (project_slug,),
         ).fetchall()
     else:
+        where = f"WHERE {clause}" if clause else ""
         rows = conn.execute(
-            "SELECT * FROM ci_mix_sentinels ORDER BY project_slug ASC, sort_order ASC, mix_key ASC"
+            f"SELECT * FROM ci_mix_sentinels {where} ORDER BY project_slug ASC, sort_order ASC, mix_key ASC"
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -4678,8 +4786,11 @@ def record_and_render_mix_sentinels(
     """Record the primary mix sentinel and render 30s sentinels + computed stems for every
     mix in a project (`#6450`, `#6620`, `#6834`)."""
     ensure_ci_schema(conn)
+    if conn.in_transaction:
+        conn.commit()
     slug = proj["slug"]
-    mixes = discover_project_mixes(proj_path, proj)
+    sib_seqs = _sibling_project_sequences(conn, proj)
+    mixes = discover_project_mixes(proj_path, proj, sibling_sequences=sib_seqs)
     existing_by_key = {s["mix_key"]: s for s in list_mix_sentinels(conn, slug)}
     ts = now_utc()
     out_dir = renders_dir or (default_cache_root() / "renders")
@@ -4724,6 +4835,8 @@ def record_and_render_mix_sentinels(
             if _valid_file(primary_residual_wav):
                 residual_path = str(primary_residual_wav)
             if dump_stems and has_media and (force_render or (not lead_path and not _valid_file(prev.get("stem_lead_path")))):
+                if conn.in_transaction:
+                    conn.commit()
                 lp, rp = _dump_stems_dry_run(
                     proj_path, span, out_dir, run_uid or prefix,
                     cno_bin=cno_bin, run_env=run_env, use_simq=use_simq, mix_args=proj.get("mix_args"),
@@ -4736,15 +4849,13 @@ def record_and_render_mix_sentinels(
             prev_ok = _valid_file(prev.get("wav_path")) and str(prev.get("status") or "") == "pass"
             need_render = bool(render_secondary and proj_path is not None and proj_path.is_file() and (force_render or not prev_ok))
             if need_render:
+                if conn.in_transaction:
+                    conn.commit()
                 target = out_dir / f"{prefix}.wav"
-                r = _run_cmd(
-                    [cno_bin, "render", str(proj_path), *span, "--no-tests", "--out", str(target)],
-                    env=run_env,
-                    timeout=300,
-                    use_simq=use_simq,
-                    heavy=False,
-                )
-                if r.returncode == 0 and _valid_file(target):
+                if _render_sentinel_wav(
+                    proj_path, span, target,
+                    cno_bin=cno_bin, run_env=run_env, use_simq=use_simq,
+                ):
                     wav_path = str(target)
                     mix_status = "pass"
                     rendered_at = ts
@@ -4760,6 +4871,8 @@ def record_and_render_mix_sentinels(
             if dump_stems and has_media and mix_status == "pass" and (
                 force_render or (not _valid_file(prev.get("stem_lead_path")) and not _valid_file(prev.get("stem_residual_path")))
             ):
+                if conn.in_transaction:
+                    conn.commit()
                 lp, rp = _dump_stems_dry_run(
                     proj_path, span, out_dir, prefix,
                     cno_bin=cno_bin, run_env=run_env, use_simq=use_simq,
@@ -4799,6 +4912,8 @@ def record_and_render_mix_sentinels(
                 mix_status, int(m["sort_order"]), ts,
             ),
         )
+        # Never hold a SQLite write lock across subsequent render/stem subprocesses.
+        conn.commit()
         saved.append({
             "project_slug": slug,
             "mix_key": mix_key,
@@ -4811,16 +4926,20 @@ def record_and_render_mix_sentinels(
             "status": mix_status,
         })
 
-    # Prune stale mix keys removed/renamed in the project document (only when proj_path was readable).
+    # Tombstone stale mix keys removed/filtered from the project document so cross-host sync
+    # propagates the removal cleanly instead of resurrecting deleted rows from a peer DB.
     if proj_path is not None and proj_path.is_file() and mixes:
         valid_keys = {m["mix_key"] for m in mixes}
+        pruned = False
         for old_k in set(existing_by_key) - valid_keys:
             conn.execute(
-                "DELETE FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?",
-                (slug, old_k),
+                "UPDATE ci_mix_sentinels SET status = 'pruned', updated_at = ? WHERE project_slug = ? AND mix_key = ?",
+                (ts, slug, old_k),
             )
+            pruned = True
+        if pruned:
+            conn.commit()
 
-    conn.commit()
     return saved
 
 
@@ -4870,7 +4989,7 @@ def sync_all_mix_sentinels(
                     break
         # If primary WAV is missing and render_missing=True and project file exists locally, render primary too.
         if primary_wav is None and render_missing and proj_path is not None and proj_path.is_file():
-            mixes_preview = discover_project_mixes(proj_path, proj)
+            mixes_preview = discover_project_mixes(proj_path, proj, sibling_sequences=_sibling_project_sequences(conn, proj))
             if mixes_preview:
                 pm = mixes_preview[0]
                 span: list[str] = []
@@ -4884,14 +5003,12 @@ def sync_all_mix_sentinels(
                     span += ["--to", str(pm["to_s"])]
                 p_uid = run_uid or f"ci-{slug}-a-sync"
                 target = renders_dir / f"{p_uid}.wav"
-                r = _run_cmd(
-                    [cno_bin, "render", str(proj_path), *span, "--no-tests", "--out", str(target)],
-                    env=run_env,
-                    timeout=300,
-                    use_simq=use_simq,
-                    heavy=False,
-                )
-                if r.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+                if conn.in_transaction:
+                    conn.commit()
+                if _render_sentinel_wav(
+                    proj_path, span, target,
+                    cno_bin=cno_bin, run_env=run_env, use_simq=use_simq,
+                ):
                     primary_wav = target
                     run_uid = p_uid
 

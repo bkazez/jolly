@@ -7336,4 +7336,181 @@ sys.exit(0)
         s_proc.kill()
         s_proc.wait()
 
+    # 36b. Regression: never hold a SQLite write lock across _render_sentinel_wav or _dump_stems_dry_run (P0 deadlock fix)
+    # + filter scratch/candidate/LUFS/subset/sibling sequences and sync pruned tombstones across hosts (#7256)
+    import importlib
+    sys.path.insert(0, str(BOARD.resolve().parent.parent / "lib"))
+    _mci_s36 = importlib.import_module("mix_ci")
+
+    lock_db = stmp / "lock-check.db"
+    lock_conn = sqlite3.connect(str(lock_db), timeout=5.0)
+    lock_conn.row_factory = sqlite3.Row
+    _mci_s36.ensure_ci_schema(lock_conn)
+    lock_conn.execute(
+        "INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, sequence, stage_a_region, stage_a_from_s, stage_a_to_s, updated_at) VALUES (?, ?, ?, ?, ?, 'active', 'a', ?, ?, 30.0, 60.0, ?)",
+        ("laurens-cd", "Laurens CD", "bkazez/music-laurens", "Laurens CD.cno", str(s_proj_dir), "voc", "Brahms1 T1", "2026-12-29T00:00:00Z"),
+    )
+    lock_conn.commit()
+
+    # Control: verify that an uncommitted write on lock_conn DOES block a second writer (proves concurrent probe detects locks).
+    lock_conn.execute("UPDATE ci_projects SET updated_at = '2026-12-29T00:00:01Z' WHERE slug = 'laurens-cd'")
+    ctrl_blocked = False
+    try:
+        peer_w = sqlite3.connect(str(lock_db), timeout=0.05)
+        try:
+            peer_w.execute("UPDATE ci_projects SET updated_at = '2026-12-29T00:00:02Z' WHERE slug = 'laurens-cd'")
+            peer_w.commit()
+        finally:
+            peer_w.close()
+    except sqlite3.OperationalError as exc:
+        ctrl_blocked = "locked" in str(exc).lower()
+    check("CONTROL: uncommitted write on board.db blocks concurrent writer with database is locked", ctrl_blocked)
+    # Intentionally leave lock_conn.in_transaction == True entering record_and_render_mix_sentinels to verify it commits first!
+
+    in_tx_states = []
+    concurrent_writes_ok = []
+    orig_render_wav = _mci_s36._render_sentinel_wav
+    orig_dump_stems = _mci_s36._dump_stems_dry_run
+
+    def _probe_no_lock(kind):
+        in_tx_states.append((kind, bool(lock_conn.in_transaction)))
+        pw = sqlite3.connect(str(lock_db), timeout=0.1)
+        try:
+            pw.execute("UPDATE ci_projects SET updated_at = ? WHERE slug = 'laurens-cd'", (f"2026-12-29T00:01:{len(in_tx_states):02d}Z",))
+            pw.commit()
+            concurrent_writes_ok.append((kind, True))
+        except sqlite3.OperationalError as exc:
+            concurrent_writes_ok.append((kind, str(exc)))
+        finally:
+            pw.close()
+
+    def _mock_render_wav(pp, span, target, **kw):
+        _probe_no_lock("render")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(stub_wav_bytes)
+        return True
+
+    def _mock_dump_stems(pp, span, out_dir, prefix, **kw):
+        _probe_no_lock("stems")
+        lp = out_dir / f"{prefix}-lead.wav"
+        rp = out_dir / f"{prefix}-residual.wav"
+        lp.write_bytes(stub_wav_bytes)
+        rp.write_bytes(stub_wav_bytes)
+        return str(lp), str(rp)
+
+    _mci_s36._render_sentinel_wav = _mock_render_wav
+    _mci_s36._dump_stems_dry_run = _mock_dump_stems
+    try:
+        lock_proj = _mci_s36.get_project(lock_conn, "laurens-cd")
+        _mci_s36.record_and_render_mix_sentinels(
+            lock_conn,
+            lock_proj,
+            s_cno,
+            primary_wav=stub_wav_path,
+            run_uid="ci-laurens-cd-a-locktest",
+            renders_dir=stmp / "lock-renders",
+            status="pass",
+            use_simq=False,
+            render_secondary=True,
+            dump_stems=True,
+            force_render=True,
+        )
+    finally:
+        _mci_s36._render_sentinel_wav = orig_render_wav
+        _mci_s36._dump_stems_dry_run = orig_dump_stems
+        lock_conn.close()
+
+    check(
+        "record_and_render_mix_sentinels never holds SQLite transaction across _render_sentinel_wav or _dump_stems_dry_run",
+        len(in_tx_states) >= 6
+        and any(k == "render" for k, _ in in_tx_states)
+        and any(k == "stems" for k, _ in in_tx_states)
+        and all(tx is False for _, tx in in_tx_states)
+        and all(ok is True for _, ok in concurrent_writes_ok),
+        {"in_tx": in_tx_states, "writes": concurrent_writes_ok},
+    )
+
+    # Filter test (#7256): scratch 'cno mix', 'Video (-14 LUFS)', unreferenced subset copies, and sibling-owned mixes are excluded;
+    # genuine disjoint mixes AND master-routed multi-region mixes (e.g. Duet + Piano -> Mother o' Mine) are kept.
+    filt_cno = stmp / "filter-7256.cno"
+    with sqlite3.connect(str(filt_cno)) as fc:
+        fc.execute("CREATE TABLE sequence (id TEXT PRIMARY KEY, name TEXT, kind TEXT, ord INTEGER)")
+        fc.execute("CREATE TABLE track (id TEXT PRIMARY KEY, sequence_id TEXT, name TEXT, ord INTEGER)")
+        fc.execute("CREATE TABLE region (id TEXT PRIMARY KEY, sequence_id TEXT, name TEXT, start REAL, finish REAL, ord INTEGER)")
+        fc.execute("CREATE TABLE item (id TEXT PRIMARY KEY, track_id TEXT, ref_sequence TEXT, ref_region TEXT)")
+        fc.executemany(
+            "INSERT INTO sequence VALUES (?, ?, ?, ?)",
+            [
+                ("s_pri", "Brahms & Fauré", "mix", 1),
+                ("s_scr", "Fauré T22 cno mix", "mix", 2),
+                ("s_lufs", "Video (-14 LUFS)", "mix", 3),
+                ("s_sub", "Unreferenced Subset", "mix", 4),
+                ("s_sib", "REHEARSAL", "mix", 5),
+                ("s_duet", "Duet + Piano", "mix", 6),
+                ("s_solo", "Solo Piano", "mix", 7),
+                ("s_mst", "MASTER", "master", 8),
+            ],
+        )
+        fc.execute("INSERT INTO track VALUES ('t_mst', 's_mst', 'Master', 0)")
+        fc.executemany(
+            "INSERT INTO region VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("r1", "s_pri", "Fauré T1", 0.0, 120.0, 0),
+                ("r2", "s_pri", "Fauré T6", 120.0, 240.0, 1),
+                ("r3", "s_pri", "Fauré T22", 240.0, 360.0, 2),
+                ("r4", "s_pri", "Mother o' Mine", 360.0, 500.0, 3),
+                ("r5", "s_scr", "Fauré T22", 0.0, 120.0, 0),
+                ("r6", "s_lufs", "Fauré T1", 0.0, 120.0, 0),
+                ("r7", "s_lufs", "Fauré T6", 120.0, 240.0, 1),
+                ("r8", "s_sub", "Fauré T1", 0.0, 120.0, 0),
+                ("r9", "s_sub", "Fauré T6", 120.0, 240.0, 1),
+                ("r10", "s_sib", "Rehearsal 5213", 0.0, 120.0, 0),
+                ("r11", "s_duet", "Fauré T1", 0.0, 120.0, 0),
+                ("r12", "s_duet", "Mother o' Mine", 120.0, 260.0, 1),
+                ("r13", "s_solo", "Sweet Nell T1", 0.0, 150.0, 0),
+            ],
+        )
+        fc.executemany(
+            "INSERT INTO item VALUES (?, ?, ?, ?)",
+            [
+                ("i1", "t_mst", "Fauré T22 cno mix", "Fauré T22"),
+                ("i2", "t_mst", "Duet + Piano", "Mother o' Mine"),
+            ],
+        )
+        fc.commit()
+
+    filtered = _mci_s36.discover_project_mixes(
+        filt_cno,
+        {"sequence": "Brahms & Fauré", "stage_a_region": "Fauré T6", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0},
+        sibling_sequences={"rehearsal"},
+    )
+    duet_entry = next((m for m in filtered if m["mix_key"] == "duet-piano"), None)
+    check(
+        "discover_project_mixes filters scratch cno-mix, LUFS, unreferenced subset, and sibling sequences while keeping genuine & master-routed mixes (#7256)",
+        [m["mix_key"] for m in filtered] == ["brahms-faure", "duet-piano", "solo-piano"]
+        and duet_entry is not None
+        and duet_entry["region"] == "Mother o' Mine",
+        filtered,
+    )
+
+    # Verify stale sentinel tombstoning (status='pruned') propagates across export/import and hides pruned rows on peers (#7256).
+    with sqlite3.connect(str(s_db_a)) as sc_a:
+        sc_a.execute(
+            """INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, excerpt_title, wav_path, status, sort_order, updated_at)
+               VALUES ('laurens-cd', 'stale-cno-mix', 'Stale cno mix', 'Stale cno mix', 'Brahms1 T1', ?, 'pass', 9, '2026-12-29T00:00:00Z')""",
+            (str(stub_wav_path),),
+        )
+        sc_a.commit()
+    run(s_env_b, "import", stdin=run(s_env_a, "export").stdout)
+    # Re-running sync-sentinels on host A tombstones 'stale-cno-mix' -> export/import to host B removes it from host B too!
+    run(s_env_a, "ci", "sync-sentinels", "--no-render", "--no-stems", "--no-continuo", "--json")
+    run(s_env_b, "import", stdin=run(s_env_a, "export").stdout)
+    b_after_prune = json.loads(run(s_env_b, "ci", "status", "--json").stdout)
+    b_keys_after = [s["mix_key"] for p in b_after_prune.get("projects") or [] if p["slug"] == "laurens-cd" for s in p.get("sentinels") or []]
+    check(
+        "pruned stale sentinels tombstone cleanly and disappear on peers after sync (#7256)",
+        "stale-cno-mix" not in b_keys_after and b_keys_after == ["voc", "solo-org", "horn", "vln"],
+        b_keys_after,
+    )
+
 sys.exit(1 if failures else 0)

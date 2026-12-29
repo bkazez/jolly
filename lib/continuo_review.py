@@ -1178,7 +1178,8 @@ def sync_project_sentinels(
             cand = Path(str(proj["local_dir"])).expanduser() / str(proj["project_file"])
             if cand.is_file():
                 proj_path = cand
-        mixes = _mix_ci.discover_project_mixes(proj_path, proj)
+        sib_seqs = _mix_ci._sibling_project_sequences(conn, proj)
+        mixes = _mix_ci.discover_project_mixes(proj_path, proj, sibling_sequences=sib_seqs)
 
         # Read recorded per-mix sentinels from board.db and union with discovered mixes so
         # multi-mix sentinels sync reliably even on hosts without a local repo clone.
@@ -1323,6 +1324,19 @@ def sync_project_sentinels(
                     else:
                         # Older continuo-web deploys before stem support return 400 on unknown track; don't abort mix sync.
                         errors.append({"slug": slug, "mix_key": mix_key, "track": track_key, "error": sresp})
+
+        # Prune stale remote sentinels removed/filtered locally (e.g. scratch/duplicate sequences, #7256).
+        if (proj_path is not None and proj_path.is_file()) or stored_rows:
+            valid_remote_keys = {m["mix_key"] for m in mixes}
+            for stale_key in sorted(set(remote_sentinels) - valid_remote_keys):
+                dst, _ = _http_json(
+                    "DELETE",
+                    f"{c['url']}/api/v1/projects/{urllib.parse.quote(slug, safe='')}/sentinels/{urllib.parse.quote(stale_key, safe='')}",
+                    token=c["token"],
+                    timeout=min(timeout, 20.0),
+                )
+                if 200 <= dst < 300 or dst == 404:
+                    synced.append({"slug": slug, "mix_key": stale_key, "deleted": True})
 
     return {"ok": len(errors) == 0, "synced": synced, "errors": errors}
 
