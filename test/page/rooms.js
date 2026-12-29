@@ -617,18 +617,14 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
       count: document.getElementById('ben-filter-count').textContent.trim(),
       text: document.getElementById('msgs').innerText,
     }));
-    // Answer the --needs-reply post via explicit Reply -> Needs reply count drops to 0 and shows calm empty state; switching back to All still keeps it visible (#5930)
-    await page.evaluate(() => {
-      const p = activePosts().find((x) => /Should we ship option A or B/.test(x.body));
-      document.querySelector(`#msgs [data-id="${p.id}"] .msg-reply-btn`).click();
-    });
-    await page.type('#msg-input', 'Ship option A');
-    const aimBanner = await page.evaluate(() => document.getElementById('reply-bar').innerText);
+    // Answer the --needs-reply item via inline Needs reply form -> count drops to 0 and shows calm empty state; switching back to All keeps both the ask and Ben's reply visible (#5930/#6592)
+    await page.click('#msgs .att-item [data-att-reply-toggle]');
+    await page.type('#msgs .att-item .att-reply-input', 'Ship option A');
     const [ansNr] = await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith('/api/posts')),
-      page.click('#compose-bar [type=submit]'),
+      page.waitForResponse((r) => /\/api\/attention\/[^/]+\/resolve$/.test(r.url())),
+      page.click('#msgs .att-item .att-reply-form [type=submit]'),
     ]);
-    await ansNr.json();
+    const ansJson = await ansNr.json();
     const afterReplyInFilter = await page.evaluate(() => ({
       countHidden: document.getElementById('ben-filter-count').hidden,
       text: document.getElementById('msgs').innerText,
@@ -646,7 +642,7 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
       const bar = document.getElementById('ben-filter');
       return { aW: a.width, aH: a.height, rW: r.width, rH: r.height, gap: r.left - a.right, overflow: bar.scrollWidth > bar.clientWidth + 1 };
     });
-    check('@ben All vs Needs reply filter + Waiting-on-you strip exclude FYI and answered posts, jump straight to Needs reply from any room (#5930/#5936/#6562), and pass 44px/16px mobile touch targets',
+    check('@ben All vs Needs reply filter + Waiting-on-you strip exclude FYI and answered posts, jump straight to Needs reply from any room (#5930/#5936/#6562/#6592), and pass 44px/16px mobile touch targets',
       filterHiddenInRoom
       && !allView.filterHidden && allView.allPressed === 'true' && allView.replyPressed === 'false'
       && allView.replyHasPending && allView.stripHiddenInBen
@@ -658,13 +654,14 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
       && replyOnly.text.includes('Should we ship option A or B?')
       && !replyOnly.text.includes('Nightly backup finished')
       && !replyOnly.text.includes('which hall')
-      && /cy/.test(aimBanner)
+      && ansJson && ansJson.ok === true && ansJson.reply_post && ansJson.reply_post.body === 'Ship option A'
       && afterReplyInFilter.countHidden && /Nothing waiting for your reply/.test(afterReplyInFilter.text)
       && backToAll.allPressed === 'true'
       && backToAll.text.includes('Should we ship option A or B?')
+      && backToAll.text.includes('Ship option A')
       && backToAll.text.includes('Nightly backup finished')
       && mobFilter.aW >= 44 && mobFilter.aH >= 44 && mobFilter.rW >= 44 && mobFilter.rH >= 44 && mobFilter.gap >= 15.5 && !mobFilter.overflow,
-      { filterHiddenInRoom, allView, stripInRoom, replyOnly, aimBanner, afterReplyInFilter, backToAll, mobFilter });
+      { filterHiddenInRoom, allView, stripInRoom, replyOnly, ansJson, afterReplyInFilter, backToAll, mobFilter });
   } finally { await browser.close(); }
   process.exit(failed);
 })();
