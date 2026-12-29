@@ -116,6 +116,30 @@ MEDIA_MIME_TYPES = {
 }
 
 
+def ci_sentinel_cache_rel(slug: str, mix_key: str, query: str = "") -> tuple[str, str, str] | None:
+    """Return `(track, cache_rel, fetch_path)` for `/api/ci/sentinels/<slug>/<mix_key>/audio`."""
+    if not slug or not mix_key or ".." in slug or ".." in mix_key:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", slug) or not re.fullmatch(r"[A-Za-z0-9._-]+", mix_key):
+        return None
+    q = parse_qs(query or "")
+    track = ((q.get("track") or ["mix"])[0] or "mix").strip().lower()
+    if track not in ("mix", "lead", "residual"):
+        return None
+    ver = ((q.get("v") or [""])[0] or "").strip()
+    if ver and (not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", ver) or ".." in ver):
+        return None
+    ver_suffix = f"__{ver}" if ver else ""
+    cache_rel = f"_ci_sentinel_audio/{slug}__{mix_key}__{track}{ver_suffix}.wav"
+    qs_parts: list[str] = []
+    if track != "mix":
+        qs_parts.append(f"track={track}")
+    if ver:
+        qs_parts.append(f"v={ver}")
+    fetch_path = f"/api/ci/sentinels/{slug}/{mix_key}/audio" + (f"?{'&'.join(qs_parts)}" if qs_parts else "")
+    return track, cache_rel, fetch_path
+
+
 WEB_PREVIEW_DIR = ".web-previews"
 
 
@@ -830,6 +854,20 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
                 if target.is_file():
                     return send_file(self, target, {"Cache-Control": "private, max-age=86400"}, head_only=True)
                 return self.reply(got["code"] if got else 504, b"", "text/plain")
+            if (m := re.fullmatch(r"/api/ci/sentinels/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/audio", u.path)):
+                parsed = ci_sentinel_cache_rel(m.group(1), m.group(2), u.query)
+                if not parsed:
+                    return self.reply(400, b"", "text/plain")
+                _, cache_rel, fetch_path = parsed
+                target = board.inside(cache_rel)
+                if not target:
+                    return self.reply(404, b"", "text/plain")
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=3600"}, head_only=True)
+                got = board.fetch_file(fetch_path, target, wait=90)
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=3600"}, head_only=True)
+                return self.reply(got["code"] if got else 504, b"", "text/plain")
             if (m := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/audio/([0-9]+)", u.path)):
                 uid, idx_str = m.group(1), m.group(2)
                 if ".." in uid:
@@ -897,6 +935,20 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
                 got = board.fetch_file(u.path, target, wait=90)
                 if target.is_file():
                     return send_file(self, target, {"Cache-Control": "private, max-age=86400"})
+                return self.pass_on(got)
+            if (m := re.fullmatch(r"/api/ci/sentinels/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/audio", u.path)):
+                parsed = ci_sentinel_cache_rel(m.group(1), m.group(2), u.query)
+                if not parsed:
+                    return self.reply(400, {"error": "bad sentinel identifier"})
+                _, cache_rel, fetch_path = parsed
+                target = board.inside(cache_rel)
+                if not target:
+                    return self.reply(404, {"error": "audio not found"})
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=3600"})
+                got = board.fetch_file(fetch_path, target, wait=90)
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=3600"})
                 return self.pass_on(got)
             if (m := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/audio/([0-9]+)", u.path)):
                 uid, idx_str = m.group(1), m.group(2)

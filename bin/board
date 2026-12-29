@@ -12208,6 +12208,21 @@ def _fetch_peer_ci_sentinel_audio(
             finally:
                 with contextlib.suppress(OSError):
                     tmp.unlink(missing_ok=True)
+        if peer and not peer_url and peer_reachable(peer):
+            try:
+                r = subprocess.run(
+                    ["scp", "-q", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
+                     f"{peer}:.cache/board-mix-ci/renders/{base_name}", str(tmp)],
+                    capture_output=True, timeout=45, check=False,
+                )
+                if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                    os.replace(tmp, dest)
+                    return dest
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
     return None
 
 
@@ -12245,7 +12260,7 @@ def resolve_ci_sentinel_audio_path(
             local_cached = (renders_dir / Path(raw_path).name).resolve()
             if local_cached.is_relative_to(renders_dir) and local_cached.is_file() and local_cached.stat().st_size > 0:
                 return local_cached, 200, ""
-    if eff_track == "mix" and row["run_uid"]:
+    if eff_track == "mix" and row["run_uid"] and (not raw_path or Path(raw_path).name == f"{row['run_uid']}.wav"):
         wav = mix_ci.ci_run_wav_path(str(row["run_uid"]))
         if wav:
             return wav, 200, ""
@@ -12259,6 +12274,12 @@ def resolve_ci_sentinel_audio_path(
 def _find_ci_audio_for_publisher(run_uid: str) -> Path | None:
     with contextlib.closing(connect(readonly=True)) as c:
         wav, _, _ = resolve_ci_audio_path(c, run_uid, allow_peer=True)
+        return wav
+
+
+def _find_ci_sentinel_audio_for_publisher(slug: str, mix_key: str, track: str = "mix") -> Path | None:
+    with contextlib.closing(connect(readonly=True)) as c:
+        wav, _, _ = resolve_ci_sentinel_audio_path(c, slug, mix_key, track=track, allow_peer=True)
         return wav
 
 
@@ -12363,7 +12384,7 @@ def publisher(port: int) -> Publisher | None:
             path, _, _ = attention.resolve_attention_audio_path(c, uid, track_index)
             return path
 
-    return Publisher(FRONT, key, f"http://127.0.0.1:{port}", state, posts_mark, page_template, resolve_shared_path, on_activity=merge_web_activity, find_ci_audio=_find_ci_audio_for_publisher, find_attention_audio=_find_attention_audio_for_publisher).start()
+    return Publisher(FRONT, key, f"http://127.0.0.1:{port}", state, posts_mark, page_template, resolve_shared_path, on_activity=merge_web_activity, find_ci_audio=_find_ci_audio_for_publisher, find_attention_audio=_find_attention_audio_for_publisher, find_ci_sentinel_audio=_find_ci_sentinel_audio_for_publisher).start()
 
 
 # ---- Web activity tracking & local private scripts (~/.config/agent-ops/scripts/)

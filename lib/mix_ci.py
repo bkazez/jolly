@@ -6044,23 +6044,29 @@ def build_ci_state(
             is_primary = bool(mk == primary_mix_key or (idx == 0 and len(raw_sents) == 1))
             s_uid = str(s.get("run_uid") or "")
             s_run = runs_by_uid.get(s_uid) if s_uid else None
-            has_mix_audio = _sentinel_file_available(str(s.get("wav_path") or ""))
+            rendered_at = str(s.get("rendered_at") or (s_run or {}).get("finished_at") or s.get("updated_at") or "")
+            raw_wav = str(s.get("wav_path") or "")
+            raw_lead = str(s.get("stem_lead_path") or "")
+            raw_res = str(s.get("stem_residual_path") or "")
+            has_mix_audio = _sentinel_file_available(raw_wav)
+            mix_ver = hashlib.sha1(f"{Path(raw_wav).name}|{rendered_at}".encode()).hexdigest()[:10] if has_mix_audio else ""
             audio_u = (
-                f"/api/ci/sentinels/{urllib.parse.quote(p['slug'], safe='')}/{urllib.parse.quote(mk, safe='')}/audio"
+                f"/api/ci/sentinels/{urllib.parse.quote(p['slug'], safe='')}/{urllib.parse.quote(mk, safe='')}/audio?v={mix_ver}"
                 if has_mix_audio
                 else (p["audio_url"] if is_primary and p["audio_url"] else "")
             )
-            has_lead = _sentinel_file_available(str(s.get("stem_lead_path") or ""))
-            has_res = _sentinel_file_available(str(s.get("stem_residual_path") or ""))
+            has_lead = _sentinel_file_available(raw_lead)
+            has_res = _sentinel_file_available(raw_res)
+            lead_ver = hashlib.sha1(f"{Path(raw_lead).name}|{rendered_at}".encode()).hexdigest()[:10] if has_lead else ""
+            res_ver = hashlib.sha1(f"{Path(raw_res).name}|{rendered_at}".encode()).hexdigest()[:10] if has_res else ""
             lead_u = (
-                f"/api/ci/sentinels/{urllib.parse.quote(p['slug'], safe='')}/{urllib.parse.quote(mk, safe='')}/audio?track=lead"
+                f"/api/ci/sentinels/{urllib.parse.quote(p['slug'], safe='')}/{urllib.parse.quote(mk, safe='')}/audio?track=lead&v={lead_ver}"
                 if has_lead else ""
             )
             res_u = (
-                f"/api/ci/sentinels/{urllib.parse.quote(p['slug'], safe='')}/{urllib.parse.quote(mk, safe='')}/audio?track=residual"
+                f"/api/ci/sentinels/{urllib.parse.quote(p['slug'], safe='')}/{urllib.parse.quote(mk, safe='')}/audio?track=residual&v={res_ver}"
                 if has_res else ""
             )
-            rendered_at = str(s.get("rendered_at") or (s_run or {}).get("finished_at") or s.get("updated_at") or "")
             approved_at = str(s.get("approved_at") or (p.get("approved_at") if is_primary else "") or "")
             encoded_sents.append({
                 "project_slug": p["slug"],

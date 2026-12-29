@@ -194,6 +194,61 @@ with tempfile.TemporaryDirectory() as tmp:
               r_ci_sw.status == 200 and sw_obj.get("ok") is True and isinstance(sw_obj.get("sweep"), dict),
               (r_ci_sw.status, b_ci_sw[:200]))
 
+        # Per-mix sentinel audio (mix + lead + residual + secondary) & approve through front (#6620, #7256)
+        ci_lead_wav = b"RIFF" + (4096).to_bytes(4, "little") + b"WAVEfmt " + bytes((i * 29 + 3) % 256 for i in range(4088))
+        ci_res_wav = b"RIFF" + (4096).to_bytes(4, "little") + b"WAVEfmt " + bytes((i * 41 + 7) % 256 for i in range(4088))
+        ci_sec_wav = b"RIFF" + (4096).to_bytes(4, "little") + b"WAVEfmt " + bytes((i * 53 + 11) % 256 for i in range(4088))
+        (ci_cache / "renders" / "ci-demo-guitar-a-front1-lead.wav").write_bytes(ci_lead_wav)
+        (ci_cache / "renders" / "ci-demo-guitar-a-front1-residual.wav").write_bytes(ci_res_wav)
+        (ci_cache / "renders" / "ci-demo-guitar-a-front1-duo.wav").write_bytes(ci_sec_wav)
+        with _sq_f.connect(env["BOARD_DB"]) as _cf:
+            _ts2 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            _cf.execute(
+                "INSERT OR REPLACE INTO ci_mix_sentinels "
+                "(project_slug, mix_key, mix_name, sequence_name, excerpt_title, from_s, to_s, wav_path, stem_lead_path, stem_residual_path, rendered_at, approved_at, run_uid, cno_sha, project_sha, status, sort_order, updated_at) "
+                "VALUES ('demo-guitar', 'main', 'Main', 'Main', 'Track 1', 0.0, 30.0, ?, ?, ?, ?, '', 'ci-demo-guitar-a-front1', 'abcdef1', '1111111', 'pass', 0, ?)",
+                (str(ci_cache / "renders" / "ci-demo-guitar-a-front1.wav"),
+                 str(ci_cache / "renders" / "ci-demo-guitar-a-front1-lead.wav"),
+                 str(ci_cache / "renders" / "ci-demo-guitar-a-front1-residual.wav"),
+                 _ts2, _ts2),
+            )
+            _cf.execute(
+                "INSERT OR REPLACE INTO ci_mix_sentinels "
+                "(project_slug, mix_key, mix_name, sequence_name, excerpt_title, from_s, to_s, wav_path, stem_lead_path, stem_residual_path, rendered_at, approved_at, run_uid, cno_sha, project_sha, status, sort_order, updated_at) "
+                "VALUES ('demo-guitar', 'duo', 'Duo', 'Duo', 'Track 2', 0.0, 30.0, ?, '', '', ?, '', 'ci-demo-guitar-a-front1', 'abcdef1', '1111111', 'pass', 1, ?)",
+                (str(ci_cache / "renders" / "ci-demo-guitar-a-front1-duo.wav"), _ts2, _ts2),
+            )
+            _cf.commit()
+        r_ci_s2, b_ci_s2 = ask(there, "GET", "/api/ci", headers=me)
+        ci_s2_obj = json.loads(b_ci_s2.decode("utf-8", "replace")) if r_ci_s2.status == 200 else {}
+        dg_sents = next((p.get("sentinels") or [] for p in ci_s2_obj.get("projects") or [] if p.get("slug") == "demo-guitar"), [])
+        s_main = next((s for s in dg_sents if s.get("mix_key") == "main"), {})
+        s_duo = next((s for s in dg_sents if s.get("mix_key") == "duo"), {})
+        r_sm_h, b_sm_h = ask(there, "HEAD", s_main.get("audio_url", ""), headers=me)
+        r_sm_r, b_sm_r = ask(there, "GET", s_main.get("audio_url", ""), headers={**me, "Range": "bytes=0-63"})
+        r_sl_r, b_sl_r = ask(there, "GET", s_main.get("stem_lead_url", ""), headers={**me, "Range": "bytes=0-63"})
+        r_sr_r, b_sr_r = ask(there, "GET", s_main.get("stem_residual_url", ""), headers={**me, "Range": "bytes=0-63"})
+        r_sd_r, b_sd_r = ask(there, "GET", s_duo.get("audio_url", ""), headers={**me, "Range": "bytes=0-63"})
+        r_s_404, _ = ask(there, "GET", "/api/ci/sentinels/demo-guitar/duo/audio?track=lead", headers=me)
+        check(
+            "front serves per-mix sentinel mix/lead/residual/secondary WAVs with HEAD 200, Range 206, and 404 on absent stem",
+            r_sm_h.status == 200 and r_sm_h.headers.get("Accept-Ranges") == "bytes" and b_sm_h == b""
+            and r_sm_r.status == 206 and b_sm_r == ci_wav[:64]
+            and r_sl_r.status == 206 and b_sl_r == ci_lead_wav[:64]
+            and r_sr_r.status == 206 and b_sr_r == ci_res_wav[:64]
+            and r_sd_r.status == 206 and b_sd_r == ci_sec_wav[:64]
+            and r_s_404.status == 404,
+            (r_sm_h.status, r_sm_r.status, r_sl_r.status, r_sr_r.status, r_sd_r.status, r_s_404.status),
+        )
+        r_app, b_app = ask(there, "POST", "/api/ci/sentinels/approve", {"slug": "demo-guitar", "mix_key": "duo", "approved": True}, me)
+        app_obj = json.loads(b_app.decode("utf-8", "replace")) if r_app.status == 200 else {}
+        duo_app = next((s for p in (app_obj.get("ci") or {}).get("projects") or [] if p.get("slug") == "demo-guitar" for s in p.get("sentinels") or [] if s.get("mix_key") == "duo"), {})
+        check(
+            "front proxies POST /api/ci/sentinels/approve without 403 'not from there'",
+            r_app.status == 200 and duo_app.get("approved") is True,
+            (r_app.status, b_app[:200]),
+        )
+
         # Freshly shared post pushes missing files immediately (without waiting 20s FULL_SECONDS)
         wav2 = Path(tmp) / "fresh_fast.wav"
         wav2.write_bytes(bytes((i * 37) % 256 for i in range(180000)))
