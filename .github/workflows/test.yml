@@ -18,6 +18,7 @@ jobs:
           ./bin/close-tab-test
           ./bin/to-homebase-test
           ./bin/self-resume-test
+          ./bin/backup-test
           ./bin/trust-test
           ./bin/worker-rollover-test
           ./bin/simq-test
