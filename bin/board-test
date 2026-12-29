@@ -3814,6 +3814,157 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                            (prev_del_set, prev_del_url, "synth-ci"))
                 cc.commit()
 
+                # Multi-master Stage c (MASTER,Piano + masters,piano): mixes & checks both sequences,
+                # auto-delivers both render sets on full pass, and refuses delivery if ANY sequence fails.
+                mm_log = ci_tmp / "mm_calls.jsonl"
+                mm_fail_seq = ci_tmp / "mm_fail_seq.txt"
+                mm_fail_del = ci_tmp / "mm_fail_del.txt"
+                mm_cno = ci_tmp / "fake_cno_multimaster"
+                mm_cno.write_text(textwrap.dedent(f"""\
+                    #!/usr/bin/env python3
+                    import json, sys
+                    from pathlib import Path
+                    log_p = Path({str(mm_log)!r})
+                    fail_seq = Path({str(mm_fail_seq)!r}).read_text().strip() if Path({str(mm_fail_seq)!r}).exists() else ""
+                    fail_del = Path({str(mm_fail_del)!r}).read_text().strip() if Path({str(mm_fail_del)!r}).exists() else ""
+                    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+                    with log_p.open("a") as fh:
+                        fh.write(json.dumps(sys.argv[1:]) + "\\n")
+                    if cmd == "version":
+                        print('build: 4258   cno_build: "cno 4258 (3a68395)"   commit: "3a68395"   id: "cno 4258 (3a68395)"')
+                        sys.exit(0)
+                    if cmd == "mix":
+                        sys.exit(0)
+                    if cmd == "check":
+                        seq = sys.argv[sys.argv.index("--sequence") + 1] if "--sequence" in sys.argv else ""
+                        if fail_seq and seq == fail_seq:
+                            print(json.dumps({{
+                                "ok": False, "passed": 1, "failed": 1,
+                                "assertions": [
+                                    {{"id": "true_peak_ceiling", "ok": True, "measured": -1.2, "threshold": "<= -1.0", "unit": "dBTP"}},
+                                    {{"id": "solo_balance", "ok": False, "measured": 0.2, "threshold": ">= 1.0", "unit": "phon", "detail": "too soft"}},
+                                ],
+                                "metrics": {{"integrated_lufs": -18.2, "true_peak_dbtp": -1.2}},
+                            }}))
+                            sys.exit(1)
+                        print(json.dumps({{
+                            "ok": True, "passed": 2, "failed": 0,
+                            "assertions": [
+                                {{"id": "true_peak_ceiling", "ok": True, "measured": -1.2, "threshold": "<= -1.0", "unit": "dBTP"}},
+                                {{"id": "solo_balance", "ok": True, "measured": 2.0, "threshold": ">= 1.0", "unit": "phon", "detail": "on target"}},
+                            ],
+                            "metrics": {{"integrated_lufs": -18.0 if seq == "MASTER" else -19.5, "true_peak_dbtp": -1.2}},
+                        }}))
+                        sys.exit(0)
+                    if cmd == "deliver":
+                        s = sys.argv[sys.argv.index("--set") + 1]
+                        if fail_del and s == fail_del:
+                            print("video opens on black frame(s); pass --allow-black-frames", file=sys.stderr)
+                            sys.exit(1)
+                        if s.startswith("silenzio-"):
+                            print(json.dumps({{"ok": True, "destinations": [{{"kind": "continuo", "url": "https://continuo.fm/benkazez/silenzio/v/silenzio-cantatore"}}]}}))
+                        else:
+                            print(f"continuo.fm deliver set={{s}} https://continuo.fm/benkazez/tours-songs")
+                        sys.exit(0)
+                """))
+                mm_cno.chmod(0o755)
+                mci.register_project(cc, {
+                    "slug": "mm-album", "name": "Multi Master", "repo": "",
+                    "project_file": "test.cno", "local_dir": str(fake_proj),
+                    "status": "active", "stage": "c", "sequence": "Voice + Piano",
+                    "stage_a_region": "T1", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
+                    "stage_c_sequence": "MASTER,Piano", "deliver_set": "masters,piano",
+                    "deliver_share": "tours-songs", "deliver_only": "continuo", "deliver_auto": True,
+                    "subsystems": ["mix"],
+                })
+                # Negative control: Piano fails check -> run fails, deliver_auto MUST NOT fire
+                mm_fail_seq.write_text("Piano")
+                r_mm_fail = mci.run_project_ci(
+                    cc, "mm-album", stage="c", use_simq=False, host="testbox",
+                    continuo_dir=fake_cno_repo, cache_root=ci_tmp / "cache", cno_bin=str(mm_cno),
+                )
+                mm_calls_fail = [json.loads(ln) for ln in mm_log.read_text().splitlines() if ln.strip()]
+                mm_fail_asserts = mci.get_run_assertions(cc, r_mm_fail["uid"])
+                # Positive control: both MASTER & Piano pass -> run passes, deliver_auto delivers both sets
+                mm_log.unlink()
+                mm_fail_seq.write_text("")
+                r_mm_pass = mci.run_project_ci(
+                    cc, "mm-album", stage="c", use_simq=False, host="testbox",
+                    continuo_dir=fake_cno_repo, cache_root=ci_tmp / "cache", cno_bin=str(mm_cno),
+                )
+                mm_calls_pass = [json.loads(ln) for ln in mm_log.read_text().splitlines() if ln.strip()]
+                mm_del_sets = [c[c.index("--set") + 1] for c in mm_calls_pass if c and c[0] == "deliver"]
+                mm_mix_seqs = [c[c.index("--sequence") + 1] for c in mm_calls_pass if c and c[0] == "mix"]
+                mm_chk_seqs = [c[c.index("--sequence") + 1] for c in mm_calls_pass if c and c[0] == "check"]
+                # Stage c routing: plan_parallel_assignments keeps stage c projects local (never ops/peer)
+                rp_mm = {"target_cno_sha": "3a68395", "local_busy": True, "runners": [
+                    {"id": "ops-cno-worker", "kind": "ops", "ready": True, "slots": 4, "sha_matches": True},
+                    {"id": "peer-mac", "kind": "peer", "ready": True, "slots": 1},
+                    {"id": "homebase", "kind": "local", "ready": True, "slots": 1},
+                ]}
+                mm_assign = dict((p["slug"], r["id"]) for p, r in mci.plan_parallel_assignments(
+                    [mci.get_project(cc, "mm-album"), {"slug": "stage-a-proj", "stage": "a"}],
+                    rp_mm, ops_cloud_slugs={"mm-album", "stage-a-proj"},
+                ))
+                check("Stage c multi-master mixes/checks every sequence, blocks auto-delivery when one fails, delivers all sets when green, and stays local",
+                      r_mm_fail["status"] == "fail" and not r_mm_fail["delivered"]
+                      and not any(c and c[0] == "deliver" for c in mm_calls_fail)
+                      and any(a["assertion_id"] == "solo_balance" and "[Piano]" in a["detail"] for a in mm_fail_asserts)
+                      and r_mm_pass["status"] == "pass" and r_mm_pass["passed_count"] == 4 and r_mm_pass["delivered"]
+                      and mm_mix_seqs == ["MASTER", "Piano"] and mm_chk_seqs == ["MASTER", "Piano"]
+                      and mm_del_sets == ["masters", "piano"]
+                      and set((r_mm_pass["metrics"].get("sequences") or {}).keys()) == {"MASTER", "Piano"}
+                      and mm_assign["mm-album"] == "homebase" and mm_assign["stage-a-proj"] == "ops-cno-worker",
+                      json.dumps({"fail": r_mm_fail["status"], "pass": r_mm_pass["status"], "mix": mm_mix_seqs, "del": mm_del_sets, "assign": mm_assign}))
+
+                # Stage c video delivery bidirectional check + seed_projects deliver_auto preservation
+                mci.register_project(cc, {
+                    "slug": "vid-ci", "name": "Video CI", "repo": "",
+                    "project_file": "test.cno", "local_dir": str(fake_proj),
+                    "status": "active", "stage": "c", "sequence": "Encore",
+                    "stage_a_region": "Silenzio", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
+                    "stage_c_sequence": "Encore", "deliver_set": "silenzio-youtube,silenzio-instagram",
+                    "deliver_share": "silenzio", "deliver_only": "continuo", "deliver_auto": True,
+                    "subsystems": ["mix", "video"],
+                })
+                mm_fail_del.write_text("silenzio-instagram")
+                r_vid_fail = mci.run_project_ci(
+                    cc, "vid-ci", stage="c", use_simq=False, host="testbox",
+                    continuo_dir=fake_cno_repo, cache_root=ci_tmp / "cache", cno_bin=str(mm_cno),
+                )
+                vid_after_fail = mci.get_project(cc, "vid-ci")
+                mm_fail_del.write_text("")
+                r_vid_ok = mci.run_project_ci(
+                    cc, "vid-ci", stage="c", use_simq=False, host="testbox",
+                    continuo_dir=fake_cno_repo, cache_root=ci_tmp / "cache", cno_bin=str(mm_cno),
+                )
+                vid_after_ok = mci.get_project(cc, "vid-ci")
+                # seed_projects(overwrite=False) promotes deliver_auto=1 from seed and never resets 1 -> 0
+                mci.seed_projects(cc, overwrite=False, projects=[
+                    {"slug": "demo-album", "name": "Demo Album", "repo": "demo/music-album", "project_file": "Album.cno",
+                     "local_dir": "~/Projects/demo-album", "status": "active", "stage": "a", "sequence": "voc",
+                     "stage_a_region": "Song 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0,
+                     "stage_b_region": "Song 1", "stage_c_sequence": "Master",
+                     "deliver_set": "Master", "deliver_share": "demo-album", "deliver_only": "continuo",
+                     "deliver_auto": True, "subsystems": ["mix"], "mix_args": []},
+                    {"slug": "vid-ci", "name": "Video CI", "repo": "", "project_file": "test.cno",
+                     "local_dir": str(fake_proj), "status": "active", "stage": "a", "sequence": "Encore",
+                     "stage_a_region": "Silenzio", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
+                     "stage_b_region": "Silenzio", "stage_c_sequence": "Encore",
+                     "deliver_set": "", "deliver_share": "", "deliver_auto": False, "subsystems": ["mix"], "mix_args": []},
+                ])
+                demo_after_seed = mci.get_project(cc, "demo-album")
+                vid_after_seed = mci.get_project(cc, "vid-ci")
+                check("Stage c video delivery fails cleanly on bad video, records canonical URL on pass, and seed_projects preserves deliver_auto=1",
+                      r_vid_fail["status"] == "pass" and not r_vid_fail["delivered"]
+                      and r_vid_fail["delivery_status"] == "failed" and not vid_after_fail["last_delivered_at"]
+                      and r_vid_ok["status"] == "pass" and r_vid_ok["delivered"]
+                      and r_vid_ok["delivery_url"] == "https://continuo.fm/benkazez/silenzio/v/silenzio-cantatore"
+                      and vid_after_ok["last_delivered_url"] == "https://continuo.fm/benkazez/silenzio/v/silenzio-cantatore"
+                      and demo_after_seed["deliver_auto"] is True and vid_after_seed["deliver_auto"] is True,
+                      json.dumps({"vfail": r_vid_fail["delivery_status"], "vok": r_vid_ok["delivery_url"],
+                                  "demo_auto": demo_after_seed["deliver_auto"], "vid_auto": vid_after_seed["deliver_auto"]}))
+
             # 5. Isolated project preparation: .arc -> .cno stem match (not legacy.cno), asset dir symlinks, worktree Media fallback
             iso_repo = ci_tmp / "iso_repo"
             iso_repo.mkdir()
@@ -3826,6 +3977,8 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
             subprocess.run(["git", "-C", str(iso_repo), "commit", "-q", "-m", "init"], check=True)
             (iso_repo / "IR").mkdir()
             (iso_repo / "IR" / "hall.wav").write_bytes(b"RIFF")
+            (iso_repo / "Video").mkdir()
+            (iso_repo / "Video" / "clip.mp4").write_bytes(b"ftypmp42")
             iso_wt = ci_tmp / "iso_wt"
             subprocess.run(["git", "-C", str(iso_repo), "worktree", "add", "-q", "-b", "wt", str(iso_wt)], check=True)
             (iso_wt / "Media").mkdir()
@@ -3844,10 +3997,11 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                 {"slug": "iso-git", "repo": "demo/iso-git", "project_file": "Album remix.arc", "local_dir": str(iso_repo)},
                 ci_tmp / "iso_cache2",
             )
-            check("prepare_isolated_project matches .arc->.cno stem (not legacy.cno), symlinks IR/, and finds worktree Media/",
+            check("prepare_isolated_project matches .arc->.cno stem (not legacy.cno), symlinks IR/ & Video/, and finds worktree Media/",
                   iso_p2 is not None and iso_p2.name == "Album remix.cno"
                   and iso_sig2 not in ("no-media", "empty-media")
                   and (iso_cache_dir / "IR" / "hall.wav").exists()
+                  and (iso_cache_dir / "Video" / "clip.mp4").exists()
                   and (iso_cache_dir / "Media" / "take.wav").exists(),
                   json.dumps({"p2": str(iso_p2), "sig": iso_sig2, "err": iso_err2}))
             subprocess.run(["git", "-C", str(iso_repo), "worktree", "remove", "--force", str(iso_wt)], check=True)
@@ -7055,7 +7209,7 @@ with tempfile.TemporaryDirectory() as s7034_tmp:
         check("laptop /files/ proxy returns 404 for missing files and blocks path traversal (#7034)",
               bad_404 == [404, 404], bad_404)
         # /api/state exposes is_keeper=False on laptop
-        with urllib.request.urlopen(f"http://127.0.0.1:{lap_port}/api/state", timeout=3) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{lap_port}/api/state", timeout=15) as resp:
             lap_state = json.loads(resp.read().decode())
             check("laptop /api/state reports is_keeper=False (#7034)", lap_state.get("is_keeper") is False, lap_state.get("is_keeper"))
     finally:

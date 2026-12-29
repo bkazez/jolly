@@ -144,6 +144,12 @@ CREATE INDEX IF NOT EXISTS idx_ci_mix_sentinels_project ON ci_mix_sentinels(proj
 
 STAGE_ORDER = ("a", "b", "c")
 CI_RUN_UID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def parse_csv_names(raw: str) -> list[str]:
+    """Split a comma-separated list of sequence or render-set names cleanly."""
+    return [s.strip() for s in str(raw or "").split(",") if s.strip()]
+
 STAGE_LABELS = {
     "a": "30s sentinel",
     "b": "1 full song",
@@ -885,6 +891,8 @@ def seed_projects(conn: sqlite3.Connection, *, overwrite: bool = False, projects
                    stage_b_region=?, stage_c_sequence=?, subsystems_json=?, mix_args_json=?,
                    deliver_set=CASE WHEN deliver_set='' THEN ? ELSE deliver_set END,
                    deliver_share=CASE WHEN deliver_share='' THEN ? ELSE deliver_share END,
+                   deliver_only=CASE WHEN deliver_only='' THEN ? ELSE deliver_only END,
+                   deliver_auto=CASE WHEN deliver_auto=0 AND ?=1 THEN 1 ELSE deliver_auto END,
                    updated_at=? WHERE slug=?""",
                 (
                     p["name"], p["repo"], p["project_file"], p["local_dir"],
@@ -893,6 +901,7 @@ def seed_projects(conn: sqlite3.Connection, *, overwrite: bool = False, projects
                     p["stage_b_region"], p["stage_c_sequence"],
                     json.dumps(p["subsystems"]), json.dumps(p["mix_args"]),
                     str(p.get("deliver_set") or ""), str(p.get("deliver_share") or ""),
+                    str(p.get("deliver_only") or "continuo"), int(bool(p.get("deliver_auto"))),
                     ts, p["slug"],
                 ),
             )
@@ -1273,7 +1282,7 @@ def prepare_isolated_project(proj: dict[str, Any], cache_root: Path) -> tuple[Pa
                 media_sig = compute_media_signature(chosen_sub_media)
 
     if local_dir and local_dir.is_dir():
-        for extra in ("IR", "Prints", "Rooms", "cedar_roundtrip", "Takes WAV", "Audio Files"):
+        for extra in ("IR", "Prints", "Rooms", "Video", "cedar_roundtrip", "Takes WAV", "Audio Files"):
             src_extra = local_dir / extra
             if src_extra.exists() and (src_extra.is_dir() or src_extra.is_symlink()):
                 _symlink_if_missing(src_extra.resolve(), work_dir / extra)
@@ -1530,7 +1539,7 @@ def deliver_project_ci(
             )
 
     deliver_only = (proj.get("deliver_only") or "continuo").strip() or "continuo"
-    deliver_sets = [s.strip() for s in deliver_set.split(",") if s.strip()]
+    deliver_sets = parse_csv_names(deliver_set)
     del_env = os.environ.copy()
     del_env["BOARD_CI_RUN"] = "1"
     combined_parts: list[str] = []
@@ -1836,8 +1845,11 @@ def _execute_project_ci_body(
     run_env["CNO_CACHE_DIR"] = str(stem_cache_dir)
     run_env["BOARD_CI_RUN"] = "1"
 
+    seq_list = parse_csv_names(seq) if eff_stage == "c" else ([seq.strip()] if seq.strip() else [])
+    multi_seq_stage_c = eff_stage == "c" and len(seq_list) > 1
+
     span_args: list[str] = []
-    if seq:
+    if seq and not multi_seq_stage_c:
         span_args += ["--sequence", seq]
     if region:
         span_args += ["--region", region]
@@ -1869,148 +1881,263 @@ def _execute_project_ci_body(
     total_run_s = 0.0
     use_profile_json = _cno_supports_profile_json(cno_bin)
 
-    # Step 1: Run `cno mix` on isolated clone (preserving git-tracked intent & hand FX)
     primary_lead_wav: Path | None = None
     primary_residual_wav: Path | None = None
-    if has_media and not skip_mix:
-        mix_prof_path = renders_dir / f"{run_uid}-prof-mix.json"
-        stems_tmp_dir = (renders_dir / f".stems-{run_uid}") if eff_stage == "a" else None
-        mix_cmd = [cno_bin, "mix", str(proj_path), *span_args, *(proj.get("mix_args") or [])]
-        if use_profile_json:
-            mix_cmd += ["--profile-json", str(mix_prof_path)]
-        if stems_tmp_dir is not None:
-            mix_cmd += ["--dump-stems", str(stems_tmp_dir)]
-        t_mix = time.monotonic()
-        mix_timing: dict[str, float] = {}
-        r_mix = _run_cmd(mix_cmd, env=run_env, timeout=1800, use_simq=use_simq, heavy=True, timing_out=mix_timing)
-        mix_wall_s = round(time.monotonic() - t_mix, 3)
-        mix_wait_s = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
-        mix_run_s = round(float(mix_timing.get("run_s", mix_wall_s)), 3)
-        total_queue_wait_s += mix_wait_s
-        total_run_s += mix_run_s
-        mix_prof = _read_profile_file(mix_prof_path)
-        profile_phases["mix"] = {
-            "wall_s": mix_wall_s, "queue_wait_s": mix_wait_s, "run_s": mix_run_s,
-            "rc": r_mix.returncode, **({"cno": mix_prof} if mix_prof else {}),
-        }
-        if r_mix.returncode != 0:
-            mix_err = (r_mix.stderr or r_mix.stdout or "cno mix failed").strip()[-600:]
-        elif stems_tmp_dir is not None:
-            lp, rp = _stage_dumped_stems(stems_tmp_dir, renders_dir, run_uid)
-            primary_lead_wav = Path(lp) if lp else None
-            primary_residual_wav = Path(rp) if rp else None
-        if stems_tmp_dir is not None:
-            shutil.rmtree(stems_tmp_dir, ignore_errors=True)
-
-    # Step 2: Render sentinel WAV (for stage a A/B comparison & WAV ARCM/ARCV audit)
     rendered_ok = False
-    if has_media and not mix_err and eff_stage == "a":
-        rend_prof_path = renders_dir / f"{run_uid}-prof-render.json"
-        rend_cmd = [cno_bin, "render", str(proj_path), *span_args, "--no-tests"]
-        if use_profile_json:
-            rend_cmd += ["--profile-json", str(rend_prof_path)]
-        rend_cmd += ["--out", str(render_wav_path)]
-        t_rend = time.monotonic()
-        rend_timing: dict[str, float] = {}
-        r_rend = _run_cmd(rend_cmd, env=run_env, timeout=300, use_simq=use_simq, heavy=False, timing_out=rend_timing)
-        rend_wall_s = round(time.monotonic() - t_rend, 3)
-        rend_wait_s = round(float(rend_timing.get("queue_wait_s", 0.0)), 3)
-        rend_run_s = round(float(rend_timing.get("run_s", rend_wall_s)), 3)
-        total_queue_wait_s += rend_wait_s
-        total_run_s += rend_run_s
-        rend_prof = _read_profile_file(rend_prof_path)
-        profile_phases["render"] = {
-            "wall_s": rend_wall_s, "queue_wait_s": rend_wait_s, "run_s": rend_run_s,
-            "rc": r_rend.returncode, **({"cno": rend_prof} if rend_prof else {}),
-        }
-        rendered_ok = r_rend.returncode == 0 and render_wav_path.is_file()
-        # Record primary sentinel + render additional per-mix sentinels for multi-mix projects (#6450, #6834).
-        if rendered_ok:
-            with contextlib.suppress(Exception):
-                record_and_render_mix_sentinels(
-                    conn,
-                    proj,
-                    proj_path,
-                    primary_wav=render_wav_path,
-                    primary_lead_wav=primary_lead_wav,
-                    primary_residual_wav=primary_residual_wav,
-                    run_uid=run_uid,
-                    cno_bin=cno_bin,
-                    run_env=run_env,
-                    renders_dir=renders_dir,
-                    cno_sha=cno_sha,
-                    proj_sha=proj_sha,
-                    status="pass",
-                    use_simq=use_simq,
-                    dump_stems=True,
-                )
-
-    # Step 3: Run deterministic `cno check PROJ --mix --json` (skip when cno mix failed
-    # so we don't render un-remixed audio and misattribute stale mix assertions).
     assertions: list[dict[str, Any]] = []
     metrics: dict[str, Any] = {}
     passed_count = 0
     failed_count = 0
     chk_rc = 0
     chk_data: dict[str, Any] = {}
-    if not mix_err:
-        chk_prof_path = renders_dir / f"{run_uid}-prof-check.json"
-        check_cmd = [cno_bin, "check", str(proj_path), "--mix", *span_args, "--json"]
-        if use_profile_json:
-            check_cmd += ["--profile-json", str(chk_prof_path)]
-        if rendered_ok:
-            check_cmd += ["--wav", str(render_wav_path)]
-        elif not has_media:
-            check_cmd += ["--no-render"]
-        if mix_report_path.is_file():
-            check_cmd += ["--mix-report", str(mix_report_path)]
 
-        # When --wav is already rendered, cno check reads the WAV directly (~1s) — no extra simq queue trip needed.
-        t_chk = time.monotonic()
-        chk_timing: dict[str, float] = {}
-        r_chk = _run_cmd(check_cmd, env=run_env, timeout=300, use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing)
-        chk_wall_s = round(time.monotonic() - t_chk, 3)
-        chk_wait_s = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
-        chk_run_s = round(float(chk_timing.get("run_s", chk_wall_s)), 3)
-        total_queue_wait_s += chk_wait_s
-        total_run_s += chk_run_s
-        chk_prof = _read_profile_file(chk_prof_path)
-        profile_phases["check"] = {
-            "wall_s": chk_wall_s, "queue_wait_s": chk_wait_s, "run_s": chk_run_s,
-            "rc": r_chk.returncode, **({"cno": chk_prof} if chk_prof else {}),
-        }
-        chk_rc = r_chk.returncode
-        chk_data = _parse_json_stdout(r_chk.stdout)
-        assertions = chk_data.get("assertions") if isinstance(chk_data.get("assertions"), list) else []
-        metrics = chk_data.get("metrics") if isinstance(chk_data.get("metrics"), dict) else {}
-        passed_count = int(chk_data.get("passed", sum(1 for a in assertions if a.get("ok"))))
-        failed_count = int(chk_data.get("failed", sum(1 for a in assertions if not a.get("ok"))))
+    if multi_seq_stage_c:
+        mix_by_seq: dict[str, Any] = {}
+        chk_by_seq: dict[str, Any] = {}
+        per_seq_metrics: dict[str, Any] = {}
+        mix_wall_sum = mix_wait_sum = mix_run_sum = 0.0
+        chk_wall_sum = chk_wait_sum = chk_run_sum = 0.0
+        mix_rc_agg = 0
+        for s_idx, one_seq in enumerate(seq_list):
+            one_span = ["--sequence", one_seq]
+            seq_mix_err = ""
+            if has_media and not skip_mix:
+                mix_prof_path = renders_dir / f"{run_uid}-prof-mix-{s_idx}.json"
+                mix_cmd = [cno_bin, "mix", str(proj_path), *one_span, *(proj.get("mix_args") or [])]
+                if use_profile_json:
+                    mix_cmd += ["--profile-json", str(mix_prof_path)]
+                t_mix = time.monotonic()
+                mix_timing: dict[str, float] = {}
+                r_mix = _run_cmd(mix_cmd, env=run_env, timeout=1800, use_simq=use_simq, heavy=True, timing_out=mix_timing)
+                mw = round(time.monotonic() - t_mix, 3)
+                mwait = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
+                mrun = round(float(mix_timing.get("run_s", mw)), 3)
+                mix_wall_sum += mw
+                mix_wait_sum += mwait
+                mix_run_sum += mrun
+                total_queue_wait_s += mwait
+                total_run_s += mrun
+                mprof = _read_profile_file(mix_prof_path)
+                mix_by_seq[one_seq] = {
+                    "wall_s": mw, "queue_wait_s": mwait, "run_s": mrun,
+                    "rc": r_mix.returncode, **({"cno": mprof} if mprof else {}),
+                }
+                if r_mix.returncode != 0:
+                    mix_rc_agg = r_mix.returncode
+                    seq_mix_err = (r_mix.stderr or r_mix.stdout or "cno mix failed").strip()[-600:]
+                    if not mix_err:
+                        mix_err = f"[{one_seq}] {seq_mix_err}"
+                    assertions.append({
+                        "id": "cno_mix_error",
+                        "ok": False,
+                        "measured": None,
+                        "threshold": "exit 0",
+                        "unit": "exit",
+                        "at_s": None,
+                        "detail": f"[{one_seq}] {seq_mix_err}",
+                        "fix": f"cno mix {proj_path} --sequence {shlex.quote(one_seq)}",
+                    })
+                    failed_count += 1
+                    continue
 
-    if mix_err:
-        assertions.append({
-            "id": "cno_mix_error",
-            "ok": False,
-            "measured": None,
-            "threshold": "exit 0",
-            "unit": "exit",
-            "at_s": None,
-            "detail": mix_err,
-            "fix": f"cno mix {proj_path}",
-        })
-        failed_count += 1
-    elif not chk_data and chk_rc != 0:
-        err_msg = (r_chk.stderr or r_chk.stdout or "cno check --mix failed").strip()[-600:]
-        assertions.append({
-            "id": "cno_check_error",
-            "ok": False,
-            "measured": None,
-            "threshold": "exit 0",
-            "unit": "exit",
-            "at_s": None,
-            "detail": err_msg,
-            "fix": "",
-        })
-        failed_count += 1
+            chk_prof_path = renders_dir / f"{run_uid}-prof-check-{s_idx}.json"
+            check_cmd = [cno_bin, "check", str(proj_path), "--mix", *one_span, "--json"]
+            if use_profile_json:
+                check_cmd += ["--profile-json", str(chk_prof_path)]
+            if not has_media:
+                check_cmd += ["--no-render"]
+            t_chk = time.monotonic()
+            chk_timing: dict[str, float] = {}
+            r_chk = _run_cmd(check_cmd, env=run_env, timeout=600, use_simq=use_simq and has_media, heavy=False, timing_out=chk_timing)
+            cw = round(time.monotonic() - t_chk, 3)
+            cwait = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
+            crun = round(float(chk_timing.get("run_s", cw)), 3)
+            chk_wall_sum += cw
+            chk_wait_sum += cwait
+            chk_run_sum += crun
+            total_queue_wait_s += cwait
+            total_run_s += crun
+            cprof = _read_profile_file(chk_prof_path)
+            chk_by_seq[one_seq] = {
+                "wall_s": cw, "queue_wait_s": cwait, "run_s": crun,
+                "rc": r_chk.returncode, **({"cno": cprof} if cprof else {}),
+            }
+            if r_chk.returncode != 0:
+                chk_rc = r_chk.returncode
+            one_chk = _parse_json_stdout(r_chk.stdout)
+            one_asserts = one_chk.get("assertions") if isinstance(one_chk.get("assertions"), list) else []
+            one_metrics = one_chk.get("metrics") if isinstance(one_chk.get("metrics"), dict) else {}
+            if one_metrics:
+                per_seq_metrics[one_seq] = one_metrics
+                if not metrics:
+                    metrics = dict(one_metrics)
+            if one_asserts:
+                for a in one_asserts:
+                    a_copy = dict(a)
+                    det = str(a_copy.get("detail") or "").strip()
+                    a_copy["detail"] = f"[{one_seq}] {det}" if det else f"[{one_seq}]"
+                    assertions.append(a_copy)
+                passed_count += int(one_chk.get("passed", sum(1 for a in one_asserts if a.get("ok"))))
+                failed_count += int(one_chk.get("failed", sum(1 for a in one_asserts if not a.get("ok"))))
+            elif not one_chk and r_chk.returncode != 0:
+                err_msg = (r_chk.stderr or r_chk.stdout or "cno check --mix failed").strip()[-600:]
+                assertions.append({
+                    "id": "cno_check_error",
+                    "ok": False,
+                    "measured": None,
+                    "threshold": "exit 0",
+                    "unit": "exit",
+                    "at_s": None,
+                    "detail": f"[{one_seq}] {err_msg}",
+                    "fix": "",
+                })
+                failed_count += 1
+        if per_seq_metrics:
+            metrics["sequences"] = per_seq_metrics
+        if mix_by_seq:
+            profile_phases["mix"] = {
+                "wall_s": round(mix_wall_sum, 3), "queue_wait_s": round(mix_wait_sum, 3),
+                "run_s": round(mix_run_sum, 3), "rc": mix_rc_agg, "by_sequence": mix_by_seq,
+            }
+        if chk_by_seq:
+            profile_phases["check"] = {
+                "wall_s": round(chk_wall_sum, 3), "queue_wait_s": round(chk_wait_sum, 3),
+                "run_s": round(chk_run_sum, 3), "rc": chk_rc, "by_sequence": chk_by_seq,
+            }
+    else:
+        # Step 1: Run `cno mix` on isolated clone (preserving git-tracked intent & hand FX)
+        if has_media and not skip_mix:
+            mix_prof_path = renders_dir / f"{run_uid}-prof-mix.json"
+            stems_tmp_dir = (renders_dir / f".stems-{run_uid}") if eff_stage == "a" else None
+            mix_cmd = [cno_bin, "mix", str(proj_path), *span_args, *(proj.get("mix_args") or [])]
+            if use_profile_json:
+                mix_cmd += ["--profile-json", str(mix_prof_path)]
+            if stems_tmp_dir is not None:
+                mix_cmd += ["--dump-stems", str(stems_tmp_dir)]
+            t_mix = time.monotonic()
+            mix_timing: dict[str, float] = {}
+            r_mix = _run_cmd(mix_cmd, env=run_env, timeout=1800, use_simq=use_simq, heavy=True, timing_out=mix_timing)
+            mix_wall_s = round(time.monotonic() - t_mix, 3)
+            mix_wait_s = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
+            mix_run_s = round(float(mix_timing.get("run_s", mix_wall_s)), 3)
+            total_queue_wait_s += mix_wait_s
+            total_run_s += mix_run_s
+            mix_prof = _read_profile_file(mix_prof_path)
+            profile_phases["mix"] = {
+                "wall_s": mix_wall_s, "queue_wait_s": mix_wait_s, "run_s": mix_run_s,
+                "rc": r_mix.returncode, **({"cno": mix_prof} if mix_prof else {}),
+            }
+            if r_mix.returncode != 0:
+                mix_err = (r_mix.stderr or r_mix.stdout or "cno mix failed").strip()[-600:]
+            elif stems_tmp_dir is not None:
+                lp, rp = _stage_dumped_stems(stems_tmp_dir, renders_dir, run_uid)
+                primary_lead_wav = Path(lp) if lp else None
+                primary_residual_wav = Path(rp) if rp else None
+            if stems_tmp_dir is not None:
+                shutil.rmtree(stems_tmp_dir, ignore_errors=True)
+
+        # Step 2: Render sentinel WAV (for stage a A/B comparison & WAV ARCM/ARCV audit)
+        if has_media and not mix_err and eff_stage == "a":
+            rend_prof_path = renders_dir / f"{run_uid}-prof-render.json"
+            rend_cmd = [cno_bin, "render", str(proj_path), *span_args, "--no-tests"]
+            if use_profile_json:
+                rend_cmd += ["--profile-json", str(rend_prof_path)]
+            rend_cmd += ["--out", str(render_wav_path)]
+            t_rend = time.monotonic()
+            rend_timing: dict[str, float] = {}
+            r_rend = _run_cmd(rend_cmd, env=run_env, timeout=300, use_simq=use_simq, heavy=False, timing_out=rend_timing)
+            rend_wall_s = round(time.monotonic() - t_rend, 3)
+            rend_wait_s = round(float(rend_timing.get("queue_wait_s", 0.0)), 3)
+            rend_run_s = round(float(rend_timing.get("run_s", rend_wall_s)), 3)
+            total_queue_wait_s += rend_wait_s
+            total_run_s += rend_run_s
+            rend_prof = _read_profile_file(rend_prof_path)
+            profile_phases["render"] = {
+                "wall_s": rend_wall_s, "queue_wait_s": rend_wait_s, "run_s": rend_run_s,
+                "rc": r_rend.returncode, **({"cno": rend_prof} if rend_prof else {}),
+            }
+            rendered_ok = r_rend.returncode == 0 and render_wav_path.is_file()
+            # Record primary sentinel + render additional per-mix sentinels for multi-mix projects (#6450, #6834).
+            if rendered_ok:
+                with contextlib.suppress(Exception):
+                    record_and_render_mix_sentinels(
+                        conn,
+                        proj,
+                        proj_path,
+                        primary_wav=render_wav_path,
+                        primary_lead_wav=primary_lead_wav,
+                        primary_residual_wav=primary_residual_wav,
+                        run_uid=run_uid,
+                        cno_bin=cno_bin,
+                        run_env=run_env,
+                        renders_dir=renders_dir,
+                        cno_sha=cno_sha,
+                        proj_sha=proj_sha,
+                        status="pass",
+                        use_simq=use_simq,
+                        dump_stems=True,
+                    )
+
+        # Step 3: Run deterministic `cno check PROJ --mix --json` (skip when cno mix failed
+        # so we don't render un-remixed audio and misattribute stale mix assertions).
+        if not mix_err:
+            chk_prof_path = renders_dir / f"{run_uid}-prof-check.json"
+            check_cmd = [cno_bin, "check", str(proj_path), "--mix", *span_args, "--json"]
+            if use_profile_json:
+                check_cmd += ["--profile-json", str(chk_prof_path)]
+            if rendered_ok:
+                check_cmd += ["--wav", str(render_wav_path)]
+            elif not has_media:
+                check_cmd += ["--no-render"]
+            if mix_report_path.is_file():
+                check_cmd += ["--mix-report", str(mix_report_path)]
+
+            # When --wav is already rendered, cno check reads the WAV directly (~1s) — no extra simq queue trip needed.
+            t_chk = time.monotonic()
+            chk_timing: dict[str, float] = {}
+            r_chk = _run_cmd(check_cmd, env=run_env, timeout=300, use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing)
+            chk_wall_s = round(time.monotonic() - t_chk, 3)
+            chk_wait_s = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
+            chk_run_s = round(float(chk_timing.get("run_s", chk_wall_s)), 3)
+            total_queue_wait_s += chk_wait_s
+            total_run_s += chk_run_s
+            chk_prof = _read_profile_file(chk_prof_path)
+            profile_phases["check"] = {
+                "wall_s": chk_wall_s, "queue_wait_s": chk_wait_s, "run_s": chk_run_s,
+                "rc": r_chk.returncode, **({"cno": chk_prof} if chk_prof else {}),
+            }
+            chk_rc = r_chk.returncode
+            chk_data = _parse_json_stdout(r_chk.stdout)
+            assertions = chk_data.get("assertions") if isinstance(chk_data.get("assertions"), list) else []
+            metrics = chk_data.get("metrics") if isinstance(chk_data.get("metrics"), dict) else {}
+            passed_count = int(chk_data.get("passed", sum(1 for a in assertions if a.get("ok"))))
+            failed_count = int(chk_data.get("failed", sum(1 for a in assertions if not a.get("ok"))))
+
+        if mix_err:
+            assertions.append({
+                "id": "cno_mix_error",
+                "ok": False,
+                "measured": None,
+                "threshold": "exit 0",
+                "unit": "exit",
+                "at_s": None,
+                "detail": mix_err,
+                "fix": f"cno mix {proj_path}",
+            })
+            failed_count += 1
+        elif not chk_data and chk_rc != 0:
+            err_msg = (r_chk.stderr or r_chk.stdout or "cno check --mix failed").strip()[-600:]
+            assertions.append({
+                "id": "cno_check_error",
+                "ok": False,
+                "measured": None,
+                "threshold": "exit 0",
+                "unit": "exit",
+                "at_s": None,
+                "detail": err_msg,
+                "fix": "",
+            })
+            failed_count += 1
 
     status = "pass" if (failed_count == 0 and not mix_err and chk_rc == 0) else "fail"
     ts_end = now_utc()
@@ -3496,6 +3623,8 @@ def plan_parallel_assignments(
     ops_cloud_slugs: set[str] | None = None,
     ops_cloud_repos: dict[str, str] | None = None,
     continuo_dir: Path | None = None,
+    stage: str | None = None,
+    stage_by_slug: dict[str, str] | None = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Assign target projects across ready runners (ops-cno-worker, AC peer, homebase)."""
     runners = runner_plan.get("runners") or []
@@ -3511,25 +3640,28 @@ def plan_parallel_assignments(
     target_sha = str(runner_plan.get("target_cno_sha") or "")
 
     for proj in projects:
+        eff_stage = ((stage_by_slug or {}).get(str(proj.get("slug") or "")) or stage or proj.get("stage") or "a").strip().lower()
         ops_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=ops_cloud_slugs, ops_cloud_repos=ops_cloud_repos)
         candidates: list[dict[str, Any]] = []
-        if ops_r is not None and ops_slug:
-            if ops_r.get("sha_matches", True):
-                candidates.append(ops_r)
-            elif ops_r.get("lag_partial"):
-                ok_lag, _ = ops_lag_allows_project(
-                    proj,
-                    ops_sha=str(ops_r.get("cno_sha") or ""),
-                    target_sha=target_sha,
-                    continuo_dir=continuo_dir,
-                    lag_changed_subs=ops_r.get("lag_changed_subsystems"),
-                    manifest_current=bool(ops_r.get("manifest_current")),
-                    ahead_cache=ahead_cache,
-                )
-                if ok_lag:
+        # Stage c runs (full record + local continuo.fm/video delivery) always run locally so deliver_auto fires.
+        if eff_stage != "c":
+            if ops_r is not None and ops_slug:
+                if ops_r.get("sha_matches", True):
                     candidates.append(ops_r)
-        if use_peer:
-            candidates.extend(peer_rs)
+                elif ops_r.get("lag_partial"):
+                    ok_lag, _ = ops_lag_allows_project(
+                        proj,
+                        ops_sha=str(ops_r.get("cno_sha") or ""),
+                        target_sha=target_sha,
+                        continuo_dir=continuo_dir,
+                        lag_changed_subs=ops_r.get("lag_changed_subsystems"),
+                        manifest_current=bool(ops_r.get("manifest_current")),
+                        ahead_cache=ahead_cache,
+                    )
+                    if ok_lag:
+                        candidates.append(ops_r)
+            if use_peer:
+                candidates.extend(peer_rs)
         candidates.append(local_r)
         # Pick candidate with lowest load ratio (assigned / slots); prefer ops when tied at 0.
         def _cand_key(r: dict[str, Any]) -> tuple[float, int, str]:
@@ -4053,6 +4185,7 @@ def run_ci_parallel(
     eff_ops_slugs = ops_cloud_slugs if ops_cloud_slugs is not None else detected_slugs
     assignments = plan_parallel_assignments(
         projects, runner_plan, ops_cloud_slugs=eff_ops_slugs, ops_cloud_repos=detected_repos, continuo_dir=cdir,
+        stage=stage, stage_by_slug=stage_by_slug,
     )
     sems = {
         r["id"]: threading.Semaphore(max(1, int(r.get("slots") or 1)))
@@ -4075,7 +4208,7 @@ def run_ci_parallel(
                 if reload_signal is not None:
                     reload_signal.append(True)
                 return None
-            if rkind == "ops" and not dry_run:
+            if rkind == "ops" and not dry_run and eff_stage != "c":
                 c_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=eff_ops_slugs, ops_cloud_repos=detected_repos) or slug
                 ext = (
                     ops_exec_fn(proj, eff_stage, cno_info=cno_info, cache_root=croot)
@@ -4092,7 +4225,7 @@ def run_ci_parallel(
                             cw, proj, stage=eff_stage, trigger=trigger,
                             runner_host=rid, ext=ext, cache_root=croot, auto_fix=auto_fix, order_fn=order_fn,
                         )
-            elif rkind == "peer" and not dry_run:
+            elif rkind == "peer" and not dry_run and eff_stage != "c":
                 ext = (
                     peer_exec_fn(rid, slug, eff_stage, skip_mix=skip_mix)
                     if peer_exec_fn is not None
