@@ -2969,6 +2969,8 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                         elif kind == "worker_spawn":
                             if payload.get("overflow"):
                                 live_hl = collect_simq_snapshot().get("host_load") or {}
+                                from lib.laptop_policy import laptop_daytime_block_reason
+                                daytime_why = laptop_daytime_block_reason(live_hl) if not _is_local_host("homebase") else ""
                                 if (
                                     live_hl.get("on_battery")
                                     or live_hl.get("not_charging")
@@ -2978,6 +2980,10 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                                     raise RuntimeError(
                                         f"refusing overflow worker_spawn on {local_host()}: "
                                         f"{live_hl.get('reason') or live_hl.get('mode') or 'on battery'} (#5321)"
+                                    )
+                                if daytime_why:
+                                    raise RuntimeError(
+                                        f"refusing overflow worker_spawn on {local_host()}: {daytime_why}"
                                     )
                             order_uid = str(payload.get("order_uid") or "").strip()
                             raw_order_id = payload.get("order_id")
@@ -6244,6 +6250,7 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
         "mode": mode,
         "reason": reason,
         "utilization_pct": util_pct,
+        "local_hour": int(src["local_hour"]) % 24 if isinstance(src.get("local_hour"), (int, float)) and not isinstance(src.get("local_hour"), bool) else None,
     }
     out["status"] = _format_host_load_status(out, waiting_count=waiting_count)
     return out
@@ -6346,9 +6353,12 @@ def collect_simq_snapshot() -> dict:
             if isinstance(raw_jobs, list):
                 jobs_norm = _normalize_simq_jobs(raw_jobs)
         waiting = sum(1 for j in jobs_norm if j.get("state") == "waiting")
+        hl_out = _normalize_host_load(load_override, fallback_load_1m=load_1m, fallback_cpus=cpus, waiting_count=waiting)
+        if hl_out.get("local_hour") is None:
+            hl_out["local_hour"] = datetime.now().hour
         return {
             "jobs": jobs_norm,
-            "host_load": _normalize_host_load(load_override, fallback_load_1m=load_1m, fallback_cpus=cpus, waiting_count=waiting),
+            "host_load": hl_out,
         }
     simq_dir_env = os.environ.get("SIMQ_DIR", "").strip()
     if os.environ.get("BOARD_NO_SIMQ") == "1" or (os.environ.get("BOARD_NO_OS_SCAN") == "1" and not raw_override and not simq_dir_env):
@@ -6374,9 +6384,12 @@ def collect_simq_snapshot() -> dict:
         jobs_norm = _normalize_simq_jobs(raw_jobs) if isinstance(raw_jobs, list) else []
         waiting = sum(1 for j in jobs_norm if j.get("state") == "waiting")
         hl_src = load_override if load_override is not None else (parsed if isinstance(parsed, dict) else None)
+        hl_out = _normalize_host_load(hl_src, fallback_load_1m=load_1m, fallback_cpus=cpus, waiting_count=waiting)
+        if hl_out.get("local_hour") is None:
+            hl_out["local_hour"] = datetime.now().hour
         return {
             "jobs": jobs_norm,
-            "host_load": _normalize_host_load(hl_src, fallback_load_1m=load_1m, fallback_cpus=cpus, waiting_count=waiting),
+            "host_load": hl_out,
         }
     except (OSError, ValueError, subprocess.SubprocessError):
         return {
@@ -7198,10 +7211,14 @@ def evaluate_host_capacity(
     eligible = True
     ineligible_reason = ""
     if not is_homebase:
+        from lib.laptop_policy import laptop_daytime_block_reason
+        daytime_why = laptop_daytime_block_reason(hl)
         if on_batt:
             eligible, ineligible_reason = False, "on battery (#5321)"
         elif not_chg or paused or mode in ("battery", "low_battery"):
             eligible, ineligible_reason = False, hl.get("reason") or "low power (#5321)"
+        elif daytime_why:
+            eligible, ineligible_reason = False, daytime_why
     if eligible and mem_p >= 4:
         eligible, ineligible_reason = False, "memory critical"
     if eligible and therm < 80:

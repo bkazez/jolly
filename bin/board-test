@@ -2694,20 +2694,26 @@ def test_scripts(stmp):
     )
     cap_lap_ac_act = bmod.evaluate_host_capacity(
         "peer-laptop",
-        host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": True, "load_1m": 6.0, "load_cap": 21.0, "cpu_idle_pct": 70.0, "cpu_cap_pct": 67.5, "at_cap": False},
+        host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": True, "local_hour": 2, "load_1m": 6.0, "load_cap": 21.0, "cpu_idle_pct": 70.0, "cpu_cap_pct": 67.5, "at_cap": False},
         active_workers=1, parked_workers=4, disk_free_gb=200.0,
     )
     cap_lap_ac_idle = bmod.evaluate_host_capacity(
         "peer-laptop",
-        host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": False, "load_1m": 6.0, "load_cap": 28.0, "cpu_idle_pct": 70.0, "cpu_cap_pct": 90.0, "at_cap": False},
+        host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": False, "local_hour": 2, "load_1m": 6.0, "load_cap": 28.0, "cpu_idle_pct": 70.0, "cpu_cap_pct": 90.0, "at_cap": False},
         active_workers=1, parked_workers=4, disk_free_gb=200.0,
     )
-    check("host capacity ignores parked workers, blocks battery laptop (#5321), and gives interactive AC laptop lower worker/CPU cap than idle AC (#5612/#5634)",
+    cap_lap_daytime = bmod.evaluate_host_capacity(
+        "peer-laptop",
+        host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": False, "local_hour": 11, "load_1m": 2.0, "load_cap": 28.0, "cpu_idle_pct": 90.0, "cpu_cap_pct": 90.0, "at_cap": False},
+        active_workers=0, parked_workers=0, disk_free_gb=200.0,
+    )
+    check("host capacity ignores parked workers, blocks battery laptop (#5321), blocks daytime AC laptop 07:00-22:00 (#7472), and allows overnight AC laptop",
           cap_hb_parked["has_headroom"] is True and cap_hb_parked["free_worker_slots"] == 6
           and cap_lap_batt["eligible"] is False and "battery" in cap_lap_batt["ineligible_reason"]
+          and cap_lap_daytime["eligible"] is False and "daytime" in cap_lap_daytime["ineligible_reason"] and cap_lap_daytime["worker_cap"] == 0
           and cap_lap_ac_act["eligible"] is True and cap_lap_ac_act["has_headroom"] is True
           and cap_lap_ac_act["worker_cap"] < cap_lap_ac_idle["worker_cap"],
-          json.dumps({"hb": cap_hb_parked, "batt": cap_lap_batt, "act": cap_lap_ac_act, "idle": cap_lap_ac_idle}))
+          json.dumps({"hb": cap_hb_parked, "batt": cap_lap_batt, "day": cap_lap_daytime, "act": cap_lap_ac_act, "idle": cap_lap_ac_idle}))
 
     # PreToolUse low-disk Catch-22 fix (bidirectional): df/du/ls always allowed; rm/cleanup allowed when disk-blocked; heavy build still blocked
     mk_bash = lambda cmd: {"tool_name": "Bash", "tool_input": {"command": cmd}}
@@ -2789,14 +2795,15 @@ def test_overflow(atmp):
               and "parked)" in st_t,
               json.dumps({"all": [(w["name"], w.get("state")) for w in w_all], "st": st_j, "st_t": st_t}))
 
-        # 3) --host auto AC-laptop overflow + receiver-side battery refusal (#5612 & #5321)
-        # Sync awake AC laptop into homebase DB
+        # 3) --host auto AC-laptop overflow + receiver-side battery refusal (#5612, #5321, #7472 overnight only)
+        # Sync awake AC laptop into homebase DB (overnight hour=2)
         lap_ac_env = {
             **lap_env,
+            "BOARD_LAPTOP_LOCAL_HOUR": "2",
             "BOARD_SIMQ_JSON": "[]",
             "BOARD_SIMQ_LOAD_JSON": json.dumps({
                 "cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False,
-                "battery_pct": 100, "user_active": True, "load_1m": 4.0, "load_cap": 21.0,
+                "battery_pct": 100, "user_active": True, "local_hour": 2, "load_1m": 4.0, "load_cap": 21.0,
                 "cpu_idle_pct": 75.0, "cpu_cap_pct": 67.5, "at_cap": False, "mode": "quiet", "reason": "user active",
             }),
         }
@@ -4544,20 +4551,24 @@ def test_overflow(atmp):
                 # Parallel CI host selection: ops ready (matching SHA), ops lagging SHA, ops unreachable, AC idle peer vs battery peer
                 cno_cur = {"installed_sha": "27be473", "origin_sha": "27be473466", "installed_build": "cno 4174 (27be473)"}
                 hb_busy = {"host": "homebase", "local": True, "simq_slots": 4, "active_workers": 4, "host_load": {"cpus": 10, "utilization_pct": 65, "at_cap": False, "mode": "full"}}
-                lap_ac_idle = {"host": "peer-laptop", "local": False, "host_load": {"cpus": 16, "on_battery": False, "not_charging": False, "user_active": False, "at_cap": False, "mode": "full", "headroom_pct": 75}}
-                lap_batt = {"host": "peer-laptop", "local": False, "host_load": {"cpus": 16, "on_battery": True, "not_charging": True, "user_active": False, "at_cap": False, "mode": "battery", "headroom_pct": 75}}
+                lap_ac_idle = {"host": "peer-laptop", "local": False, "host_load": {"cpus": 16, "on_battery": False, "not_charging": False, "user_active": False, "local_hour": 2, "at_cap": False, "mode": "full", "headroom_pct": 75}}
+                lap_ac_day = {"host": "peer-laptop", "local": False, "host_load": {"cpus": 16, "on_battery": False, "not_charging": False, "user_active": False, "local_hour": 11, "at_cap": False, "mode": "full", "headroom_pct": 75}}
+                lap_batt = {"host": "peer-laptop", "local": False, "host_load": {"cpus": 16, "on_battery": True, "not_charging": True, "user_active": False, "local_hour": 2, "at_cap": False, "mode": "battery", "headroom_pct": 75}}
                 ops_ready_w = {"ops": {"runner_id": "ops-cno-worker", "reachable": True, "cno_build": 4174, "cno_sha": "27be473", "vcpus": 2, "cpu_pct": 5, "current": True, "ready": True, "manifest_current": True}, "jobs": {"running": [], "queued": []}}
                 ops_lag_w = {"ops": {"runner_id": "ops-cno-worker", "reachable": True, "cno_build": 4153, "cno_sha": "6b43382", "vcpus": 2, "cpu_pct": 8, "current": False, "ready": False, "manifest_current": False}, "jobs": {"running": [], "queued": []}}
                 ops_down_w = {"ops": {"runner_id": "ops-cno-worker", "reachable": False, "error": "iap timeout", "vcpus": 2, "current": False, "ready": False}, "jobs": {"running": [], "queued": []}}
 
                 rp_ready = mci.select_ci_runners(cno_info=cno_cur, ops_worker=ops_ready_w, hosts=[hb_busy, lap_ac_idle], local_host="homebase")
+                rp_day = mci.select_ci_runners(cno_info=cno_cur, ops_worker=ops_ready_w, hosts=[hb_busy, lap_ac_day], local_host="homebase")
                 rp_lag = mci.select_ci_runners(cno_info=cno_cur, ops_worker=ops_lag_w, hosts=[hb_busy, lap_batt], local_host="homebase")
                 rp_down = mci.select_ci_runners(cno_info=cno_cur, ops_worker=ops_down_w, hosts=[hb_busy], local_host="homebase")
                 r_by_id = lambda rp: {r["id"]: r for r in rp["runners"]}
-                check("select_ci_runners uses ops-cno-worker on matching SHA, explains lag/unreachable cleanly, overflows to idle AC laptop, and refuses battery laptop",
+                check("select_ci_runners uses ops-cno-worker on matching SHA, explains lag/unreachable cleanly, overflows to overnight AC laptop, and refuses daytime/battery laptop (#7472)",
                       r_by_id(rp_ready)["ops-cno-worker"]["ready"] is True
                       and r_by_id(rp_ready)["peer-laptop"]["ready"] is True
                       and r_by_id(rp_ready)["peer-laptop"]["overflow_ready"] is True
+                      and r_by_id(rp_day)["peer-laptop"]["ready"] is False
+                      and "daytime" in r_by_id(rp_day)["peer-laptop"]["reason"]
                       and r_by_id(rp_lag)["ops-cno-worker"]["ready"] is False
                       and "older cno 4153" in r_by_id(rp_lag)["ops-cno-worker"]["reason"]
                       and "linux-arm64-cli" in r_by_id(rp_lag)["ops-cno-worker"]["reason"]
@@ -4565,7 +4576,7 @@ def test_overflow(atmp):
                       and "battery" in r_by_id(rp_lag)["peer-laptop"]["reason"]
                       and r_by_id(rp_down)["ops-cno-worker"]["ready"] is False
                       and "unreachable" in r_by_id(rp_down)["ops-cno-worker"]["reason"],
-                      json.dumps({"ready": rp_ready, "lag": rp_lag, "down": rp_down}))
+                      json.dumps({"ready": rp_ready, "day": rp_day, "lag": rp_lag, "down": rp_down}))
 
                 # Bidirectional #6475: ops accepts queued CI while 1 job runs (until queue full), repo URL maps demo-hall -> leuven,
                 # and AC laptop with Ben active is ready up to 50% CPU cap (blocked at cap or on battery).
@@ -4583,11 +4594,11 @@ def test_overflow(atmp):
                 }
                 lap_ac_active_ok = {
                     "host": "peer-laptop", "local": False,
-                    "host_load": {"cpus": 16, "on_battery": False, "not_charging": False, "user_active": True, "at_cap": False, "mode": "quiet", "cpu_busy_pct": 25.0, "cpu_cap_pct": 50.0, "headroom_pct": 25.0},
+                    "host_load": {"cpus": 16, "on_battery": False, "not_charging": False, "user_active": True, "local_hour": 2, "at_cap": False, "mode": "quiet", "cpu_busy_pct": 25.0, "cpu_cap_pct": 50.0, "headroom_pct": 25.0},
                 }
                 lap_ac_active_cap = {
                     "host": "peer-laptop", "local": False,
-                    "host_load": {"cpus": 16, "on_battery": False, "not_charging": False, "user_active": True, "at_cap": True, "mode": "quiet", "cpu_busy_pct": 52.0, "cpu_cap_pct": 50.0, "headroom_pct": 0.0},
+                    "host_load": {"cpus": 16, "on_battery": False, "not_charging": False, "user_active": True, "local_hour": 2, "at_cap": True, "mode": "quiet", "cpu_busy_pct": 52.0, "cpu_cap_pct": 50.0, "headroom_pct": 0.0},
                 }
                 rp_act_ok = mci.select_ci_runners(cno_info=cno_cur, ops_worker=ops_1run_w, hosts=[hb_busy, lap_ac_active_ok], local_host="homebase")
                 rp_act_cap = mci.select_ci_runners(cno_info=cno_cur, ops_worker=ops_full_w, hosts=[hb_busy, lap_ac_active_cap], local_host="homebase")
@@ -6157,7 +6168,7 @@ def test_watchdog(_wd_tmp_s):
                 },
                 "hosts": [
                     {"host": "homebase", "disk_free_gb": 18.5},
-                    {"host": "peer-laptop", "active_workers": 0, "host_load": {"on_battery": False, "not_charging": False, "at_cap": False, "headroom_pct": 60.0, "cpu_busy_pct": 10.0}},
+                    {"host": "peer-laptop", "active_workers": 0, "host_load": {"on_battery": False, "not_charging": False, "local_hour": 2, "at_cap": False, "headroom_pct": 60.0, "cpu_busy_pct": 10.0}},
                 ],
                 "simq": [{"id": 77, "state": "running", "heavy": True, "elapsed_s": 3700, "cno_sha": "1111111", "label": "cno mix demo-guitar"}],
             },

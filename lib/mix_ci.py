@@ -5236,6 +5236,8 @@ def select_ci_runners(
         if not hname or hname.lower() in (local_host.lower(), "ops-cno-worker"):
             continue
         hl = h.get("host_load") if isinstance(h.get("host_load"), dict) else h
+        from lib.laptop_policy import laptop_daytime_block_reason
+        daytime_why = laptop_daytime_block_reason(hl)
         on_batt = bool(hl.get("on_battery"))
         not_chg = bool(hl.get("not_charging"))
         user_act = bool(hl.get("user_active"))
@@ -5249,6 +5251,8 @@ def select_ci_runners(
             p_ready, p_slots, p_reason = False, 0, "disabled"
         elif on_batt or not_chg or mode in ("battery", "low_battery"):
             p_ready, p_slots, p_reason = False, 0, "on battery (never spill CI onto battery)"
+        elif daytime_why:
+            p_ready, p_slots, p_reason = False, 0, daytime_why
         elif mode == "throttled":
             p_ready, p_slots, p_reason = False, 0, f"throttled ({hl.get('reason') or mode})"
         elif at_cap:

@@ -723,6 +723,9 @@ def run_watchdog(
             if not hname or hname.lower() in ("homebase", "ops-cno-worker"):
                 continue
             hl = h.get("host_load") if isinstance(h.get("host_load"), dict) else h
+            from lib.laptop_policy import laptop_daytime_block_reason
+            if laptop_daytime_block_reason(hl):
+                continue
             on_batt = bool(hl.get("on_battery") or hl.get("not_charging"))
             at_cap = bool(hl.get("at_cap"))
             headroom = hl.get("headroom_pct")
