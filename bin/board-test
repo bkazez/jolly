@@ -3726,7 +3726,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
             # 5. Isolated project preparation: .arc -> .cno stem match (not legacy.cno), asset dir symlinks, worktree Media fallback
             iso_repo = ci_tmp / "iso_repo"
             iso_repo.mkdir()
-            subprocess.run(["git", "-C", str(iso_repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(iso_repo), "init", "-b", "main", "-q"], check=True)
             subprocess.run(["git", "-C", str(iso_repo), "config", "user.email", "test@local"], check=True)
             subprocess.run(["git", "-C", str(iso_repo), "config", "user.name", "Test"], check=True)
             (iso_repo / "Album legacy.cno").write_text("{}\n")
@@ -4288,8 +4288,12 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                 ops_mock_dir = ci_tmp / "ops_mock_cache"
                 (ops_mock_dir / "repos" / "demo-ops").mkdir(parents=True, exist_ok=True)
                 (ops_mock_dir / "repos" / "demo-ops" / "demo.cno").write_bytes(b"")
+                fake_ar = ops_mock_dir / "audio-route"
+                fake_ar.write_text("#!/bin/sh\n")
+                fake_ar.chmod(0o755)
                 seen_ops_cmd: list[str] = []
                 orig_subproc_run = mci.subprocess.run
+                orig_shutil_which = mci.shutil.which
                 def _fake_ops_subproc(cmd, *a, **kw):
                     if isinstance(cmd, list) and len(cmd) >= 2 and cmd[1] == "run":
                         seen_ops_cmd[:] = cmd
@@ -4300,6 +4304,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                         return subprocess.CompletedProcess(cmd, 0, wrapped_cloud_log, "")
                     return orig_subproc_run(cmd, *a, **kw)
                 mci.subprocess.run = _fake_ops_subproc
+                mci.shutil.which = lambda name, *a, **kw: str(fake_ar) if name == "audio-route" else orig_shutil_which(name, *a, **kw)
                 try:
                     ops_res = mci._run_project_on_ops(
                         {"slug": "demo-ops", "project_file": "demo.cno", "sequence": "Main", "stage_a_region": "T1", "stage_a_from_s": 10.0, "stage_a_to_s": 40.0},
@@ -4309,6 +4314,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                     )
                 finally:
                     mci.subprocess.run = orig_subproc_run
+                    mci.shutil.which = orig_shutil_which
                 script_arg = seen_ops_cmd[seen_ops_cmd.index("--script") + 1] if "--script" in seen_ops_cmd else ""
                 output_arg = seen_ops_cmd[seen_ops_cmd.index("--output") + 1] if "--output" in seen_ops_cmd else ""
                 check("_run_project_on_ops writes and reads renders/ci-sentinel.wav (not bare scratch path) and resolves downloaded WAV",
