@@ -4466,6 +4466,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                       sb_run["status"] == "pass"
                       and len(sb_mix_inv) == 1
                       and "--sample" not in sb_mix_inv[0]["argv"]
+                      and "--profile-json" in sb_mix_inv[0]["argv"]
                       and sb_mix_inv[0]["ci_run"] == "1"
                       and float(sb_run.get("run_s") or 0.0) >= 0.0
                       and isinstance(sb_run.get("profile"), dict)
@@ -4508,6 +4509,39 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                       and proj_after_reap["last_status"] == "pass"
                       and proj_after_reap["last_run_uid"] == sb_run["uid"],
                       json.dumps({"reap": reap_res, "orphan": dict(orphan_row), "proj": proj_after_reap}))
+
+                # (4b) Older cno binary rejecting --profile-json omits the flag on mix/render/check and passes
+                old_seen = sb_tmp / "seen-old.json"
+                old_cno = sb_tmp / "fake-cno-old"
+                old_cno.write_text(textwrap.dedent(f"""\
+                    #!/usr/bin/env python3
+                    import json, sys
+                    from pathlib import Path
+                    if "--profile-json" in sys.argv:
+                        sys.stderr.write("unknown option --profile-json\\n")
+                        sys.exit(2)
+                    seen_p = Path({str(old_seen)!r})
+                    seen = json.loads(seen_p.read_text()) if seen_p.exists() else []
+                    seen.append(sys.argv[1:])
+                    seen_p.write_text(json.dumps(seen))
+                    if len(sys.argv) > 1 and sys.argv[1] == "render" and "--out" in sys.argv:
+                        Path(sys.argv[sys.argv.index("--out") + 1]).write_bytes(b"RIFF0000WAVE")
+                    if len(sys.argv) > 1 and sys.argv[1] == "check":
+                        print(json.dumps({{"passed": 1, "failed": 0, "assertions": [{{"id": "ok", "ok": True}}], "metrics": {{"lufs": -16.0}}}}))
+                    sys.exit(0)
+                """))
+                old_cno.chmod(0o755)
+                old_run = mci.run_project_ci(
+                    sb_conn, "sb-demo", stage="a", use_simq=False,
+                    cache_root=sb_tmp / "cache", cno_bin=str(old_cno),
+                )
+                old_inv = json.loads(old_seen.read_text())
+                check("Older cno without --profile-json omits flag on mix/render/check and passes CI cleanly",
+                      old_run["status"] == "pass"
+                      and any(a and a[0] == "mix" and "--profile-json" not in a for a in old_inv)
+                      and any(a and a[0] == "render" and "--profile-json" not in a for a in old_inv)
+                      and any(a and a[0] == "check" and "--profile-json" not in a for a in old_inv),
+                      json.dumps({"inv": old_inv, "run": old_run}))
 
                 # (5) prune_stem_cache LRU evicts oldest dirs while respecting keep set
                 prune_root = sb_tmp / "prune_cache"

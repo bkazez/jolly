@@ -618,6 +618,36 @@ def summarize_run_profile(run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_PROFILE_JSON_SUPPORT_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def _cno_supports_profile_json(cno_bin: str) -> bool:
+    """Return True if cno_bin accepts the global --profile-json flag."""
+    resolved = shutil.which(cno_bin) or cno_bin
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        rp = Path(resolved).resolve()
+        st = rp.stat()
+        cache_key = (str(rp), st.st_mtime_ns, st.st_size)
+        if cache_key in _PROFILE_JSON_SUPPORT_CACHE:
+            return _PROFILE_JSON_SUPPORT_CACHE[cache_key]
+    except OSError:
+        pass
+    supported = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="cno-prof-probe-") as td:
+            r = subprocess.run(
+                [cno_bin, "version", "--profile-json", str(Path(td) / "probe.json")],
+                capture_output=True, text=True, timeout=10,
+            )
+            supported = r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        supported = False
+    if cache_key is not None:
+        _PROFILE_JSON_SUPPORT_CACHE[cache_key] = supported
+    return supported
+
+
 def compute_run_cache_key(
     *,
     project_sha: str,
@@ -1804,6 +1834,7 @@ def _execute_project_ci_body(
 
     total_queue_wait_s = 0.0
     total_run_s = 0.0
+    use_profile_json = _cno_supports_profile_json(cno_bin)
 
     # Step 1: Run `cno mix` on isolated clone (preserving git-tracked intent & hand FX)
     primary_lead_wav: Path | None = None
@@ -1811,10 +1842,9 @@ def _execute_project_ci_body(
     if has_media and not skip_mix:
         mix_prof_path = renders_dir / f"{run_uid}-prof-mix.json"
         stems_tmp_dir = (renders_dir / f".stems-{run_uid}") if eff_stage == "a" else None
-        mix_cmd = [
-            cno_bin, "mix", str(proj_path), *span_args, *(proj.get("mix_args") or []),
-            "--profile-json", str(mix_prof_path),
-        ]
+        mix_cmd = [cno_bin, "mix", str(proj_path), *span_args, *(proj.get("mix_args") or [])]
+        if use_profile_json:
+            mix_cmd += ["--profile-json", str(mix_prof_path)]
         if stems_tmp_dir is not None:
             mix_cmd += ["--dump-stems", str(stems_tmp_dir)]
         t_mix = time.monotonic()
@@ -1843,10 +1873,10 @@ def _execute_project_ci_body(
     rendered_ok = False
     if has_media and not mix_err and eff_stage == "a":
         rend_prof_path = renders_dir / f"{run_uid}-prof-render.json"
-        rend_cmd = [
-            cno_bin, "render", str(proj_path), *span_args, "--no-tests",
-            "--profile-json", str(rend_prof_path), "--out", str(render_wav_path),
-        ]
+        rend_cmd = [cno_bin, "render", str(proj_path), *span_args, "--no-tests"]
+        if use_profile_json:
+            rend_cmd += ["--profile-json", str(rend_prof_path)]
+        rend_cmd += ["--out", str(render_wav_path)]
         t_rend = time.monotonic()
         rend_timing: dict[str, float] = {}
         r_rend = _run_cmd(rend_cmd, env=run_env, timeout=300, use_simq=use_simq, heavy=False, timing_out=rend_timing)
@@ -1892,10 +1922,9 @@ def _execute_project_ci_body(
     chk_data: dict[str, Any] = {}
     if not mix_err:
         chk_prof_path = renders_dir / f"{run_uid}-prof-check.json"
-        check_cmd = [
-            cno_bin, "check", str(proj_path), "--mix", *span_args, "--json",
-            "--profile-json", str(chk_prof_path),
-        ]
+        check_cmd = [cno_bin, "check", str(proj_path), "--mix", *span_args, "--json"]
+        if use_profile_json:
+            check_cmd += ["--profile-json", str(chk_prof_path)]
         if rendered_ok:
             check_cmd += ["--wav", str(render_wav_path)]
         elif not has_media:
