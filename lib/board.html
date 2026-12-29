@@ -823,10 +823,17 @@ h1 {
 .att-summary > :first-child { margin-top: 0; }
 .att-summary > :last-child { margin-bottom: 0; }
 .att-audio {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   margin: 2px 0 4px;
 }
 .att-audio .mix {
   margin-top: 0;
+}
+.att-audio .mix:first-child {
+  border-top: 0;
+  padding-top: 4px;
 }
 .att-audio-label {
   font-size: var(--font-size-sm);
@@ -907,9 +914,10 @@ h1 {
 .att-ext-link:hover { text-decoration: underline; }
 @media (max-width: 720px), (pointer: coarse) {
   .att-item { gap: 16px; }
-  .att-audio { margin: 0; }
+  .att-audio { gap: 16px; margin: 0; }
   .att-audio .mix { gap: 16px; padding: 0; }
   .att-audio .mix-takes { gap: 16px; row-gap: 16px; }
+  .att-audio .mix-takes.is-ab { gap: 2px; row-gap: 2px; }
   .att-audio .mix-take { margin-top: 0; align-items: center; }
   .att-audio .mix-bar { margin-block: 0; }
   .att-cues { gap: 16px; }
@@ -1377,6 +1385,96 @@ button.media-ctx-pill:hover { color: var(--fg); }
   cursor: pointer;
 }
 .mix-takes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+/* Apple-style segmented control for 2-clip A/B comparisons (blind and labeled alike). */
+.mix-takes.is-ab {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--hover);
+  border: 1px solid var(--line);
+  width: fit-content;
+  max-width: 100%;
+}
+.mix.is-blind .mix-takes.is-ab {
+  min-width: 176px;
+}
+.mix-takes.is-ab .mix-take {
+  align-items: stretch;
+  justify-content: center;
+  min-width: 44px;
+  margin-top: 0;
+}
+.mix-takes.is-ab .mix-take span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--dim);
+  font-weight: 500;
+  text-align: center;
+  transition: background .12s ease, color .12s ease, box-shadow .12s ease;
+}
+.mix-takes.is-ab .mix-take:hover:not(.on) span {
+  color: var(--fg);
+}
+.mix-takes.is-ab .mix-take.on span {
+  background: var(--bg);
+  color: var(--fg);
+  border-color: var(--line);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .06);
+}
+@media (prefers-color-scheme: dark) {
+  .mix-takes.is-ab .mix-take.on span {
+    background: #2c2c2e;
+    border-color: rgba(255, 255, 255, .1);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .35);
+  }
+}
+.mix-blind-prompt {
+  color: var(--fg);
+  font-weight: 500;
+}
+.mix-votes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 2px;
+}
+.mix-vote {
+  min-height: 34px;
+  padding: 5px 14px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+.mix-vote:hover {
+  border-color: var(--acc);
+  color: var(--acc);
+}
+.mix-reveal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: var(--hover);
+  color: var(--body);
+}
+.mix-reveal-pick {
+  color: var(--fg);
+  font-weight: 600;
+}
+.mix-reveal-key {
+  color: var(--dim);
+}
 /* A smooth corner clips its element, so the button a finger hits holds the shape that is drawn. */
 .mix-take, .mix-play, .mix-answer {
   display: flex;
@@ -2385,8 +2483,38 @@ button.act-row:hover { background: var(--hover); }
 .order-summary-row:hover { background: var(--hover); }
 .order-summary-row:hover .simq-grip { opacity: .9; }
 .order-row.is-dragging .simq-grip { cursor: grabbing; }
-.order-summary-main {
+.order-summary-lead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 44px;
+  overflow: hidden;
+}
+.simq-summary-wrap {
+  display: flex;
+  align-items: center;
   width: 100%;
+  height: 44px;
+  min-height: 44px;
+  max-height: 44px;
+  border-radius: 9px;
+  overflow: hidden;
+  min-width: 0;
+}
+.simq-summary-wrap:hover { background: var(--hover); }
+.simq-summary-wrap:hover .simq-grip { opacity: .9; }
+.simq-summary-wrap > .simq-grip {
+  margin-left: 6px;
+}
+.simq-summary-wrap > .simq-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-left: 4px;
+}
+.simq-summary-wrap > .simq-summary:hover { background: none; }
+.order-summary-main {
+  flex: 1 1 auto;
   height: 44px;
   min-height: 44px;
   max-height: 44px;
@@ -2482,6 +2610,26 @@ button.act-row:hover { background: var(--hover); }
   min-width: 0;
   overflow: hidden;
 }
+.worker-col-sub-row {
+  padding-left: 15px;
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+.worker-col-sub-row .host-badge {
+  line-height: 1.3;
+  font-weight: 500;
+  max-width: 96px;
+}
+.worker-col-sep {
+  flex: none;
+  font-size: var(--font-size-sm);
+  line-height: 1.3;
+  color: var(--dim);
+  opacity: .7;
+}
 .worker-col-sub {
   padding-left: 15px;
   font-size: var(--font-size-sm);
@@ -2491,6 +2639,10 @@ button.act-row:hover { background: var(--hover); }
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+}
+.worker-col-sub-row .worker-col-sub {
+  padding-left: 0;
+  flex: 1 1 auto;
 }
 .worker-col-sub.mono {
   font-family: var(--font-mono);
@@ -2616,12 +2768,16 @@ button.act-row:hover { background: var(--hover); }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 12px;
-  height: 16px;
+  width: 22px;
+  height: 44px;
+  margin-left: -4px;
   color: var(--dim);
   opacity: .55;
   cursor: grab;
   flex: none;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .simq-summary:hover .simq-grip { opacity: .9; }
 .simq-row.is-dragging .simq-grip { cursor: grabbing; }
@@ -2638,6 +2794,7 @@ button.act-row:hover { background: var(--hover); }
 .simq-col-elapsed,
 .simq-col-eta {
   text-align: right;
+  font-size: var(--font-size-sm);
   color: var(--dim);
   white-space: nowrap;
   overflow: hidden;
@@ -3121,14 +3278,22 @@ button.act-row:hover { background: var(--hover); }
   html.kb-open .ben-filter { display: none; }
   /* Drawn thin: each button still takes a finger 44px tall, reaching up past its shape. */
   .mix { gap: 6px; padding: 11px 0 8px; }
+  .mix.is-blind { gap: 16px; }
   .mix-takes { row-gap: 10px; }
+  .mix-takes.is-ab { width: 100%; padding: 3px; }
+  .mix-takes.is-ab .mix-take { min-height: 44px; margin-top: 0; }
+  .mix-takes.is-ab .mix-take span { min-height: 38px; padding: 6px 12px; }
+  .mix-votes { gap: 16px; margin-top: 0; }
+  .mix-vote { min-height: 44px; min-width: 44px; padding: 8px 16px; }
   .mix-ask + .mix-takes { margin-top: 4px; }
   .mix-take, .mix-play, .mix-answer { min-width: 44px; min-height: 44px; }
   .mix-take, .mix-answer { margin-top: -10px; }
+  .mix-takes.is-ab .mix-take { margin-top: 0; }
   .mix-take span, .mix-answer .btn { min-height: 34px; padding-block: 4px; }
   .mix-play span { width: 34px; height: 34px; }
   .mix-play { align-items: center; }
   .mix-bar { margin-block: -6px -10px; gap: 8px; }
+  .mix.is-blind .mix-bar { margin-block: 0; gap: 16px; }
   .mix-seek { height: 44px; }
   .att-path, .att-file-row a { display: inline-flex; align-items: center; }
   .head-search { flex-wrap: nowrap; align-items: center; gap: 0; padding: 0; background: var(--bg); }
@@ -3593,7 +3758,8 @@ function takeQuestions(body, files) {
   return { asked, text: rest.join('\n') };
 }
 
-// The files that play as one: those a question names together, else those that are one performance.
+// The files that play as one: those a question names together, else those that are one performance,
+// or a clean 2-clip A/B pair when neither carries conflicting performance fingerprints.
 function mixGroups(audios, asked) {
   const groups = [];
   const oneMusic = (a, b) => (a.music && b.music ? a.music === b.music : null);
@@ -3604,11 +3770,15 @@ function mixGroups(audios, asked) {
     for (const f of [...left]) if (joins(f)) { g.files.push(f); left.delete(f); }
     groups.push(g);
   };
-  for (const f of audios) {
-    if (!left.has(f)) continue;
-    const together = asked.find((q) => q.rels.length > 1 && q.rels.includes(f.rel));
-    if (together) gather(f, (o) => together.rels.includes(o.rel) && oneMusic(f, o) !== false);
-    else gather(f, (o) => !asked.some((q) => q.rels.length > 1 && q.rels.includes(o.rel)) && oneMusic(f, o));
+  if (audios.length === 2 && !asked.some((q) => q.rels.length === 1) && oneMusic(audios[0], audios[1]) !== false) {
+    gather(audios[0], () => true);
+  } else {
+    for (const f of audios) {
+      if (!left.has(f)) continue;
+      const together = asked.find((q) => q.rels.length > 1 && q.rels.includes(f.rel));
+      if (together) gather(f, (o) => together.rels.includes(o.rel) && oneMusic(f, o) !== false);
+      else gather(f, (o) => !asked.some((q) => q.rels.length > 1 && q.rels.includes(o.rel)) && oneMusic(f, o));
+    }
   }
   for (const q of asked) groups.find((g) => g.files.some((f) => f.rel === q.rels[0]))?.asks.push(q);
   return groups;
@@ -3644,21 +3814,104 @@ function takeLabels(files) {
   return { title, names };
 }
 
-function renderMix(group, postId) {
-  const { title, names } = takeLabels(group.files);
+const blindVotes = new Map();
+
+function isBlindGroup(files) {
+  return Array.isArray(files) && files.length === 2 && files.every((f) => f && f.blind === true);
+}
+
+function postHasBlindAttachment(p) {
+  return Boolean(p && Array.isArray(p.attachments) && p.attachments.some((a) => isBlindGroup((a.files || []).filter((f) => f.kind === 'audio'))));
+}
+
+function blindKeyForFiles(files) {
+  if (!isBlindGroup(files)) return null;
+  const fA = files.find((f) => String(f.ab_slot || '').toUpperCase() === 'A') || files[0];
+  const fB = files.find((f) => String(f.ab_slot || '').toUpperCase() === 'B') || files[1];
+  return {
+    aName: String(fA.blind_label || fA.blind_filename || 'A').trim(),
+    bName: String(fB.blind_label || fB.blind_filename || 'B').trim(),
+  };
+}
+
+function findBlindVote(postId, files) {
+  if (!postId || !isBlindGroup(files)) return null;
+  const key = blindKeyForFiles(files);
+  if (blindVotes.has(postId)) {
+    return { ...blindVotes.get(postId), ...key };
+  }
+  const posts = Array.isArray(DATA.posts) ? DATA.posts : [];
+  const root = posts.find((p) => Number(p.id) === Number(postId));
+  const rootTid = root ? Number(root.thread_id || root.id) : Number(postId);
+  for (let i = posts.length - 1; i >= 0; i--) {
+    const p = posts[i];
+    if (!p || String(p.author || '').toLowerCase() !== ME_LOWER) continue;
+    const isDirect = Number(p.parent_id || 0) === Number(postId);
+    const isLaterInThread = rootTid > 0 && Number(p.thread_id || 0) === rootTid && Number(p.id) > Number(postId);
+    if (!isDirect && !isLaterInThread) continue;
+    const m = /^\[?(Prefer A|Prefer B|Same)\]?\b/i.exec(String(p.body || '').trim());
+    if (m) {
+      const raw = m[1].toLowerCase();
+      const choice = raw === 'prefer a' ? 'Prefer A' : (raw === 'prefer b' ? 'Prefer B' : 'Same');
+      return { choice, ...key };
+    }
+  }
+  return null;
+}
+
+function renderMix(group, postId, opts = {}) {
+  const isBlind = isBlindGroup(group.files);
+  const isAb = isBlind || group.files.length === 2;
+  const vote = isBlind ? findBlindVote(postId, group.files) : null;
+  const { title, names } = isBlind
+    ? {
+      title: '',
+      names: group.files.map((f, i) => String(f.ab_slot || (i === 0 ? 'A' : 'B')).toUpperCase()),
+    }
+    : takeLabels(group.files);
   const asks = group.asks.map((q) => `<div class="mix-ask"><span>${renderInlineMarkdown(q.text)
     .replace(/(?<![\d:])(\d{1,2}):([0-5]\d(?:\.\d{1,2})?)(?![\d:]| [A-Z]{2,4}\b)/g, (t, m, sec) => `<button type="button" class="mix-at" data-at="${m * 60 + parseFloat(sec)}">${t}</button>`)}</span>
     ${LIVE ? `<button type="button" class="mix-answer" data-answer="${esc(q.numbers)}" data-answer-id="${postId}"><span class="btn">Answer</span></button>` : ''}</div>`).join('');
   const heading = !asks && title ? `<div class="mix-title">${esc(title)}</div>` : '';
-  return `<div class="mix" data-on="0" data-media-source="post"${postId ? ` data-post-id="${postId}"` : ''}>${asks}${heading}
-    <div class="mix-takes">${group.files.map((f, i) => `<button type="button" class="mix-take ${i ? '' : 'on'}" data-take="${i}" title="${esc(f.name)}"><span>${esc(names[i])}</span></button>`).join('')}</div>
+  const blindPrompt = isBlind && !asks && !opts.bodyHasPrompt
+    ? '<div class="mix-blind-prompt">Which sounds better?</div>'
+    : '';
+  const takesRole = isAb ? ' role="tablist" aria-label="Compare A and B"' : '';
+  const takesHtml = `<div class="mix-takes${isAb ? ' is-ab' : ''}"${takesRole}>${group.files.map((f, i) => {
+    const slot = names[i];
+    const titleAttr = isBlind ? '' : ` title="${esc(f.name)}"`;
+    const tabAttrs = isAb ? ` role="tab" aria-selected="${i ? 'false' : 'true'}"` : '';
+    const ariaAttr = isBlind ? ` aria-label="Option ${esc(slot)}"` : '';
+    return `<button type="button" class="mix-take ${i ? '' : 'on'}" data-take="${i}"${tabAttrs}${ariaAttr}${titleAttr}><span>${esc(slot)}</span></button>`;
+  }).join('')}</div>`;
+  const audioHtml = group.files.map((f, i) => {
+    const slot = names[i];
+    const cName = isBlind ? `Option ${slot}` : f.name;
+    const cLabel = isBlind ? `Option ${slot}` : (names[i] || f.name);
+    return `<audio preload="none" src="${fileHref(f.rel)}" data-clip-name="${esc(cName)}" data-clip-label="${esc(cLabel)}" data-clip-rel="${esc(f.rel)}"${isBlind ? ' data-blind="1"' : ''}></audio>`;
+  }).join('');
+  let blindFooter = '';
+  if (isBlind) {
+    if (vote) {
+      blindFooter = `<div class="mix-reveal" data-blind-revealed="1"><span class="mix-reveal-pick">${esc(vote.choice)}</span><span class="mix-reveal-key">A: ${esc(vote.aName)} · B: ${esc(vote.bName)}</span></div>`;
+    } else if (LIVE && postId && !opts.hideBlindVotes) {
+      blindFooter = `<div class="mix-votes" role="group" aria-label="Choose which sounds better">
+        <button type="button" class="btn mix-vote" data-blind-vote="Prefer A" data-blind-post="${postId}">Prefer A</button>
+        <button type="button" class="btn mix-vote" data-blind-vote="Prefer B" data-blind-post="${postId}">Prefer B</button>
+        <button type="button" class="btn mix-vote" data-blind-vote="Same" data-blind-post="${postId}">Same</button>
+      </div>`;
+    }
+  }
+  return `<div class="mix${isAb ? ' is-ab' : ''}${isBlind ? ' is-blind' : ''}" data-on="0" data-media-source="post"${postId ? ` data-post-id="${postId}"` : ''}${isBlind ? ' data-blind="1"' : ''}>${asks}${heading}${blindPrompt}
+    ${takesHtml}
     <div class="mix-bar"><button type="button" class="mix-play" aria-label="Play or pause"><span></span></button>
       <input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Place in the music"><span class="mix-time"></span></div>
-    ${group.files.map((f, i) => `<audio preload="none" src="${fileHref(f.rel)}" data-clip-name="${esc(f.name)}" data-clip-label="${esc(names[i] || f.name)}" data-clip-rel="${esc(f.rel)}"></audio>`).join('')}
+    ${blindFooter}
+    ${audioHtml}
   </div>`;
 }
 
-function renderAttachmentFiles(files, asked = [], postId = 0) {
+function renderAttachmentFiles(files, asked = [], postId = 0, opts = {}) {
   if (!files || !files.length) return '';
   const groups = new Map();
   for (const f of files) {
@@ -3673,7 +3926,7 @@ function renderAttachmentFiles(files, asked = [], postId = 0) {
     const others = items.filter((f) => !['audio', 'image', 'video'].includes(f.kind));
     let out = '';
     if (audios.length) {
-      out += `<div class="att-audio-list">${mixGroups(audios, asked).map((g) => renderMix(g, postId)).join('')}</div>`;
+      out += `<div class="att-audio-list">${mixGroups(audios, asked).map((g) => renderMix(g, postId, opts)).join('')}</div>`;
     }
     if (images.length) {
       out += `<div class="att-img-grid">${images.map((f) => {
@@ -3738,22 +3991,61 @@ function renderAttachmentFiles(files, asked = [], postId = 0) {
   return html;
 }
 
-function renderAttachments(atts, asked, postId) {
+const AUDIO_EXT_RE = /\.(wav|flac|aiff?|mp3|m4a|aac|ogg|opus)$/i;
+function isAudioFileEntry(f) {
+  return Boolean(f && (f.kind === 'audio' || AUDIO_EXT_RE.test(String(f.name || ''))));
+}
+
+function renderAttachments(atts, asked, postId, opts = {}) {
   if (!atts || !atts.length) return '';
   const showFinder = canUseFinder() && DATA.is_keeper !== false;
   const reviewBase = String(DATA.continuo_review_url || '').trim();
-  return `<div class="att-list">${atts.map((a) => {
-    const href = fileHref(a.rel_path);
-    const meta = `${a.file_count} ${a.file_count === 1 ? 'file' : 'files'} · ${humanSize(a.size_bytes)}`;
-    const displayPath = `~/Desktop/From Agents/${a.rel_path}`;
+  const pooledAudios = [];
+  const nonAudioAtts = [];
+  for (const a of atts) {
     const files = a.files || [];
-    const hasAudio = files.some((f) => f.kind === 'audio' || /\.(wav|flac|aiff?|mp3|m4a|aac|ogg|opus)$/i.test(f.name || ''));
-    const reviewHref = (hasAudio && reviewBase && postId)
-      ? `${reviewBase}?source=${encodeURIComponent(`board:post:${postId}`)}`
-      : '';
-    const reviewBtn = reviewHref
-      ? `<a class="btn" href="${esc(reviewHref)}" target="_blank" rel="noopener noreferrer">Review on Continuo ↗</a>`
-      : '';
+    const audios = files.filter(isAudioFileEntry);
+    const rest = files.filter((f) => !isAudioFileEntry(f));
+    for (const af of audios) pooledAudios.push(af);
+    if (rest.length || !audios.length) {
+      nonAudioAtts.push({ ...a, files: rest.length ? rest : files, _onlyRest: rest.length > 0 && audios.length > 0 });
+    }
+  }
+
+  let audioHtml = '';
+  if (pooledAudios.length) {
+    const groups = mixGroups(pooledAudios, asked);
+    const hasBlind = groups.some((g) => isBlindGroup(g.files));
+    const mixesHtml = groups.map((g) => renderMix(g, postId, opts)).join('');
+    let reviewRow = '';
+    if (!opts.inAttention && postId > 0) {
+      const openAtt = findOpenAttentionForPost(postId);
+      const attPayload = (openAtt && typeof openAtt.payload === 'object' && openAtt.payload) ? openAtt.payload : {};
+      const choices = (LIVE && openAtt && !hasBlind && Array.isArray(attPayload.choices))
+        ? attPayload.choices.map((c) => String(c || '').trim()).filter((c) => c && !isUselessAttentionChoice(c))
+        : [];
+      const choiceBtns = choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(openAtt.uid)}">${esc(c)}</button>`).join('');
+      const extUrl = String(attPayload.url || '').trim();
+      const reviewHref = /^https?:\/\//i.test(extUrl)
+        ? extUrl
+        : (reviewBase ? `${reviewBase}?source=${encodeURIComponent(`board:post:${postId}`)}` : '');
+      const extLink = reviewHref
+        ? `<a class="att-ext-link" href="${esc(reviewHref)}" target="_blank" rel="noopener noreferrer">Open on Continuo ↗</a>`
+        : '';
+      if (choiceBtns || extLink) {
+        reviewRow = `<div class="att-actions">${choiceBtns}${extLink}</div>`;
+      }
+    }
+    audioHtml = `<div class="att-audio"><div class="att-audio-list">${mixesHtml}</div>${reviewRow}</div>`;
+  }
+
+  const otherHtml = nonAudioAtts.map((a) => {
+    const href = fileHref(a.rel_path);
+    const files = a.files || [];
+    const count = a._onlyRest ? files.length : a.file_count;
+    const sizeBytes = a._onlyRest ? files.reduce((s, f) => s + Number(f.size || 0), 0) : a.size_bytes;
+    const meta = `${count} ${count === 1 ? 'file' : 'files'} · ${humanSize(sizeBytes)}`;
+    const displayPath = `~/Desktop/From Agents/${a.rel_path}`;
     const primaryFile = a.kind !== 'dir'
       ? { rel: a.rel_path, name: String(a.rel_path || '').split('/').pop() || 'download' }
       : (files.find((f) => !f.web_preview_for && !/\.web\.mp4$/i.test(f.name || '')) || files[0] || null);
@@ -3762,7 +4054,7 @@ function renderAttachments(atts, asked, postId) {
     const locBtn = showFinder
       ? `<button type="button" class="btn" data-open-finder="${esc(a.rel_path)}">Finder</button>`
       : `<a class="btn" href="${dlHref}" download="${esc(dlName)}">Download</a>`;
-    const inner = renderAttachmentFiles(files, asked, postId);
+    const inner = renderAttachmentFiles(files, asked, postId, opts);
     return `<div class="att-block">
       <div class="att-head">
         <div class="att-info">
@@ -3770,7 +4062,6 @@ function renderAttachments(atts, asked, postId) {
           <span class="dim">${esc(meta)}</span>
         </div>
         <div class="att-actions">
-          ${reviewBtn}
           <a class="btn" href="${href}" target="_blank">Open</a>
           ${locBtn}
           ${showFinder ? `<button type="button" class="btn" data-copy-path="${esc(displayPath)}">Copy path</button>` : ''}
@@ -3778,7 +4069,9 @@ function renderAttachments(atts, asked, postId) {
       </div>
       ${inner}
     </div>`;
-  }).join('')}</div>`;
+  }).join('');
+
+  return `<div class="att-list">${audioHtml}${otherHtml}</div>`;
 }
 
 function fmtTime(iso) {
@@ -4268,6 +4561,7 @@ function renderRoomSettings(asking = '') {
   $('room-settings').querySelector('[data-remove-now]')?.focus();
 }
 async function changeRoom(change) {
+  boardMutationInFlight += 1;
   try {
     const r = await fetch('/api/boards', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(change) });
     if (!r.ok) throw new Error((await r.json()).error);
@@ -4276,6 +4570,8 @@ async function changeRoom(change) {
   } catch (e) {
     $('room-settings').querySelector('.wrong')?.remove();
     $('room-settings').insertAdjacentHTML('afterbegin', `<div class="wrong" role="alert">${esc(e instanceof TypeError ? 'Not saved: the board can’t be reached' : e.message)}</div>`);
+  } finally {
+    boardMutationInFlight = Math.max(0, boardMutationInFlight - 1);
   }
 }
 async function saveSetting(input) {
@@ -4285,6 +4581,7 @@ async function saveSetting(input) {
   };
   // A number field that holds letters reads as empty, which would mean "the original".
   if (input.validity.badInput) { say('Numbers only'); return; }
+  boardMutationInFlight += 1;
   try {
     const r = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: input.dataset.key, value: input.value }) });
     if (!r.ok) { say((await r.json()).error); return; }
@@ -4292,6 +4589,9 @@ async function saveSetting(input) {
     if (input.type === 'number' && !input.value) input.value = input.placeholder;
     await refresh();
   } catch { say('Not saved: the board can’t be reached'); }
+  finally {
+    boardMutationInFlight = Math.max(0, boardMutationInFlight - 1);
+  }
 }
 
 function resolveMentionRoom(rawHandle) {
@@ -4661,8 +4961,65 @@ const ATT_KIND_LABELS = {
   venture: 'Venture',
 };
 
+const BOARD_POST_REF_RE = /^(?:board:)?post:(\d+)$/i;
+function linkedPostIdForAttention(it) {
+  if (!it || typeof it !== 'object') return 0;
+  const pl = (it.payload && typeof it.payload === 'object') ? it.payload : {};
+  const direct = Number(pl.post_id || pl.reply_context?.post_id || 0);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  for (const raw of [it.source_ref, it.subject_key, pl.source_id]) {
+    const m = BOARD_POST_REF_RE.exec(String(raw || '').trim());
+    if (m) return Number(m[1]);
+  }
+  return 0;
+}
+
+function cleanAudioDisplayTitle(raw) {
+  const s = String(raw || '').trim();
+  if (!s || !AUDIO_EXT_RE.test(s)) return s;
+  const stripped = s.replace(AUDIO_EXT_RE, '').replace(/^\d+[a-z]?[\s._-]+/i, '');
+  const cleaned = cleanTakeText(stripped);
+  return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : s;
+}
+
 function openAttentionItems() {
-  return (Array.isArray(DATA.attention) ? DATA.attention : []).filter((it) => it && it.status === 'open');
+  const raw = (Array.isArray(DATA.attention) ? DATA.attention : []).filter((it) => it && it.status === 'open');
+  const continuoByPost = new Map();
+  const jollyByPost = new Map();
+  for (const it of raw) {
+    const pid = linkedPostIdForAttention(it);
+    if (pid <= 0) continue;
+    const src = String(it.source_system || '').toLowerCase();
+    if (src === 'continuo.fm' && !continuoByPost.has(pid)) continuoByPost.set(pid, it);
+    else if (src === 'jolly' && !jollyByPost.has(pid)) jollyByPost.set(pid, it);
+  }
+  if (!continuoByPost.size) return raw;
+  const out = [];
+  for (const it of raw) {
+    const pid = linkedPostIdForAttention(it);
+    const src = String(it.source_system || '').toLowerCase();
+    if (pid > 0 && src === 'jolly' && continuoByPost.has(pid)) continue;
+    if (pid > 0 && src === 'continuo.fm') {
+      const j = jollyByPost.get(pid);
+      const pl = { ...(it.payload && typeof it.payload === 'object' ? it.payload : {}) };
+      if (!pl.post_id) pl.post_id = pid;
+      if (j && j.payload && typeof j.payload === 'object') {
+        for (const k of ['thread_id', 'channel', 'blind', 'ab', 'blind_key']) {
+          if (j.payload[k] && !pl[k]) pl[k] = j.payload[k];
+        }
+      }
+      out.push({ ...it, payload: pl });
+      continue;
+    }
+    out.push(it);
+  }
+  return out;
+}
+
+function findOpenAttentionForPost(postId) {
+  const pid = Number(postId || 0);
+  if (!pid) return null;
+  return openAttentionItems().find((it) => linkedPostIdForAttention(it) === pid) || null;
 }
 
 function fmtAttentionDue(it) {
@@ -4701,16 +5058,23 @@ function renderAttentionAudio(it, payload, titleText, rawSummary) {
     : '';
 
   let topHtml = '';
+  const isBlindAtt = Boolean(payload.blind) && tracks.length === 2;
+  const isAbAtt = tracks.length === 2;
   if (isMulti) {
     const names = tracks.map((t, i) => {
+      if (isBlindAtt) return i === 0 ? 'A' : 'B';
       const lbl = String(t.label || '').trim();
       if (lbl) return lbl;
       const stem = String(t.filename || `Take ${i + 1}`).replace(/\.[^.]+$/, '');
       return cleanTakeText(stem) || `Take ${i + 1}`;
     });
-    topHtml = `<div class="mix-takes">${tracks.map((t, i) =>
-      `<button type="button" class="mix-take ${i ? '' : 'on'}" data-take="${i}" title="${esc(t.filename || names[i])}"><span>${esc(names[i])}</span></button>`
-    ).join('')}</div>`;
+    const abRole = isAbAtt ? ' role="tablist" aria-label="Compare A and B"' : '';
+    topHtml = `<div class="mix-takes${isAbAtt ? ' is-ab' : ''}"${abRole}>${tracks.map((t, i) => {
+      const tabAttrs = isAbAtt ? ` role="tab" aria-selected="${i ? 'false' : 'true'}"` : '';
+      const titleAttr = isBlindAtt ? '' : ` title="${esc(t.filename || names[i])}"`;
+      const ariaAttr = isBlindAtt ? ` aria-label="Option ${esc(names[i])}"` : '';
+      return `<button type="button" class="mix-take ${i ? '' : 'on'}" data-take="${i}"${tabAttrs}${ariaAttr}${titleAttr}><span>${esc(names[i])}</span></button>`;
+    }).join('')}</div>`;
   } else {
     const lbl = String(tracks[0].label || '').trim();
     const tNorm = normCmp(titleText);
@@ -4730,12 +5094,13 @@ function renderAttentionAudio(it, payload, titleText, rawSummary) {
     const src = LIVE
       ? `/api/attention/${encodeURIComponent(it.uid)}/audio/${i}`
       : String(t.url || t.stream_url || '');
-    const cName = String(t.filename || t.label || `Take ${i + 1}`).trim();
-    const cLabel = String(t.label || t.filename || `Take ${i + 1}`).trim();
-    return `<audio preload="none" src="${esc(src)}" data-clip-name="${esc(cName)}" data-clip-label="${esc(cLabel)}"></audio>`;
+    const slot = i === 0 ? 'A' : 'B';
+    const cName = isBlindAtt ? `Option ${slot}` : String(t.filename || t.label || `Take ${i + 1}`).trim();
+    const cLabel = isBlindAtt ? `Option ${slot}` : String(t.label || t.filename || `Take ${i + 1}`).trim();
+    return `<audio preload="none" src="${esc(src)}" data-clip-name="${esc(cName)}" data-clip-label="${esc(cLabel)}"${isBlindAtt ? ' data-blind="1"' : ''}></audio>`;
   }).join('');
 
-  return `<div class="att-audio"><div class="mix" data-on="0" data-media-source="attention" data-att-uid="${esc(it.uid)}"${postId ? ` data-post-id="${postId}"` : ''}${projSlug ? ` data-project-slug="${esc(projSlug)}"` : ''} data-source-title="${esc(titleText)}">${cuesHtml}${topHtml}
+  return `<div class="att-audio"><div class="mix${isAbAtt ? ' is-ab' : ''}${isBlindAtt ? ' is-blind' : ''}" data-on="0" data-media-source="attention" data-att-uid="${esc(it.uid)}"${postId ? ` data-post-id="${postId}"` : ''}${projSlug ? ` data-project-slug="${esc(projSlug)}"` : ''}${isBlindAtt ? ' data-blind="1"' : ''} data-source-title="${esc(titleText)}">${cuesHtml}${topHtml}
     <div class="mix-bar"><button type="button" class="mix-play" aria-label="Play or pause"><span></span></button>
       <input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Place in the music"><span class="mix-time">${esc(initTime)}</span></div>
     ${audiosHtml}
@@ -4752,7 +5117,7 @@ function attentionItemHtml(it, byId) {
   const srcRaw = String(it.source_system || 'jolly').toLowerCase();
   const srcLabel = ATT_SOURCE_LABELS[srcRaw] || srcRaw;
   const kindLabel = ATT_KIND_LABELS[String(it.kind || 'question').toLowerCase()] || String(it.kind || 'question');
-  const postId = Number(payload.post_id || 0);
+  const postId = linkedPostIdForAttention(it);
   const linkedPost = postId > 0 ? byId.get(postId) : null;
   const channel = String(payload.channel || linkedPost?.channel || '').trim();
   const roomAction = (postId > 0 && channel)
@@ -4767,17 +5132,10 @@ function attentionItemHtml(it, byId) {
   const due = fmtAttentionDue(it);
   const dueHtml = due ? `<span class="att-due${due.cls ? ` ${due.cls}` : ''}">${esc(due.text)}</span>` : '';
   const ageStr = fmtAgo(it.updated_at || it.created_at || '');
-  const titleText = String(it.title || '').trim();
+  const titleText = cleanAudioDisplayTitle(String(it.title || '').trim());
   const rawSummary = String(it.summary || '').trim();
   const normCmp = (s) => s.replace(/\s+/g, ' ').trim().toLowerCase();
   const showSummary = rawSummary && normCmp(rawSummary) !== normCmp(titleText);
-
-  let attachmentsHtml = '';
-  if (linkedPost && Array.isArray(linkedPost.attachments) && linkedPost.attachments.length) {
-    const { asked } = takeQuestions(linkedPost.body || '', linkedPost.attachments.flatMap((a) => a.files || []));
-    attachmentsHtml = renderAttachments(linkedPost.attachments, asked, linkedPost.id);
-  }
-  const inlineAudioHtml = !attachmentsHtml ? renderAttentionAudio(it, payload, titleText, rawSummary) : '';
 
   const choices = Array.isArray(payload.choices)
     ? payload.choices.map((c) => String(c || '').trim()).filter((c) => c && !isUselessAttentionChoice(c))
@@ -4785,6 +5143,18 @@ function attentionItemHtml(it, byId) {
   const choiceBtnsHtml = (LIVE && choices.length)
     ? choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${esc(c)}</button>`).join('')
     : '';
+
+  const hasTrackAudio = Array.isArray(payload.tracks) && payload.tracks.some((t) => t && (t.stream_path || t.stream_url || t.url));
+  const inlineAudioHtml = hasTrackAudio ? renderAttentionAudio(it, payload, titleText, rawSummary) : '';
+  let attachmentsHtml = '';
+  if (!inlineAudioHtml && linkedPost && Array.isArray(linkedPost.attachments) && linkedPost.attachments.length) {
+    const { asked } = takeQuestions(linkedPost.body || '', linkedPost.attachments.flatMap((a) => a.files || []));
+    attachmentsHtml = renderAttachments(linkedPost.attachments, asked, linkedPost.id, {
+      inAttention: true,
+      hideBlindVotes: choices.length > 0,
+      bodyHasPrompt: showSummary && /which\s+sounds\s+better/i.test(rawSummary),
+    });
+  }
 
   const extUrl = String(payload.url || '').trim();
   const safeExtUrl = /^https?:\/\//i.test(extUrl) ? extUrl : '';
@@ -4968,14 +5338,20 @@ function messageHtml(p, byId, showRoom, unread = false) {
   const bottomReply = LIVE ? `<div class="msg-foot" hidden><button type="button" class="msg-reply-btn msg-reply-bottom" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}" title="Reply" aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span><span>Reply</span></button></div>` : '';
   const unreadDot = unread ? '<span class="dot unread-dot" title="Unread" aria-label="Unread"></span>' : '';
   const { text, asked } = takeQuestions(p.body, (p.attachments || []).flatMap((a) => a.files || []));
+  const hasBlind = postHasBlindAttachment(p);
+  const strippedBlindText = hasBlind
+    ? String(text || '').replace(/^which\s+sounds\s+better\??\s*(?:\n+|$)/i, '').trim()
+    : String(text || '');
+  const bodyDisplay = hasBlind ? strippedBlindText : (text || p.title);
+  const bodyHasPrompt = /which\s+sounds\s+better/i.test(bodyDisplay);
   return `<li class="msg${delivered ? ' is-delivered' : ''}" data-id="${p.id}">
       <div class="msg-head">
         <span class="msg-who"><span class="msg-author">${shortName(p.author)}</span>${delivGem}
         ${replyRef}${fyiMark}${showRoom ? `<button type="button" class="msg-room msg-re" data-go="${p.id}" title="Open in its room">#${esc(p.channel)}</button>` : ''}</span>
         <span class="msg-right">${replyBtn}<span class="msg-time-wrap">${unreadDot}<span class="msg-time">${fmtTime(p.created_at)}</span></span></span>
       </div>
-      <div class="msg-body">${renderMarkdown(text || p.title)}</div>
-      ${renderAttachments(p.attachments, asked, p.id)}
+      ${bodyDisplay ? `<div class="msg-body">${renderMarkdown(bodyDisplay)}</div>` : ''}
+      ${renderAttachments(p.attachments, asked, p.id, { bodyHasPrompt })}
       ${bottomReply}
     </li>`;
 }
@@ -5057,7 +5433,14 @@ function patchMessages(list, htmls) {
     const old = kept.get(li.dataset.id);
     const playing = old && [...old.querySelectorAll('audio, video')].some((el) => !el.paused);
     const editing = old && typeof old.querySelector === 'function' && !!old.querySelector('.att-reply-form:not([hidden])');
-    if (old && (old._html === html || playing || editing)) return old;
+    if (old && (old._html === html || playing || editing)) {
+      if (old && playing) {
+        const nextReveal = li.querySelector('.mix-reveal');
+        const oldVotes = old.querySelector('.mix-votes');
+        if (nextReveal && oldVotes) oldVotes.replaceWith(nextReveal.cloneNode(true));
+      }
+      return old;
+    }
     li._html = html;
     return li;
   });
@@ -5246,6 +5629,21 @@ const SIMQ_PRIOS = ['low', 'normal', 'high', 'urgent'];
 const simqUi = { dueEditId: '', dueDraft: '', busy: false, epoch: 0, error: '', notice: '', noticeTimer: null, expanded: new Set(), expandedOrders: new Set(), taskSortCol: '', taskSortDir: 'asc', workerSortCol: '', workerSortDir: 'asc' };
 const simqDrag = { id: '', host: '' };
 const orderDrag = { id: '' };
+const ptrDrag = {
+  kind: '',      // 'order' | 'simq'
+  id: '',
+  host: '',
+  pointerId: -1,
+  fromHandle: false,
+  startX: 0,
+  startY: 0,
+  active: false,
+  targetId: '',
+  pos: 'before',
+  rowEl: null,
+  captureEl: null,
+};
+let suppressTaskClickUntil = 0;
 
 function shortTitle(raw, maxWords = 8) {
   let s = String(raw || '').trim();
@@ -5288,7 +5686,7 @@ function setSimqNotice(text) {
 }
 
 function simqIsInteracting() {
-  if (simqUi.dueEditId) return true;
+  if (simqUi.dueEditId || orderDrag.id || simqDrag.id || ptrDrag.active) return true;
   const sec = $('active-tasks');
   const ae = document.activeElement;
   return !!(sec && ae && sec.contains(ae) && ae.matches('input, select'));
@@ -5347,11 +5745,13 @@ function currentDisplayedOpenOrderIds() {
     .map((o) => Number(o.id));
 }
 
-async function submitOrderReorder(nextIds) {
+async function submitOrderReorder(nextIds, { retried = false } = {}) {
   if (!LIVE || !Array.isArray(nextIds) || nextIds.length < 2) return null;
   const cleanIds = nextIds.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0);
   if (cleanIds.length < 2) return null;
   simqUi.taskSortCol = '';
+  simqUi.error = '';
+  simqUi.busy = true;
   const epoch = ++simqUi.epoch;
   const prevOrders = Array.isArray(DATA.orders) ? [...DATA.orders] : [];
   const rankMap = new Map(cleanIds.map((id, i) => [id, i + 1]));
@@ -5370,8 +5770,28 @@ async function submitOrderReorder(nextIds) {
     });
     const d = await r.json().catch(() => null);
     if (!r.ok || !d) {
+      const errMsg = String(d?.error || `Reorder failed (${r.status})`);
+      // If an open order was claimed right before this drag/tap, refresh once and retry with still-open IDs.
+      if (!retried && r.status === 400 && /not open|not found/i.test(errMsg)) {
+        const wr = await fetch('/api/workers', { headers: activeHeaders() }).catch(() => null);
+        const wd = wr && wr.ok ? await wr.json().catch(() => null) : null;
+        if (wd && Array.isArray(wd.orders)) {
+          DATA.orders = wd.orders;
+          if (Array.isArray(wd.workers)) DATA.workers = wd.workers;
+          const openSet = new Set(wd.orders.filter((o) => o && o.status === 'open').map((o) => Number(o.id)));
+          const filtered = cleanIds.filter((id) => openSet.has(id));
+          for (const o of wd.orders) {
+            if (o && o.status === 'open' && !filtered.includes(Number(o.id))) filtered.push(Number(o.id));
+          }
+          if (filtered.length >= 2) {
+            simqUi.busy = false;
+            return submitOrderReorder(filtered, { retried: true });
+          }
+        }
+      }
       if (simqUi.epoch === epoch) {
         DATA.orders = prevOrders;
+        simqUi.error = errMsg;
         renderWorkers();
       }
       return null;
@@ -5379,15 +5799,19 @@ async function submitOrderReorder(nextIds) {
     if (simqUi.epoch === epoch) {
       if (Array.isArray(d.orders)) DATA.orders = d.orders;
       if (Array.isArray(d.workers)) DATA.workers = d.workers;
+      simqUi.error = '';
       renderWorkers();
     }
     return d;
   } catch {
     if (simqUi.epoch === epoch) {
       DATA.orders = prevOrders;
+      simqUi.error = 'Could not reach board server';
       renderWorkers();
     }
     return null;
+  } finally {
+    if (simqUi.epoch === epoch) simqUi.busy = false;
   }
 }
 
@@ -5845,14 +6269,17 @@ function renderWorkers() {
         const dotCls = isRun ? 'working' : 'waiting';
         const stateTxt = isRun ? (a.updated_at ? fmtElapsed(a.updated_at, nowMs) : 'running') : 'waiting';
         const subLine = a.status_line || a.project || '';
+        const aHostBadge = hostBadge(a.host);
+        const aSubRow = (aHostBadge || subLine)
+          ? `<span class="worker-col-sub-row">${aHostBadge}${aHostBadge && subLine ? '<span class="worker-col-sep" aria-hidden="true">·</span>' : ''}${subLine ? `<span class="worker-col-sub">${esc(subLine)}</span>` : ''}</span>`
+          : '';
         return `<li class="act-item"><div class="act-row worker-summary task-static-summary" data-subagent="${esc(a.id || a.short_id || '')}" data-host="${esc(a.host || '')}">
           <span class="worker-col-main">
             <span class="worker-col-top">
               <span class="dot ${dotCls}"></span>
               <span class="simq-summary-title act-title">${esc(a.role || a.short_id || 'Agent')}</span>
-              ${hostBadge(a.host)}
             </span>
-            ${subLine ? `<span class="worker-col-sub">${esc(subLine)}</span>` : ''}
+            ${aSubRow}
           </span>
           <span class="simq-col-elapsed ${isRun ? 'running' : ''}">${esc(stateTxt)}</span>
           <span class="simq-col-eta">—</span>
@@ -5871,6 +6298,10 @@ function renderWorkers() {
         ? `<span class="worker-sub-count" data-worker-subs="${owned.subs.length}" title="${esc(owned.subs.map((s) => s.role || s.short_id).join(', '))}">+${owned.subs.length} agent${owned.subs.length === 1 ? '' : 's'}</span>`
         : '';
       const wHost = w.host || '';
+      const wHostBadge = hostBadge(wHost);
+      const wSubRow = (wHostBadge || subText)
+        ? `<span class="worker-col-sub-row">${wHostBadge}${wHostBadge && subText ? '<span class="worker-col-sep" aria-hidden="true">·</span>' : ''}${subText ? `<span class="worker-col-sub${subIsMono ? ' mono' : ''}">${esc(subText)}</span>` : ''}</span>`
+        : '';
       const mig = w.migrate_to || ord?.migrate_to || '';
       const migBadge = mig ? `<span class="migrate-badge" data-migrate-badge="worker:${esc(w.name)}">→ ${esc(mig)}</span>` : '';
       const tipTitle = [w.cwd || w.session, ord ? `Order #${ord.id}: ${ord.title}` : '', w.last_line || ''].filter(Boolean).join(' · ');
@@ -5883,11 +6314,10 @@ function renderWorkers() {
           <span class="worker-col-top">
             <span class="dot ${isParked ? 'waiting' : 'working'}"></span>
             <span class="simq-summary-title">${esc(w.session || `w-${w.name}`)}</span>
-            ${hostBadge(wHost)}
             ${subCountBadge}
             ${migBadge}
           </span>
-          ${subText ? `<span class="worker-col-sub${subIsMono ? ' mono' : ''}">${esc(subText)}</span>` : ''}
+          ${wSubRow}
           ${simqInline}
         </span>
         <span class="simq-col-elapsed ${isParked ? '' : 'running'}"${elSinceAttr} title="${isParked ? esc(w.parked_reason || 'Parked') : 'Elapsed'}">${esc(age)}</span>
@@ -6076,21 +6506,31 @@ function renderWorkers() {
               ${barHtml}
             </div>`
           : `<div class="simq-detail" id="simq-detail-${esc(j.id)}" hidden></div>`;
-        const leadMark = (LIVE && !running)
-          ? `<span class="simq-grip" title="Drag to reorder priority">${gripSvg}</span>`
-          : `<span class="dot ${dotCls}"></span>`;
+        const canDragSimq = LIVE && !running;
         const titleBrief = shortTitle(j.label || 'simq job', 8);
         const simqSinceAttr = sinceIso ? ` data-elapsed-since="${esc(sinceIso)}"` : '';
         const simqEtaAttr = Number.isFinite(etaMs) && etaMs > nowMs ? ` data-eta-ms="${etaMs}" data-eta-est="${etaEst ? '1' : '0'}"` : '';
-        return `<li class="act-item"><div class="act-row simq-row${isExpanded ? ' is-expanded' : ''}" data-simq="${esc(j.id)}" data-host="${esc(jobHost)}" data-state="${esc(j.state)}"${LIVE && !running ? ' draggable="true"' : ''}>
-          <button type="button" class="simq-summary" data-simq-toggle="${esc(j.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="simq-detail-${esc(j.id)}">
-            <span class="simq-col-job">
-              ${leadMark}
-              <span class="simq-summary-title">${esc(titleBrief)}</span>
-            </span>
-            <span class="simq-col-elapsed ${running ? 'running' : ''}"${simqSinceAttr} title="${esc(j.state)} ${esc(elapsed)}">${esc(elapsed)}</span>
-            <span class="simq-col-eta"${simqEtaAttr} title="${etaDetail ? esc(etaDetail) : 'ETA'}">${esc(etaCell)}</span>
-          </button>
+        const simqSummaryHtml = canDragSimq
+          ? `<div class="simq-summary-wrap">
+              <span class="simq-grip" data-drag-handle="simq" draggable="true" title="Drag to reorder priority" aria-hidden="true">${gripSvg}</span>
+              <button type="button" class="simq-summary" data-simq-toggle="${esc(j.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="simq-detail-${esc(j.id)}">
+                <span class="simq-col-job">
+                  <span class="simq-summary-title">${esc(titleBrief)}</span>
+                </span>
+                <span class="simq-col-elapsed" ${simqSinceAttr} title="${esc(j.state)} ${esc(elapsed)}">${esc(elapsed)}</span>
+                <span class="simq-col-eta"${simqEtaAttr} title="${etaDetail ? esc(etaDetail) : 'ETA'}">${esc(etaCell)}</span>
+              </button>
+            </div>`
+          : `<button type="button" class="simq-summary" data-simq-toggle="${esc(j.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="simq-detail-${esc(j.id)}">
+              <span class="simq-col-job">
+                <span class="dot ${dotCls}"></span>
+                <span class="simq-summary-title">${esc(titleBrief)}</span>
+              </span>
+              <span class="simq-col-elapsed ${running ? 'running' : ''}"${simqSinceAttr} title="${esc(j.state)} ${esc(elapsed)}">${esc(elapsed)}</span>
+              <span class="simq-col-eta"${simqEtaAttr} title="${etaDetail ? esc(etaDetail) : 'ETA'}">${esc(etaCell)}</span>
+            </button>`;
+        return `<li class="act-item"><div class="act-row simq-row${isExpanded ? ' is-expanded' : ''}" data-simq="${esc(j.id)}" data-host="${esc(jobHost)}" data-state="${esc(j.state)}"${canDragSimq ? ' draggable="true"' : ''}>
+          ${simqSummaryHtml}
           ${detailHtml}
         </div></li>`;
       }
@@ -6143,14 +6583,16 @@ function renderWorkers() {
       const reorderable = canReorderQueue && openIdx >= 0;
       const summaryHtml = reorderable
         ? `<div class="order-summary-row">
-            <button type="button" class="order-summary-main" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
-              <span class="simq-col-job">
-                <span class="simq-grip" title="Drag to reorder queue">${gripSvg}</span>
-                <span class="simq-summary-title">${esc(oTitleShort)}</span>
-                ${oNoteInline}
-                ${oMigBadge}
-              </span>
-            </button>
+            <span class="order-summary-lead">
+              <span class="simq-grip" data-drag-handle="order" draggable="true" title="Drag to reorder queue" aria-hidden="true">${gripSvg}</span>
+              <button type="button" class="order-summary-main" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
+                <span class="simq-col-job">
+                  <span class="simq-summary-title">${esc(oTitleShort)}</span>
+                  ${oNoteInline}
+                  ${oMigBadge}
+                </span>
+              </button>
+            </span>
             <span class="simq-col-elapsed order-status-col">queued</span>
             <span class="order-reorder">
               <button type="button" class="order-move-btn" data-order-move="${esc(o.id)}" data-dir="up" title="Move up in queue" aria-label="Move order #${esc(o.id)} up"${openIdx === 0 ? ' disabled' : ''}>${upArrowSvg}</button>
@@ -7027,6 +7469,9 @@ function render(scrollToBottom = false) {
 
 let lastVersion = DATA.version || '';
 let lastVersionCheckAt = 0;
+let refreshSeq = 0;
+let refreshInFlight = 0;
+let boardMutationInFlight = 0;
 const ME_LOWER = (DATA.user || 'ben').toLowerCase();
 
 // The latest arrival. Not the highest number: a post from another Mac can arrive after a higher one.
@@ -7225,38 +7670,44 @@ function mergePosts(have, changed) {
 async function refresh(sync = false) {
   if (!LIVE || simqUi.busy) return;
   const epoch = simqUi.epoch;
-  const have = new URLSearchParams({ after: lastArrived(DATA.posts), since: DATA.generated_at || '' });
-  if (sync) have.set('sync', '1');
-  const r = await fetch(`/api/state?${have}`).catch(() => null);
-  if (r && r.ok) {
-    const next = await r.json();
-    if (simqUi.busy || simqUi.epoch !== epoch) return;
-    const nextPosts = next.posts || [];
-    const hasIncoming = nextPosts.some((p) => !p._optimistic && p.arrived > highestSeen && asksBen(p));
-    highestSeen = Math.max(highestSeen, lastArrived(nextPosts));
-    const mergedAttention = Array.isArray(next.attention) ? applyAttentionState(next.attention) : DATA.attention;
-    DATA = { ...next, posts: mergePosts(DATA.posts || [], nextPosts), attention: mergedAttention };
-    lastVersion = DATA.version || lastVersion;
-    if (DATA.page !== PAGE && !midAction()) {
-      sessionStorage.setItem('room', state.room);
-      location.reload();
-      return;
+  const seq = ++refreshSeq;
+  refreshInFlight += 1;
+  try {
+    const have = new URLSearchParams({ after: lastArrived(DATA.posts), since: DATA.generated_at || '' });
+    if (sync) have.set('sync', '1');
+    const r = await fetch(`/api/state?${have}`).catch(() => null);
+    if (r && r.ok) {
+      const next = await r.json();
+      if (simqUi.busy || simqUi.epoch !== epoch || seq !== refreshSeq) return;
+      const nextPosts = next.posts || [];
+      const hasIncoming = nextPosts.some((p) => !p._optimistic && p.arrived > highestSeen && asksBen(p));
+      highestSeen = Math.max(highestSeen, lastArrived(nextPosts));
+      const mergedAttention = Array.isArray(next.attention) ? applyAttentionState(next.attention) : DATA.attention;
+      DATA = { ...next, posts: mergePosts(DATA.posts || [], nextPosts), attention: mergedAttention };
+      lastVersion = DATA.version || lastVersion;
+      if (DATA.page !== PAGE && !midAction()) {
+        sessionStorage.setItem('room', state.room);
+        location.reload();
+        return;
+      }
+      if (!simqIsInteracting()) render(false);
+      if (hasIncoming && !isMediaPlaying()) playDing();
     }
-    render(false);
-    if (hasIncoming && !isMediaPlaying()) playDing();
+  } finally {
+    refreshInFlight = Math.max(0, refreshInFlight - 1);
   }
 }
 
 async function checkVersion() {
-  if (!LIVE) return;
+  if (!LIVE || refreshInFlight > 0 || boardMutationInFlight > 0) return;
   const now = Date.now();
   if (document.visibilityState !== 'visible' && now - lastVersionCheckAt < 9500) return;
   lastVersionCheckAt = now;
   const r = await fetch('/api/version', { headers: activeHeaders() }).catch(() => null);
   if (!r || !r.ok) return;
   const { v } = await r.json();
+  if (refreshInFlight > 0 || boardMutationInFlight > 0) return;
   if (v && v !== lastVersion) {
-    lastVersion = v;
     await refresh(false);
   }
 }
@@ -7648,7 +8099,156 @@ document.addEventListener('click', async (e) => {
   }
 });
 
+// Suppress accidental row expand/collapse click right after a pointer drag-to-reorder.
+document.addEventListener('click', (e) => {
+  if (Date.now() < suppressTaskClickUntil && e.target.closest('#active-tasks')) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+}, true);
+
+// Prevent room-swipe touch handler from stealing touch drags on task reorder grip handles.
+document.addEventListener('touchstart', (e) => {
+  if (e.target.closest('#active-tasks [data-drag-handle]')) {
+    e.stopPropagation();
+  }
+}, { capture: true, passive: true });
+
+function clearPtrDragVisuals() {
+  for (const el of document.querySelectorAll('#active-tasks .simq-row, #active-tasks .order-row')) {
+    el.classList.remove('is-dragging', 'simq-drop-before', 'simq-drop-after');
+  }
+}
+
+function resetPtrDrag() {
+  if (ptrDrag.captureEl && ptrDrag.pointerId >= 0) {
+    try { ptrDrag.captureEl.releasePointerCapture(ptrDrag.pointerId); } catch {}
+  }
+  ptrDrag.kind = '';
+  ptrDrag.id = '';
+  ptrDrag.host = '';
+  ptrDrag.pointerId = -1;
+  ptrDrag.fromHandle = false;
+  ptrDrag.active = false;
+  ptrDrag.targetId = '';
+  ptrDrag.pos = 'before';
+  ptrDrag.rowEl = null;
+  ptrDrag.captureEl = null;
+  clearPtrDragVisuals();
+}
+
+function updatePtrDropTarget(clientY) {
+  const sel = ptrDrag.kind === 'order'
+    ? '#active-tasks .order-row[data-status="open"]'
+    : '#active-tasks .simq-row[data-state="waiting"]';
+  const rows = [...document.querySelectorAll(sel)];
+  let best = null;
+  let bestDist = Infinity;
+  for (const r of rows) {
+    const rect = r.getBoundingClientRect();
+    const mid = rect.top + rect.height / 2;
+    const dist = Math.abs(clientY - mid);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = { el: r, rect };
+    }
+  }
+  for (const r of rows) {
+    if (!best || r !== best.el) r.classList.remove('simq-drop-before', 'simq-drop-after');
+  }
+  if (!best) {
+    ptrDrag.targetId = '';
+    return;
+  }
+  const tid = ptrDrag.kind === 'order' ? String(best.el.dataset.order || '') : String(best.el.dataset.simq || '');
+  if (!tid || tid === ptrDrag.id) {
+    best.el.classList.remove('simq-drop-before', 'simq-drop-after');
+    ptrDrag.targetId = '';
+    return;
+  }
+  const pos = (clientY - best.rect.top) < best.rect.height / 2 ? 'before' : 'after';
+  best.el.classList.toggle('simq-drop-before', pos === 'before');
+  best.el.classList.toggle('simq-drop-after', pos === 'after');
+  ptrDrag.targetId = tid;
+  ptrDrag.pos = pos;
+}
+
+document.addEventListener('pointerdown', (e) => {
+  if (!LIVE) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (e.target.closest('.order-move-btn, .order-detail, .simq-detail, input, select, textarea, a')) return;
+  const handle = e.target.closest('#active-tasks [data-drag-handle]');
+  const orow = e.target.closest('#active-tasks .order-row[draggable="true"]');
+  const srow = e.target.closest('#active-tasks .simq-row[draggable="true"]');
+  const row = orow || srow;
+  if (!row) return;
+  // On touch, require the explicit grip handle so vertical page scrolling stays natural.
+  if (e.pointerType !== 'mouse' && !handle) return;
+  ptrDrag.kind = orow ? 'order' : 'simq';
+  ptrDrag.id = orow ? String(orow.dataset.order || '') : String(srow.dataset.simq || '');
+  ptrDrag.host = String(row.dataset.host || '');
+  ptrDrag.pointerId = e.pointerId;
+  ptrDrag.fromHandle = !!handle;
+  ptrDrag.startX = e.clientX;
+  ptrDrag.startY = e.clientY;
+  ptrDrag.active = false;
+  ptrDrag.targetId = '';
+  ptrDrag.pos = 'before';
+  ptrDrag.rowEl = row;
+  ptrDrag.captureEl = handle || row;
+  if (handle) {
+    e.preventDefault();
+    try { handle.setPointerCapture(e.pointerId); } catch {}
+  }
+});
+
+document.addEventListener('pointermove', (e) => {
+  if (!ptrDrag.id || e.pointerId !== ptrDrag.pointerId) return;
+  if (e.pointerType === 'mouse' && !(e.buttons & 1)) {
+    resetPtrDrag();
+    return;
+  }
+  const dx = e.clientX - ptrDrag.startX;
+  const dy = e.clientY - ptrDrag.startY;
+  if (!ptrDrag.active) {
+    const threshold = ptrDrag.fromHandle ? 4 : 8;
+    if (Math.hypot(dx, dy) < threshold) return;
+    if (!ptrDrag.fromHandle && Math.abs(dy) < Math.abs(dx)) {
+      resetPtrDrag();
+      return;
+    }
+    ptrDrag.active = true;
+    ptrDrag.rowEl?.classList.add('is-dragging');
+    try { ptrDrag.captureEl?.setPointerCapture(e.pointerId); } catch {}
+  }
+  e.preventDefault();
+  updatePtrDropTarget(e.clientY);
+});
+
+document.addEventListener('pointerup', (e) => {
+  if (!ptrDrag.id || e.pointerId !== ptrDrag.pointerId) return;
+  const wasActive = ptrDrag.active;
+  const kind = ptrDrag.kind;
+  const dragId = ptrDrag.id;
+  const targetId = ptrDrag.targetId;
+  const pos = ptrDrag.pos;
+  resetPtrDrag();
+  if (!wasActive) return;
+  suppressTaskClickUntil = Date.now() + 400;
+  if (!targetId || targetId === dragId) return;
+  if (kind === 'order') reorderOrderByDrop(dragId, targetId, pos);
+  else if (kind === 'simq') reorderSimqByDrop(dragId, targetId, pos);
+});
+
+document.addEventListener('pointercancel', (e) => {
+  if (ptrDrag.id && e.pointerId === ptrDrag.pointerId) resetPtrDrag();
+});
+
 document.addEventListener('dragstart', (e) => {
+  if (ptrDrag.id) {
+    e.preventDefault();
+    return;
+  }
   const row = e.target.closest('#active-tasks .simq-row[draggable="true"]');
   if (row) {
     simqDrag.id = String(row.dataset.simq || '');
@@ -7820,8 +8420,17 @@ function flashAttentionStatus(msg) {
 async function resolveAttentionItem(uid, { answer = '', choice = '' } = {}) {
   if (!LIVE || !uid) return;
   const prev = Array.isArray(DATA.attention) ? [...DATA.attention] : [];
-  pendingAttentionDone.set(uid, Date.now() + 20000);
-  DATA.attention = prev.filter((it) => it.uid !== uid);
+  const target = prev.find((it) => it && it.uid === uid);
+  const linkedPid = linkedPostIdForAttention(target);
+  const dropUids = new Set([uid]);
+  if (linkedPid > 0) {
+    for (const it of prev) {
+      if (it && linkedPostIdForAttention(it) === linkedPid) dropUids.add(it.uid);
+    }
+  }
+  const until = Date.now() + 20000;
+  for (const du of dropUids) pendingAttentionDone.set(du, until);
+  DATA.attention = prev.filter((it) => !dropUids.has(it.uid));
   render(false);
   try {
     const r = await fetch(`/api/attention/${encodeURIComponent(uid)}/resolve`, {
@@ -7842,7 +8451,7 @@ async function resolveAttentionItem(uid, { answer = '', choice = '' } = {}) {
     flashAttentionStatus(choice ? `Saved: ${choice}` : 'Reply saved');
     refresh(false);
   } catch (err) {
-    pendingAttentionDone.delete(uid);
+    for (const du of dropUids) pendingAttentionDone.delete(du);
     DATA.attention = prev;
     render(false);
     flashAttentionStatus(`Could not save reply${err?.message ? `: ${err.message}` : ''}`);
@@ -7852,8 +8461,17 @@ async function resolveAttentionItem(uid, { answer = '', choice = '' } = {}) {
 async function dismissAttentionItem(uid) {
   if (!LIVE || !uid) return;
   const prev = Array.isArray(DATA.attention) ? [...DATA.attention] : [];
-  pendingAttentionDone.set(uid, Date.now() + 20000);
-  DATA.attention = prev.filter((it) => it.uid !== uid);
+  const target = prev.find((it) => it && it.uid === uid);
+  const linkedPid = linkedPostIdForAttention(target);
+  const dropUids = new Set([uid]);
+  if (linkedPid > 0) {
+    for (const it of prev) {
+      if (it && linkedPostIdForAttention(it) === linkedPid) dropUids.add(it.uid);
+    }
+  }
+  const until = Date.now() + 20000;
+  for (const du of dropUids) pendingAttentionDone.set(du, until);
+  DATA.attention = prev.filter((it) => !dropUids.has(it.uid));
   render(false);
   try {
     const r = await fetch(`/api/attention/${encodeURIComponent(uid)}/dismiss`, {
@@ -7868,7 +8486,7 @@ async function dismissAttentionItem(uid) {
     flashAttentionStatus('Dismissed');
     refresh(false);
   } catch (err) {
-    pendingAttentionDone.delete(uid);
+    for (const du of dropUids) pendingAttentionDone.delete(du);
     DATA.attention = prev;
     render(false);
     flashAttentionStatus(`Could not dismiss item${err?.message ? `: ${err.message}` : ''}`);
@@ -8093,7 +8711,10 @@ async function openTake(mix, n) {
   const from = heard(mix), to = mixTakes(mix)[n], turn = mix._turn = {};
   cancelMixRetry(mix);
   mix.dataset.on = n;
-  mix.querySelectorAll('.mix-take').forEach((b, i) => b.classList.toggle('on', i === n));
+  mix.querySelectorAll('.mix-take').forEach((b, i) => {
+    b.classList.toggle('on', i === n);
+    if (b.getAttribute('role') === 'tab') b.setAttribute('aria-selected', i === n ? 'true' : 'false');
+  });
   mix._heard = from;
   if (from === to) { for (const a of mixTakes(mix)) if (a !== to) a.pause(); return; }
   if (from.paused) {
@@ -8138,10 +8759,84 @@ document.addEventListener('mousedown', (e) => {
   if (e.target.closest('.mix-play, .mix-take')) e.preventDefault();
 });
 
+async function submitBlindVote(postId, choice) {
+  if (!LIVE || !postId || !choice) return;
+  const post = (DATA.posts || []).find((p) => Number(p.id) === Number(postId));
+  if (!post) return;
+  let blindFiles = null;
+  for (const a of (post.attachments || [])) {
+    const audios = (a.files || []).filter((f) => f.kind === 'audio');
+    if (isBlindGroup(audios)) { blindFiles = audios; break; }
+  }
+  if (!blindFiles) return;
+  const key = blindKeyForFiles(blindFiles);
+  if (!key) return;
+  const replyBody = choice === 'Prefer A'
+    ? `Prefer A — ${key.aName} (B: ${key.bName})`
+    : (choice === 'Prefer B'
+      ? `Prefer B — ${key.bName} (A: ${key.aName})`
+      : `Same (A: ${key.aName} · B: ${key.bName})`);
+
+  blindVotes.set(Number(postId), { choice, ...key });
+  const tempId = -Date.now();
+  const optimistic = {
+    id: tempId,
+    _optimistic: true,
+    thread_id: Number(post.thread_id || post.id),
+    parent_id: Number(post.id),
+    created_at: new Date().toISOString(),
+    channel: post.channel,
+    author: ME_LOWER,
+    to_agent: '',
+    tags: '',
+    title: '',
+    body: replyBody,
+    status: 'open',
+  };
+  const prevAttention = Array.isArray(DATA.attention) ? [...DATA.attention] : [];
+  DATA.posts = [...(DATA.posts || []), optimistic];
+  if (Array.isArray(DATA.attention) && DATA.attention.length) {
+    const tid = Number(post.thread_id || post.id);
+    DATA.attention = DATA.attention.filter((it) => {
+      if (!it) return true;
+      if (linkedPostIdForAttention(it) === Number(post.id)) return false;
+      const pl = it.payload || {};
+      if (it.source_system === 'jolly' && tid > 0 && Number(pl.thread_id || 0) === tid) return false;
+      return true;
+    });
+  }
+  render('keep');
+  try {
+    const r = await fetch('/api/posts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ board: post.channel, body: replyBody, author: ME_LOWER, reply: Number(post.id) }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (r.status === 202) return;
+    const saved = await r.json();
+    DATA.posts = mergePosts(DATA.posts.filter((p) => p.id !== tempId), [saved]);
+    render('keep');
+    flashAttentionStatus(`Saved: ${choice}`);
+  } catch (err) {
+    blindVotes.delete(Number(postId));
+    DATA.posts = (DATA.posts || []).filter((p) => p.id !== tempId);
+    DATA.attention = prevAttention;
+    render('keep');
+    flashAttentionStatus(`Could not save vote${err?.message ? `: ${err.message}` : ''}`);
+  }
+}
+
 document.addEventListener('click', (e) => {
   const mix = e.target.closest('.mix');
   if (!mix) return;
-  const take = e.target.closest('.mix-take'), playBtn = e.target.closest('.mix-play'), at = e.target.closest('.mix-at'), answer = e.target.closest('[data-answer]');
+  const take = e.target.closest('.mix-take'), playBtn = e.target.closest('.mix-play'), at = e.target.closest('.mix-at'), answer = e.target.closest('[data-answer]'), blindVote = e.target.closest('[data-blind-vote]');
+  if (blindVote) {
+    e.preventDefault();
+    e.stopPropagation();
+    submitBlindVote(Number(blindVote.dataset.blindPost || mix.dataset.postId || 0), String(blindVote.dataset.blindVote || ''));
+    return;
+  }
   if (take || playBtn) {
     e.preventDefault();
     e.stopPropagation();
@@ -8576,10 +9271,10 @@ if (LIVE) {
       const repliedPost = activePosts().find((p) => p.id === replyId);
       const tid = Number(repliedPost?.thread_id || replyId);
       DATA.attention = DATA.attention.filter((it) => {
-        if (!it || it.source_system !== 'jolly') return true;
+        if (!it) return true;
+        if (linkedPostIdForAttention(it) === Number(replyId)) return false;
         const p = it.payload || {};
-        if (Number(p.post_id || 0) === Number(replyId)) return false;
-        if (tid > 0 && Number(p.thread_id || 0) === tid) return false;
+        if (it.source_system === 'jolly' && tid > 0 && Number(p.thread_id || 0) === tid) return false;
         return true;
       });
     }

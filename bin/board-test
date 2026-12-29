@@ -8629,6 +8629,446 @@ def test_ci_slots(_copt_tmp_s):
               and mci_opt._infer_single_region_stage_c(sc_db, "Missing") == "",
               {k: mci_opt._infer_single_region_stage_c(sc_db, k) for k in ("Encore", "Final CD", "Empty", "Missing")})
 
+
+def test_blind_ab(tmp):
+    """Deterministic tests for board share --blind / --ab, LUFS gain matching (<= 0.15 LU),
+    shuffling + hidden identities, continuo.fm blind sync + reply reveal, and board.html blind rendering."""
+    env = board_env(tmp)
+    share_dir = Path(tmp) / "shared"
+    share_dir.mkdir()
+    env["BOARD_SHARE_DIR"] = str(share_dir)
+    env["BOARD_NO_SYNC"] = "1"
+    env["BOARD_WAKE"] = "off"
+
+    src_dir = Path(tmp) / "clips"
+    src_dir.mkdir()
+    clip_a = src_dir / "01-cathedral-warm.wav"
+    clip_b = src_dir / "02-cathedral-bright.wav"
+    clip_c = src_dir / "03-extra-third.wav"
+    # Create 2-second test WAVs differing by ~4.4 dB (0.45 vs 0.27 amplitude).
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+         "-i", "aevalsrc='0.45*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*0.7*t))':d=2.2:s=48000",
+         "-c:a", "pcm_s24le", str(clip_a)],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+         "-i", "aevalsrc='0.27*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*0.7*t))':d=2.2:s=48000",
+         "-c:a", "pcm_s24le", str(clip_b)],
+        check=True,
+    )
+    shutil.copy2(clip_b, clip_c)
+    orig_a_bytes = clip_a.read_bytes()
+    orig_b_bytes = clip_b.read_bytes()
+
+    # 1. --blind rejects wrong file counts (1 or 3 audio clips) cleanly.
+    r_one = run(env, "share", "--blind", str(clip_a), "-b", "team", "--not-a-mix", "test tone", expect_ok=False)
+    r_three = run(env, "share", "--blind", str(clip_a), str(clip_b), str(clip_c), "-b", "team", "--not-a-mix", "test tone", expect_ok=False)
+    check("--blind rejects non-pair audio counts (1 or 3 clips)",
+          r_one.returncode != 0 and "requires exactly 2 audio files" in r_one.stderr
+          and r_three.returncode != 0 and "requires exactly 2 audio files" in r_three.stderr,
+          {"one": r_one.stderr, "three": r_three.stderr})
+
+    # 2. --blind --strict-loudness refuses unmatched clips (> 0.15 LU) and cleans up staged dir.
+    before_dirs = set(share_dir.iterdir())
+    r_strict = run(
+        env, "share", "--blind", "--strict-loudness", str(clip_a), str(clip_b),
+        "-b", "team", "--from", "ann", "--not-a-mix", "test tone", expect_ok=False,
+    )
+    after_dirs = set(share_dir.iterdir())
+    check("--blind --strict-loudness refuses clips differing by > 0.15 LU and leaves no orphan stage dir",
+          r_strict.returncode != 0 and "not loudness-matched" in r_strict.stderr and after_dirs == before_dirs,
+          {"rc": r_strict.returncode, "err": r_strict.stderr, "leaked": [p.name for p in after_dirs - before_dirs]})
+
+    # 3. --blind auto-attenuates the louder staged copy to <= 0.15 LU, shuffles deterministically with BOARD_BLIND_SEED,
+    #    never mutates source files, and renames staged files to A.wav / B.wav with reveal metadata.
+    bmod = load_board_module()
+    seed_results = {}
+    for seed in ("seed-alpha", "seed-beta", "seed-gamma", "seed-delta"):
+        s_env = {**env, "BOARD_BLIND_SEED": seed}
+        res = run(
+            s_env, "share", "--blind", str(clip_a), str(clip_b),
+            "-b", "team", "--from", "ann", "--not-a-mix", "test tone", "--json",
+        )
+        obj = json.loads(res.stdout)
+        files = obj["attachment"]["files"]
+        seed_results[seed] = (obj, files)
+
+    first_obj, first_files = seed_results["seed-alpha"]
+    staged_a = share_dir / first_files[0]["rel"]
+    staged_b = share_dir / first_files[1]["rel"]
+    lufs_a = bmod.measure_integrated_lufs(staged_a)
+    lufs_b = bmod.measure_integrated_lufs(staged_b)
+    lufs_gap = abs(lufs_a - lufs_b) if (lufs_a is not None and lufs_b is not None) else 99.0
+    orders_seen = {tuple(f["blind_filename"] for f in fs) for _, fs in seed_results.values()}
+    check("--blind auto gain-matches staged copies <= 0.15 LU without touching sources",
+          lufs_gap <= 0.15
+          and clip_a.read_bytes() == orig_a_bytes
+          and clip_b.read_bytes() == orig_b_bytes
+          and first_files[0]["gain_matched"] is True
+          and first_files[0]["lufs_diff_lu"] <= 0.15,
+          {"lufs_a": lufs_a, "lufs_b": lufs_b, "gap": lufs_gap, "meta": first_files})
+    check("--blind stages neutral A.wav/B.wav, stores reveal key, defaults to 'Which sounds better?', and shuffles order",
+          [f["name"] for f in first_files] == ["A.wav", "B.wav"]
+          and [f["ab_slot"] for f in first_files] == ["A", "B"]
+          and all(f["blind"] is True and f["ab"] is True and f["music"] == 1 for f in first_files)
+          and first_obj["body"].startswith("Which sounds better?")
+          and "warm" not in first_obj["attachment"]["label"].lower()
+          and "bright" not in first_obj["attachment"]["label"].lower()
+          and len(orders_seen) == 2,
+          {"names": [f["name"] for f in first_files], "body": first_obj["body"], "label": first_obj["attachment"]["label"], "orders": sorted(orders_seen)})
+
+    # 4. --ab (non-blind) keeps original filenames while still gain-matching <= 0.15 LU.
+    res_ab = run(
+        env, "share", "--ab", str(clip_a), str(clip_b),
+        "-b", "team", "--from", "ann", "--not-a-mix", "test tone", "-m", "Check A vs B", "--json",
+    )
+    ab_obj = json.loads(res_ab.stdout)
+    ab_files = ab_obj["attachment"]["files"]
+    check("--ab gain-matches <= 0.15 LU while preserving non-blind filenames",
+          len(ab_files) == 2
+          and all(f["ab"] is True and f["blind"] is False and f["gain_matched"] is True and f["lufs_diff_lu"] <= 0.15 for f in ab_files)
+          and {f["name"] for f in ab_files} == {"01-cathedral-warm.wav", "02-cathedral-bright.wav"},
+          ab_files)
+
+    # 5. continuo.fm sync sends blind=True, ab=True, neutral A/B display names, choices=['Prefer A','Prefer B','Same'],
+    #    hides real labels from visible fields, and pull_replies reveals the blind key back on the board!
+    sys.path.insert(0, str(BOARD.resolve().parent.parent / "lib"))
+    import continuo_review as cr
+
+    captured_upsert = {}
+    captured_uploads = []
+
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    class _MockContinuo(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+            if self.path == "/api/v1/review/items":
+                captured_upsert.update(body)
+                resp = {"item": {"id": 42, "tracks": []}, "review_url": "https://continuo.fm/ben/review?item=42"}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.endswith("/ack"):
+                raw = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+        def do_PUT(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            _ = self.rfile.read(ln)
+            captured_uploads.append(self.path)
+            raw = json.dumps({"track": {"id": len(captured_uploads), "filename": self.path.split("/")[-1].split("?")[0]}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        def do_GET(self):
+            if self.path.startswith("/api/v1/review/replies"):
+                resp = {
+                    "replies": [{
+                        "id": 901,
+                        "choice": "Prefer A",
+                        "body": "Prefer A",
+                        "reply_context": captured_upsert.get("reply_context", {}),
+                    }]
+                }
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockContinuo)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = sqlite3.connect(env["BOARD_DB"])
+        conn.row_factory = sqlite3.Row
+        cfg = {"url": f"http://127.0.0.1:{srv.server_port}", "token": "tok", "webhook_url": "", "webhook_secret": ""}
+        sync_res = cr.sync_share_post(conn, first_obj["id"], cfg=cfg, share_root_dir=share_dir)
+        visible_blob = json.dumps({
+            "title": captured_upsert.get("title"),
+            "question": captured_upsert.get("question"),
+            "choices": captured_upsert.get("choices"),
+            "uploads": captured_uploads,
+        }).lower()
+        check("continuo.fm sync sends blind=True, ab=True, neutral A/B tracks & choices, zero label leaks",
+              sync_res.get("ok") is True
+              and captured_upsert.get("blind") is True
+              and captured_upsert.get("ab") is True
+              and captured_upsert.get("gain_matched") is True
+              and captured_upsert.get("choices") == ["Prefer A", "Prefer B", "Same"]
+              and "warm" not in visible_blob and "bright" not in visible_blob
+              and any("display_name=A" in u for u in captured_uploads)
+              and any("display_name=B" in u for u in captured_uploads)
+              and set((captured_upsert.get("reply_context") or {}).get("blind_key", {}).keys()) == {"A", "B"},
+              {"sync": sync_res, "upsert": captured_upsert, "uploads": captured_uploads})
+
+        created_replies = []
+        pull_res = cr.pull_replies(
+            conn,
+            create_reply_fn=lambda c, post_id, body, external_reply_id: (created_replies.append((post_id, body)) or {"id": 999}),
+            cfg=cfg,
+        )
+        bkey = (captured_upsert.get("reply_context") or {}).get("blind_key") or {}
+        check("continuo.fm pull_replies decodes blind_key when Ben votes Prefer A",
+              pull_res.get("ok") is True
+              and len(created_replies) == 1
+              and bkey.get("A", "") in created_replies[0][1]
+              and bkey.get("B", "") in created_replies[0][1],
+              {"pull": pull_res, "replies": created_replies, "key": bkey})
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 6. #7422 consolidation: no duplicate raw WAV attachment card + separate Continuo review card,
+    #    no raw .wav filename chrome, and multi---attach 2-clip audio posts merge into ONE segmented A/B player + choices.
+    import attention as att_mod
+    import socket as _sock
+    import urllib.request as _ureq
+
+    c_dir = Path(tmp) / "consolidate-7422"
+    c_dir.mkdir(exist_ok=True)
+    w_before = c_dir / "01-mayu-distance-before.wav"
+    w_after = c_dir / "02-mayu-distance-after.wav"
+    shutil.copy2(clip_a, w_before)
+    shutil.copy2(clip_b, w_after)
+    c_env = {**env, "BOARD_DB": str(c_dir / "board.db"), "BOARD_SHARE_DIR": str(c_dir / "shared")}
+
+    p_multi = json.loads(run(
+        c_env, "post", "-b", "continuo-mix", "--from", "w-mayu", "--to", "ben", "--needs-reply",
+        "--not-a-mix", "unit test wav",
+        "--attach", str(w_before), "--attach", str(w_after),
+        "@ben Relative distance fix for Mayu & Laurens.", "--json",
+    ).stdout)
+    pid_multi = int(p_multi["id"])
+
+    open_before_sync = json.loads(run(c_env, "attention", "ls", "--json").stdout)["items"]
+    check(
+        "#7422 pre-sync jolly audio_review uses clean title (no .wav) and friendly choices",
+        len(open_before_sync) == 1
+        and not open_before_sync[0]["title"].lower().endswith(".wav")
+        and len(open_before_sync[0]["payload"].get("choices") or []) == 2,
+        open_before_sync,
+    )
+
+    # Simulate continuo.fm syncing the exact same post back as cnt-rv-69 (subject_key=board:post:<pid>)
+    c_conn = sqlite3.connect(c_env["BOARD_DB"])
+    c_conn.row_factory = sqlite3.Row
+    att_mod.ensure_attention_schema(c_conn)
+    ev_res = att_mod.apply_continuo_event(
+        c_conn,
+        event_type="item.opened",
+        item={
+            "uid": "rv-69",
+            "kind": "audio_review",
+            "subject_key": f"board:post:{pid_multi}",
+            "owner": f"#continuo-mix · #{pid_multi}",
+            "source_ref": "review:69",
+            "title": "Mayu & Laurens distance",
+            "summary": "Compare before and after depth.",
+            "payload": {
+                "source_id": f"board:post:{pid_multi}",
+                "choices": ["Before", "After", "Neither"],
+                "tracks": [
+                    {"index": 0, "label": "Before", "filename": "01-mayu-distance-before.wav", "url": "http://127.0.0.1:1/a.wav"},
+                    {"index": 1, "label": "After", "filename": "02-mayu-distance-after.wav", "url": "http://127.0.0.1:1/b.wav"},
+                ],
+                "url": "https://continuo.fm/benkazez/review?item=69",
+            },
+        },
+    )
+    open_after_sync = att_mod.list_items(c_conn, status="open")
+    jolly_dup_row = c_conn.execute(
+        "SELECT status, superseded_by FROM attention_items WHERE source_system = 'jolly' AND source_ref = ?",
+        (f"post:{pid_multi}",),
+    ).fetchone()
+    check(
+        "#7422 continuo.fm item.opened consolidates duplicate jolly attention item into ONE enriched review item",
+        ev_res.get("ok") is True
+        and len(open_after_sync) == 1
+        and open_after_sync[0]["uid"] == "cnt-rv-69"
+        and open_after_sync[0]["payload"].get("post_id") == pid_multi
+        and open_after_sync[0]["payload"].get("channel") == "continuo-mix"
+        and jolly_dup_row is not None
+        and jolly_dup_row["status"] == "superseded"
+        and jolly_dup_row["superseded_by"] == "cnt-rv-69",
+        {"open": open_after_sync, "jolly_dup": dict(jolly_dup_row) if jolly_dup_row else None},
+    )
+
+    # Control: even if a legacy open jolly duplicate co-exists in SQLite (pre-existing DB rows),
+    # list_items(status="open") still deduplicates them to 1 item!
+    c_conn.execute(
+        "UPDATE attention_items SET status = 'open', superseded_by = '' WHERE source_system = 'jolly' AND source_ref = ?",
+        (f"post:{pid_multi}",),
+    )
+    c_conn.commit()
+    open_legacy_dedup = att_mod.list_items(c_conn, status="open")
+    check(
+        "#7422 list_items deduplicates pre-existing open jolly + continuo.fm items for the same post",
+        len(open_legacy_dedup) == 1 and open_legacy_dedup[0]["uid"] == "cnt-rv-69",
+        open_legacy_dedup,
+    )
+    c_conn.close()
+
+    # Headless Chrome DOM + layout check (1440px desktop & 375px mobile):
+    # - Channel feed post with 2 separate --attach WAVs renders ONE segmented A/B player + inline choices, ZERO .att-block / raw .wav chrome
+    # - /#ben Needs reply renders ONE unified card (no duplicate cards), ONE player, clean title, zero overflow, >=44px mobile touch targets
+    vtt_root = Path.home() / "Projects/visual-test-tools"
+    vtt_chrome = vtt_root / "lib/chrome.mjs"
+    vtt_mods = vtt_root / "node_modules"
+    node_bin = shutil.which("node")
+    if node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir():
+        with _sock.create_server(("127.0.0.1", 0)) as _cs:
+            c_port = _cs.getsockname()[1]
+        c_srv = subprocess.Popen(
+            [sys.executable, str(BOARD), "serve", "--port", str(c_port), "--no-open"],
+            env=c_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            for _ in range(100):
+                if c_srv.poll() is not None:
+                    break
+                try:
+                    with _ureq.urlopen(f"http://127.0.0.1:{c_port}/api/version", timeout=2) as _r:
+                        if _r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            con_js = f"""
+const puppeteer = require("puppeteer");
+const base = {json.dumps(f"http://127.0.0.1:{c_port}")};
+const pid = {pid_multi};
+(async () => {{
+  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
+  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, "--mute-audio"] }});
+  try {{
+    const page = await browser.newPage();
+    page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
+    const inspect = async (vp) => {{
+      await page.setViewport(vp);
+      await page.goto(base + "/#continuo-mix", {{ waitUntil: "networkidle0" }});
+      await page.waitForSelector(`#msgs .msg[data-id="${{pid}}"] .mix`, {{ timeout: 8000 }});
+      const feed = await page.evaluate((id) => {{
+        const li = document.querySelector(`#msgs .msg[data-id="${{id}}"]`);
+        const mixes = [...li.querySelectorAll(".mix")];
+        const takes = mixes[0] ? [...mixes[0].querySelectorAll(".mix-take")].map((b) => b.textContent.trim()) : [];
+        const choices = [...li.querySelectorAll(".att-choice-btn")].map((b) => b.textContent.trim());
+        const attBlocks = li.querySelectorAll(".att-block").length;
+        const text = li.innerText || "";
+        const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+        return {{
+          mixCount: mixes.length,
+          isAb: mixes[0]?.classList.contains("is-ab") || false,
+          takes,
+          choices,
+          attBlocks,
+          hasRawWav: /\\.wav\\b/i.test(text),
+          hasFileSizeChrome: /1 file ·/i.test(text),
+          overflow,
+        }};
+      }}, pid);
+
+      await page.goto(base + "/#ben", {{ waitUntil: "networkidle0" }});
+      await page.click("#ben-filter-reply");
+      await page.waitForSelector("#msgs .att-item", {{ timeout: 8000 }});
+      const att = await page.evaluate(() => {{
+        const cards = [...document.querySelectorAll("#msgs .att-item")];
+        const card = cards[0];
+        const mixes = card ? [...card.querySelectorAll(".mix")] : [];
+        const choices = card ? [...card.querySelectorAll(".att-choice-btn")].map((b) => b.textContent.trim()) : [];
+        const title = card?.querySelector(".att-title")?.textContent.trim() || "";
+        const hasRoomJump = !!card?.querySelector("[data-go]");
+        const attBlocks = card ? card.querySelectorAll(".att-block").length : -1;
+        const text = card?.innerText || "";
+        const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+        const minTouch = card ? Math.min(...[...card.querySelectorAll(".att-choice-btn, .att-btn, .mix-play")].filter((el) => el.offsetParent !== null).map((el) => {{
+          const r = el.getBoundingClientRect();
+          return Math.round(Math.min(r.width, r.height));
+        }})) : 0;
+        return {{
+          cardCount: cards.length,
+          mixCount: mixes.length,
+          isAb: mixes[0]?.classList.contains("is-ab") || false,
+          choices,
+          title,
+          hasRoomJump,
+          attBlocks,
+          hasRawWav: /\\.wav\\b/i.test(text),
+          overflow,
+          minTouch,
+        }};
+      }});
+      return {{ feed, att }};
+    }};
+    const desktop = await inspect({{ width: 1440, height: 900 }});
+    const mobile = await inspect({{ width: 375, height: 812, isMobile: true, hasTouch: true }});
+
+    // Click choice button on the single consolidated card -> posts reply on linked post and clears Needs reply to 0!
+    const [resResp] = await Promise.all([
+      page.waitForResponse((r) => /\\/api\\/attention\\/cnt-rv-69\\/resolve$/.test(r.url()) && r.status() === 200),
+      page.click('#msgs .att-item .att-choice-btn[data-att-choice="After"]'),
+    ]);
+    const resJson = await resResp.json();
+    await page.waitForFunction(() => document.querySelectorAll("#msgs .att-item").length === 0, {{ timeout: 5000 }});
+    const afterResolveCards = await page.evaluate(() => document.querySelectorAll("#msgs .att-item").length);
+    console.log(JSON.stringify({{ desktop, mobile, resJson, afterResolveCards }}));
+  }} finally {{
+    await browser.close();
+  }}
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+            con_script = c_dir / "consolidate_7422_test.cjs"
+            con_script.write_text(con_js, encoding="utf-8")
+            con_env = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
+            cp = subprocess.run([node_bin, str(con_script)], env=con_env, capture_output=True, text=True, timeout=60)
+            cout = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
+            d_feed = cout.get("desktop", {}).get("feed", {})
+            d_att = cout.get("desktop", {}).get("att", {})
+            m_feed = cout.get("mobile", {}).get("feed", {})
+            m_att = cout.get("mobile", {}).get("att", {})
+            check(
+                "#7422 desktop & 375px mobile UI: multi-attach WAV post consolidates into ONE segmented A/B player + choices, ZERO raw .wav chrome, ONE Needs-reply card, resolve posts reply & clears duplicates",
+                cp.returncode == 0
+                and d_feed.get("mixCount") == 1 and d_feed.get("isAb") is True
+                and d_feed.get("attBlocks") == 0 and not d_feed.get("hasRawWav") and not d_feed.get("hasFileSizeChrome")
+                and d_feed.get("choices") == ["Before", "After"] and d_feed.get("overflow") is False
+                and m_feed.get("mixCount") == 1 and m_feed.get("overflow") is False
+                and d_att.get("cardCount") == 1 and d_att.get("mixCount") == 1 and d_att.get("isAb") is True
+                and d_att.get("attBlocks") == 0 and not d_att.get("hasRawWav") and d_att.get("hasRoomJump") is True
+                and d_att.get("choices") == ["Before", "After"] and d_att.get("overflow") is False
+                and m_att.get("cardCount") == 1 and m_att.get("overflow") is False and (m_att.get("minTouch") or 0) >= 44
+                and cout.get("resJson", {}).get("reply_post", {}).get("parent_id") == pid_multi
+                and cout.get("afterResolveCards") == 0,
+                {"rc": cp.returncode, "stderr": cp.stderr[-400:], "out": cout},
+            )
+        finally:
+            c_srv.terminate()
+            c_srv.wait(timeout=5)
+
+
 GROUPS = {
     "core": test_core,
     "sync": test_sync,
@@ -8653,6 +9093,7 @@ GROUPS = {
     "proxy": test_proxy,
     "sentinels": test_sentinels,
     "ci_slots": test_ci_slots,
+    "blind_ab": test_blind_ab,
 }
 
 

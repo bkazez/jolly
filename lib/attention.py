@@ -47,6 +47,122 @@ VALID_STATUSES = ("open", "answered", "superseded", "withdrawn", "expired")
 VALID_PRIORITIES = ("urgent", "normal", "low")
 VALID_SOURCES = ("jolly", "continuo.fm", "tournee", "manager", "github")
 PRIORITY_RANK = {"urgent": 0, "normal": 1, "low": 2}
+AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".aif", ".aiff", ".aac", ".ogg", ".opus"}
+_BOARD_POST_REF_RE = re.compile(r"^(?:board:)?post:(\d+)$", re.I)
+
+
+def linked_post_id(item_or_row: sqlite3.Row | dict | None) -> int:
+    """Return the board post ID linked to an attention item (jolly or continuo.fm), or 0."""
+    if not item_or_row:
+        return 0
+    payload = item_or_row["payload"] if isinstance(item_or_row, dict) and isinstance(item_or_row.get("payload"), dict) else None
+    if payload is None:
+        raw_pj = item_or_row["payload_json"] if "payload_json" in item_or_row.keys() else ""
+        payload = _parse_json_obj(raw_pj)
+    for raw in (
+        payload.get("post_id"),
+        (payload.get("reply_context") or {}).get("post_id") if isinstance(payload.get("reply_context"), dict) else None,
+    ):
+        if raw is not None and not isinstance(raw, bool):
+            with contextlib.suppress(TypeError, ValueError):
+                pid = int(raw)
+                if pid > 0:
+                    return pid
+    for candidate in (
+        item_or_row["source_ref"] if "source_ref" in item_or_row.keys() else "",
+        item_or_row["subject_key"] if "subject_key" in item_or_row.keys() else "",
+        payload.get("source_id") or "",
+    ):
+        m = _BOARD_POST_REF_RE.match(str(candidate or "").strip())
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def _is_audio_filename(text: str) -> bool:
+    s = str(text or "").strip()
+    return bool(s) and Path(s).suffix.lower() in AUDIO_EXTS
+
+
+def _humanize_audio_name(text: str) -> str:
+    stem = Path(str(text or "").strip()).stem
+    stem = re.sub(r"^\d+[a-z]?[\s._-]+", "", stem, flags=re.I)
+    stem = re.sub(r"[_]+", " ", stem)
+    stem = re.sub(r"(?<=[A-Za-z0-9])-(?=[A-Za-z])", " ", stem)
+    stem = re.sub(r"(?<=[A-Za-z])-(?=\d)", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip()
+    return stem[:1].upper() + stem[1:] if stem else str(text or "").strip()
+
+
+def _enrich_linked_post_payload(conn: sqlite3.Connection, payload: dict, post_id: int) -> dict:
+    """Attach board post_id/thread_id/channel (and blind metadata if present) to a linked item's payload."""
+    out = dict(payload or {})
+    if post_id <= 0:
+        return out
+    out.setdefault("post_id", int(post_id))
+    with contextlib.suppress(sqlite3.OperationalError):
+        prow = conn.execute("SELECT id, thread_id, channel FROM posts WHERE id = ?", (int(post_id),)).fetchone()
+        if prow:
+            out.setdefault("thread_id", int(prow["thread_id"] or prow["id"]))
+            if prow["channel"] and not out.get("channel"):
+                out["channel"] = str(prow["channel"])
+        att_rows = conn.execute("SELECT files_json FROM attachments WHERE post_id = ? ORDER BY id ASC", (int(post_id),)).fetchall()
+        blind_key: dict[str, str] = {}
+        for ar in att_rows:
+            files = []
+            with contextlib.suppress(ValueError, TypeError):
+                files = json.loads(ar["files_json"] or "[]")
+            for f in files or []:
+                if not isinstance(f, dict):
+                    continue
+                if f.get("blind"):
+                    out["blind"] = True
+                    out["ab"] = True
+                if f.get("ab"):
+                    out.setdefault("ab", True)
+                slot = str(f.get("ab_slot") or "").strip().upper()
+                if f.get("blind") and slot in ("A", "B"):
+                    lbl = str(f.get("blind_label") or f.get("blind_filename") or "").strip()
+                    if lbl:
+                        blind_key[slot] = lbl
+        if blind_key and not out.get("blind_key"):
+            out["blind_key"] = blind_key
+    return out
+
+
+def consolidate_linked_post_duplicates(
+    conn: sqlite3.Connection,
+    post_id: int,
+    canonical_uid: str,
+    *,
+    actor: str = "continuo.fm",
+    ts: str = "",
+) -> list[str]:
+    """Supersede any open raw `jolly` attention duplicate for `post_id` once a canonical
+    `continuo.fm` audio review item exists for the same board post (#7422).
+    """
+    if post_id <= 0 or not canonical_uid:
+        return []
+    stamp = ts or now_utc()
+    rows = conn.execute(
+        "SELECT * FROM attention_items WHERE status = 'open' AND source_system = 'jolly' AND uid != ?",
+        (canonical_uid,),
+    ).fetchall()
+    superseded: list[str] = []
+    with conn:
+        for r in rows:
+            if linked_post_id(r) != int(post_id):
+                continue
+            res = {"reason": "consolidated with continuo.fm audio review", "superseded_by": canonical_uid}
+            conn.execute(
+                """UPDATE attention_items
+                   SET status = 'superseded', superseded_by = ?, resolution_json = ?,
+                       resolved_by = ?, resolved_at = ?, updated_at = ?
+                   WHERE uid = ?""",
+                (canonical_uid, json.dumps(res, ensure_ascii=False), actor, stamp, stamp, r["uid"]),
+            )
+            superseded.append(str(r["uid"]))
+    return superseded
 
 ATTENTION_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS attention_items (
@@ -566,7 +682,41 @@ def list_items(
         LIMIT ?
     """
     params.append(max(1, min(int(limit), 1000)))
-    return [decode_row(r) for r in conn.execute(sql, params).fetchall()]
+    items = [decode_row(r) for r in conn.execute(sql, params).fetchall()]
+    if status == "open" and not source_system:
+        continuo_by_post: dict[int, dict] = {}
+        for it in items:
+            if it.get("source_system") == "continuo.fm":
+                pid = linked_post_id(it)
+                if pid > 0 and pid not in continuo_by_post:
+                    continuo_by_post[pid] = it
+        if continuo_by_post:
+            jolly_by_post: dict[int, dict] = {}
+            for it in items:
+                if it.get("source_system") == "jolly":
+                    pid = linked_post_id(it)
+                    if pid in continuo_by_post and pid not in jolly_by_post:
+                        jolly_by_post[pid] = it
+            deduped: list[dict] = []
+            for it in items:
+                if it.get("source_system") == "jolly":
+                    pid = linked_post_id(it)
+                    if pid in continuo_by_post:
+                        continue
+                elif it.get("source_system") == "continuo.fm":
+                    pid = linked_post_id(it)
+                    if pid > 0:
+                        pl = dict(it.get("payload") or {})
+                        pl.setdefault("post_id", pid)
+                        j_it = jolly_by_post.get(pid)
+                        if j_it and isinstance(j_it.get("payload"), dict):
+                            for k in ("thread_id", "channel", "blind", "ab", "blind_key"):
+                                if j_it["payload"].get(k) and not pl.get(k):
+                                    pl[k] = j_it["payload"][k]
+                        it["payload"] = pl
+                deduped.append(it)
+            items = deduped
+    return items
 
 
 def _age_label(iso_ts: str) -> str:
@@ -645,16 +795,27 @@ def format_session_plate_hook(conn: sqlite3.Connection, *, max_items: int = 8) -
 
 # ---- Integration with board posts (zero-friction projection)
 
-def _clean_post_title(post: sqlite3.Row | dict) -> str:
+def _clean_post_title(post: sqlite3.Row | dict, conn: sqlite3.Connection | None = None) -> str:
     title = str(post["title"] or "").strip()
-    if title:
+    if title and not _is_audio_filename(title):
         return title[:180]
+    if conn is not None:
+        tid = int(post["thread_id"] or 0)
+        pid = int(post["id"] or 0)
+        if tid and tid != pid:
+            with contextlib.suppress(sqlite3.OperationalError):
+                root = conn.execute("SELECT title FROM posts WHERE id = ?", (tid,)).fetchone()
+                rtitle = str(root["title"] or "").strip() if root else ""
+                if rtitle and not _is_audio_filename(rtitle):
+                    return rtitle[:180]
     body = str(post["body"] or "").strip()
     for line in body.splitlines():
         s = re.sub(r"(?:^|\s)@[A-Za-z0-9._/-]+", " ", line).strip()
         s = re.sub(r"[*`#_]+", "", s).strip()
         if s:
             return s[:140]
+    if title and _is_audio_filename(title):
+        return _humanize_audio_name(title)[:180]
     return f"Post #{post['id']}"
 
 
@@ -735,37 +896,99 @@ def open_from_post(
             for r in conn.execute("SELECT id, slug, label, rel_path, kind, files_json FROM attachments WHERE post_id = ?", (int(post["id"]),)).fetchall()
         ]
     has_audio = False
+    is_blind = False
+    is_ab = False
+    audio_names: list[str] = []
+    blind_key: dict[str, str] = {}
     for a in atts:
         files = a.get("files")
         if files is None and a.get("files_json"):
             with contextlib.suppress(ValueError):
                 files = json.loads(a["files_json"])
         for f in (files or []):
-            name = str(f.get("name") or "").lower()
-            if f.get("kind") == "audio" or Path(name).suffix in {".wav", ".flac", ".mp3", ".m4a", ".aif", ".aiff", ".aac", ".ogg", ".opus"}:
+            name = str(f.get("name") or "").strip()
+            if f.get("kind") == "audio" or Path(name.lower()).suffix in AUDIO_EXTS:
                 has_audio = True
-                break
+                if name:
+                    audio_names.append(name)
+            if f.get("blind"):
+                is_blind = True
+                is_ab = True
+                slot = str(f.get("ab_slot") or "").strip().upper()
+                if slot in ("A", "B"):
+                    lbl = str(f.get("blind_label") or f.get("blind_filename") or "").strip()
+                    if lbl:
+                        blind_key[slot] = lbl
+            if f.get("ab"):
+                is_ab = True
 
-    tid = int(post["thread_id"] or post["id"])
+    pid = int(post["id"])
+    tid = int(post["thread_id"] or pid)
+
+    # If a canonical continuo.fm review item is already open for this exact board post,
+    # enrich it with board post metadata and do NOT create a duplicate jolly card (#7422).
+    if has_audio:
+        existing_cnt = conn.execute(
+            "SELECT * FROM attention_items WHERE status = 'open' AND source_system = 'continuo.fm' AND subject_key = ? LIMIT 1",
+            (f"board:post:{pid}",),
+        ).fetchone()
+        if existing_cnt is not None:
+            pl = _enrich_linked_post_payload(conn, _parse_json_obj(existing_cnt["payload_json"]), pid)
+            if is_ab:
+                pl["ab"] = True
+            if is_blind:
+                pl["blind"] = True
+            if blind_key and not pl.get("blind_key"):
+                pl["blind_key"] = blind_key
+            ts_now = now_utc()
+            with conn:
+                conn.execute(
+                    "UPDATE attention_items SET payload_json = ?, updated_at = ? WHERE uid = ?",
+                    (json.dumps(pl, ensure_ascii=False), ts_now, existing_cnt["uid"]),
+                )
+            out = get_item(conn, existing_cnt["uid"])
+            out["created"] = False
+            out["superseded"] = []
+            return out
+
     eff_subject = str(subject_key or "").strip() or f"thread:{tid}:{author.lower()}"
-    payload = {
-        "post_id": int(post["id"]),
+    payload: dict = {
+        "post_id": pid,
         "thread_id": tid,
         "channel": str(post["channel"] or ""),
         "tags": sorted(tags),
         "has_audio": has_audio,
     }
-    if choices:
-        payload["choices"] = [str(c).strip() for c in choices if str(c).strip()][:6]
+    if is_ab:
+        payload["ab"] = True
+    if is_blind:
+        payload["blind"] = True
+        if blind_key:
+            payload["blind_key"] = blind_key
+    clean_choices = [str(c).strip() for c in (choices or []) if str(c).strip()][:6]
+    if not clean_choices and has_audio:
+        if is_blind:
+            clean_choices = ["Prefer A", "Prefer B", "Same"]
+        elif len(audio_names) == 2:
+            t1 = _humanize_audio_name(audio_names[0])
+            t2 = _humanize_audio_name(audio_names[1])
+            if t1 and t2 and t1.lower() != t2.lower() and len(t1) <= 36 and len(t2) <= 36:
+                clean_choices = [t1, t2]
+            else:
+                clean_choices = ["Version 1", "Version 2"]
+        elif len(audio_names) == 1:
+            clean_choices = ["Approve"]
+    if clean_choices:
+        payload["choices"] = clean_choices
 
     return open_item(
         conn,
-        title=_clean_post_title(post),
+        title=_clean_post_title(post, conn=conn),
         kind=_post_kind(tags, has_audio),
         subject_key=eff_subject,
         owner=author,
         source_system="jolly",
-        source_ref=f"post:{int(post['id'])}",
+        source_ref=f"post:{pid}",
         priority=priority,
         due_at=due_at,
         summary=_clean_post_summary(post),
@@ -792,22 +1015,36 @@ def resolve_for_ben_reply(
     seen_uids: set[str] = set()
     if parent_id:
         for r in conn.execute(
-            "SELECT * FROM attention_items WHERE status = 'open' AND source_ref = ?",
-            (f"post:{int(parent_id)}",),
+            "SELECT * FROM attention_items WHERE status = 'open' AND (source_ref = ? OR subject_key = ?)",
+            (f"post:{int(parent_id)}", f"board:post:{int(parent_id)}"),
         ).fetchall():
             if r["uid"] not in seen_uids:
                 seen_uids.add(r["uid"])
                 targets.append(r)
-    if thread_id:
+    if thread_id or parent_id:
+        post_thread_cache: dict[int, int] = {}
         for r in conn.execute(
-            "SELECT * FROM attention_items WHERE status = 'open' AND source_system = 'jolly'"
+            "SELECT * FROM attention_items WHERE status = 'open' AND source_system IN ('jolly', 'continuo.fm')"
         ).fetchall():
             if r["uid"] in seen_uids:
                 continue
             p = _parse_json_obj(r["payload_json"])
-            if p.get("thread_id") == int(thread_id):
-                p_pid = int(p.get("post_id") or 0)
-                if not reply_post_id or p_pid < int(reply_post_id):
+            p_pid = linked_post_id(r)
+            if parent_id and p_pid == int(parent_id):
+                seen_uids.add(r["uid"])
+                targets.append(r)
+                continue
+            if not thread_id:
+                continue
+            item_tid = p.get("thread_id")
+            if not item_tid and p_pid > 0:
+                if p_pid not in post_thread_cache:
+                    with contextlib.suppress(sqlite3.OperationalError):
+                        pr = conn.execute("SELECT id, thread_id FROM posts WHERE id = ?", (p_pid,)).fetchone()
+                        post_thread_cache[p_pid] = int(pr["thread_id"] or pr["id"]) if pr else 0
+                item_tid = post_thread_cache.get(p_pid, 0)
+            if item_tid == int(thread_id):
+                if not reply_post_id or (p_pid > 0 and p_pid < int(reply_post_id)):
                     seen_uids.add(r["uid"])
                     targets.append(r)
     resolved: list[dict] = []
@@ -1122,6 +1359,9 @@ def apply_continuo_event(
         payload["url"] = item["url"]
 
     if ev == "item.opened":
+        linked_pid = linked_post_id({"subject_key": subject_key, "source_ref": src_ref, "payload": payload})
+        if linked_pid > 0:
+            payload = _enrich_linked_post_payload(conn, payload, linked_pid)
         res = open_item(
             conn,
             uid=local_uid,
@@ -1140,6 +1380,10 @@ def apply_continuo_event(
             upsert_same_ref=True,
             created_at=str(item.get("created_at") or ""),
         )
+        if linked_pid > 0:
+            consolidated = consolidate_linked_post_duplicates(conn, linked_pid, res["uid"], actor="continuo.fm")
+            if consolidated:
+                res["superseded"] = list(res.get("superseded") or []) + consolidated
         return {"ok": True, "event": ev, "item": res}
 
     existing = conn.execute(
@@ -1341,20 +1585,28 @@ def sync_from_continuo(
         return {"ok": False, "status": st_it, "drained_events": drained, "error": it_resp, "errors": errors}
 
     incoming: list[dict] = []
+    linked_pairs: list[tuple[int, str]] = []
     for it in it_resp.get("items") or []:
         ext_uid = str(it.get("uid") or "").strip()
         if not ext_uid:
             continue
+        local_uid = ext_uid if ext_uid.startswith(("cnt-", "cnt_")) else f"cnt-{ext_uid}"
+        subj = str(it.get("subject_key") or f"continuo:{ext_uid}").strip()
+        sref = str(it.get("source_ref") or f"continuo:{ext_uid}").strip()
         p = dict(it.get("payload") or {}) if isinstance(it.get("payload"), dict) else {}
         p["continuo_uid"] = ext_uid
         if it.get("url"):
             p["url"] = it["url"]
+        linked_pid = linked_post_id({"subject_key": subj, "source_ref": sref, "payload": p})
+        if linked_pid > 0:
+            p = _enrich_linked_post_payload(conn, p, linked_pid)
+            linked_pairs.append((linked_pid, local_uid))
         incoming.append({
-            "uid": ext_uid if ext_uid.startswith(("cnt-", "cnt_")) else f"cnt-{ext_uid}",
+            "uid": local_uid,
             "kind": it.get("kind") or "audio_review",
-            "subject_key": it.get("subject_key") or f"continuo:{ext_uid}",
+            "subject_key": subj,
             "owner": it.get("owner") or "continuo.fm",
-            "source_ref": it.get("source_ref") or f"continuo:{ext_uid}",
+            "source_ref": sref,
             "priority": it.get("priority") or "normal",
             "due_at": it.get("due_at") or "",
             "title": it.get("title") or "Continuo review",
@@ -1363,7 +1615,10 @@ def sync_from_continuo(
             "created_at": it.get("created_at") or "",
         })
     synced = sync_source(conn, source_system="continuo.fm", items=incoming, default_owner="continuo.fm", prune_missing=True)
-    return {"ok": len(errors) == 0, "drained_events": drained, **synced, "errors": errors}
+    consolidated_uids: list[str] = []
+    for linked_pid, canonical_uid in linked_pairs:
+        consolidated_uids.extend(consolidate_linked_post_duplicates(conn, linked_pid, canonical_uid, actor="continuo.fm"))
+    return {"ok": len(errors) == 0, "drained_events": drained, **synced, "consolidated": len(consolidated_uids), "errors": errors}
 
 
 def _safe_audio_ext(filename: str, content_type: str = "") -> str:

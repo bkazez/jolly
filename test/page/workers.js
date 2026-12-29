@@ -160,19 +160,57 @@ const assert = require('assert');
       assert.deepStrictEqual(afterUp.order, expectedAfterUp);
       assert(afterUp.expanded === 'false' && afterUp.rowH === 44, JSON.stringify(afterUp));
 
-      // Drag-and-drop bottomId to top via reorderOrderByDrop -> persists across full reload
+      // Real desktop mouse drag-and-drop via .simq-grip: drag bottomId above firstId -> persists via POST /api/orders/reorder (#7430)
       const firstId = afterUp.order[0];
+      const dragPts = await page.evaluate((dId, tId) => {
+        const g = document.querySelector(`#active-tasks .order-row[data-order="${dId}"] .simq-grip`);
+        const t = document.querySelector(`#active-tasks .order-row[data-order="${tId}"]`);
+        g.scrollIntoView({ block: 'center' });
+        const gr = g.getBoundingClientRect();
+        const tr = t.getBoundingClientRect();
+        return { gx: gr.left + gr.width / 2, gy: gr.top + gr.height / 2, tx: tr.left + 20, ty: tr.top + 6 };
+      }, bottomId, firstId);
+      await page.mouse.move(dragPts.gx, dragPts.gy);
+      await page.mouse.down();
+      await page.mouse.move(dragPts.tx, dragPts.ty, { steps: 10 });
       await Promise.all([
         page.waitForResponse((r) => r.url().endsWith('/api/orders/reorder') && r.status() === 200),
-        page.evaluate((dId, tId) => reorderOrderByDrop(dId, tId, 'before'), bottomId, firstId),
+        page.mouse.up(),
       ]);
       await page.waitForFunction((bid) => {
         const first = document.querySelector('#active-tasks .order-row[data-status="open"]');
         return first && Number(first.dataset.order) === bid;
       }, { timeout: 3000 }, bottomId);
 
-      // Mobile 390x844 touch-target & zero-added-height verification for inline queue reorder controls
-      await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+      // Real desktop mouse drag starting on the row title (<button class="order-summary-main">): drag top row below last row without expanding (#7430)
+      const lastBeforeTitleDrag = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')];
+        return Number(rows[rows.length - 1].dataset.order);
+      });
+      const titlePts = await page.evaluate((dId, tId) => {
+        const b = document.querySelector(`#active-tasks .order-row[data-order="${dId}"] .order-summary-main`);
+        const t = document.querySelector(`#active-tasks .order-row[data-order="${tId}"]`);
+        const br = b.getBoundingClientRect();
+        const tr = t.getBoundingClientRect();
+        return { bx: br.left + 30, by: br.top + br.height / 2, tx: tr.left + 30, ty: tr.bottom - 5 };
+      }, bottomId, lastBeforeTitleDrag);
+      await page.mouse.move(titlePts.bx, titlePts.by);
+      await page.mouse.down();
+      await page.mouse.move(titlePts.tx, titlePts.ty, { steps: 10 });
+      await Promise.all([
+        page.waitForResponse((r) => r.url().endsWith('/api/orders/reorder') && r.status() === 200),
+        page.mouse.up(),
+      ]);
+      const afterTitleDrag = await page.evaluate((bid) => {
+        const rows = [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')];
+        const expanded = document.querySelector(`#active-tasks [data-order="${bid}"] [data-order-toggle]`)?.getAttribute('aria-expanded');
+        return { lastId: Number(rows[rows.length - 1]?.dataset.order), expanded };
+      }, bottomId);
+      assert(afterTitleDrag.lastId === bottomId && afterTitleDrag.expanded === 'false',
+        `dragging row title must move row without toggling expand: ${JSON.stringify(afterTitleDrag)}`);
+
+      // Mobile 375x812 touch-target, zero-added-height, AND touch PointerEvent drag via .simq-grip back to top (#7430)
+      await page.setViewport({ width: 375, height: 812, isMobile: true, hasTouch: true });
       await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
       const mobQueue = await page.evaluate(() => {
         const rows = [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')];
@@ -195,10 +233,28 @@ const assert = require('assert');
         && mobQueue.upW >= 44 && mobQueue.upH >= 44 && mobQueue.downW >= 44 && mobQueue.downH >= 44
         && mobQueue.gapMainUp >= 16 && mobQueue.gapUpDown >= 16 && !mobQueue.overflow,
         `mobile queue reorder geometry failed: ${JSON.stringify(mobQueue)}`);
+      await Promise.all([
+        page.waitForResponse((r) => r.url().endsWith('/api/orders/reorder') && r.status() === 200),
+        page.evaluate((dId) => {
+          const rows = [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')];
+          const srcGrip = document.querySelector(`#active-tasks .order-row[data-order="${dId}"] .simq-grip`);
+          const topRow = rows[0];
+          const gr = srcGrip.getBoundingClientRect();
+          const tr = topRow.getBoundingClientRect();
+          srcGrip.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'touch', isPrimary: true, clientX: gr.left + gr.width / 2, clientY: gr.top + gr.height / 2 }));
+          document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'touch', isPrimary: true, clientX: tr.left + 12, clientY: tr.top + 6 }));
+          document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'touch', isPrimary: true, clientX: tr.left + 12, clientY: tr.top + 6 }));
+        }, bottomId),
+      ]);
+      await page.waitForFunction((bid) => {
+        const first = document.querySelector('#active-tasks .order-row[data-status="open"]');
+        return first && Number(first.dataset.order) === bid;
+      }, { timeout: 3000 }, bottomId);
       await page.setViewport({ width: 1280, height: 800 });
       await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
-      // Full page reload confirms persisted order in SQLite
+      // Refresh via /api/workers AND full page reload both preserve persisted SQLite order (#7430)
+      await page.evaluate(() => refreshActive());
       await page.reload({ waitUntil: 'load' });
       await page.click('#active-tab');
       await page.waitForSelector(`#active-tasks [data-order="${bottomId}"]`, { timeout: 5000 });
@@ -436,6 +492,24 @@ const assert = require('assert');
             lapElAfter,
             lapEtaBefore,
             lapEtaAfter,
+            hostPlacement: (() => {
+              const row = document.querySelector('#active-workers .worker-btn[data-worker="demo"]');
+              const topHost = row?.querySelector('.worker-col-top .host-badge');
+              const subRow = row?.querySelector('.worker-col-sub-row');
+              const subHost = subRow?.querySelector('.host-badge');
+              const subTxt = subRow?.querySelector('.worker-col-sub');
+              const titleEl = row?.querySelector('.simq-summary-title');
+              const hr = subHost?.getBoundingClientRect();
+              const sr = subTxt?.getBoundingClientRect();
+              return {
+                inTop: !!topHost,
+                inSubRow: !!subHost,
+                leftOfSub: !!(hr && sr && hr.right <= sr.left + 14 && Math.abs(hr.top - sr.top) < 6),
+                titleFs: titleEl ? parseFloat(getComputedStyle(titleEl).fontSize) : 0,
+                elFs: demoEl ? parseFloat(getComputedStyle(demoEl).fontSize) : 0,
+                etaFs: demoEta ? parseFloat(getComputedStyle(demoEta).fontSize) : 0,
+              };
+            })(),
           };
         } finally {
           DATA.workers = savedWorkers;
@@ -453,9 +527,41 @@ const assert = require('assert');
         && mobActive.openEta === '—'
         && /^\d+s$/.test(mobActive.lapElBefore) && /^\d+s$/.test(mobActive.lapEtaBefore)
         && !mobActive.lapEtaBefore.includes(':')
-        && mobActive.lapElBefore !== mobActive.lapElAfter && mobActive.lapEtaBefore !== mobActive.lapEtaAfter,
+        && mobActive.lapElBefore !== mobActive.lapElAfter && mobActive.lapEtaBefore !== mobActive.lapEtaAfter
+        && !mobActive.hostPlacement.inTop && mobActive.hostPlacement.inSubRow && mobActive.hostPlacement.leftOfSub
+        && mobActive.hostPlacement.elFs < mobActive.hostPlacement.titleFs
+        && mobActive.hostPlacement.etaFs < mobActive.hostPlacement.titleFs,
         `mobile ${vp.width}px Active ETA/running time check failed: ${JSON.stringify(mobActive)}`);
     }
+    await page.setViewport({ width: 1440, height: 900 });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const desk7402 = await page.evaluate(() => {
+      const row = document.querySelector('#active-workers .worker-btn[data-worker="demo"]');
+      const topHost = row?.querySelector('.worker-col-top .host-badge');
+      const subRow = row?.querySelector('.worker-col-sub-row');
+      const subHost = subRow?.querySelector('.host-badge');
+      const subTxt = subRow?.querySelector('.worker-col-sub');
+      const titleEl = row?.querySelector('.simq-summary-title');
+      const elEl = row?.querySelector('.simq-col-elapsed');
+      const etaEl = row?.querySelector('.simq-col-eta');
+      const hr = subHost?.getBoundingClientRect();
+      const sr = subTxt?.getBoundingClientRect();
+      return {
+        inTop: !!topHost,
+        inSubRow: !!subHost,
+        leftOfSub: !!(hr && sr && hr.right <= sr.left + 14 && Math.abs(hr.top - sr.top) < 6),
+        titleFs: titleEl ? parseFloat(getComputedStyle(titleEl).fontSize) : 0,
+        elFs: elEl ? parseFloat(getComputedStyle(elEl).fontSize) : 0,
+        etaFs: etaEl ? parseFloat(getComputedStyle(etaEl).fontSize) : 0,
+        elClipped: elEl ? elEl.scrollWidth > elEl.clientWidth + 1 : true,
+        etaClipped: etaEl ? etaEl.scrollWidth > etaEl.clientWidth + 1 : true,
+        docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+      };
+    });
+    assert(!desk7402.inTop && desk7402.inSubRow && desk7402.leftOfSub
+      && desk7402.elFs < desk7402.titleFs && desk7402.etaFs < desk7402.titleFs
+      && !desk7402.elClipped && !desk7402.etaClipped && !desk7402.docOverflow,
+      `desktop 1440px #7402 worker host/duration check failed: ${JSON.stringify(desk7402)}`);
     await page.setViewport({ width: 1280, height: 800 });
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 

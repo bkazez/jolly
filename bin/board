@@ -49,6 +49,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -1024,6 +1025,224 @@ def refuse_hand_mixes(raw_paths: list[str], why: str | None) -> str:
                   "(edit/join demos, raw baselines paired with a cno mix candidate, or diagnostic stems)."
             )
     return f"By hand: {clean_why}"
+
+
+AB_MAX_LUFS_DIFF = 0.15
+
+
+def _ffmpeg_bin() -> str | None:
+    return shutil.which("ffmpeg", path=f"{os.environ.get('PATH', '')}:/opt/homebrew/bin:/usr/local/bin")
+
+
+def measure_integrated_lufs(path: Path) -> float | None:
+    """Measure integrated loudness (LUFS, EBU R128) via ffmpeg, falling back to RMS dBFS for ultra-short clips."""
+    ffmpeg = _ffmpeg_bin()
+    if not ffmpeg:
+        return None
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-i", str(path), "-af", "ebur128=framelog=quiet", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=max(30.0, SLOW_MAC_SECONDS),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    matches = re.findall(r"^\s*I:\s*(-?\d+(?:\.\d+)?)\s+LUFS\b", proc.stderr or "", re.M)
+    if matches:
+        val = float(matches[-1])
+        if val > -69.5:
+            return val
+    # Fallback for clips shorter than EBU R128's 400 ms gating block: full-clip RMS dBFS.
+    try:
+        raw = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-ac", "1", "-ar", "48000", "-f", "s16le", "-"],
+            capture_output=True, timeout=max(30.0, SLOW_MAC_SECONDS),
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    pcm = array.array("h", raw[: len(raw) // 2 * 2])
+    if not pcm:
+        return None
+    mean_sq = sum(s * s for s in pcm) / len(pcm)
+    if mean_sq <= 0:
+        return None
+    return 20.0 * math.log10(math.sqrt(mean_sq) / 32768.0)
+
+
+def _apply_attenuation_db(path: Path, gain_db: float) -> bool:
+    """Attenuate a staged audio copy in place by gain_db (<= 0 dB) without touching source files."""
+    if gain_db >= 0.0:
+        return True
+    ffmpeg = _ffmpeg_bin()
+    if not ffmpeg:
+        return False
+    ext = path.suffix.lower()
+    tmp = path.with_name(f".{path.stem}.gain{path.suffix}")
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(path), "-af", f"volume={gain_db:.4f}dB", "-map_metadata", "0"]
+    if ext == ".wav":
+        cmd.extend(["-c:a", "pcm_s24le"])
+    elif ext in (".aif", ".aiff"):
+        cmd.extend(["-c:a", "pcm_s24be"])
+    elif ext == ".flac":
+        cmd.extend(["-c:a", "flac"])
+    cmd.append(str(tmp))
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=max(60.0, SLOW_MAC_SECONDS * 2))
+    except (OSError, subprocess.SubprocessError):
+        tmp.unlink(missing_ok=True)
+        return False
+    if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
+        return False
+    os.replace(tmp, path)
+    return True
+
+
+def _clean_blind_label(filename: str) -> str:
+    stem = Path(filename).stem
+    s = re.sub(r"[_]+", " ", stem)
+    s = re.sub(r"(?<=[A-Za-z0-9])-(?=[A-Za-z])", " ", s)
+    s = re.sub(r"(?<=[A-Za-z])-(?=\d)", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or stem
+
+
+def _common_plain_prefix(names: list[str]) -> str:
+    if len(names) < 2:
+        return ""
+    words = [re.sub(r"^\d+[a-z]?\s+", "", _clean_blind_label(n), flags=re.I).split() for n in names]
+    if not all(words):
+        return ""
+    same = 0
+    while all(same < len(w) - 1 and w[same].lower() == words[0][same].lower() for w in words):
+        same += 1
+    return " ".join(words[0][:same]).strip(" -—–,:")
+
+
+def _blind_swap_order(names: list[str]) -> bool:
+    seed = (os.environ.get("BOARD_BLIND_SEED") or "").strip()
+    if seed:
+        digest = zlib.crc32((seed + "|" + "|".join(names)).encode("utf-8"))
+        return bool(digest & 1)
+    return bool(secrets.randbelow(2))
+
+
+def prepare_ab_staging(
+    staged: dict,
+    *,
+    blind: bool,
+    strict_loudness: bool = False,
+    explicit_label: bool = False,
+    title_hint: str = "",
+) -> dict:
+    """Verify/enforce integrated LUFS loudness match (<= 0.15 LU) for an A/B pair and,
+    when blind=True, shuffle and rename staged copies to neutral A.<ext>/B.<ext> with
+    the reveal key stored cleanly in attachment metadata."""
+    root_res = share_root().resolve()
+    files = staged.get("files") or []
+    audios = [f for f in files if f.get("kind") == "audio"]
+    mode_flag = "--blind" if blind else "--ab"
+    if len(audios) != 2:
+        sys.exit(f"board share: {mode_flag} requires exactly 2 audio files (got {len(audios)})")
+
+    paths = [root_res / str(f["rel"]) for f in audios]
+    for p in paths:
+        if not p.is_file():
+            sys.exit(f"board share: staged audio file not found: {p}")
+
+    lufs_vals = [measure_integrated_lufs(p) for p in paths]
+    if lufs_vals[0] is None or lufs_vals[1] is None:
+        sys.exit(f"board share: could not measure integrated loudness (LUFS) for {mode_flag} gain matching")
+
+    gain_applied = [0.0, 0.0]
+    diff_lu = abs(lufs_vals[0] - lufs_vals[1])
+    if diff_lu > AB_MAX_LUFS_DIFF:
+        if strict_loudness:
+            sys.exit(
+                f"board share: A/B clips are not loudness-matched ({diff_lu:.2f} LU > {AB_MAX_LUFS_DIFF:.2f} LU limit): "
+                f"{audios[0]['name']} ({lufs_vals[0]:.2f} LUFS) vs {audios[1]['name']} ({lufs_vals[1]:.2f} LUFS). "
+                "Gain-match them first or omit --strict-loudness to auto-match staged copies."
+            )
+        # Attenuate the louder staged copy down to the quieter clip so headroom is never harmed.
+        for _ in range(2):
+            diff_lu = abs(lufs_vals[0] - lufs_vals[1])
+            if diff_lu <= AB_MAX_LUFS_DIFF:
+                break
+            louder_idx = 0 if lufs_vals[0] > lufs_vals[1] else 1
+            delta_db = -(lufs_vals[louder_idx] - lufs_vals[1 - louder_idx])
+            if not _apply_attenuation_db(paths[louder_idx], delta_db):
+                sys.exit(f"board share: failed to gain-match {audios[louder_idx]['name']} by {delta_db:.2f} dB")
+            gain_applied[louder_idx] = round(gain_applied[louder_idx] + delta_db, 2)
+            remeasured = measure_integrated_lufs(paths[louder_idx])
+            if remeasured is None:
+                sys.exit(f"board share: failed to re-measure loudness after gain-matching {audios[louder_idx]['name']}")
+            lufs_vals[louder_idx] = remeasured
+        diff_lu = abs(lufs_vals[0] - lufs_vals[1])
+        if diff_lu > AB_MAX_LUFS_DIFF:
+            sys.exit(
+                f"board share: could not loudness-match A/B pair within {AB_MAX_LUFS_DIFF:.2f} LU "
+                f"(remaining diff {diff_lu:.2f} LU: {lufs_vals[0]:.2f} vs {lufs_vals[1]:.2f} LUFS)"
+            )
+
+    orig_names = [str(f["name"]) for f in audios]
+    orig_labels = [_clean_blind_label(n) for n in orig_names]
+    order = [1, 0] if (blind and _blind_swap_order(orig_names)) else [0, 1]
+
+    if blind:
+        # Rename via unique temporary paths first so A.wav/B.wav never collide with originals.
+        tmp_paths: list[Path] = []
+        for slot_i, src_i in enumerate(order):
+            p = paths[src_i]
+            tp = p.with_name(f".blind-tmp-{slot_i}-{uuid.uuid4().hex[:8]}{p.suffix}")
+            os.replace(p, tp)
+            tmp_paths.append(tp)
+        final_paths: list[Path] = []
+        for slot_i, tp in enumerate(tmp_paths):
+            slot = "A" if slot_i == 0 else "B"
+            dst = tp.with_name(f"{slot}{tp.suffix.lower()}")
+            os.replace(tp, dst)
+            final_paths.append(dst)
+
+        blind_entries: list[dict] = []
+        for slot_i, src_i in enumerate(order):
+            slot = "A" if slot_i == 0 else "B"
+            fp = final_paths[slot_i]
+            entry = dict(audios[src_i])
+            entry["name"] = fp.name
+            entry["rel"] = fp.resolve().relative_to(root_res).as_posix()
+            entry["size"] = fp.stat().st_size
+            entry["music"] = 1
+            entry["ab"] = True
+            entry["ab_slot"] = slot
+            entry["blind"] = True
+            entry["blind_label"] = orig_labels[src_i]
+            entry["blind_filename"] = orig_names[src_i]
+            entry["lufs"] = round(lufs_vals[src_i], 2)
+            entry["gain_applied_db"] = round(gain_applied[src_i], 2)
+            entry["gain_matched"] = True
+            entry["lufs_diff_lu"] = round(diff_lu, 2)
+            blind_entries.append(entry)
+
+        non_audio = [f for f in files if f.get("kind") != "audio"]
+        staged["files"] = blind_entries + non_audio
+        if not explicit_label:
+            staged["label"] = (title_hint.strip() or "Blind A/B")
+    else:
+        for slot_i, src_i in enumerate(order):
+            slot = "A" if slot_i == 0 else "B"
+            entry = audios[src_i]
+            entry["size"] = paths[src_i].stat().st_size
+            entry["music"] = 1
+            entry["ab"] = True
+            entry["ab_slot"] = slot
+            entry["blind"] = False
+            entry["lufs"] = round(lufs_vals[src_i], 2)
+            entry["gain_applied_db"] = round(gain_applied[src_i], 2)
+            entry["gain_matched"] = True
+            entry["lufs_diff_lu"] = round(diff_lu, 2)
+
+    staged["size_bytes"] = sum(int(f.get("size") or 0) for f in staged["files"])
+    staged["file_count"] = len(staged["files"])
+    return staged
 
 
 def stage_paths(raw_paths: list[str], *, name: str | None = None) -> dict:
@@ -7862,7 +8081,7 @@ def spawn_tmux_worker(
             parts.append(
                 "Worker board etiquette:\n"
                 "- Live ETA: as soon as you know roughly when the ENTIRE remaining order will be delivered (including builds, tests, renders, rebase/push/ship, and the final board report — never just the next sub-step or current simq job), run `board worker eta \"+25m\"` (or `\"15:40 PST\"`) and refresh whenever a step shifts it. It is your honest estimate of final delivery, not a deadline.\n"
-                f"- Sharing audio with {NAME}: share audio ONLY when {NAME}'s ears decide a real question or he asked to hear a specific fix — never attach intermediate steps or synthetic test clips that already passed deterministically. Name clips in plain English with zero DSP/internal jargon (e.g. `01-cathedral-cut-before.wav`, `02-cathedral-cut-after.wav`), start each pair's listening cue with its numbers and exact timestamp (`01/02 At 0:04.5, listen for whether the room rings cleanly after the chord stops.`), and explain any relevant DSP in plain English inside the message text tied to what it sounds like.\n"
+                f"- Sharing audio with {NAME}: default to blind, loudness-matched A/B listening tests (`board share --blind` or `cno ask`) whenever {NAME}'s ears decide a real question — never attach intermediate steps or synthetic test clips that already passed deterministically. Never tell the listener what to listen for (zero priming): ask only \"Which sounds better?\" and give at most an unprimed timestamp cue if needed. Name source clips in plain English with zero DSP/internal jargon (e.g. `01-cathedral-before.wav`, `02-cathedral-after.wav`) so the reveal is clear after he votes, and keep any DSP explanation out of the prompt until after he decides.\n"
                 f"- Plain-English finish: open your final message to `@{USER}` with 1–2 short plain-English sentences saying what changed for {NAME} and what he can now try, see, or hear (never open with \"Order #N delivered\" + walls of filenames/commits). Then run{ord_hint} so the board marks that post with the delivered gem."
             )
         return "\n\n".join(p.strip() for p in parts if p and p.strip())
@@ -9031,13 +9250,19 @@ def cmd_post(args) -> int:
         with contextlib.suppress(PermissionError, KeyError, ValueError):
             attention.withdraw_for_post(conn, args.reply, actor=author, reason=body)
     elif author.lower() == USER:
-        attention.resolve_for_ben_reply(
+        resolved_atts = attention.resolve_for_ben_reply(
             conn,
             parent_id=args.reply,
             thread_id=row["thread_id"],
             reply_post_id=row["id"],
             body=body,
         )
+        for r_it in resolved_atts:
+            if r_it.get("source_system") == "continuo.fm":
+                threading.Thread(
+                    target=lambda it=r_it, ans=body: attention.push_resolution_to_continuo(it, answer=ans, action="resolve"),
+                    daemon=True,
+                ).start()
     else:
         with contextlib.suppress(PermissionError, ValueError):
             attention.open_from_post(
@@ -9634,15 +9859,53 @@ def cmd_share(args) -> int:
     conn = connect()
     author, project, host, session_id = detect_meta(args.author)
     to_val = args.to if args.to is not None else USER
-    tags_raw = ask_ben_once(conn, args, to_val, args.title or "", args.note or "", author, f"share,{args.tags}" if args.tags else "share")
+    is_blind = bool(getattr(args, "blind", False))
+    is_ab = is_blind or bool(getattr(args, "ab", False))
+    strict_loudness = bool(getattr(args, "strict_loudness", False))
+    tags_base = ["share"]
+    if is_blind:
+        tags_base.append("blind")
+    elif is_ab:
+        tags_base.append("ab")
+    if args.tags:
+        tags_base.append(args.tags)
+    tags_seed = ",".join(tags_base)
+    note_raw = (args.note or "").strip()
+    if is_blind and not note_raw and not stdin_has_text():
+        note_raw = "Which sounds better?"
+    tags_raw = ask_ben_once(conn, args, to_val, args.title or "", note_raw, author, tags_seed)
     refuse_mix_hold(conn, args.paths, to_val, args.not_a_mix)
     refuse_jargon_audio_names(args.paths, author)
     said = refuse_hand_mixes(args.paths, args.not_a_mix)
-    refuse_claimed_approval(author, args.title or "", args.note or "", said, *map(file_names, args.paths))
-    staged = stage_paths(args.paths, name=args.name)
-    note = (args.note or "").strip()
+    refuse_claimed_approval(author, args.title or "", note_raw, said, *map(file_names, args.paths))
+    stage_name = args.name
+    if is_blind and not stage_name:
+        stage_name = (args.title or "").strip() or "blind-ab"
+    staged = stage_paths(args.paths, name=stage_name)
+    created_new_stage = not (
+        len(args.paths) == 1
+        and Path(args.paths[0]).expanduser().resolve().is_relative_to(share_root().resolve())
+    )
+    if is_ab:
+        try:
+            staged = prepare_ab_staging(
+                staged,
+                blind=is_blind,
+                strict_loudness=strict_loudness,
+                explicit_label=bool(args.name),
+                title_hint=args.title or "",
+            )
+        except SystemExit:
+            if created_new_stage:
+                stage_dir = share_root().resolve() / staged["slug"]
+                if stage_dir.is_dir():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
+    note = note_raw
     if note == "-" or (not note and stdin_has_text()):
         note = sys.stdin.read().strip()
+    if is_blind and not note:
+        note = "Which sounds better?"
     note = "\n".join(x for x in (note, said) if x)
     board_name = args.board or (norm_board(project) if project and project not in (Path.home().name, "Desktop", "tmp") else HOME_ROOM)
     refuse_removed_room(conn, args.board if args.reply else board_name, args.reply)
@@ -13138,13 +13401,19 @@ def cmd_serve(args) -> int:
                                 (ext_reply_id, int(row["id"]), source_in or "continuo", now_utc()),
                             )
                     if author_in.lower() == USER:
-                        attention.resolve_for_ben_reply(
+                        resolved_atts = attention.resolve_for_ben_reply(
                             conn,
                             parent_id=data.get("reply"),
                             thread_id=row["thread_id"],
                             reply_post_id=row["id"],
                             body=body_in,
                         )
+                        for r_it in resolved_atts:
+                            if r_it.get("source_system") == "continuo.fm":
+                                threading.Thread(
+                                    target=lambda it=r_it, ans=body_in: attention.push_resolution_to_continuo(it, answer=ans, action="resolve"),
+                                    daemon=True,
+                                ).start()
                     else:
                         with contextlib.suppress(PermissionError, ValueError):
                             attention.open_from_post(conn, row)
@@ -13189,12 +13458,15 @@ def cmd_serve(args) -> int:
                             return
                         reply_row = None
                         payload_obj = existing_item.get("payload") or {}
-                        post_id_ref = payload_obj.get("post_id")
-                        if not post_id_ref and str(existing_item.get("source_ref") or "").startswith("post:"):
-                            with contextlib.suppress(ValueError):
-                                post_id_ref = int(str(existing_item["source_ref"]).split(":", 1)[1])
+                        post_id_ref = attention.linked_post_id(existing_item)
                         if post_id_ref and (answer_txt or choice_txt) and data.get("post_reply", True):
                             reply_body = f"[{choice_txt}] {answer_txt}".strip() if (choice_txt and answer_txt and answer_txt.lower() != choice_txt.lower()) else (answer_txt or choice_txt)
+                            if payload_obj.get("blind"):
+                                reply_body = continuo_review._reveal_blind_answer(
+                                    reply_body,
+                                    {"choice": choice_txt, "body": answer_txt},
+                                    payload_obj,
+                                )
                             with contextlib.suppress(KeyError):
                                 reply_row = create_post_record(
                                     conn, board=None, title="", body=reply_body, author=USER,
@@ -13206,15 +13478,24 @@ def cmd_serve(args) -> int:
                         item = attention.resolve_item(
                             conn, auid, actor=actor_in, answer=answer_txt, choice=choice_txt, resolution=res_meta,
                         )
-                        if reply_row:
-                            attention.resolve_for_ben_reply(
-                                conn, parent_id=int(post_id_ref), thread_id=reply_row["thread_id"], reply_post_id=reply_row["id"], body=reply_row["body"],
-                            )
+                        pushed_uids = set()
                         if item.get("source_system") == "continuo.fm":
+                            pushed_uids.add(item["uid"])
                             threading.Thread(
                                 target=lambda it=item, ans=answer_txt, ch=choice_txt: attention.push_resolution_to_continuo(it, answer=ans, choice=ch, action="resolve"),
                                 daemon=True,
                             ).start()
+                        if reply_row:
+                            extra_resolved = attention.resolve_for_ben_reply(
+                                conn, parent_id=int(post_id_ref), thread_id=reply_row["thread_id"], reply_post_id=reply_row["id"], body=reply_row["body"],
+                            )
+                            for r_it in extra_resolved:
+                                if r_it.get("source_system") == "continuo.fm" and r_it["uid"] not in pushed_uids:
+                                    pushed_uids.add(r_it["uid"])
+                                    threading.Thread(
+                                        target=lambda it=r_it, ans=answer_txt, ch=choice_txt: attention.push_resolution_to_continuo(it, answer=ans, choice=ch, action="resolve"),
+                                        daemon=True,
+                                    ).start()
                     except PermissionError as exc:
                         self.send_bytes(403, "application/json", json.dumps({"error": str(exc)}).encode())
                         return
@@ -13229,6 +13510,10 @@ def cmd_serve(args) -> int:
                     reason_in = str(data.get("reason") or "dismissed").strip()
                     try:
                         item = attention.withdraw_item(conn, auid, actor=actor_in, reason=reason_in)
+                        linked_pid = attention.linked_post_id(item)
+                        if linked_pid > 0 and attention.is_human_actor(actor_in):
+                            with contextlib.suppress(PermissionError, KeyError, ValueError):
+                                attention.withdraw_for_post(conn, linked_pid, actor=actor_in, reason=reason_in)
                         if item.get("source_system") == "continuo.fm":
                             threading.Thread(
                                 target=lambda it=item, rsn=reason_in: attention.push_resolution_to_continuo(it, answer=rsn, action="withdraw"),
@@ -13696,6 +13981,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_share = sub.add_parser("share", aliases=["deliver", "drop"], help="stage into ~/Desktop/From Agents/ and post")
     p_share.add_argument("paths", nargs="+")
+    p_share.add_argument("--blind", action="store_true", help="shuffle & hide identities for a blind, gain-matched A/B listening test (<= 0.15 LU)")
+    p_share.add_argument("--ab", action="store_true", help="mark 2-clip pair as a loudness-matched A/B comparison (<= 0.15 LU)")
+    p_share.add_argument("--strict-loudness", action="store_true", help="refuse instead of auto-attenuating when A/B loudness differs by > 0.15 LU")
     p_share.add_argument("--not-a-mix", metavar="WHY")
     p_share.add_argument("-n", "--name")
     p_share.add_argument("-b", "--board", "-c", "--channel", dest="board")

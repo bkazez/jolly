@@ -465,6 +465,53 @@ def _collect_audio_files(attachments: list[dict], share_root_dir: Path) -> tuple
     return found, missing
 
 
+def _extract_ab_meta(attachments: list[dict]) -> dict:
+    """Read blind/A-B metadata (slots, reveal key, loudness match) from attachment files."""
+    blind = False
+    ab = False
+    blind_key: dict[str, str] = {}
+    slot_by_name: dict[str, str] = {}
+    lufs_diff_lu: float | None = None
+    gain_matched = False
+    audio_count = 0
+    for att in attachments:
+        for entry in att.get("files") or []:
+            name = str(entry.get("name") or "").strip()
+            ext = Path(name).suffix.lower()
+            if entry.get("kind") != "audio" and ext not in AUDIO_EXTS:
+                continue
+            audio_count += 1
+            if entry.get("blind"):
+                blind = True
+                ab = True
+            if entry.get("ab"):
+                ab = True
+            slot = str(entry.get("ab_slot") or "").strip().upper()
+            if slot in ("A", "B"):
+                slot_by_name[name] = slot
+                if entry.get("blind"):
+                    reveal = str(entry.get("blind_label") or entry.get("blind_filename") or "").strip()
+                    if reveal:
+                        blind_key[slot] = reveal
+            if entry.get("gain_matched"):
+                gain_matched = True
+            if lufs_diff_lu is None and entry.get("lufs_diff_lu") is not None:
+                try:
+                    lufs_diff_lu = float(entry["lufs_diff_lu"])
+                except (TypeError, ValueError):
+                    pass
+    if audio_count == 2:
+        ab = True
+    return {
+        "blind": blind,
+        "ab": ab,
+        "blind_key": blind_key,
+        "slot_by_name": slot_by_name,
+        "gain_matched": gain_matched,
+        "lufs_diff_lu": lufs_diff_lu,
+    }
+
+
 def _upload_track(
     cfg: dict[str, str],
     item_id: int,
@@ -571,10 +618,42 @@ def sync_share_post(
 
     raw_title = _derive_item_title(conn, post, attachments)
     raw_body = (post["body"] or "").strip()
-    track_names = [_track_display_and_order(fname, idx)[0] for idx, (fname, _) in enumerate(audio_files, start=1)]
-    prompt = extract_review_prompt(raw_title, raw_body, track_names)
+    ab_meta = _extract_ab_meta(attachments)
+    is_blind = bool(ab_meta["blind"])
+    is_ab = bool(ab_meta["ab"])
+    if is_blind:
+        track_names = [
+            ab_meta["slot_by_name"].get(fname) or ("A" if idx == 1 else "B")
+            for idx, (fname, _) in enumerate(audio_files, start=1)
+        ]
+        prompt = extract_review_prompt(raw_title, raw_body, track_names)
+        if not clean_client_note(raw_body):
+            prompt["question"] = "Which sounds better?"
+        prompt["choices"] = ["Prefer A", "Prefer B", "Same"]
+    else:
+        track_names = [_track_display_and_order(fname, idx)[0] for idx, (fname, _) in enumerate(audio_files, start=1)]
+        prompt = extract_review_prompt(raw_title, raw_body, track_names)
 
-    upsert_body = {
+    reply_context: dict = {
+        "kind": "chat",
+        "post_id": int(post["id"]),
+        "thread_id": int(post["thread_id"] or post["id"]),
+        "channel": post["channel"],
+        "author": post["author"],
+        "session_id": post["session_id"] or "",
+    }
+    if is_ab:
+        reply_context["ab"] = True
+    if is_blind:
+        reply_context["blind"] = True
+        if ab_meta["blind_key"]:
+            reply_context["blind_key"] = ab_meta["blind_key"]
+    if ab_meta["gain_matched"]:
+        reply_context["gain_matched"] = True
+        if ab_meta["lufs_diff_lu"] is not None:
+            reply_context["lufs_diff_lu"] = ab_meta["lufs_diff_lu"]
+
+    upsert_body: dict = {
         "source_id": f"board:post:{post['id']}",
         "source_kind": "chat",
         "title": prompt["title"],
@@ -584,16 +663,17 @@ def sync_share_post(
         "note": prompt["question"],
         "client_note": prompt["question"],
         "source_label": f"#{post['channel']} · #{post['id']}",
-        "reply_context": {
-            "kind": "chat",
-            "post_id": int(post["id"]),
-            "thread_id": int(post["thread_id"] or post["id"]),
-            "channel": post["channel"],
-            "author": post["author"],
-            "session_id": post["session_id"] or "",
-        },
+        "reply_context": reply_context,
         "status": "pending",
     }
+    if is_ab:
+        upsert_body["ab"] = True
+    if is_blind:
+        upsert_body["blind"] = True
+    if ab_meta["gain_matched"]:
+        upsert_body["gain_matched"] = True
+        if ab_meta["lufs_diff_lu"] is not None:
+            upsert_body["lufs_diff_lu"] = ab_meta["lufs_diff_lu"]
     status, resp = _http_json(
         "POST",
         f"{c['url']}/api/v1/review/items",
@@ -622,7 +702,11 @@ def sync_share_post(
         if not force_upload and stem_key in existing_stems:
             skipped_tracks.append(fname)
             continue
-        disp, sort_order = _track_display_and_order(fname, idx)
+        if is_blind:
+            slot = ab_meta["slot_by_name"].get(fname) or ("A" if idx == 1 else "B")
+            disp, sort_order = slot, (1 if slot == "A" else 2)
+        else:
+            disp, sort_order = _track_display_and_order(fname, idx)
         ok, up_resp = _upload_track(
             c, item_id, fname, fpath,
             display_name=disp, sort_order=sort_order, timeout=max(timeout, 120.0),
@@ -1483,6 +1567,25 @@ def _format_answer_for_board(reply_obj: dict) -> str:
     return " ".join(parts).strip() or body or choice
 
 
+def _reveal_blind_answer(formatted: str, reply_obj: dict, ctx: dict) -> str:
+    if not ctx.get("blind"):
+        return formatted
+    key = ctx.get("blind_key")
+    if not isinstance(key, dict) or not (key.get("A") and key.get("B")):
+        return formatted
+    choice = str(reply_obj.get("choice") or "").strip().lower()
+    low = formatted.lower()
+    if key["A"].lower() in low or key["B"].lower() in low:
+        return formatted
+    if choice in ("prefer a", "a") or low.startswith("[prefer a]"):
+        return f"{formatted} (A = {key['A']}, B = {key['B']})"
+    if choice in ("prefer b", "b") or low.startswith("[prefer b]"):
+        return f"{formatted} (B = {key['B']}, A = {key['A']})"
+    if choice == "same" or low.startswith("[same]"):
+        return f"{formatted} (A = {key['A']}, B = {key['B']})"
+    return formatted
+
+
 def pull_replies(
     conn: sqlite3.Connection,
     *,
@@ -1508,10 +1611,10 @@ def pull_replies(
     errors: list[dict] = []
     for r in resp.get("replies") or []:
         rid = r.get("id")
-        formatted = _format_answer_for_board(r)
         ctx = r.get("reply_context") or {}
         if not isinstance(ctx, dict):
             ctx = {}
+        formatted = _reveal_blind_answer(_format_answer_for_board(r), r, ctx)
         raw_pid = ctx.get("post_id")
         try:
             pid = int(raw_pid) if raw_pid is not None and not isinstance(raw_pid, bool) else 0

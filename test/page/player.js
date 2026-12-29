@@ -216,6 +216,125 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       && legPlay.t1 > legPlay.t0 + 0.1,
       { legDom, legPlay });
 
+    // Blind A/B room (#blindab): segmented A | B control, hidden labels before vote, no auto-advance on ended,
+    // one-tap vote posts revealed pick to thread and persists reveal across reload.
+    await page.setViewport({ width: 390, height: 844, ...(process.env.BROWSER === 'firefox' ? {} : { hasTouch: true, isMobile: true }) });
+    await page.goto(process.argv[2] + '#blindab');
+    await wait(400);
+    const blindBefore = await page.evaluate(() => {
+      const m = document.querySelector('.mix.is-blind');
+      if (!m) return null;
+      const seg = m.querySelector('.mix-takes.is-ab[role="tablist"]');
+      const tabs = [...m.querySelectorAll('.mix-take[role="tab"]')];
+      const votes = [...m.querySelectorAll('.mix-vote')];
+      const audios = [...m.querySelectorAll('audio')];
+      const small = [...m.querySelectorAll('button, input')].filter((b) => {
+        b.scrollIntoView({ block: 'center' });
+        const r = b.getBoundingClientRect();
+        return r.width < 43.5 || r.height < 43.5;
+      }).map((b) => `${b.className}:${b.textContent.trim()}(${Math.round(b.getBoundingClientRect().width)}x${Math.round(b.getBoundingClientRect().height)})`);
+      const wide = [...document.querySelectorAll('.stream *')].filter((e) => {
+        const r = e.getBoundingClientRect();
+        return r.width && r.right > innerWidth + 1;
+      }).map((e) => e.className || e.tagName);
+      return {
+        hasSeg: !!seg,
+        tabLabels: tabs.map((b) => b.textContent.trim()),
+        tabSelected: tabs.map((b) => b.getAttribute('aria-selected')),
+        prompt: m.querySelector('.mix-blind-prompt')?.textContent.trim() || '',
+        voteLabels: votes.map((b) => b.textContent.trim()),
+        domHtml: m.outerHTML,
+        cardText: document.querySelector('.msg')?.innerText || '',
+        audioSrcs: audios.map((a) => a.getAttribute('src') || ''),
+        small,
+        wide,
+      };
+    });
+    check('blind A/B renders segmented A | B control, neutral prompt, 44px+ vote buttons, and leaks zero real identities before vote',
+      blindBefore
+      && blindBefore.hasSeg
+      && JSON.stringify(blindBefore.tabLabels) === JSON.stringify(['A', 'B'])
+      && JSON.stringify(blindBefore.tabSelected) === JSON.stringify(['true', 'false'])
+      && blindBefore.prompt === 'Which sounds better?'
+      && JSON.stringify(blindBefore.voteLabels) === JSON.stringify(['Prefer A', 'Prefer B', 'Same'])
+      && !/secret|warm|bright/i.test(blindBefore.domHtml)
+      && !/secret|warm|bright/i.test(blindBefore.cardText)
+      && !blindBefore.small.length && !blindBefore.wide.length,
+      blindBefore);
+
+    // Toggle segmented A -> B and verify aria-selected + time-aligned switch, then play to end and assert NO auto-advance.
+    await tap('.mix.is-blind .mix-play');
+    await wait(500);
+    await tap('.mix.is-blind [data-take="1"]');
+    await wait(1400);
+    const afterSwitch = await page.evaluate(() => {
+      const m = document.querySelector('.mix.is-blind');
+      const tabs = [...m.querySelectorAll('.mix-take[role="tab"]')];
+      const audios = [...m.querySelectorAll('audio')];
+      return {
+        on: m.dataset.on,
+        selected: tabs.map((b) => b.getAttribute('aria-selected')),
+        aPaused: audios[0].paused,
+        bRunning: !audios[1].paused && !audios[1].muted,
+        bTime: audios[1].currentTime,
+      };
+    });
+    check('blind segmented A -> B toggles aria-selected and switches playback cleanly at timestamp',
+      afterSwitch.on === '1'
+      && JSON.stringify(afterSwitch.selected) === JSON.stringify(['false', 'true'])
+      && afterSwitch.aPaused && afterSwitch.bRunning && afterSwitch.bTime > 0.4,
+      afterSwitch);
+
+    // Seek near end of 4.5s clip and wait past EOF: must stop cleanly with ZERO auto-advance to A or any other player.
+    await page.evaluate(() => {
+      const audios = [...document.querySelectorAll('.mix.is-blind audio')];
+      audios[1].currentTime = Math.max(0, (audios[1].duration || 4.5) - 0.15);
+    });
+    await wait(650);
+    const afterEnd = await page.evaluate(() => {
+      const all = [...document.querySelectorAll('audio')];
+      return {
+        anyPlaying: all.some((a) => !a.paused),
+        endedB: document.querySelectorAll('.mix.is-blind audio')[1].ended,
+        aTime: document.querySelectorAll('.mix.is-blind audio')[0].currentTime,
+        on: document.querySelector('.mix.is-blind').dataset.on,
+      };
+    });
+    check('blind A/B stops at clip end with zero auto-advance to next track',
+      !afterEnd.anyPlaying && afterEnd.endedB && afterEnd.on === '1',
+      afterEnd);
+
+    // Click Prefer A -> posts revealed pick straight to thread, shows inline reveal, persists across reload.
+    await tap('.mix.is-blind [data-blind-vote="Prefer A"]');
+    await wait(600);
+    const afterVote = await page.evaluate(() => {
+      const m = document.querySelector('.mix.is-blind');
+      const reveal = m.querySelector('.mix-reveal')?.textContent || '';
+      const hasVotes = !!m.querySelector('.mix-votes');
+      const msgs = [...document.querySelectorAll('.msg .msg-body')].map((el) => el.textContent.trim());
+      return { reveal, hasVotes, msgs };
+    });
+    check('tapping Prefer A posts revealed pick to thread and reveals A/B identities inline',
+      !afterVote.hasVotes
+      && /Prefer A/.test(afterVote.reveal)
+      && /secret warm/i.test(afterVote.reveal)
+      && /secret bright/i.test(afterVote.reveal)
+      && afterVote.msgs.some((t) => /Prefer A/.test(t) && /secret warm/i.test(t)),
+      afterVote);
+
+    await page.reload({ waitUntil: 'networkidle0' });
+    await wait(350);
+    const afterReload = await page.evaluate(() => {
+      const m = document.querySelector('.mix.is-blind');
+      return {
+        hasVotes: !!m?.querySelector('.mix-votes'),
+        reveal: m?.querySelector('.mix-reveal')?.textContent || '',
+      };
+    });
+    check('blind A/B reveal persists cleanly across page reload',
+      !afterReload.hasVotes && /Prefer A/.test(afterReload.reveal) && /secret warm/i.test(afterReload.reveal),
+      afterReload);
+
     // Desktop local (1280x800, fine pointer, 127.0.0.1): Finder IS visible and succeeds on Unicode path via /api/open-finder
     await page.setViewport({ width: 1280, height: 800, ...(process.env.BROWSER === 'firefox' ? {} : { hasTouch: false, isMobile: false }) });
     await page.goto(process.argv[2] + '#vidroom');

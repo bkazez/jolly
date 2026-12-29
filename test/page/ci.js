@@ -126,6 +126,7 @@ const check = (what, ok, detail) => {
         headH: Math.round(cv.querySelector('.ci-head').getBoundingClientRect().height),
         hasRunners: !!document.querySelector('#ci-runners, .ci-runner-row'),
         ownerRowCount: cv.querySelectorAll('.ci-owner-row').length,
+        sumHs: [...cv.querySelectorAll('.ci-row > .ci-summary')].map((r) => Math.round(r.getBoundingClientRect().height)),
         rowHs: [...cv.querySelectorAll('.ci-row')].map((r) => Math.round(r.getBoundingClientRect().height)),
         maxLinesPerRow: Math.max(...[...cv.querySelectorAll('.ci-row .ci-summary')].map((btn) => {
           const topR = btn.querySelector('.ci-proj-top').getBoundingClientRect();
@@ -150,26 +151,28 @@ const check = (what, ok, detail) => {
       return { before, afterLong, afterFlip };
     });
     const allSame = (arr) => arr.length > 0 && arr.every((v) => v === arr[0]);
-    check('desktop CI omits hardware runners list, caps every collapsed row to <=2 lines (<=54px) with 0 px shift on long text and status flips (#6172, #6870)',
+    check('desktop CI omits hardware runners list, caps every collapsed summary row to <=2 lines (<=54px) with 0 px shift on long text and status flips (#6172, #6870)',
       !desktopStability.before.hasRunners
       && desktopStability.before.ownerRowCount === 0
       && desktopStability.before.maxLinesPerRow <= 2
       && desktopStability.afterLong.maxLinesPerRow <= 2
-      && allSame(desktopStability.before.rowHs) && desktopStability.before.rowHs[0] <= 54
+      && allSame(desktopStability.before.sumHs) && desktopStability.before.sumHs[0] <= 54
       && desktopStability.before.headH === desktopStability.afterLong.headH
+      && JSON.stringify(desktopStability.before.sumHs) === JSON.stringify(desktopStability.afterLong.sumHs)
+      && JSON.stringify(desktopStability.before.sumHs) === JSON.stringify(desktopStability.afterFlip.sumHs)
       && JSON.stringify(desktopStability.before.rowHs) === JSON.stringify(desktopStability.afterLong.rowHs)
       && JSON.stringify(desktopStability.before.rowHs) === JSON.stringify(desktopStability.afterFlip.rowHs),
       desktopStability);
 
-    // 2. Expand green project (demo-guitar), verify assertions + Promote -> b -> c works live
+    // 2. Expand green project (demo-guitar), verify assertions + inline sentinel audio player + Promote -> b -> c works live
     await page.evaluate(() => document.querySelector('#ci-view .ci-summary[data-ci-toggle="demo-guitar"]')?.click());
     await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-detail');
     const demo_guitarBefore = await page.evaluate(() => {
       const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]');
       const adv = row.querySelector('[data-ci-advance="demo-guitar"]');
       const asserts = [...row.querySelectorAll('.ci-assert-id')].map((el) => el.textContent.trim());
-      const audioEl = row.querySelector('.ci-audio audio');
-      const audioBox = row.querySelector('.ci-audio');
+      const audioEl = row.querySelector('.ci-sentinel-player audio');
+      const audioBox = row.querySelector('.ci-sentinel-row');
       return {
         stage: row.querySelector('.ci-col-stage').textContent.trim(),
         advEnabled: !!adv && !adv.disabled,
@@ -177,7 +180,7 @@ const check = (what, ok, detail) => {
         asserts,
         detailLeftBorder: getComputedStyle(row.querySelector('.ci-detail')).borderLeftWidth,
         audioSrc: audioEl?.getAttribute('src') || '',
-        audioCount: row.querySelectorAll('.ci-audio audio').length,
+        audioCount: row.querySelectorAll('.ci-sentinel-player audio').length,
         audioLeftBorder: audioBox ? getComputedStyle(audioBox).borderLeftWidth : '',
       };
     });
@@ -192,15 +195,15 @@ const check = (what, ok, detail) => {
     await page.evaluate(() => {
       const cv = document.getElementById('ci-view');
       const row = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"]');
-      const btn = row.querySelector('.ci-audio .mix-play');
+      const btn = row.querySelector('.ci-sentinel-player .mix-play');
       const maxScroll = Math.max(0, cv.scrollHeight - cv.clientHeight);
       cv.scrollTop = Math.min(maxScroll, Math.max(60, btn.offsetTop - 40));
-      window._ciTestAudio = row.querySelector('.ci-audio audio');
+      window._ciTestAudio = row.querySelector('.ci-sentinel-player audio');
       window._ciScrollBeforePlay = cv.scrollTop;
-      window._ciAudioBoxHBefore = Math.round(row.querySelector('.ci-audio').getBoundingClientRect().height);
+      window._ciAudioBoxHBefore = Math.round(row.querySelector('.ci-sentinel-row').getBoundingClientRect().height);
     });
     const playBox = await page.evaluate(() => {
-      const btn = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-audio .mix-play');
+      const btn = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player .mix-play');
       const r = btn.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
     });
@@ -210,7 +213,7 @@ const check = (what, ok, detail) => {
       const cv = document.getElementById('ci-view');
       const row = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"]');
       const scrollAfterPlay = cv.scrollTop;
-      const a1 = row.querySelector('.ci-audio audio');
+      const a1 = row.querySelector('.ci-sentinel-player audio');
       const t1 = a1 ? a1.currentTime : 0;
       // Trigger live poll tick with changing runner/summary text while playing
       if (DATA.ci.runners && DATA.ci.runners.length) DATA.ci.runners[0].reason = `tick ${Date.now()} `.repeat(6);
@@ -219,7 +222,7 @@ const check = (what, ok, detail) => {
       renderCi();
       await refreshCi();
       await new Promise((r) => setTimeout(r, 350));
-      const a2 = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-audio audio');
+      const a2 = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
       return {
         scrollBeforePlay: window._ciScrollBeforePlay,
         scrollAfterPlay,
@@ -231,7 +234,7 @@ const check = (what, ok, detail) => {
         t2: a2 ? a2.currentTime : 0,
         dur: a2 ? a2.duration : 0,
         audioBoxHBefore: window._ciAudioBoxHBefore,
-        audioBoxHAfter: Math.round(document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-audio').getBoundingClientRect().height),
+        audioBoxHAfter: Math.round(document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-row').getBoundingClientRect().height),
       };
     });
     check('tapping Play while scrolled down keeps scroll position fixed, keeps audio box height invariant, and survives live /api/ci polls without pausing (#6036, #6172)',
@@ -244,7 +247,7 @@ const check = (what, ok, detail) => {
       && afterPlayAndPoll.t1 > 0.05 && afterPlayAndPoll.t2 > afterPlayAndPoll.t1 && afterPlayAndPoll.dur > 1.0
       && afterPlayAndPoll.audioBoxHBefore === afterPlayAndPoll.audioBoxHAfter,
       afterPlayAndPoll);
-    await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-audio .mix-play')?.click());
+    await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player .mix-play')?.click());
 
     await page.evaluate(() => document.querySelector('#ci-view [data-ci-advance="demo-guitar"]')?.click());
     await page.waitForFunction(() => {
@@ -286,8 +289,8 @@ const check = (what, ok, detail) => {
       const adv = row.querySelector('[data-ci-advance="demo-piano"]');
       const fix = row.querySelector('[data-ci-fix]');
       const failText = row.querySelector('.ci-assert-item.fail')?.innerText || '';
-      const audioSrcs = [...row.querySelectorAll('.ci-audio audio')].map((a) => a.getAttribute('src'));
-      const takes = [...row.querySelectorAll('.ci-audio .mix-take')].map((b) => b.textContent.trim());
+      const audioSrcs = [...row.querySelectorAll('.ci-sentinel-player audio')].map((a) => a.getAttribute('src'));
+      const takes = [...row.querySelectorAll('.ci-sentinel-player .mix-take')].map((b) => b.textContent.trim());
       return {
         advDisabled: !!adv && adv.disabled,
         hasFix: !!fix && !fix.disabled,
@@ -296,11 +299,11 @@ const check = (what, ok, detail) => {
         takes,
       };
     });
-    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and renders Latest vs Baseline A/B audio (#6036)',
+    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and renders Mix vs Baseline A/B audio (#6036)',
       brianBefore.advDisabled && brianBefore.hasFix
       && brianBefore.failText.includes('verify_coverage_low') && brianBefore.failText.includes('cno mix')
       && JSON.stringify(brianBefore.audioSrcs) === JSON.stringify(['/api/ci/audio/ci-demo-piano-a-fail1', '/api/ci/audio/ci-demo-piano-a-base0'])
-      && brianBefore.takes.length === 2 && brianBefore.takes[0].startsWith('Latest') && brianBefore.takes[1].startsWith('Baseline'),
+      && brianBefore.takes.length === 2 && brianBefore.takes[0] === 'Mix' && brianBefore.takes[1].startsWith('Baseline'),
       brianBefore);
 
     await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] [data-ci-fix]')?.click());
@@ -324,7 +327,7 @@ const check = (what, ok, detail) => {
       const view = document.getElementById('ci-view');
       const collapsedRowHs = [...view.querySelectorAll('.ci-row')]
         .filter((r) => !r.querySelector('.ci-detail'))
-        .map((r) => Math.round(r.getBoundingClientRect().height));
+        .map((r) => Math.round(r.querySelector(':scope > .ci-summary').getBoundingClientRect().height));
       const hasRunners = !!document.querySelector('#ci-runners, .ci-runner-row');
       const btns = [...view.querySelectorAll('button:not([disabled])')].map((b) => {
         const r = b.getBoundingClientRect();
@@ -350,22 +353,21 @@ const check = (what, ok, detail) => {
       mobile);
 
     // Mobile scroll + Play + live refresh stability (#6172)
-    await page.evaluate(() => document.querySelector('#ci-view .ci-summary[data-ci-toggle="demo-guitar"]')?.click());
-    await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-audio .mix-play');
+    await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player .mix-play');
     const mobilePlayScroll = await page.evaluate(async () => {
       const cv = document.getElementById('ci-view');
       cv.scrollTop = Math.max(0, cv.scrollHeight - cv.clientHeight);
       const beforeTop = cv.scrollTop;
-      const playBtn = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-audio .mix-play');
+      const playBtn = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player .mix-play');
       const playRect = playBtn.getBoundingClientRect();
-      const a0 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-audio audio');
+      const a0 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
       playBtn.click();
       await new Promise((r) => setTimeout(r, 350));
       const afterPlayTop = cv.scrollTop;
       await refreshCi();
       await new Promise((r) => setTimeout(r, 250));
       const afterPollTop = cv.scrollTop;
-      const a1 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-audio audio');
+      const a1 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
       const playing = !!a1 && !a1.paused;
       playBtn.click();
       return {
