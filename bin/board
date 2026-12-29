@@ -4703,6 +4703,72 @@ def cmd_ci(args) -> int:
     return 0
 
 
+_CI_ORDER_DUP_RE = re.compile(
+    r"(?:"
+    r"\bstage\s+[abc]\s+(?:delivery|deliver|mix|run|build|promotion)\b"
+    r"|\bpromote\b[^.\n]{0,40}\bstage\s+[bc]\b"
+    r"|\brun\b[^.\n]{0,40}\bthrough\s+mix\s+ci\b"
+    r"|\bfull[- ]?(?:album|concert|recital|record)\b[^.\n]{0,60}\b(?:mix|deliver(?:y|ed)?|stage\s+c|continuo\.fm)\b"
+    r"|\b(?:mix|re-?mix)\s+(?:the\s+)?(?:whole|full|rest\s+of(?:\s+the)?)\s+(?:album|concert|recital|cd|program|record)\b"
+    r"|\b(?:deliver(?:y|ed|ing)?|upload(?:ed|ing)?)\b[^.\n]{0,60}\bcontinuo\.fm\b"
+    r")",
+    re.I,
+)
+_CI_ORDER_INFRA_RE = re.compile(
+    r"(?:"
+    r"^\s*mix\s+ci\b"
+    r"|\bmix_ci\.py\b"
+    r"|\bboard\s+ci\b"
+    r"|\bci\s+stage\s+c\b"
+    r"|\bauto-delivery\b"
+    r"|\bci_mix_sentinels\b"
+    r")",
+    re.I,
+)
+
+
+def check_order_duplicates_mix_ci(conn: sqlite3.Connection, title: str, deliverable: str = "") -> str | None:
+    """Return an error message if an Order tries to manually perform mixing/delivery owned by Mix CI."""
+    t_str = (title or "").strip()
+    d_str = (deliverable or "").strip()
+    if not t_str and not d_str:
+        return None
+    if _CI_ORDER_INFRA_RE.search(t_str):
+        return None
+    combined = f"{t_str}\n{d_str}"
+    if not _CI_ORDER_DUP_RE.search(combined):
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT slug, name, repo, stage, deliver_share FROM ci_projects WHERE status = 'active'"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    low = combined.lower()
+    matched = None
+    for row in rows:
+        slug = str(row["slug"] or "").strip().lower()
+        name = str(row["name"] or "").strip().lower()
+        repo = str(row["repo"] or "").strip().lower()
+        share = str(row["deliver_share"] or "").strip().lower()
+        candidates = [c for c in (slug, slug.replace("-", " "), name, repo, repo.split("/")[-1] if repo else "", share) if len(c) >= 4]
+        if any(re.search(rf"(?<![a-z0-9]){re.escape(c)}(?![a-z0-9])", low) for c in candidates):
+            matched = row
+            break
+    if not matched:
+        return None
+    slug = matched["slug"]
+    stage = matched["stage"] or "a"
+    return (
+        f"board order add: refusing to create a manual mixing/delivery Order for Mix CI project '{slug}' "
+        f"(active, stage={stage}).\n"
+        f"Mix CI already owns mixing, promotion, and continuo.fm delivery. Instead:\n"
+        f"  - Intent/edit change: push a declarative .cno commit to origin/main (Mix CI picks it up automatically)\n"
+        f"  - Promote & auto-deliver: board ci register {slug} --stage c --deliver-auto\n"
+        f"  - Non-CI work only (master sequencing, editing, upstream DSP): pass --allow-ci-work \"WHY\""
+    )
+
+
 def cmd_order(args) -> int:
     action = args.order_action
     if action == "ls":
@@ -4749,6 +4815,13 @@ def cmd_order(args) -> int:
                 except ValueError as exc:
                     sys.exit(f"board order add: --eta {exc}")
             note = (getattr(args, "note", "") or "").strip()
+            allow_ci_work = (getattr(args, "allow_ci_work", "") or "").strip()
+            if allow_ci_work:
+                note = f"{note} [ci-override: {allow_ci_work}]".strip() if note else f"[ci-override: {allow_ci_work}]"
+            else:
+                dup_err = check_order_duplicates_mix_ci(conn, args.title.strip(), (args.deliverable or "").strip())
+                if dup_err:
+                    sys.exit(dup_err)
             with conn:
                 cur = conn.execute(
                     """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd, status, host, room, note, eta_at, created_at, updated_at)
@@ -13077,6 +13150,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_add.add_argument("--room", "-b", default="")
     o_add.add_argument("--note", default="", help="short inline scheduling or waiting reason (e.g. 'Scheduled: surplus budget only')")
     o_add.add_argument("--eta", default="", help="expected completion time (e.g. '+20m', '14:30 PST')")
+    o_add.add_argument("--allow-ci-work", default="", help="explicit non-empty reason permitting an Order on a Mix CI project when non-CI work is genuinely needed")
     o_add.add_argument("--json", action="store_true")
     o_ls = osub.add_parser("ls", help="list orders (reconciling dead workers -> open)")
     o_ls.add_argument("--all", action="store_true")

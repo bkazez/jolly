@@ -6327,4 +6327,58 @@ with tempfile.TemporaryDirectory() as atmp:
         peer_all_2,
     )
 
+# 32. Deterministic Mix CI anti-duplication guard in `board order add` (#7086, #7092)
+with tempfile.TemporaryDirectory() as ci_guard_tmp:
+    ci_guard_env = {**os.environ, "BOARD_DB": str(Path(ci_guard_tmp) / "ci-guard.db"), "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1"}
+    run(ci_guard_env, "ci", "register", "brian", "--name", "Brian & Ben", "--repo", "bkazez/music-2026-01-11-brian",
+        "--file", "2026-01-11 Brian.cno", "--stage", "a", "--deliver-set", "masters", "--deliver-share", "tours-songs")
+    # Must-reject: bespoke Stage C / full-album mix & delivery Order on an active CI project
+    r_dup_stage_c = run(
+        ci_guard_env, "order", "add",
+        "Brian & Ben album (tours-songs): full-album 12% hall Stage C delivery",
+        "--deliverable", "Deliver full album to continuo.fm/benkazez/tours-songs",
+        expect_ok=False,
+    )
+    r_dup_mix_rest = run(
+        ci_guard_env, "order", "add",
+        "Brian: mix the rest of the album",
+        "--deliverable", "Full album mixed",
+        expect_ok=False,
+    )
+    check("board order add rejects manual Stage C / full-album mixing orders for active Mix CI projects (#7092)",
+          r_dup_stage_c.returncode != 0 and "board ci register brian --stage c --deliver-auto" in r_dup_stage_c.stderr
+          and r_dup_mix_rest.returncode != 0 and "Mix CI project 'brian'" in r_dup_mix_rest.stderr,
+          {"stage_c": (r_dup_stage_c.returncode, r_dup_stage_c.stderr), "mix_rest": (r_dup_mix_rest.returncode, r_dup_mix_rest.stderr)})
+    # Must-allow: non-CI master sequencing/editing, Mix CI red fixers, CI infra orders, and explicit --allow-ci-work
+    r_ok_seq = run(
+        ci_guard_env, "order", "add",
+        "Brian CD: create new Final CD master sequence with clean room tone between tracks",
+        "--deliverable", "New Final CD master sequence ordered for musical variety with clean room tone gaps pushed to origin/main",
+        "--json",
+    )
+    r_ok_red = run(
+        ci_guard_env, "order", "add",
+        "Mix CI red (brian stage a): verify_balance_miss",
+        "--deliverable", "Fix upstream cno root cause",
+        "--json",
+    )
+    r_ok_infra = run(
+        ci_guard_env, "order", "add",
+        "Mix CI Stage C: wire continuo.fm auto-delivery for brian",
+        "--deliverable", "Extend mix_ci.py for multi-master Stage C",
+        "--json",
+    )
+    r_ok_override = run(
+        ci_guard_env, "order", "add",
+        "Brian: full-album Stage C delivery with manual Gmail follow-up",
+        "--deliverable", "Deliver and email",
+        "--allow-ci-work", "Includes manual non-CI follow-up",
+        "--json",
+    )
+    ov_obj = json.loads(r_ok_override.stdout)
+    check("board order add permits non-CI master sequencing, CI red fixers, CI infra orders, and explicit --allow-ci-work",
+          r_ok_seq.returncode == 0 and r_ok_red.returncode == 0 and r_ok_infra.returncode == 0
+          and r_ok_override.returncode == 0 and "[ci-override: Includes manual non-CI follow-up]" in ov_obj.get("note", ""),
+          {"ov": ov_obj})
+
 sys.exit(1 if failures else 0)
