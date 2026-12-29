@@ -136,6 +136,14 @@ def state_path(uuid, env=None):
     return state_dir(env) / f"{safe}.json"
 
 
+def is_running(name="iTerm2"):
+    """Is a process with exactly this name running? `-a`: macOS pgrep leaves out its own ancestors, and iTerm2 is one of every tab's."""
+    try:
+        return subprocess.run(["pgrep", "-a", "-x", name], capture_output=True, timeout=2).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def close_marker_path(uuid, env=None):
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", uuid)
     return state_dir(env) / f"{safe}.close.json"

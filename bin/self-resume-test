@@ -387,7 +387,7 @@ with tempfile.TemporaryDirectory(prefix="sr-mig-") as mtmp:
     close_log = mp / "close-tab.log"
     fake_close = make_exec(
         mp / "fake-close-tab",
-        f'python3 -c "import json,sys; open({str(close_log)!r}, \'w\').write(json.dumps(sys.argv[1:]))" "$@"\nexit 0\n',
+        f'python3 -c "import json,sys; open({str(close_log)!r}, \'w\').write(json.dumps(sys.argv[1:])); print(json.dumps(dict(closed=[], scheduled=[dict(session_id=sys.argv[-1])])))" "$@"\nexit 0\n',
     )
     iterm_mig_env = {
         **base_mig_env,
@@ -406,7 +406,7 @@ with tempfile.TemporaryDirectory(prefix="sr-mig-") as mtmp:
         env=iterm_mig_env, capture_output=True, text=True,
     )
     check("self-resume passes explicit --session to close-tab on handoff and skips it with --no-close",
-          r_close_yes.returncode == 0 and close_args == ["--session", "ITERM-OLD-999"]
+          r_close_yes.returncode == 0 and close_args == ["--json", "--session", "ITERM-OLD-999"]
           and r_close_no.returncode == 0 and not close_log.exists(),
           {"yes": r_close_yes.returncode, "args": close_args, "no": r_close_no.returncode, "no_exists": close_log.exists()})
 
@@ -583,6 +583,7 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
     fake_close.write_text(
         "#!/usr/bin/env python3\nimport json, sys\n"
         f"open({str(close_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        "print(json.dumps({'closed': [], 'scheduled': [{'session_id': s} for s in sys.argv[-1:] if 'NOTHING_CLOSES' not in __import__('os').environ]}))\n"
     )
     fake_close.chmod(0o755)
 
@@ -616,6 +617,15 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
     ok_args = json.loads(close_log.read_text()) if close_log.is_file() else []
     ok_marker = (title_dir / "ORIG-TAB-777.close.json").is_file()
 
+    # close-tab exits 0 but closed nothing: say so, never "closing old iTerm2 tab"
+    r_none = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--timeout", "2", "--tool", "agy", "Verify bidirectional handoff closes origin"],
+        env={**base_e2e_env, "NOTHING_CLOSES": "1"}, capture_output=True, text=True,
+    )
+    check("self-resume reports an old tab that close-tab did not close",
+          r_none.returncode != 0 and "was not closed" in r_none.stderr and "closing old" not in r_none.stdout,
+          (r_none.returncode, r_none.stdout, r_none.stderr))
+
     # Negative direction (control): new tab never shows expected prompt -> exits non-zero, does NOT close origin tab or write marker
     close_log.unlink(missing_ok=True)
     (title_dir / "ORIG-TAB-777.close.json").unlink(missing_ok=True)
@@ -627,7 +637,7 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
     fail_called = close_log.exists()
     fail_marker = (title_dir / "ORIG-TAB-777.close.json").exists()
     check("BIDIRECTIONAL iTerm2 self-resume closes origin tab when destination starts and keeps it open when destination fails",
-          r_ok.returncode == 0 and ok_args == ["--session", "ORIG-TAB-777"] and ok_marker
+          r_ok.returncode == 0 and ok_args == ["--json", "--session", "ORIG-TAB-777"] and ok_marker
           and r_fail.returncode != 0 and not fail_called and not fail_marker,
           {"ok": (r_ok.returncode, ok_args, ok_marker, r_ok.stderr), "fail": (r_fail.returncode, fail_called, fail_marker, r_fail.stderr)})
 

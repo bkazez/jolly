@@ -603,7 +603,7 @@ def build_tab_command(shell_bin: str, launcher_path: str) -> str:
 def _list_iterm_session_ttys() -> list[dict[str, str]]:
     """Lightweight iTerm2 session_id + tty lookup (zero scrollback scraping)."""
     try:
-        if subprocess.run(["pgrep", "-x", "iTerm2"], capture_output=True, timeout=2).returncode != 0:
+        if not iterm_tab_title.is_running():
             return []
         res = subprocess.run(["osascript", "-e", ITERM_SESSIONS_TTY_MAP], capture_output=True, text=True, timeout=4)
         if res.returncode != 0:
@@ -940,6 +940,22 @@ def schedule_tmux_pane_close(pane_id: str, delay: float = 3.0) -> None:
     )
 
 
+def close_old_tab(session_id: str, reason: str) -> None:
+    """Schedule the old tab's close, and exit with an error unless close-tab names it as scheduled or closed."""
+    with contextlib.suppress(OSError):
+        iterm_tab_title.write_close_marker(session_id, delay=3.0, reason=reason)
+    close_bin = Path(os.environ.get("SELF_RESUME_CLOSE_TAB") or (BIN_DIR / "close-tab"))
+    res = subprocess.run([str(close_bin), "--json", "--session", session_id], capture_output=True, text=True)
+    try:
+        said = json.loads(res.stdout)
+        done = {t["session_id"] for key in ("scheduled", "closed") for t in said[key]}
+    except (ValueError, KeyError, TypeError):
+        done = set()
+    if res.returncode != 0 or session_id not in done:
+        sys.exit(f"self-resume: the new session is running, but the old tab {session_id} was not closed: {(res.stderr or res.stdout).strip()}")
+    print("self-resume: closing old iTerm2 tab in 3s without confirmation.")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Open a fresh agent tab with a resume prompt and close the old tab.")
     ap.add_argument("prompt", nargs="*", help="Resume prompt text (or use --prompt-file / stdin)")
@@ -1056,13 +1072,7 @@ def main(argv: list[str] | None = None) -> int:
                     schedule_tmux_pane_close(os.environ["TMUX_PANE"])
                     print("self-resume: closing old tmux pane in 3s.")
                 elif owner_iterm_id:
-                    with contextlib.suppress(OSError):
-                        iterm_tab_title.write_close_marker(owner_iterm_id, delay=3.0, reason="self-resume-homebase")
-                    close_bin = Path(os.environ.get("SELF_RESUME_CLOSE_TAB") or (BIN_DIR / "close-tab"))
-                    close_res = subprocess.run([str(close_bin), "--session", owner_iterm_id], capture_output=True, text=True)
-                    if close_res.returncode != 0:
-                        sys.exit(f"self-resume: handed off to homebase, but close-tab failed: {close_res.stderr.strip()}")
-                    print("self-resume: closing old iTerm2 tab in 3s without confirmation.")
+                    close_old_tab(owner_iterm_id, "self-resume-homebase")
             return 0
 
     if not os.path.isdir(cwd):
@@ -1137,13 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.exit(f"self-resume: new iTerm2 tab ({new_sid}) never showed {expect!r} within {args.timeout}s; keeping old tab open")
         print(f"self-resume: new {tool} tab ({new_sid}) started and took the prompt.")
         if not args.no_close:
-            with contextlib.suppress(OSError):
-                iterm_tab_title.write_close_marker(owner_iterm_id, delay=3.0, reason="self-resume")
-            close_bin = Path(os.environ.get("SELF_RESUME_CLOSE_TAB") or (BIN_DIR / "close-tab"))
-            close_res = subprocess.run([str(close_bin), "--session", owner_iterm_id], capture_output=True, text=True)
-            if close_res.returncode != 0:
-                sys.exit(f"self-resume: new tab is running, but close-tab failed: {close_res.stderr.strip()}")
-            print("self-resume: closing old iTerm2 tab in 3s without confirmation.")
+            close_old_tab(owner_iterm_id, "self-resume")
         return 0
 
     with contextlib.suppress(OSError):

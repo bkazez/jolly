@@ -618,4 +618,14 @@ with tempfile.TemporaryDirectory(prefix="close-tab-test-") as tmp:
           and not Path(as_calls[0]["path"]).exists(),
           {"ok": r_as_ok, "miss": r_as_miss, "calls": as_calls})
 
+# 10. iTerm2 is an ancestor of every shell in its tabs, and macOS pgrep leaves ancestors out unless asked
+with tempfile.TemporaryDirectory(prefix="ct-anc-") as atmp:
+    shell = Path(atmp) / f"fkTerm{os.getpid()}"
+    shell.symlink_to("/bin/bash")
+    probe = f"import sys; sys.path.insert(0, {str(BIN.parent.parent / 'lib')!r}); import iterm_tab_title as t; print(t.is_running({shell.name!r}))"
+    r_in = subprocess.run([str(shell), "-c", '"$0" -c "$1"; true', sys.executable, probe], capture_output=True, text=True)
+    r_out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    check("is_running sees a program that is its own ancestor, and not one that is not running",
+          (r_in.stdout.strip(), r_out.stdout.strip()) == ("True", "False"), (r_in, r_out))
+
 sys.exit(1 if failures else 0)
