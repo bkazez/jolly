@@ -24,6 +24,8 @@ import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+
+from jolly_identity import USER
 from typing import Any, Callable
 
 CI_SCHEMA_SQL = """
@@ -4395,7 +4397,7 @@ def _build_fixer_prompt(group: dict[str, Any], order_id: int, *, slot: dict[str,
         else ""
     )
     share_step = (
-        "Once green, ALWAYS attach the passing Stage a audio clip to your delivery post so `@ben` can hear "
+        f"Once green, ALWAYS attach the passing Stage a audio clip to your delivery post so `@{USER}` can hear "
         "whether the mix goals themselves sound right (never just report 'passes CI cleanly' without audio): "
         "copy `~/.cache/board-mix-ci/renders/<uid>.wav` (using `uid` from the verify JSON) into a temp folder "
         "with a plain-English name (e.g. `01-<project>-ci-passing.wav`) and share it via `board share` with "
@@ -4434,7 +4436,7 @@ def _build_fixer_prompt(group: dict[str, Any], order_id: int, *, slot: dict[str,
         f"1. Follow `board` skill; set `board worker eta` early.\n"
         f"2. Before touching mix goals or plugins, inspect git log, sequences, and `render_set`: if the repo already "
         f"contains a finished custom/binaural/alternate master sequence and CI was pointed at an older sequence, DO NOT "
-        f"overwrite it — pause CI (`board ci register {slug} --status paused`) or retarget CI, and explain plainly to `@ben`.\n"
+        f"overwrite it — pause CI (`board ci register {slug} --status paused`) or retarget CI, and explain plainly to `@{USER}`.\n"
         f"3. Otherwise diagnose & fix the project/mix issue cleanly (no hand-mix hacks), push to the project repo's `origin/main`.\n"
         f"4. Verify green with: {verify_cmds}\n"
         f"5. {share_step}"
