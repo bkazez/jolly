@@ -86,6 +86,11 @@ Every test script runs standalone with isolated temp state and zero external ser
 ./bin/tab-title-test
 ```
 
+Run `./bin/board-test --list` to see the available groups. For example,
+`./bin/board-test workers orders` exercises worker and order behavior without
+running dictation tests or requiring FFmpeg. Each group uses a fresh temporary
+directory. With no arguments, `board-test` runs all groups.
+
 ## License
 
 MIT

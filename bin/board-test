@@ -6,7 +6,10 @@ Orders (deliverable ledger + dead-worker reconciliation + verify gate),
 dumb tmux Workers (spawn/worktree/ls/tail/send/kill), and live worker HTTP APIs.
 
     board-test    # a line per case; exit 1 on any miss
+    board-test --list
+    board-test orders workers
 """
+import argparse
 import concurrent.futures
 import contextlib
 import gzip
@@ -57,7 +60,7 @@ def load_board_module():
     return mod
 
 
-with tempfile.TemporaryDirectory() as tmp:
+def board_env(tmp):
     db = Path(tmp) / "board.db"
     tmux_dir = Path(tmp) / "tmux"
     tmux_dir.mkdir()
@@ -73,6 +76,11 @@ with tempfile.TemporaryDirectory() as tmp:
         DISPATCH_IGNORE_LOAD="1", CLAUDE_CODE_SESSION_ID="tester-session",
         TMUX_TMPDIR=str(tmux_dir),
     )
+    return env
+
+
+def test_core(tmp):
+    env = board_env(tmp)
 
     # 1. Empty board status
     st0 = json.loads(run(env, "status", "--json").stdout)
@@ -281,6 +289,9 @@ with tempfile.TemporaryDirectory() as tmp:
     run(mh_env, "setting", "mix_hold", "")
     check("clearing mix_hold allows sharing to Ben again", run(mh_env, "share", str(hold_wav), "-b", "continuo", "--from", "mix-tester", "-m", "after merge").returncode == 0)
 
+
+def test_sync(tmp):
+    env = board_env(tmp)
     # 16. Cross-machine sync + concurrent _sync-exchange
     hb_db = Path(tmp) / "hb.db"
     hb_env = dict(env, BOARD_DB=str(hb_db), BOARD_HOST="homebase", BOARD_AGENT="hb-worker", CLAUDE_CODE_SESSION_ID="hb-sess")
@@ -351,6 +362,10 @@ with tempfile.TemporaryDirectory() as tmp:
           lap_pulled.is_file() and lap_pulled.read_bytes() == hb_wav.read_bytes() and hb_copy.is_file() and hb_copy.read_bytes() == fresh_wav.read_bytes(),
           (lap_pulled.exists(), hb_copy.exists()))
 
+
+def test_sharing(tmp):
+    env = board_env(tmp)
+    db = Path(env["BOARD_DB"])
     # 17. ARCM=cno mix hand-mix gate
     def tagged(name, origin):
         tag = b"" if origin is None else b"ARCM" + len(origin).to_bytes(4, "little") + origin + b"\0" * (len(origin) % 2)
@@ -428,6 +443,11 @@ with tempfile.TemporaryDirectory() as tmp:
     check("recent Claude and Gemini subagents listed under parent",
           [(a["parent"], a["name"], a["working"]) for a in sub_state] == [("parent-agent", "job agent-a", True), ("parent-agent", "job agent-b", False), ("parent-agent", "scout", True)], sub_state)
 
+
+def test_handoff(tmp):
+    env = board_env(tmp)
+    db = Path(env["BOARD_DB"])
+    run(env, "create", "continuo-mix")  # Context notices require an initialized board.
     # 19. Ben SOT, chat capture, subagent bloat guard, verbatim handoff guard, [CONTEXT]
     fake_brain = Path(tmp) / "fake-agy-brain"
     def write_agy_transcript(cid: str, lines: list[dict]) -> Path:
@@ -498,8 +518,9 @@ with tempfile.TemporaryDirectory() as tmp:
     bmod = load_board_module()
     with contextlib.closing(sqlite3.connect(db)) as cx:
         cx.row_factory = sqlite3.Row
-        os.environ["BOARD_DB"] = str(db)
-        ws = bmod.build_web_state(cx, include_os_scan=False)
+        from unittest.mock import patch
+        with patch.dict(os.environ, BOARD_DB=str(db)):
+            ws = bmod.build_web_state(cx, include_os_scan=False)
     check("build_web_state hides internal tags='chat' rows from web UI", sot_post_id not in {p["id"] for p in ws["posts"]})
 
     # Bug 1 & Bug 2 regression checks:
@@ -537,9 +558,17 @@ with tempfile.TemporaryDirectory() as tmp:
     check("board hook delivers Ben's unaddressed room post to session checked into that board",
           f"#{cm_ben['id']}" in cm_hook and "drop violin 1 phon" in cm_hook, cm_hook)
 
-    # 20. GRIMM PRIMITIVE 1: Orders lifecycle (from-post verbatim, dead-worker reconciliation, verify_cmd gate)
+
+def order_fixture(tmp):
+    env = board_env(tmp)
     ord_env = {**env, "BOARD_DB": str(Path(tmp) / "grimm.db"), "BOARD_NO_TMUX": "0", "BOARD_SHARE_DIR": str(Path(tmp) / "grimm_shares")}
     ben_req = json.loads(run(ord_env, "post", "-b", "continuo", "--from", "ben", "--json", "Make the Chamber room 25% max and verify with cno check.").stdout)
+    return ord_env, ben_req
+
+
+def test_orders(tmp):
+    ord_env, ben_req = order_fixture(tmp)
+    # 20. GRIMM PRIMITIVE 1: Orders lifecycle (from-post verbatim, dead-worker reconciliation, verify_cmd gate)
     flag_file = Path(tmp) / "verified.ok"
     o1 = json.loads(run(
         ord_env, "order", "add", "Chamber 25% room",
@@ -649,6 +678,9 @@ with tempfile.TemporaryDirectory() as tmp:
     o2_can = json.loads(run(ord_env, "order", "cancel", str(o2["id"]), "superseded", "--json").stdout)
     check("order cancel sets status=cancelled", o2_can["status"] == "cancelled")
 
+
+def test_workers(tmp):
+    ord_env, ben_req = order_fixture(tmp)
     # 21. GRIMM PRIMITIVE 2: Dumb tmux worker runner (real isolated tmux socket via TMUX_TMPDIR)
     git_repo = Path(tmp) / "demo-repo"
     git_repo.mkdir()
@@ -775,9 +807,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
         with socket.create_server(("127.0.0.1", 0)) as free:
             port = free.getsockname()[1]
-        srv_env = {**ord_env, "BOARD_SHARE_DIR": str(share_dir), "AGY_BRAIN_DIR": str(active_brain), "BOARD_SIMQ_JSON": simq_fixture}
+        wav = Path(tmp) / "01-dry.wav"
+        wav.write_bytes(b"RIFF" + b"\x00" * 64)
+        srv_env = {**ord_env, "AGY_BRAIN_DIR": str(active_brain), "BOARD_SIMQ_JSON": simq_fixture}
         # Copy attachment into grimm.db for range/traversal test via share
-        sh_srv = json.loads(run(srv_env, "share", str(src_dir / "vocal" / "01-dry.wav"), "-b", "continuo", "--to", "", "--not-a-mix", "test", "--json").stdout)
+        sh_srv = json.loads(run(srv_env, "share", str(wav), "-b", "continuo", "--to", "", "--not-a-mix", "test", "--json").stdout)
         srv_proc = subprocess.Popen([str(BOARD), "serve", "--port", str(port), "--no-open"], env=srv_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             st_live = {}
@@ -1245,6 +1279,14 @@ with tempfile.TemporaryDirectory() as tmp:
         with sqlite3.connect(host_wait_env["BOARD_DB"]) as hc:
             hc.execute("DELETE FROM host_state WHERE host = 'peer-laptop'")
 
+    finally:
+        subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
+
+
+def test_simq(tmp):
+    ord_env = board_env(tmp)
+    ord_env["BOARD_NO_TMUX"] = "0"
+    try:
         # Interactive simq queue API: priority, due, rm (waiting + running), slots, strict validation, CSRF, and remote SSH routing
         simq_dir = Path(tmp) / "simq-api"
         simq_jobs_dir = simq_dir / "jobs"
@@ -1394,6 +1436,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 p_wait.kill()
                 p_wait.wait()
 
+    finally:
+        subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
+
+
+def test_multihost(tmp):
+    env = board_env(tmp)
+    with contextlib.ExitStack() as cleanup:
         # 20. Multi-host sync: orders (uid/no-collision/LWW/reconcile guard), host_state (workers+tail/subagents/simq/stale TTL), and remote_actions round-trip
         mh_lap_db = Path(tmp) / "mh_laptop.db"
         mh_hb_db = Path(tmp) / "mh_homebase.db"
@@ -1405,7 +1454,8 @@ with tempfile.TemporaryDirectory() as tmp:
             d.mkdir(parents=True)
         (mh_lap_simq / "slots").write_text("3")
         (mh_hb_simq / "slots").write_text("2")
-        p_lap_sq = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        p_lap_sq = cleanup.enter_context(subprocess.Popen(["sleep", "60"], start_new_session=True))
+        cleanup.callback(p_lap_sq.kill)
         now_mh = time.time()
         for j in (
             {"id": 201, "pid": p_lap_sq.pid, "state": "running", "kind": "heavy", "priority": "normal", "session": "", "label": "Laptop Mix T4", "cwd": "/tmp/demo-album", "started": now_mh - 40, "enqueued": now_mh - 50},
@@ -1869,19 +1919,13 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             subprocess.run(["tmux", "kill-server"], env=mh_lap_env, capture_output=True)
             subprocess.run(["tmux", "kill-server"], env=mh_hb_env, capture_output=True)
-            if p_lap_sq.poll() is None:
-                p_lap_sq.kill()
-                p_lap_sq.wait()
-    finally:
-        subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
 
-# Python 3.9 compatibility: mark_same_music must not rely on statistics.correlation (3.10+)
-with contextlib.ExitStack():
-    import importlib.machinery, importlib.util, math
-    loader = importlib.machinery.SourceFileLoader("board_mod_py39", str(BOARD))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    bm = importlib.util.module_from_spec(spec)
-    loader.exec_module(bm)
+
+def test_compat(_tmp):
+    env = board_env(_tmp)
+    # Python 3.9 compatibility: mark_same_music must not rely on statistics.correlation (3.10+)
+    import math
+    bm = load_board_module()
     c1 = [math.sin(i / 7.0) + 2.0 for i in range(100)]
     c2 = [1.1 * v + 0.05 for v in c1]
     c3 = [math.cos(i / 2.3) + 2.0 for i in range(100)]
@@ -1998,9 +2042,9 @@ with contextlib.ExitStack():
             else:
                 os.environ["BOARD_DB"] = prev_db
 
-# Dictation diagnostics: container magic detection, silent-mic detection, quiet boost, punctuation filter, and VAD fallback
-with tempfile.TemporaryDirectory() as dtmp:
-    dtmp_p = Path(dtmp)
+
+def test_dictation(tmp):
+    dtmp_p = Path(tmp)
     sys.path.insert(0, str(BOARD.parent.parent / "lib"))
     import dictation as dmod
 
@@ -2085,8 +2129,9 @@ with tempfile.TemporaryDirectory() as dtmp:
         if orig_no_srv is not None:
             os.environ["WHISPER_NO_SERVER"] = orig_no_srv
 
+
 # Header next-expected-result ETA computation + order eta CLI (bidirectional)
-with tempfile.TemporaryDirectory() as etmp:
+def test_eta(etmp):
     edb = Path(etmp) / "board.db"
     eenv = {
         k: v for k, v in os.environ.items()
@@ -2254,8 +2299,10 @@ with tempfile.TemporaryDirectory() as etmp:
           and s_miss == [],
           json.dumps({"done_ben": done_ben.get("delivery_post_id"), "p_ben": {"tags": p_ben_deliv.get("tags"), "to": p_ben_deliv.get("to_agent"), "deliv": p_ben_deliv.get("delivered_orders")}, "p_int": {"tags": p_int_deliv.get("tags"), "to": p_int_deliv.get("to_agent")}, "s_bare": [r["id"] for r in s_bare], "s_hash": [r["id"] for r in s_hash]}))
 
+
 # Private local scripts convention (~/.config/agent-ops/scripts/) + web activity tracking (bidirectional)
-with tempfile.TemporaryDirectory() as stmp:
+def test_scripts(stmp):
+    bmod = load_board_module()
     stmp_p = Path(stmp)
     sdb = stmp_p / "board.db"
     sdir = stmp_p / "local-scripts"
@@ -2557,8 +2604,11 @@ with tempfile.TemporaryDirectory() as stmp:
           and bmod._is_lightweight_tool_call(mk_bash("xcodebuild test -scheme Foo"), disk_blocked=True) is False,
           "PreToolUse lightweight/disk-reclaim check failed")
 
+
 # End-to-end bidirectional tests: AC-laptop --host auto overflow + battery refusal, board tidy-tmux, and direnv-safe worker spawn
-with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
+def test_overflow(atmp):
+    bmod = load_board_module()
+    env = board_env(atmp)
     atmp_p = Path(atmp)
     hb_db = atmp_p / "hb.db"
     lap_db = atmp_p / "lap.db"
@@ -4967,39 +5017,42 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
         subprocess.run(["tmux", "kill-server"], env=hb_env, capture_output=True)
         subprocess.run(["tmux", "kill-server"], env=lap_env, capture_output=True)
 
-# ---- Worker env scrubbing: exact + prefix vars (including SSH_* for macOS keychain auth)
-import importlib.machinery as _im_mach, importlib.util as _im_util
-_b_loader = _im_mach.SourceFileLoader("board_scrub_mod", str(BOARD))
-_b_spec = _im_util.spec_from_loader(_b_loader.name, _b_loader)
-_b_mod = _im_util.module_from_spec(_b_spec)
-_b_loader.exec_module(_b_mod)
-_scrub_sh = _b_mod._worker_scrub_shell("w-scrub-test")
-_scrub_out = subprocess.check_output(
-    [
-        "bash", "-c",
-        _scrub_sh + 'printf "SSH_CLIENT=%s|SSH_CONNECTION=%s|SSH_TTY=%s|CLAUDECODE=%s|ITERM_SESSION_ID=%s|BOARD_AGENT=%s|HOME=%s|BOARD_WORKER=%s" '
-                    '"$SSH_CLIENT" "$SSH_CONNECTION" "$SSH_TTY" "$CLAUDECODE" "$ITERM_SESSION_ID" "$BOARD_AGENT" "$HOME" "$BOARD_WORKER"',
-    ],
-    env={
-        "PATH": "/usr/bin:/bin",
-        "HOME": "/tmp/home-ok",
-        "SSH_CLIENT": "100.64.0.1 55555 22",
-        "SSH_CONNECTION": "100.64.0.1 55555 100.64.0.10 22",
-        "SSH_TTY": "/dev/ttys001",
-        "CLAUDECODE": "1",
-        "ITERM_SESSION_ID": "w0t0p0:abc",
-        "BOARD_AGENT": "stale-agent",
-    },
-    text=True,
-)
-check(
-    "_worker_scrub_shell strips exact vars (SSH_*, CLAUDECODE, ITERM_SESSION_ID) and prefix vars while keeping HOME",
-    _scrub_out == "SSH_CLIENT=|SSH_CONNECTION=|SSH_TTY=|CLAUDECODE=|ITERM_SESSION_ID=|BOARD_AGENT=|HOME=/tmp/home-ok|BOARD_WORKER=w-scrub-test",
-    _scrub_out,
-)
+def test_scrub(_tmp):
+    # ---- Worker env scrubbing: exact + prefix vars (including SSH_* for macOS keychain auth)
+    import importlib.machinery as _im_mach, importlib.util as _im_util
+    _b_loader = _im_mach.SourceFileLoader("board_scrub_mod", str(BOARD))
+    _b_spec = _im_util.spec_from_loader(_b_loader.name, _b_loader)
+    _b_mod = _im_util.module_from_spec(_b_spec)
+    _b_loader.exec_module(_b_mod)
+    _scrub_sh = _b_mod._worker_scrub_shell("w-scrub-test")
+    _scrub_out = subprocess.check_output(
+        [
+            "bash", "-c",
+            _scrub_sh + 'printf "SSH_CLIENT=%s|SSH_CONNECTION=%s|SSH_TTY=%s|CLAUDECODE=%s|ITERM_SESSION_ID=%s|BOARD_AGENT=%s|HOME=%s|BOARD_WORKER=%s" '
+                        '"$SSH_CLIENT" "$SSH_CONNECTION" "$SSH_TTY" "$CLAUDECODE" "$ITERM_SESSION_ID" "$BOARD_AGENT" "$HOME" "$BOARD_WORKER"',
+        ],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/tmp/home-ok",
+            "SSH_CLIENT": "100.64.0.1 55555 22",
+            "SSH_CONNECTION": "100.64.0.1 55555 100.64.0.10 22",
+            "SSH_TTY": "/dev/ttys001",
+            "CLAUDECODE": "1",
+            "ITERM_SESSION_ID": "w0t0p0:abc",
+            "BOARD_AGENT": "stale-agent",
+        },
+        text=True,
+    )
+    check(
+        "_worker_scrub_shell strips exact vars (SSH_*, CLAUDECODE, ITERM_SESSION_ID) and prefix vars while keeping HOME",
+        _scrub_out == "SSH_CLIENT=|SSH_CONNECTION=|SSH_TTY=|CLAUDECODE=|ITERM_SESSION_ID=|BOARD_AGENT=|HOME=/tmp/home-ok|BOARD_WORKER=w-scrub-test",
+        _scrub_out,
+    )
+
 
 # ---- Mix CI /api/ci/audio/<run_uid>: Range 206, HEAD, security rejection, baseline A/B URLs, and peer fallback (#6036)
-with tempfile.TemporaryDirectory() as ci_audio_tmp_s:
+def test_audio(ci_audio_tmp_s):
+    env = board_env(ci_audio_tmp_s)
     ci_audio_tmp = Path(ci_audio_tmp_s)
     src_db = ci_audio_tmp / "src.db"
     src_cache = ci_audio_tmp / "src_cache"
@@ -5620,112 +5673,114 @@ with tempfile.TemporaryDirectory() as ci_audio_tmp_s:
         stub_srv.shutdown()
         shutil.rmtree(rev_tmp, ignore_errors=True)
 
-# 28. Deterministic liveness & ACK guard: pid_alive rejects SIGSTOP/zombie, send_to_tmux_worker refuses bare shell / suspended / unsubmitted panes
-import importlib.machinery as _imach, importlib.util as _iutil, signal as _sig
+def test_liveness(_tmp):
+    # 28. Deterministic liveness & ACK guard: pid_alive rejects SIGSTOP/zombie, send_to_tmux_worker refuses bare shell / suspended / unsubmitted panes
+    import importlib.machinery as _imach, importlib.util as _iutil, signal as _sig
 
-_board_spec = _iutil.spec_from_loader("board_liveness_mod", _imach.SourceFileLoader("board_liveness_mod", str(BOARD)))
-_bmod = _iutil.module_from_spec(_board_spec)
-_board_spec.loader.exec_module(_bmod)
+    _board_spec = _iutil.spec_from_loader("board_liveness_mod", _imach.SourceFileLoader("board_liveness_mod", str(BOARD)))
+    _bmod = _iutil.module_from_spec(_board_spec)
+    _board_spec.loader.exec_module(_bmod)
 
-_sleeper = subprocess.Popen(
-    [sys.executable, "-c", "import sys, time; sys.stdout.write('R\\n'); sys.stdout.flush(); time.sleep(60)"],
-    stdout=subprocess.PIPE, text=True,
-)
-try:
-    _sleeper.stdout.readline()
-    check("pid_alive returns True for a running process", _bmod.pid_alive(_sleeper.pid))
-    _sleeper.send_signal(_sig.SIGSTOP)
-    _stopped_seen = False
-    for _ in range(40):
-        if not _bmod.pid_alive(_sleeper.pid):
-            _stopped_seen = True
-            break
-        time.sleep(0.05)
-    check("pid_alive returns False for a suspended (SIGSTOP / T-state) process", _stopped_seen)
-    _sleeper.send_signal(_sig.SIGCONT)
-    _resumed_seen = False
-    for _ in range(25):
-        if _bmod.pid_alive(_sleeper.pid):
-            _resumed_seen = True
-            break
-        time.sleep(0.05)
-    check("CONTROL: pid_alive returns True again after SIGCONT resume", _resumed_seen)
-finally:
-    _sleeper.kill()
-    _sleeper.wait()
-check("pid_alive returns False after process exits", not _bmod.pid_alive(_sleeper.pid))
-
-if shutil.which("tmux"):
-    _live_name = f"live-ack-{os.getpid()}"
-    _live_sess = f"w-{_live_name}"
-    _shell_name = f"bare-shell-{os.getpid()}"
-    _shell_sess = f"w-{_shell_name}"
-    _stuck_name = f"stuck-ack-{os.getpid()}"
-    _stuck_sess = f"w-{_stuck_name}"
+    _sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; sys.stdout.write('R\\n'); sys.stdout.flush(); time.sleep(60)"],
+        stdout=subprocess.PIPE, text=True,
+    )
     try:
-        # (a) Bare interactive shell with no child agent must be refused by send_to_tmux_worker
-        subprocess.run(["tmux", "new-session", "-d", "-s", _shell_sess, "/bin/sh"], check=True, capture_output=True)
-        time.sleep(0.2)
-        _shell_err = ""
-        try:
-            _bmod.send_to_tmux_worker(_shell_name, "echo should-not-run")
-        except RuntimeError as exc:
-            _shell_err = str(exc)
-        check("send_to_tmux_worker refuses a pane that dropped to a bare interactive shell",
-              "not live" in _shell_err and "bare shell" in _shell_err, _shell_err)
-
-        # (b) Suspended (SIGSTOP) agent process must be refused, and succeed once resumed (SIGCONT)
-        _echo_script = "import sys\nfor ln in sys.stdin:\n    print('ACK:' + ln.strip(), flush=True)\n"
-        _sh_cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(_echo_script)}; true"
-        subprocess.run(["tmux", "new-session", "-d", "-s", _live_sess, "/bin/sh", "-c", _sh_cmd], check=True, capture_output=True)
-        time.sleep(0.3)
-        _pane_pid = int(subprocess.run(["tmux", "list-panes", "-t", _live_sess, "-F", "#{pane_pid}"], check=True, capture_output=True, text=True).stdout.strip())
-        _child_pids = [int(x) for x in subprocess.run(["pgrep", "-P", str(_pane_pid)], capture_output=True, text=True).stdout.split() if x.isdigit()]
-        _agent_pid = _child_pids[0] if _child_pids else _pane_pid
-        os.kill(_agent_pid, _sig.SIGSTOP)
-        time.sleep(0.2)
-        _stop_err = ""
-        try:
-            _bmod.send_to_tmux_worker(_live_name, "hello-while-suspended")
-        except RuntimeError as exc:
-            _stop_err = str(exc)
-        check("send_to_tmux_worker refuses a suspended (SIGSTOP) worker process",
-              "suspended/unresponsive" in _stop_err, _stop_err)
-        os.kill(_agent_pid, _sig.SIGCONT)
-        time.sleep(0.15)
-        _sent_ok = _bmod.send_to_tmux_worker(_live_name, "hello-after-resume")
-        _tail_ok = ""
-        for _ in range(25):
-            _tail_ok = _bmod.tail_tmux_worker(_live_name, lines=20)
-            if "ACK:hello-after-resume" in _tail_ok:
+        _sleeper.stdout.readline()
+        check("pid_alive returns True for a running process", _bmod.pid_alive(_sleeper.pid))
+        _sleeper.send_signal(_sig.SIGSTOP)
+        _stopped_seen = False
+        for _ in range(40):
+            if not _bmod.pid_alive(_sleeper.pid):
+                _stopped_seen = True
                 break
             time.sleep(0.05)
-        check("CONTROL: send_to_tmux_worker delivers cleanly once suspended worker resumes",
-              _sent_ok == _live_sess and "ACK:hello-after-resume" in _tail_ok and "hello-while-suspended" not in _tail_ok,
-              (_sent_ok, _tail_ok))
-
-        # (c) Unresponsive prompt (never consumes submitted line -> stays visible after Enter retries) must raise
-        _stuck_script = "import sys, time\nsys.stdout.write('› '); sys.stdout.flush()\ntime.sleep(30)\n"
-        subprocess.run(["tmux", "new-session", "-d", "-s", _stuck_sess, sys.executable, "-c", _stuck_script], check=True, capture_output=True)
-        time.sleep(0.25)
-        _stuck_err = ""
-        try:
-            _bmod.send_to_tmux_worker(_stuck_name, "stuck-message-no-ack")
-        except RuntimeError as exc:
-            _stuck_err = str(exc)
-        check("send_to_tmux_worker raises when delivered message remains unsubmitted at prompt (no ACK)",
-              "still unsubmitted at prompt" in _stuck_err, _stuck_err)
+        check("pid_alive returns False for a suspended (SIGSTOP / T-state) process", _stopped_seen)
+        _sleeper.send_signal(_sig.SIGCONT)
+        _resumed_seen = False
+        for _ in range(25):
+            if _bmod.pid_alive(_sleeper.pid):
+                _resumed_seen = True
+                break
+            time.sleep(0.05)
+        check("CONTROL: pid_alive returns True again after SIGCONT resume", _resumed_seen)
     finally:
-        for _s in (_live_sess, _shell_sess, _stuck_sess):
-            subprocess.run(["tmux", "kill-session", "-t", _s], capture_output=True)
+        _sleeper.kill()
+        _sleeper.wait()
+    check("pid_alive returns False after process exits", not _bmod.pid_alive(_sleeper.pid))
+
+    if shutil.which("tmux"):
+        _live_name = f"live-ack-{os.getpid()}"
+        _live_sess = f"w-{_live_name}"
+        _shell_name = f"bare-shell-{os.getpid()}"
+        _shell_sess = f"w-{_shell_name}"
+        _stuck_name = f"stuck-ack-{os.getpid()}"
+        _stuck_sess = f"w-{_stuck_name}"
+        try:
+            # (a) Bare interactive shell with no child agent must be refused by send_to_tmux_worker
+            subprocess.run(["tmux", "new-session", "-d", "-s", _shell_sess, "/bin/sh"], check=True, capture_output=True)
+            time.sleep(0.2)
+            _shell_err = ""
+            try:
+                _bmod.send_to_tmux_worker(_shell_name, "echo should-not-run")
+            except RuntimeError as exc:
+                _shell_err = str(exc)
+            check("send_to_tmux_worker refuses a pane that dropped to a bare interactive shell",
+                  "not live" in _shell_err and "bare shell" in _shell_err, _shell_err)
+
+            # (b) Suspended (SIGSTOP) agent process must be refused, and succeed once resumed (SIGCONT)
+            _echo_script = "import sys\nfor ln in sys.stdin:\n    print('ACK:' + ln.strip(), flush=True)\n"
+            _sh_cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(_echo_script)}; true"
+            subprocess.run(["tmux", "new-session", "-d", "-s", _live_sess, "/bin/sh", "-c", _sh_cmd], check=True, capture_output=True)
+            time.sleep(0.3)
+            _pane_pid = int(subprocess.run(["tmux", "list-panes", "-t", _live_sess, "-F", "#{pane_pid}"], check=True, capture_output=True, text=True).stdout.strip())
+            _child_pids = [int(x) for x in subprocess.run(["pgrep", "-P", str(_pane_pid)], capture_output=True, text=True).stdout.split() if x.isdigit()]
+            _agent_pid = _child_pids[0] if _child_pids else _pane_pid
+            os.kill(_agent_pid, _sig.SIGSTOP)
+            time.sleep(0.2)
+            _stop_err = ""
+            try:
+                _bmod.send_to_tmux_worker(_live_name, "hello-while-suspended")
+            except RuntimeError as exc:
+                _stop_err = str(exc)
+            check("send_to_tmux_worker refuses a suspended (SIGSTOP) worker process",
+                  "suspended/unresponsive" in _stop_err, _stop_err)
+            os.kill(_agent_pid, _sig.SIGCONT)
+            time.sleep(0.15)
+            _sent_ok = _bmod.send_to_tmux_worker(_live_name, "hello-after-resume")
+            _tail_ok = ""
+            for _ in range(25):
+                _tail_ok = _bmod.tail_tmux_worker(_live_name, lines=20)
+                if "ACK:hello-after-resume" in _tail_ok:
+                    break
+                time.sleep(0.05)
+            check("CONTROL: send_to_tmux_worker delivers cleanly once suspended worker resumes",
+                  _sent_ok == _live_sess and "ACK:hello-after-resume" in _tail_ok and "hello-while-suspended" not in _tail_ok,
+                  (_sent_ok, _tail_ok))
+
+            # (c) Unresponsive prompt (never consumes submitted line -> stays visible after Enter retries) must raise
+            _stuck_script = "import sys, time\nsys.stdout.write('› '); sys.stdout.flush()\ntime.sleep(30)\n"
+            subprocess.run(["tmux", "new-session", "-d", "-s", _stuck_sess, sys.executable, "-c", _stuck_script], check=True, capture_output=True)
+            time.sleep(0.25)
+            _stuck_err = ""
+            try:
+                _bmod.send_to_tmux_worker(_stuck_name, "stuck-message-no-ack")
+            except RuntimeError as exc:
+                _stuck_err = str(exc)
+            check("send_to_tmux_worker raises when delivered message remains unsubmitted at prompt (no ACK)",
+                  "still unsubmitted at prompt" in _stuck_err, _stuck_err)
+        finally:
+            for _s in (_live_sess, _shell_sess, _stuck_sess):
+                subprocess.run(["tmux", "kill-session", "-t", _s], capture_output=True)
+
 
 # 29. ops-cno-worker version-lag subsystem eligibility, file_count=0 guard, code auto-reload, and deterministic `board watchdog` (#6546)
-sys.path.insert(0, str(BOARD.parent.parent / "lib"))
-import mix_ci as _mci29
-import watchdog as _wd29
-from datetime import datetime as _dt29, timedelta as _td29, timezone as _tz29
+def test_watchdog(_wd_tmp_s):
+    sys.path.insert(0, str(BOARD.parent.parent / "lib"))
+    import mix_ci as _mci29
+    import watchdog as _wd29
+    from datetime import datetime as _dt29, timedelta as _td29, timezone as _tz29
 
-with tempfile.TemporaryDirectory() as _wd_tmp_s:
     _wd_tmp = Path(_wd_tmp_s)
 
     # (a) Bidirectional ops-cno-worker version-lag check with real git history
@@ -5868,6 +5923,7 @@ with tempfile.TemporaryDirectory() as _wd_tmp_s:
         "BOARD_NO_OS_SCAN": "1", "BOARD_NO_OPEN": "1", "BOARD_NO_TMUX": "1",
         "BOARD_NO_CONTINUO": "1", "BOARD_NO_REMOTE_PROBE": "1", "DISPATCH_IGNORE_LOAD": "1",
         "BOARD_CI_CONTINUO_DIR": str(_wd_tmp / "no-continuo"),
+        "BOARD_TEST_DISK_FREE_GB": "42",  # Healthy fixture, independent of the host disk.
     }
     _now_wd = _dt29(2026, 12, 28, 23, 30, 0, tzinfo=_tz29.utc)
 
@@ -6042,8 +6098,13 @@ with tempfile.TemporaryDirectory() as _wd_tmp_s:
         and any(r["status"] == "degraded" for r in _wd_hist),
         f"rc_deg={_wd_deg_cli.returncode} rc_ez={_wd_ez_cli.returncode} hist={len(_wd_hist)}",
     )
+
 # 30. Order queue reordering (SQLite sort_order, CLI `board order reorder`, POST /api/orders/reorder, sync LWW, and removal of 'Move to homebase on handoff' UI) (#6518)
-with tempfile.TemporaryDirectory() as qtmp:
+def test_queue(qtmp):
+    tmp = qtmp
+    repo_root = BOARD.parent.parent
+    bmod = load_board_module()
+    env = board_env(qtmp)
     q_dir = Path(qtmp)
     q_env = {
         "BOARD_DB": str(q_dir / "q.db"),
@@ -6602,10 +6663,11 @@ with tempfile.TemporaryDirectory() as qtmp:
                         if p.stat().st_mtime > time.time() - 120:
                             p.unlink(missing_ok=True)
 
+
 # 31. Canonical attention_items state machine: subject_key auto-supersede, owner-scoped write guard,
 #     source isolation, signed /api/attention/events webhook, SessionStart [PLATE] hook,
 #     JSONL cross-host sync, backfill-posts, and HTTP /resolve + /dismiss (#6586/#6592)
-with tempfile.TemporaryDirectory() as atmp:
+def test_attention(atmp):
     a_dir = Path(atmp)
     a_secret = "att-test-webhook-secret-998877"
     a_env = {
@@ -7010,8 +7072,9 @@ with tempfile.TemporaryDirectory() as atmp:
         aud_srv.wait(timeout=5)
         stub_srv.shutdown()
 
+
 # 32. Deterministic Mix CI anti-duplication guard in `board order add` (#7086, #7092)
-with tempfile.TemporaryDirectory() as ci_guard_tmp:
+def test_ci_guard(ci_guard_tmp):
     ci_guard_env = {**os.environ, "BOARD_DB": str(Path(ci_guard_tmp) / "ci-guard.db"), "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1"}
     run(ci_guard_env, "ci", "register", "brian", "--name", "Brian & Ben", "--repo", "bkazez/music-2026-01-11-brian",
         "--file", "2026-01-11 Brian.cno", "--stage", "a", "--deliver-set", "masters", "--deliver-share", "tours-songs")
@@ -7064,8 +7127,9 @@ with tempfile.TemporaryDirectory() as ci_guard_tmp:
           and r_ok_override.returncode == 0 and "[ci-override: Includes manual non-CI follow-up]" in ov_obj.get("note", ""),
           {"ov": ov_obj})
 
+
 # 33. Stop state/board/shared resurrection on non-keeper laptop, tombstones, transparent /files proxy & attach continuo sync (#7034)
-with tempfile.TemporaryDirectory() as s7034_tmp:
+def test_proxy(s7034_tmp):
     s7034_root = Path(s7034_tmp)
     hb_dir = s7034_root / "homebase"
     lap_dir = s7034_root / "laptop"
@@ -7282,8 +7346,10 @@ with tempfile.TemporaryDirectory() as s7034_tmp:
     finally:
         att_srv.shutdown()
 
+
 # 36. Per-mix sentinels backfill, computed solo+residual stems, JSONL sync, HTTP streaming, and inline /#ci rendering (#6620, #6834)
-with tempfile.TemporaryDirectory(prefix="board-sentinels-6620-") as stmp_str:
+def test_sentinels(stmp_str):
+    env = board_env(stmp_str)
     stmp = Path(stmp_str)
     s_db_a = stmp / "a.db"
     s_db_b = stmp / "b.db"
@@ -7805,7 +7871,9 @@ sys.exit(0)
     )
 
 # ---- Option C Mix CI Fixer Architecture: Parametrizable Warm Slots + Wave Debounce + Clustering + Triage (#6784, #6796, #6800) ----
-with tempfile.TemporaryDirectory(prefix="board-ci-slots-test-") as _copt_tmp_s:
+def test_ci_slots(_copt_tmp_s):
+    if str(BOARD.parent.parent / "lib") not in sys.path:
+        sys.path.insert(0, str(BOARD.parent.parent / "lib"))
     from datetime import datetime, timezone
     import mix_ci as mci_opt
     copt_tmp = Path(_copt_tmp_s)
@@ -8209,4 +8277,49 @@ with tempfile.TemporaryDirectory(prefix="board-ci-slots-test-") as _copt_tmp_s:
               and len(sw_postfix["skipped_stale"]) >= 1,
               {"slots": slots_after_cancel, "postfix": {"rerun": sw_postfix.get("rerun_triggered"), "disp": sw_postfix["dispatched"], "stale": len(sw_postfix["skipped_stale"])}})
 
-sys.exit(1 if failures else 0)
+GROUPS = {
+    "core": test_core,
+    "sync": test_sync,
+    "sharing": test_sharing,
+    "handoff": test_handoff,
+    "orders": test_orders,
+    "workers": test_workers,
+    "simq": test_simq,
+    "multihost": test_multihost,
+    "compat": test_compat,
+    "dictation": test_dictation,
+    "eta": test_eta,
+    "scripts": test_scripts,
+    "overflow": test_overflow,
+    "scrub": test_scrub,
+    "audio": test_audio,
+    "liveness": test_liveness,
+    "watchdog": test_watchdog,
+    "queue": test_queue,
+    "attention": test_attention,
+    "ci_guard": test_ci_guard,
+    "proxy": test_proxy,
+    "sentinels": test_sentinels,
+    "ci_slots": test_ci_slots,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run selected board test groups, or all groups by default.")
+    parser.add_argument("--list", action="store_true", help="list test groups and exit")
+    parser.add_argument("groups", nargs="*", metavar="GROUP", help=", ".join(GROUPS))
+    args = parser.parse_args()
+    if args.list:
+        print("\n".join(GROUPS))
+        return 0
+    for name in args.groups:
+        if name not in GROUPS:
+            parser.error(f"unknown group {name!r} (use --list)")
+    for name in args.groups or GROUPS:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="btest-") as tmp:
+            GROUPS[name](tmp)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
