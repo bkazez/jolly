@@ -5565,4 +5565,48 @@ with tempfile.TemporaryDirectory() as qtmp:
     check("lib/board.html omits 'Move to homebase on handoff' and act-migrate-row",
           "Move to homebase on handoff" not in board_html_txt and "act-migrate-row" not in board_html_txt)
 
+    # disk_hygiene: reclaims stale $TMPDIR ephemeral dirs & Mix CI stems caches in urgent mode while sparing active/fresh ones
+    sys.path.insert(0, str(repo_root / "lib"))
+    import disk_hygiene as _dh
+    dh_root = Path(tmp) / "dh-test"
+    dh_tmp = dh_root / "tmpdir"
+    dh_stems = dh_root / "stems"
+    dh_tmp.mkdir(parents=True)
+    dh_stems.mkdir(parents=True)
+    now_ts = time.time()
+    old_demo = dh_tmp / "device-demo.old123"
+    fresh_demo = dh_tmp / "device-demo.fresh1"
+    held_demo = dh_tmp / "device-demo.held12"
+    old_stem = dh_stems / "deadbeef01234567"
+    fresh_stem = dh_stems / "fresh01234567890"
+    live_stem = dh_stems / "livecmd012345678"
+    for d in (old_demo, fresh_demo, held_demo, old_stem, fresh_stem, live_stem):
+        d.mkdir()
+        (d / "data.bin").write_bytes(b"x" * 1024)
+    for d in (old_demo, held_demo, old_stem, live_stem):
+        os.utime(d / "data.bin", (now_ts - 7200, now_ts - 7200))
+        os.utime(d, (now_ts - 7200, now_ts - 7200))
+    for d in (fresh_demo, fresh_stem):
+        os.utime(d / "data.bin", (now_ts - 300, now_ts - 300))
+        os.utime(d, (now_ts - 300, now_ts - 300))
+    dh_mode, dh_cands = _dh.find_reclaimable_disk(
+        free_gb=15.0,
+        tmp_dirs=[dh_tmp],
+        derived_dir=dh_root / "no-dd",
+        scratch_dir=dh_root / "no-scratch",
+        stems_cache_dir=dh_stems,
+        now=now_ts,
+        open_paths={str((held_demo / "data.bin").resolve())},
+        live_commands=[f"cno mix --stems {live_stem.name}"],
+    )
+    dh_paths = {c["path"] for c in dh_cands}
+    def_tmps = {str(p) for p in _dh._default_tmp_dirs()}
+    check("disk_hygiene urgent mode reclaims stale ephemeral $TMPDIR + mix-ci-stems while sparing fresh/open/live entries",
+          dh_mode == "urgent"
+          and str(old_demo) in dh_paths and str(old_stem) in dh_paths
+          and str(fresh_demo) not in dh_paths and str(held_demo) not in dh_paths
+          and str(fresh_stem) not in dh_paths and str(live_stem) not in dh_paths
+          and str(Path(tempfile.gettempdir()).resolve()) in def_tmps,
+          {"mode": dh_mode, "paths": sorted(dh_paths), "def_tmps": sorted(def_tmps)})
+
 sys.exit(1 if failures else 0)

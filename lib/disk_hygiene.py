@@ -11,6 +11,7 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -20,17 +21,25 @@ URGENT_FREE_GB = 24.0         # emergency TTL tightening before hitting the 20 G
 NORMAL_BUILD_TTL_SEC = 2 * 3600       # /tmp/*-dd*, /tmp/*.xcresult
 NORMAL_DERIVED_TTL_SEC = 6 * 3600     # ~/Library/Developer/Xcode/DerivedData/*
 NORMAL_TMP_SCRATCH_TTL_SEC = 24 * 3600
+NORMAL_STEMS_CACHE_TTL_SEC = 24 * 3600
 PROACTIVE_BUILD_TTL_SEC = 600         # 10 min when free_gb < 35 GB
+PROACTIVE_STEMS_CACHE_TTL_SEC = 6 * 3600
 URGENT_BUILD_TTL_SEC = 120            # 2 min when free_gb < 24 GB
+URGENT_EPHEMERAL_TMP_TTL_SEC = 3600   # 1h for device-demo.*/tmp*/cno-* in urgent mode
+URGENT_STEMS_CACHE_TTL_SEC = 3600     # 1h for rebuildable Mix CI stem caches in urgent mode
 
 BUILD_TMP_PATTERNS = ("*-dd", "*-dd-*", "*.xcresult", "*DerivedData*", "*derived-data*")
+EPHEMERAL_TMP_PATTERNS = ("device-demo.*", "tmp*", "cno-*", "arc-*")
 DERIVED_CACHE_DIRS = frozenset({
     "ModuleCache.noindex",
     "SDKExplicitPrecompiledModules",
     "SDKStatCaches.noindex",
     "CompilationCache.noindex",
 })
-TMP_PROTECTED_PREFIXES = ("com.apple.", "tmux-", "ssh-", "launch-", "claude-")
+TMP_PROTECTED_PREFIXES = (
+    "com.apple.", "tmux-", "ssh-", "launch-", "claude-",
+    "TemporaryItems", "WebKit", "org.chromium.", "audio-component", "app-",
+)
 
 
 def disk_free_gb(path: Path | None = None) -> float:
@@ -132,12 +141,30 @@ def _is_build_tmp_name(name: str) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in BUILD_TMP_PATTERNS)
 
 
+def _is_ephemeral_tmp_name(name: str) -> bool:
+    return any(fnmatch.fnmatch(name, pat) for pat in EPHEMERAL_TMP_PATTERNS)
+
+
+def _default_tmp_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for raw in (Path("/tmp"), Path(tempfile.gettempdir())):
+        with contextlib.suppress(OSError):
+            resolved = raw.resolve()
+            key = str(resolved)
+            if key not in seen:
+                seen.add(key)
+                dirs.append(resolved)
+    return dirs
+
+
 def find_reclaimable_disk(
     *,
     free_gb: float | None = None,
     tmp_dirs: list[Path] | None = None,
     derived_dir: Path | None = None,
     scratch_dir: Path | None = None,
+    stems_cache_dir: Path | None = None,
     now: float | None = None,
     open_paths: set[str] | None = None,
     live_commands: list[str] | None = None,
@@ -152,27 +179,35 @@ def find_reclaimable_disk(
         mode = "urgent"
         build_ttl = URGENT_BUILD_TTL_SEC
         derived_ttl = URGENT_BUILD_TTL_SEC
+        ephemeral_ttl = URGENT_EPHEMERAL_TMP_TTL_SEC
         scratch_ttl = 6 * 3600
+        stems_ttl = URGENT_STEMS_CACHE_TTL_SEC
     elif free_val < PROACTIVE_FREE_GB:
         mode = "proactive"
         build_ttl = PROACTIVE_BUILD_TTL_SEC
         derived_ttl = PROACTIVE_BUILD_TTL_SEC
+        ephemeral_ttl = 6 * 3600
         scratch_ttl = 12 * 3600
+        stems_ttl = PROACTIVE_STEMS_CACHE_TTL_SEC
     else:
         mode = "normal"
         build_ttl = NORMAL_BUILD_TTL_SEC
         derived_ttl = NORMAL_DERIVED_TTL_SEC
+        ephemeral_ttl = NORMAL_TMP_SCRATCH_TTL_SEC
         scratch_ttl = NORMAL_TMP_SCRATCH_TTL_SEC
+        stems_ttl = NORMAL_STEMS_CACHE_TTL_SEC
 
     held = current_open_paths() if open_paths is None else set(open_paths)
     cmds = current_live_commands() if live_commands is None else list(live_commands)
     home = Path.home()
     if tmp_dirs is None:
-        tmp_dirs = [Path("/tmp").resolve()]
+        tmp_dirs = _default_tmp_dirs()
     if derived_dir is None:
         derived_dir = home / "Library/Developer/Xcode/DerivedData"
     if scratch_dir is None:
         scratch_dir = home / "scratch"
+    if stems_cache_dir is None:
+        stems_cache_dir = home / ".cache/board-mix-ci/stems"
 
     candidates: list[dict] = []
     seen: set[str] = set()
@@ -202,7 +237,7 @@ def find_reclaimable_disk(
             "reason": f"{kind} untouched {age_sec / 3600:.1f}h ({mode} hygiene)",
         })
 
-    # 1) /tmp finished build dirs (*-dd*, *.xcresult) and >24h scratch
+    # 1) /tmp and $TMPDIR finished build dirs (*-dd*, *.xcresult), ephemeral scratch, and >24h scratch
     for troot in tmp_dirs:
         if not troot.is_dir():
             continue
@@ -213,6 +248,8 @@ def find_reclaimable_disk(
                     continue
                 if _is_build_tmp_name(name):
                     consider(entry, "tmp-build", build_ttl)
+                elif _is_ephemeral_tmp_name(name):
+                    consider(entry, "tmp-ephemeral", ephemeral_ttl, check_git=True)
                 else:
                     consider(entry, "tmp-scratch", scratch_ttl, check_git=True)
 
@@ -231,6 +268,12 @@ def find_reclaimable_disk(
                 if _is_build_tmp_name(entry.name):
                     consider(entry, "scratch-build", build_ttl, check_git=True)
 
+    # 4) ~/.cache/board-mix-ci/stems/* rebuildable stem-separation caches
+    if stems_cache_dir.is_dir():
+        with contextlib.suppress(OSError):
+            for entry in sorted(stems_cache_dir.iterdir()):
+                consider(entry, "mix-ci-stems", stems_ttl)
+
     candidates.sort(key=lambda c: (-c["size_bytes"], c["path"]))
     return mode, candidates
 
@@ -242,6 +285,7 @@ def reclaim_disk(
     tmp_dirs: list[Path] | None = None,
     derived_dir: Path | None = None,
     scratch_dir: Path | None = None,
+    stems_cache_dir: Path | None = None,
     now: float | None = None,
     open_paths: set[str] | None = None,
     live_commands: list[str] | None = None,
@@ -254,6 +298,7 @@ def reclaim_disk(
         tmp_dirs=tmp_dirs,
         derived_dir=derived_dir,
         scratch_dir=scratch_dir,
+        stems_cache_dir=stems_cache_dir,
         now=now,
         open_paths=open_paths,
         live_commands=live_commands,
