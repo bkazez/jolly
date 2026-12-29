@@ -8585,6 +8585,16 @@ def test_ci_slots(_copt_tmp_s):
               and len(sw_postfix["skipped_stale"]) >= 1,
               {"slots": slots_after_cancel, "postfix": {"rerun": sw_postfix.get("rerun_triggered"), "disp": sw_postfix["dispatched"], "stale": len(sw_postfix["skipped_stale"])}})
 
+        # Stage-scaled Mix CI phase timeouts (Stage C full-concert check/mix/deliver need larger budgets than 30s Stage A excerpts)
+        check("Stage-scaled Mix CI phase timeouts expand for Stage B/C check, mix, and deliver",
+              mci_opt._stage_phase_timeout("a", "check") == 300
+              and mci_opt._stage_phase_timeout("b", "check") == 600
+              and mci_opt._stage_phase_timeout("c", "check") == 1200
+              and mci_opt._stage_phase_timeout("a", "mix") == 1800
+              and mci_opt._stage_phase_timeout("c", "mix") == 3600
+              and mci_opt._stage_phase_timeout("c", "deliver") == 2400,
+              {s: {p: mci_opt._stage_phase_timeout(s, p) for p in ("mix", "check", "deliver")} for s in ("a", "b", "c")})
+
 GROUPS = {
     "core": test_core,
     "sync": test_sync,

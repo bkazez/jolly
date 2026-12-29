@@ -1355,6 +1355,22 @@ def _parse_json_stdout(text: str) -> dict[str, Any]:
     return {}
 
 
+def _stage_phase_timeout(stage: str, phase: str) -> int:
+    """Active run-time budget (seconds) per Mix CI stage and phase."""
+    s = (stage or "a").strip().lower()
+    if phase == "mix":
+        return 3600 if s == "c" else 1800
+    if phase == "check":
+        if s == "c":
+            return 1200
+        if s == "b":
+            return 600
+        return 300
+    if phase == "deliver":
+        return 2400
+    return 600
+
+
 def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 600,
              use_simq: bool = False, heavy: bool = True,
              timing_out: dict[str, float] | None = None) -> subprocess.CompletedProcess:
@@ -1569,7 +1585,7 @@ def deliver_project_ci(
         cmd = [cno_bin, "deliver", str(pfile), "--set", one_set, "--only", deliver_only]
         if dry_run:
             cmd.append("--dry-run")
-        r_del = _run_cmd(cmd, env=del_env, timeout=1800, use_simq=use_simq and not dry_run, heavy=True)
+        r_del = _run_cmd(cmd, env=del_env, timeout=_stage_phase_timeout("c", "deliver"), use_simq=use_simq and not dry_run, heavy=True)
         out_s = (r_del.stdout or "").strip()
         err_s = (r_del.stderr or "").strip()
         piece = "\n".join(x for x in (out_s, err_s) if x)
@@ -1926,7 +1942,7 @@ def _execute_project_ci_body(
                     mix_cmd += ["--profile-json", str(mix_prof_path)]
                 t_mix = time.monotonic()
                 mix_timing: dict[str, float] = {}
-                r_mix = _run_cmd(mix_cmd, env=run_env, timeout=1800, use_simq=use_simq, heavy=True, timing_out=mix_timing)
+                r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing)
                 mw = round(time.monotonic() - t_mix, 3)
                 mwait = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
                 mrun = round(float(mix_timing.get("run_s", mw)), 3)
@@ -1966,7 +1982,7 @@ def _execute_project_ci_body(
                 check_cmd += ["--no-render"]
             t_chk = time.monotonic()
             chk_timing: dict[str, float] = {}
-            r_chk = _run_cmd(check_cmd, env=run_env, timeout=600, use_simq=use_simq and has_media, heavy=False, timing_out=chk_timing)
+            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), use_simq=use_simq and has_media, heavy=False, timing_out=chk_timing)
             cw = round(time.monotonic() - t_chk, 3)
             cwait = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
             crun = round(float(chk_timing.get("run_s", cw)), 3)
@@ -2034,7 +2050,7 @@ def _execute_project_ci_body(
                 mix_cmd += ["--dump-stems", str(stems_tmp_dir)]
             t_mix = time.monotonic()
             mix_timing: dict[str, float] = {}
-            r_mix = _run_cmd(mix_cmd, env=run_env, timeout=1800, use_simq=use_simq, heavy=True, timing_out=mix_timing)
+            r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing)
             mix_wall_s = round(time.monotonic() - t_mix, 3)
             mix_wait_s = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
             mix_run_s = round(float(mix_timing.get("run_s", mix_wall_s)), 3)
@@ -2113,7 +2129,7 @@ def _execute_project_ci_body(
             # When --wav is already rendered, cno check reads the WAV directly (~1s) — no extra simq queue trip needed.
             t_chk = time.monotonic()
             chk_timing: dict[str, float] = {}
-            r_chk = _run_cmd(check_cmd, env=run_env, timeout=300, use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing)
+            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing)
             chk_wall_s = round(time.monotonic() - t_chk, 3)
             chk_wait_s = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
             chk_run_s = round(float(chk_timing.get("run_s", chk_wall_s)), 3)
