@@ -1348,8 +1348,8 @@ def run_project_ci(
             (f"ERROR: {err_detail[:180]}", ts_err, ts_err, run_uid),
         )
         conn.execute(
-            "UPDATE ci_projects SET last_status='fail', last_summary=?, updated_at=? WHERE slug=?",
-            (f"ERROR: {err_detail[:180]}", ts_err, slug),
+            "UPDATE ci_projects SET last_status='fail', last_summary=?, updated_at=? WHERE slug=? AND (last_run_uid = ? OR last_run_uid IS NULL OR last_run_uid = '')",
+            (f"ERROR: {err_detail[:180]}", ts_err, slug, run_uid),
         )
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
@@ -1390,8 +1390,8 @@ def _execute_project_ci_body(
             (prep_err, ts_end, ts_end, run_uid),
         )
         conn.execute(
-            "UPDATE ci_projects SET last_status='fail', last_summary=?, updated_at=? WHERE slug=?",
-            (prep_err, ts_end, slug),
+            "UPDATE ci_projects SET last_status='fail', last_summary=?, updated_at=? WHERE slug=? AND (last_run_uid = ? OR last_run_uid IS NULL OR last_run_uid = '')",
+            (prep_err, ts_end, slug, run_uid),
         )
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
@@ -1898,6 +1898,15 @@ def classify_failure_group(
             "label": "transient git fetch error",
             "assertions": fail_ids or ["ci_harness_error"],
         }
+    if any(tok in combined for tok in ("database is locked", "database table is locked", "operationalerror: database")):
+        return {
+            "key": "infra:sqlite_locked",
+            "kind": "infra_sqlite",
+            "is_upstream": False,
+            "skip_sweep": True,
+            "label": "transient sqlite lock",
+            "assertions": fail_ids or ["ci_harness_error"],
+        }
     if "no mix goals set" in combined:
         return {
             "key": f"project:{slug}:no_mix_goals",
@@ -2308,6 +2317,10 @@ def sweep_ci_fixes(
             continue
         uid = p.get("last_run_uid") or ""
         if not uid:
+            continue
+        run_row = conn.execute("SELECT status FROM ci_runs WHERE uid = ?", (uid,)).fetchone()
+        if run_row is not None and str(run_row["status"] or "") == "pass":
+            skipped_owned.append({"slug": p["slug"], "reason": "last_run_uid already pass"})
             continue
         fg = p.get("failure_group") or classify_failure_group(p, None, p.get("latest_assertions") or [])
         if fg.get("skip_sweep"):

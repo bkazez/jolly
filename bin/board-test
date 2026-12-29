@@ -4038,6 +4038,21 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                       and fg_cno_to["key"] == "upstream:cno_mix_timeout" and not fg_cno_to.get("skip_sweep"),
                       json.dumps({"git_to": fg_git_to, "git_clean": fg_git_clean, "cno_to": fg_cno_to}))
 
+                fg_sql_lock = mci.classify_failure_group(
+                    {"slug": "laf-mondonville", "last_summary": "ERROR: OperationalError: database is locked"},
+                    None,
+                    [],
+                )
+                fg_real_build = mci.classify_failure_group(
+                    {"slug": "laf-mondonville", "last_summary": "ERROR: RuntimeError: missing audio asset"},
+                    None,
+                    [],
+                )
+                check("classify_failure_group marks transient sqlite locks skip_sweep=True without hiding real build errors",
+                      fg_sql_lock["key"] == "infra:sqlite_locked" and fg_sql_lock.get("skip_sweep") is True
+                      and fg_real_build["key"] == "project:laf-mondonville:build_error" and not fg_real_build.get("skip_sweep"),
+                      json.dumps({"sql_lock": fg_sql_lock, "real_build": fg_real_build}))
+
                 fg_lanes = mci.classify_failure_group(
                     {"slug": "demo-album"},
                     {"summary": "FAIL (1): hand_mix_lanes"},
