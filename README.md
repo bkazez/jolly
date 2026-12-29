@@ -89,3 +89,13 @@ Every test script runs standalone with isolated temp state and zero external ser
 ## License
 
 MIT
+
+## Online SQLite backups
+
+Run `board backup ~/Backups/jolly.db` with an existing parent directory and
+a new filename. This includes committed WAL changes and verifies the snapshot
+before publishing it. Existing destinations are never replaced. The database
+can contain private messages. Attachments and local configuration are separate.
+
+Run `board backup --check ~/Backups/jolly.db` to verify a saved file or
+`board backup --check` for the live database. Neither runs schema migrations.

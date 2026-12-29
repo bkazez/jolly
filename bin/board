@@ -10575,6 +10575,24 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_backup(args) -> int:
+    import board_backup
+
+    path = Path(args.path).expanduser() if args.path else db_path()
+    try:
+        if args.check:
+            board_backup.check(path)
+            print(f"Integrity check passed: {path}")
+        elif args.path:
+            board_backup.backup(db_path(), path)
+            print(f"Verified backup: {path}")
+        else:
+            sys.exit("board backup: supply a destination or --check")
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        sys.exit(f"board backup: {exc}")
+    return 0
+
+
 def cmd_sql(args) -> int:
     query = " ".join(args.query).strip()
     if not query or args.schema:
@@ -14244,6 +14262,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_wd.add_argument("--quiet", "-q", action="store_true", help="print nothing when status is ok")
     p_wd.add_argument("--json", action="store_true")
 
+    p_backup = sub.add_parser("backup", help="save a verified online SQLite snapshot")
+    p_backup.add_argument("path", nargs="?", help="new destination, or file to check")
+    p_backup.add_argument("--check", action="store_true", help="check integrity only (default: live board)")
     p_sql = sub.add_parser("sql", help="read-only SQL query or schema")
     p_sql.add_argument("--schema", action="store_true")
     p_sql.add_argument("--json", action="store_true")
@@ -14356,6 +14377,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(raw_argv)
 
     dispatch = {
+        "backup": cmd_backup,
         "create": cmd_create, "new": cmd_create, "boards": cmd_boards,
         "online": cmd_online, "who": cmd_online, "checkin": cmd_checkin, "ping": cmd_checkin,
         "wait": cmd_wait,

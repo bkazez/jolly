@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Exercise the public command with a live WAL writer and private temp files."""
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+BOARD = Path(__file__).resolve().with_name("board")
+
+
+class BackupTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.src = self.root / "source #1.db"
+        self.dest = self.root / "copy.db"
+
+    def board(self, *args, ok=True):
+        env = dict(os.environ, HOME=str(self.root), BOARD_DB=str(self.src), JOLLY_NO_CONFIG="1")
+        proc = subprocess.run([BOARD, "backup", *args], env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode == 0, ok, proc.stderr)
+
+    def test_live(self):
+        conn = sqlite3.connect(self.src)
+        self.addCleanup(conn.close)
+        conn.executescript("PRAGMA journal_mode=WAL; CREATE TABLE boards(id); CREATE TABLE posts(id); INSERT INTO posts VALUES(42)")
+        conn.execute("INSERT INTO posts VALUES(43)")
+        self.board("--check")
+        self.board(self.dest)
+        self.board("--check", self.dest)
+        self.assertEqual(self.dest.stat().st_mode & 0o777, 0o600)
+        copy = sqlite3.connect(self.dest)
+        self.addCleanup(copy.close)
+        self.assertEqual(copy.execute("SELECT * FROM posts").fetchall(), [(42,)])
+        self.board(self.dest, ok=False)
+        self.board(self.src, ok=False)
+
+    def test_failures(self):
+        self.board(self.dest, ok=False)
+        self.assertFalse(self.src.exists())
+        self.src.write_bytes(b"invalid database")
+        self.board("--check", ok=False)
+        self.board(self.dest, ok=False)
+        self.assertFalse(self.dest.exists())
+        self.dest.write_bytes(b"preserve")
+        self.board(self.dest, ok=False)
+        self.assertEqual(self.dest.read_bytes(), b"preserve")
+
+
+if __name__ == "__main__":
+    unittest.main()
