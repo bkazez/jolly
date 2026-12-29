@@ -1070,7 +1070,9 @@ def _upload_project_sentinel_audio(
     ci_status: str = "",
     run_uid: str = "",
     commit_sha: str = "",
+    rendered_at: str = "",
     sort_order: int = 0,
+    track: str = "",
     timeout: float = 120.0,
 ) -> tuple[bool, dict | str]:
     params: dict[str, str] = {
@@ -1078,6 +1080,8 @@ def _upload_project_sentinel_audio(
         "mix_name": mix_name,
         "sort_order": str(int(sort_order)),
     }
+    if track in ("lead", "residual"):
+        params["track"] = track
     if excerpt_title:
         params["excerpt_title"] = excerpt_title
     if stage:
@@ -1088,6 +1092,8 @@ def _upload_project_sentinel_audio(
         params["run_uid"] = run_uid
     if commit_sha:
         params["commit_sha"] = commit_sha
+    if rendered_at:
+        params["rendered_at"] = rendered_at
     qs = urllib.parse.urlencode(params)
     enc_slug = urllib.parse.quote(project_slug, safe="")
     enc_key = urllib.parse.quote(mix_key, safe="")
@@ -1235,6 +1241,7 @@ def sync_project_sentinels(
                 commit_sha = str((primary_run or {}).get("project_sha") or commit_sha)
 
             rem = remote_sentinels.get(mix_key)
+            rendered_at = str((rec or {}).get("rendered_at") or "")
             same_run = bool(
                 not force_upload
                 and rem
@@ -1251,11 +1258,14 @@ def sync_project_sentinels(
                     ci_status=ci_status if ci_status in ("pass", "fail", "running", "queued") else "",
                     run_uid=run_uid,
                     commit_sha=commit_sha,
+                    rendered_at=rendered_at,
                     sort_order=sort_order,
                     timeout=max(timeout, 120.0),
                 )
                 if ok:
                     synced.append({"slug": slug, "mix_key": mix_key, "uploaded": True})
+                    if isinstance(uresp, dict) and isinstance(uresp.get("sentinel"), dict):
+                        rem = uresp["sentinel"]
                 else:
                     errors.append({"slug": slug, "mix_key": mix_key, "error": uresp})
             else:
@@ -1277,8 +1287,42 @@ def sync_project_sentinels(
                 )
                 if 200 <= mst < 300:
                     synced.append({"slug": slug, "mix_key": mix_key, "uploaded": False})
+                    if isinstance(mresp, dict) and isinstance(mresp.get("sentinel"), dict):
+                        rem = mresp["sentinel"]
                 else:
                     errors.append({"slug": slug, "mix_key": mix_key, "error": mresp})
+
+            # Also upload computed solo stem + accompaniment residual alongside the sentinel (#6834).
+            if rec:
+                rem_stems = (rem or {}).get("stems") if isinstance(rem, dict) else None
+                for track_key, col_name in (("lead", "stem_lead_path"), ("residual", "stem_residual_path")):
+                    raw_sp = str(rec.get(col_name) or "")
+                    if not raw_sp:
+                        continue
+                    sp = Path(raw_sp)
+                    if not (sp.is_file() and sp.stat().st_size > 0):
+                        continue
+                    rem_stem = (rem_stems or {}).get(track_key) if isinstance(rem_stems, dict) else None
+                    if not force_upload and same_run and isinstance(rem_stem, dict) and rem_stem.get("url"):
+                        continue
+                    ok_s, sresp = _upload_project_sentinel_audio(
+                        c, slug, mix_key, sp,
+                        mix_name=mix_name,
+                        excerpt_title=excerpt,
+                        stage=str(proj.get("stage") or "a"),
+                        ci_status=ci_status if ci_status in ("pass", "fail", "running", "queued") else "",
+                        run_uid=run_uid,
+                        commit_sha=commit_sha,
+                        rendered_at=rendered_at,
+                        sort_order=sort_order,
+                        track=track_key,
+                        timeout=max(timeout, 120.0),
+                    )
+                    if ok_s:
+                        synced.append({"slug": slug, "mix_key": mix_key, "track": track_key, "uploaded": True})
+                    else:
+                        # Older continuo-web deploys before stem support return 400 on unknown track; don't abort mix sync.
+                        errors.append({"slug": slug, "mix_key": mix_key, "track": track_key, "error": sresp})
 
     return {"ok": len(errors) == 0, "synced": synced, "errors": errors}
 

@@ -805,7 +805,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
 def connect(readonly: bool = False) -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items"}
     if readonly:
         if not path.exists():
             connect(readonly=False).close()
@@ -4721,6 +4721,46 @@ def cmd_ci(args) -> int:
                 print(f"ci tick: {len(runs)} run(s)")
                 for r in runs:
                     print(f"  {r['project_slug']:<14} stage={r['stage']} {r['status']:<8} [{r.get('runner_host') or local_host()}] {r['summary']}")
+            return 0
+
+        if action in ("sync-sentinels", "discover-sentinels"):
+            slugs = [args.project] if getattr(args, "project", "") else None
+            res = mix_ci.sync_all_mix_sentinels(
+                conn,
+                slugs=slugs,
+                render_missing=not bool(getattr(args, "no_render", False)),
+                dump_stems=not bool(getattr(args, "no_stems", False)),
+                force=bool(getattr(args, "force", False)),
+                use_simq=not bool(getattr(args, "no_simq", False)),
+            )
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            continuo_res = None
+            if not bool(getattr(args, "no_continuo", False)) and continuo_review.is_enabled():
+                with contextlib.suppress(Exception):
+                    continuo_res = continuo_review.sync_project_sentinels(
+                        conn, slugs=slugs, force_upload=bool(getattr(args, "force", False)),
+                    )
+            if continuo_res is not None:
+                res["continuo_sync"] = continuo_res
+            if args.json:
+                print(json.dumps(res))
+            else:
+                print(
+                    f"sync-sentinels: {res['project_count']} project(s), "
+                    f"{res['sentinel_count']} sentinel(s) ({res['with_audio']} with audio, {res['with_stems']} with stems)"
+                )
+                for pitem in res["projects"]:
+                    s_bits = [
+                        f"{s['mix_name']}[{s['status']}{'+wav' if s.get('wav_path') else ''}{'+stems' if (s.get('stem_lead_path') or s.get('stem_residual_path')) else ''}]"
+                        for s in pitem["sentinels"]
+                    ]
+                    print(f"  {pitem['slug']:<18} {', '.join(s_bits)}")
+                if continuo_res is not None:
+                    print(
+                        f"  continuo.fm sync: {len(continuo_res.get('synced') or [])} synced, "
+                        f"{len(continuo_res.get('errors') or [])} error(s)"
+                    )
             return 0
 
         if action == "showcase-sync":
@@ -11048,6 +11088,8 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
             "SELECT r.* FROM ci_stage_results r WHERE r.run_uid IN (SELECT uid FROM ci_runs ORDER BY started_at DESC LIMIT 200)"
         ):
             lines.append(json.dumps({"kind": "ci_stage_result", **row_to_dict(r)}))
+        for r in conn.execute("SELECT * FROM ci_mix_sentinels ORDER BY project_slug ASC, sort_order ASC, mix_key ASC"):
+            lines.append(json.dumps({"kind": "ci_mix_sentinel", **row_to_dict(r)}))
         for r in conn.execute("SELECT * FROM watchdog_runs ORDER BY checked_at DESC LIMIT 100"):
             lines.append(json.dumps({"kind": "watchdog_run", **row_to_dict(r)}))
         for r in conn.execute("SELECT * FROM worker_net_resumes ORDER BY updated_at DESC LIMIT 200"):
@@ -11065,7 +11107,7 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
 
 def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
     me, remote_host, req_since = local_host(), None, None
-    buckets: dict[str, list[dict]] = {k: [] for k in ("board", "post", "attachment", "presence", "name", "setting", "order", "host_state", "remote_action", "ci_project", "ci_run", "ci_stage_result", "watchdog_run", "worker_net_resume", "attention_item")}
+    buckets: dict[str, list[dict]] = {k: [] for k in ("board", "post", "attachment", "presence", "name", "setting", "order", "host_state", "remote_action", "ci_project", "ci_run", "ci_stage_result", "ci_mix_sentinel", "watchdog_run", "worker_net_resume", "attention_item")}
     bcast_in = None
     for line in text.splitlines():
         if not line.strip():
@@ -11459,6 +11501,49 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             str(cs.get("threshold") or ""), str(cs.get("unit") or ""), cs.get("at_s"),
                             str(cs.get("detail") or ""), str(cs.get("fix_cmd") or ""),
                             str(cs.get("created_at") or now_utc()),
+                        ),
+                    )
+                for cm in buckets["ci_mix_sentinel"]:
+                    pslug = str(cm.get("project_slug") or "").strip()
+                    mkey = str(cm.get("mix_key") or "").strip()
+                    if not pslug or not mkey:
+                        continue
+                    inc_upd = str(cm.get("updated_at") or now_utc())
+                    conn.execute(
+                        """INSERT INTO ci_mix_sentinels (
+                            project_slug, mix_key, mix_name, sequence_name, excerpt_title,
+                            from_s, to_s, wav_path, stem_lead_path, stem_residual_path,
+                            rendered_at, approved_at, run_uid, cno_sha, project_sha,
+                            status, sort_order, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(project_slug, mix_key) DO UPDATE SET
+                            mix_name=excluded.mix_name,
+                            sequence_name=excluded.sequence_name,
+                            excerpt_title=excluded.excerpt_title,
+                            from_s=excluded.from_s,
+                            to_s=excluded.to_s,
+                            wav_path=CASE WHEN excluded.wav_path != '' THEN excluded.wav_path ELSE ci_mix_sentinels.wav_path END,
+                            stem_lead_path=CASE WHEN excluded.stem_lead_path != '' THEN excluded.stem_lead_path ELSE ci_mix_sentinels.stem_lead_path END,
+                            stem_residual_path=CASE WHEN excluded.stem_residual_path != '' THEN excluded.stem_residual_path ELSE ci_mix_sentinels.stem_residual_path END,
+                            rendered_at=CASE WHEN excluded.rendered_at != '' THEN excluded.rendered_at ELSE ci_mix_sentinels.rendered_at END,
+                            approved_at=excluded.approved_at,
+                            run_uid=CASE WHEN excluded.run_uid != '' THEN excluded.run_uid ELSE ci_mix_sentinels.run_uid END,
+                            cno_sha=CASE WHEN excluded.cno_sha != '' THEN excluded.cno_sha ELSE ci_mix_sentinels.cno_sha END,
+                            project_sha=CASE WHEN excluded.project_sha != '' THEN excluded.project_sha ELSE ci_mix_sentinels.project_sha END,
+                            status=excluded.status,
+                            sort_order=excluded.sort_order,
+                            updated_at=excluded.updated_at
+                        WHERE excluded.updated_at >= ci_mix_sentinels.updated_at""",
+                        (
+                            pslug, mkey, str(cm.get("mix_name") or mkey),
+                            str(cm.get("sequence_name") or ""), str(cm.get("excerpt_title") or ""),
+                            cm.get("from_s"), cm.get("to_s"),
+                            str(cm.get("wav_path") or ""), str(cm.get("stem_lead_path") or ""),
+                            str(cm.get("stem_residual_path") or ""), str(cm.get("rendered_at") or ""),
+                            str(cm.get("approved_at") or ""), str(cm.get("run_uid") or ""),
+                            str(cm.get("cno_sha") or ""), str(cm.get("project_sha") or ""),
+                            str(cm.get("status") or "pending"), int(cm.get("sort_order") or 0),
+                            inc_upd,
                         ),
                     )
                 for wr in buckets["watchdog_run"]:
@@ -11875,6 +11960,108 @@ def resolve_ci_audio_path(conn: sqlite3.Connection, run_uid: str, *, allow_peer:
         return wav, 200, ""
     if allow_peer:
         fetched = _fetch_peer_ci_audio(run_uid)
+        if fetched:
+            return fetched, 200, ""
+    return None, 404, "audio not found"
+
+
+def _fetch_peer_ci_sentinel_audio(
+    slug: str,
+    mix_key: str,
+    track: str = "mix",
+    *,
+    remote_path: str = "",
+) -> Path | None:
+    """Fetch a per-mix sentinel WAV (or computed solo/residual stem) from the remote peer
+    into `<cache_root>/renders/` on demand."""
+    peer_url = (os.environ.get("BOARD_CI_AUDIO_PEER_URL") or "").strip().rstrip("/")
+    peer = default_peer()
+    if not peer_url and not peer:
+        return None
+    if not mix_ci.is_valid_run_uid(slug) or not mix_ci.is_valid_run_uid(mix_key):
+        return None
+    eff_track = track if track in ("mix", "lead", "residual") else "mix"
+    renders_dir = (mix_ci.default_cache_root() / "renders").resolve()
+    base_name = Path(remote_path).name if remote_path and Path(remote_path).suffix.lower() == ".wav" else f"sentinel-{slug}-{mix_key}{'' if eff_track == 'mix' else '-' + eff_track}.wav"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+\.wav", base_name):
+        base_name = f"sentinel-{slug}-{mix_key}{'' if eff_track == 'mix' else '-' + eff_track}.wav"
+    dest = (renders_dir / base_name).resolve()
+    if not dest.is_relative_to(renders_dir):
+        return None
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+    lock_key = f"sentinel:{slug}:{mix_key}:{eff_track}"
+    with _CI_AUDIO_LOCKS_GUARD:
+        lock = _CI_AUDIO_LOCKS.setdefault(lock_key, threading.Lock())
+    with lock:
+        if dest.is_file() and dest.stat().st_size > 0:
+            return dest
+        renders_dir.mkdir(parents=True, exist_ok=True)
+        tmp = renders_dir / f".{base_name}.{os.getpid()}.{threading.get_ident()}.part"
+        urls = [peer_url] if peer_url else ([f"http://{peer}:7780"] if peer and peer_reachable(peer) else [])
+        qs = f"?track={eff_track}" if eff_track != "mix" else ""
+        for base in urls:
+            try:
+                req = urllib.request.Request(
+                    f"{base}/api/ci/sentinels/{quote(slug, safe='')}/{quote(mix_key, safe='')}/audio{qs}",
+                    headers={"User-Agent": "board"},
+                )
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    if resp.status == 200:
+                        with tmp.open("wb") as out:
+                            while chunk := resp.read(65536):
+                                out.write(chunk)
+                        if tmp.is_file() and tmp.stat().st_size > 0:
+                            os.replace(tmp, dest)
+                            return dest
+            except (urllib.error.URLError, OSError, TimeoutError):
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+    return None
+
+
+def resolve_ci_sentinel_audio_path(
+    conn: sqlite3.Connection,
+    slug: str,
+    mix_key: str,
+    *,
+    track: str = "mix",
+    allow_peer: bool = True,
+) -> tuple[Path | None, int, str]:
+    """Validate `(slug, mix_key, track)` against `ci_mix_sentinels` and resolve its WAV."""
+    if not mix_ci.is_valid_run_uid(slug) or not mix_ci.is_valid_run_uid(mix_key):
+        return None, 400, "invalid sentinel identifier"
+    eff_track = (track or "mix").strip().lower()
+    if eff_track not in ("mix", "lead", "residual"):
+        return None, 400, "invalid track"
+    mix_ci.ensure_ci_schema(conn)
+    row = conn.execute(
+        "SELECT * FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?",
+        (slug, mix_key),
+    ).fetchone()
+    if not row:
+        return None, 404, "sentinel not found"
+    col = {"mix": "wav_path", "lead": "stem_lead_path", "residual": "stem_residual_path"}[eff_track]
+    raw_path = str(row[col] or "").strip()
+    if raw_path:
+        with contextlib.suppress(OSError):
+            cand = Path(raw_path).expanduser().resolve()
+            if cand.suffix.lower() == ".wav" and cand.is_file() and cand.stat().st_size > 0:
+                return cand, 200, ""
+        # Also check cache_root/renders/<basename> in case host home path differs or was previously fetched.
+        renders_dir = (mix_ci.default_cache_root() / "renders").resolve()
+        with contextlib.suppress(OSError):
+            local_cached = (renders_dir / Path(raw_path).name).resolve()
+            if local_cached.is_relative_to(renders_dir) and local_cached.is_file() and local_cached.stat().st_size > 0:
+                return local_cached, 200, ""
+    if eff_track == "mix" and row["run_uid"]:
+        wav = mix_ci.ci_run_wav_path(str(row["run_uid"]))
+        if wav:
+            return wav, 200, ""
+    if allow_peer and raw_path:
+        fetched = _fetch_peer_ci_sentinel_audio(slug, mix_key, eff_track, remote_path=raw_path)
         if fetched:
             return fetched, 200, ""
     return None, 404, "audio not found"
@@ -12388,6 +12575,17 @@ def cmd_serve(args) -> int:
                 return
             send_file(self, wav, {"Cache-Control": "private, max-age=3600"}, head_only=head_only)
 
+        def send_ci_sentinel_audio(self, raw_slug: str, raw_mix_key: str, *, track: str = "mix", head_only: bool = False):
+            slug = unquote(raw_slug)
+            mix_key = unquote(raw_mix_key)
+            with contextlib.closing(connect(readonly=True)) as c:
+                wav, code, err = resolve_ci_sentinel_audio_path(c, slug, mix_key, track=track, allow_peer=True)
+            if not wav:
+                body = b"" if head_only else json.dumps({"error": err}).encode()
+                self.send_bytes(code, "application/json", body)
+                return
+            send_file(self, wav, {"Cache-Control": "private, max-age=3600"}, head_only=head_only)
+
         def send_attention_audio(self, raw_uid: str, track_index: int, *, head_only: bool = False):
             uid = unquote(raw_uid)
             with contextlib.closing(connect(readonly=True)) as c:
@@ -12458,6 +12656,12 @@ def cmd_serve(args) -> int:
                 return
             if u.path.startswith("/api/ci/audio/"):
                 self.send_ci_audio(u.path[len("/api/ci/audio/"):], head_only=True)
+                return
+            if (m := re.fullmatch(r"/api/ci/sentinels/([^/]+)/([^/]+)/audio", u.path)):
+                from urllib.parse import parse_qs
+                qs = parse_qs(u.query)
+                track = (qs.get("track") or ["mix"])[0]
+                self.send_ci_sentinel_audio(m.group(1), m.group(2), track=track, head_only=True)
                 return
             if (m := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/audio/([0-9]+)", u.path)):
                 self.send_attention_audio(m.group(1), int(m.group(2)), head_only=True)
@@ -12602,6 +12806,12 @@ def cmd_serve(args) -> int:
                 return
             if path_only.startswith("/api/ci/audio/"):
                 self.send_ci_audio(path_only[len("/api/ci/audio/"):], head_only=False)
+                return
+            if (m := re.fullmatch(r"/api/ci/sentinels/([^/]+)/([^/]+)/audio", path_only)):
+                from urllib.parse import parse_qs
+                qs = parse_qs(u.query)
+                track = (qs.get("track") or ["mix"])[0]
+                self.send_ci_sentinel_audio(m.group(1), m.group(2), track=track, head_only=False)
                 return
             if (m := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/audio/([0-9]+)", path_only)):
                 self.send_attention_audio(m.group(1), int(m.group(2)), head_only=False)
@@ -13151,6 +13361,28 @@ def cmd_serve(args) -> int:
                     refresh_html_snapshot(conn)
                     trigger_bg_sync()
                     self.send_bytes(200, "application/json", json.dumps({"ok": True, "seeded": res, "ci": _build_ci_state(conn)}).encode())
+                elif path_only == "/api/ci/sentinels/approve":
+                    slug = str(data.get("slug") or "").strip()
+                    mix_key = str(data.get("mix_key") or "").strip()
+                    approved = True if data.get("approved") is None else bool(data.get("approved"))
+                    if not slug or not mix_key:
+                        raise ValueError("slug and mix_key required")
+                    sent = mix_ci.set_sentinel_approval(conn, slug, mix_key, approved=approved)
+                    refresh_html_snapshot(conn)
+                    trigger_bg_sync()
+                    if continuo_review.is_enabled():
+                        def _bg_cont_approve(s=slug, mk=mix_key, ap=approved):
+                            with contextlib.suppress(Exception):
+                                cfg = continuo_review.load_config()
+                                continuo_review._http_json(
+                                    "POST",
+                                    f"{cfg['url']}/api/v1/projects/{quote(s, safe='')}/sentinels/{quote(mk, safe='')}/approve",
+                                    token=cfg["token"],
+                                    payload={"approved": ap},
+                                    timeout=15.0,
+                                )
+                        threading.Thread(target=_bg_cont_approve, daemon=True).start()
+                    self.send_bytes(200, "application/json", json.dumps({"ok": True, "sentinel": sent, "ci": _build_ci_state(conn)}).encode())
                 elif path_only == "/api/ci/promote":
                     slug = str(data.get("slug") or "").strip()
                     to_stage = str(data.get("to") or "").strip()
@@ -13968,6 +14200,14 @@ def build_parser() -> argparse.ArgumentParser:
     ci_tk = cisub.add_parser("tick", help="incremental tick against continuo origin/main")
     ci_tk.add_argument("--dry-run", action="store_true")
     ci_tk.add_argument("--auto-fix", action="store_true")
+    ci_ss = cisub.add_parser("sync-sentinels", aliases=["discover-sentinels"], help="discover & backfill per-mix sentinels and computed stems across Mix CI projects")
+    ci_ss.add_argument("--project", default="", help="limit to a single Mix CI project slug")
+    ci_ss.add_argument("--no-render", action="store_true", help="discover metadata only without rendering missing sentinel WAVs")
+    ci_ss.add_argument("--no-stems", action="store_true", help="skip --dump-stems solo/residual extraction")
+    ci_ss.add_argument("--force", action="store_true", help="re-render existing sentinels and re-upload to continuo.fm")
+    ci_ss.add_argument("--no-simq", action="store_true")
+    ci_ss.add_argument("--no-continuo", action="store_true", help="skip syncing sentinels to continuo.fm")
+    ci_ss.add_argument("--json", action="store_true")
     ci_tk.add_argument("--skip-mix", action="store_true")
     ci_tk.add_argument("--no-simq", action="store_true")
     ci_tk.add_argument("--serial", action="store_true", help="disable multi-host parallel execution")

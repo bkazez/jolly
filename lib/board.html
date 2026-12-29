@@ -1849,6 +1849,119 @@ h1 {
   padding: 0;
   gap: 6px;
 }
+.ci-sentinels {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 6px 10px 20px;
+  min-width: 0;
+}
+.ci-sentinel-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--hover);
+  min-width: 0;
+  overflow: hidden;
+}
+.ci-sentinel-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 24px;
+  min-width: 0;
+}
+.ci-sentinel-labels {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.ci-sentinel-name {
+  color: var(--fg);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+}
+.ci-sentinel-sep { color: var(--dim); flex: none; }
+.ci-sentinel-excerpt {
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 2;
+}
+.ci-sentinel-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ci-sentinel-age { color: var(--dim); }
+.ci-sentinel-status { color: var(--dim); font-weight: 500; }
+.ci-sentinel-status.fail { color: var(--bad); font-weight: 600; }
+.ci-sentinel-status.running { color: var(--warn); }
+.ci-sentinel-approve {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-weight: 500;
+  line-height: 1;
+  padding: 5px 10px;
+  min-height: 26px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ci-sentinel-approve:hover { border-color: var(--dim); }
+.ci-sentinel-approve.is-approved {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
+}
+.ci-sentinel-approve:disabled { opacity: 0.5; cursor: default; }
+.ci-sentinel-row .mix {
+  border-top: 0;
+  padding: 0;
+  gap: 6px;
+}
+.ci-sentinel-row .mix-takes {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ci-sentinel-row .mix-takes::-webkit-scrollbar { display: none; }
+.ci-sentinel-row .mix-take { margin: 0; min-height: 26px; flex: none; }
+.ci-sentinel-row .mix-take span { padding: 3px 9px; white-space: nowrap; }
+.ci-sentinel-row .mix-bar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 82px;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  min-height: 32px;
+  margin: 0;
+}
+.ci-sentinel-row .mix-play { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
+.ci-sentinel-row .mix-play span { width: 28px; height: 28px; }
+.ci-sentinel-row .mix-time {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ci-sentinel-pending { color: var(--dim); }
 .ci-audio .mix-takes {
   flex-wrap: nowrap;
   height: 34px;
@@ -2764,6 +2877,50 @@ button.act-row:hover { background: var(--hover); }
     max-height: 44px;
     margin-block: 0;
   }
+  .ci-sentinels {
+    padding: 0 2px 12px 2px;
+    gap: 8px;
+  }
+  .ci-sentinel-row {
+    padding: 10px 10px;
+    gap: 8px;
+  }
+  .ci-sentinel-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+    min-height: 44px;
+  }
+  .ci-sentinel-labels {
+    flex-direction: column;
+    gap: 1px;
+  }
+  .ci-sentinel-labels .ci-sentinel-sep { display: none; }
+  .ci-sentinel-approve {
+    min-height: 44px;
+    padding: 0 14px;
+  }
+  .ci-sentinel-row .mix-takes {
+    min-height: 44px;
+    gap: 16px;
+  }
+  .ci-sentinel-row .mix-take {
+    min-width: 44px;
+    min-height: 44px;
+    margin-top: 0;
+    align-items: center;
+  }
+  .ci-sentinel-row .mix-bar {
+    grid-template-columns: auto minmax(0, 1fr) 86px;
+    height: 44px;
+    min-height: 44px;
+  }
+  .ci-sentinel-row .mix-play {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .ci-sentinel-row .mix-play span { width: 34px; height: 34px; }
   .ci-assert-val { margin-left: 20px; }
   .act-top .act-ctx, .act-ctx-tok { display: none; }
   .rooms-scroll {
@@ -5928,6 +6085,102 @@ function setHtmlIfChanged(el, html) {
   }
 }
 
+function ciSentinelLabelParts(s, isMultiMix) {
+  const mix = String(s.mix_name || s.sequence_name || '').trim();
+  const excerpt = String(s.excerpt_title || '').trim();
+  const rangeTxt = s.from_s != null && s.to_s != null ? `${Math.round(s.from_s)}–${Math.round(s.to_s)}s` : '';
+  if (isMultiMix) {
+    const primary = mix || excerpt || 'Mix';
+    const secondary = [excerpt && excerpt.toLowerCase() !== primary.toLowerCase() ? excerpt : '', rangeTxt].filter(Boolean).join(' · ');
+    return { primary, secondary };
+  }
+  const primary = excerpt || mix || 'Preview';
+  const secondary = [mix && mix.toLowerCase() !== primary.toLowerCase() && !/^mix$/i.test(mix) ? mix : '', rangeTxt].filter(Boolean).join(' · ');
+  return { primary, secondary };
+}
+
+function renderCiSentinelsSlot(slot, p) {
+  const sentinels = Array.isArray(p.sentinels) ? p.sentinels : [];
+  if (!sentinels.length || p.status === 'pending-remote') {
+    slot.hidden = true;
+    if (slot.childElementCount) slot.innerHTML = '';
+    return;
+  }
+  slot.hidden = false;
+  const isMultiMix = sentinels.length > 1;
+  const existing = new Map([...slot.children].map((el) => [el.dataset.ciSentinelKey, el]));
+  const nextEls = [];
+
+  for (const s of sentinels) {
+    const sKey = `${p.slug}|${s.mix_key}`;
+    const { primary, secondary } = ciSentinelLabelParts(s, isMultiMix);
+    const sStatus = String(s.status || 'pending');
+    const ageTxt = s.rendered_at ? `${fmtAgo(s.rendered_at)} ago` : '';
+    const ageTip = s.rendered_at ? `Rendered ${s.rendered_at}` : '';
+    const statusHtml = sStatus === 'fail'
+      ? '<span class="ci-sentinel-status fail">Fail</span>'
+      : (sStatus === 'running' ? '<span class="ci-sentinel-status running">Running</span>' : '');
+    const approved = Boolean(s.approved);
+    const approveHtml = LIVE && s.has_audio
+      ? `<button type="button" class="ci-sentinel-approve${approved ? ' is-approved' : ''}" data-ci-approve-slug="${esc(p.slug)}" data-ci-approve-mix="${esc(s.mix_key)}" data-ci-approved="${approved ? '1' : '0'}" aria-pressed="${approved ? 'true' : 'false'}"${ciUi.busy ? ' disabled' : ''}>${approved ? '✓ Approved' : 'Approve'}</button>`
+      : '';
+
+    const tracks = [];
+    if (s.audio_url) {
+      tracks.push({ label: 'Mix', url: s.audio_url });
+      if (s.stem_lead_url) tracks.push({ label: 'Solo', url: s.stem_lead_url });
+      if (s.stem_residual_url) tracks.push({ label: 'Residual', url: s.stem_residual_url });
+      if (s.baseline_audio_url && s.baseline_audio_url !== s.audio_url) {
+        const bTag = s.baseline_audio_cno_build ? ` (${s.baseline_audio_cno_build.split(' ')[1] || s.baseline_audio_cno_build})` : '';
+        tracks.push({ label: `Baseline${bTag}`, url: s.baseline_audio_url });
+      }
+    }
+    const audioSig = tracks.map((t) => `${t.label}=${t.url}`).join('|');
+
+    let row = existing.get(sKey);
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'ci-sentinel-row';
+      row.dataset.ciSentinelKey = sKey;
+      row.dataset.ciProjectSlug = p.slug;
+      row.dataset.ciMixKey = s.mix_key;
+      row.innerHTML = '<div class="ci-sentinel-head"></div><div class="ci-sentinel-player"></div>';
+    }
+
+    const headEl = row.querySelector(':scope > .ci-sentinel-head');
+    const headHtml = `<span class="ci-sentinel-labels"><span class="ci-sentinel-name" title="${esc(primary)}">${esc(primary)}</span>${secondary ? `<span class="ci-sentinel-sep" aria-hidden="true">·</span><span class="ci-sentinel-excerpt" title="${esc(secondary)}">${esc(secondary)}</span>` : ''}</span>`
+      + `<span class="ci-sentinel-right">${statusHtml}${ageTxt ? `<span class="ci-sentinel-age" title="${esc(ageTip)}">${esc(ageTxt)}</span>` : ''}${approveHtml}</span>`;
+    setHtmlIfChanged(headEl, headHtml);
+
+    const playerEl = row.querySelector(':scope > .ci-sentinel-player');
+    const isPlaying = [...playerEl.querySelectorAll('audio')].some((a) => !a.paused);
+    if (!tracks.length) {
+      if (!isPlaying) {
+        playerEl.dataset.ciAudioSig = '';
+        setHtmlIfChanged(playerEl, `<span class="ci-sentinel-pending">${sStatus === 'running' ? 'Rendering…' : 'Pending'}</span>`);
+      }
+    } else if (playerEl.dataset.ciAudioSig !== audioSig && !isPlaying) {
+      const takesHtml = tracks.length > 1
+        ? `<div class="mix-takes">${tracks.map((t, i) => `<button type="button" class="mix-take${i === 0 ? ' on' : ''}" data-take="${i}"><span>${esc(t.label)}</span></button>`).join('')}</div>`
+        : '';
+      const audioEls = tracks.map((t) => `<audio preload="none" src="${esc(t.url)}"></audio>`).join('');
+      const playerHtml = `<div class="mix ci-mix" data-on="0">${takesHtml}<div class="mix-bar"><button type="button" class="mix-play" aria-label="Play ${esc(primary)}"><span></span></button><input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Seek ${esc(primary)}"><span class="mix-time">0:00</span></div>${audioEls}</div>`;
+      playerEl.dataset.ciAudioSig = audioSig;
+      setHtmlIfChanged(playerEl, playerHtml);
+    }
+
+    nextEls.push(row);
+  }
+
+  const keep = new Set(nextEls);
+  for (const ch of [...slot.children]) if (!keep.has(ch)) ch.remove();
+  let at = slot.firstElementChild;
+  for (const el of nextEls) {
+    if (el === at) at = at.nextElementSibling;
+    else slot.insertBefore(el, at);
+  }
+}
+
 function renderCi() {
   const ci = DATA.ci || { cno: {}, counts: {}, projects: [], runs: [] };
   const counts = ci.counts || {};
@@ -6072,7 +6325,10 @@ function renderCi() {
       sumBtn.type = 'button';
       sumBtn.className = 'ci-summary';
       sumBtn.dataset.ciToggle = slug;
-      li.append(sumBtn);
+      const sentSlot = document.createElement('div');
+      sentSlot.className = 'ci-sentinels';
+      sentSlot.dataset.ciSlot = 'sentinels';
+      li.append(sumBtn, sentSlot);
     }
 
     const sumBtn = li.querySelector(':scope > .ci-summary');
@@ -6083,6 +6339,15 @@ function renderCi() {
       + `<span class="ci-col-state ${esc(st)}">${esc(stLabel)}</span>`;
     setHtmlIfChanged(sumBtn, summaryInner);
 
+    let sentSlot = li.querySelector(':scope > .ci-sentinels');
+    if (!sentSlot) {
+      sentSlot = document.createElement('div');
+      sentSlot.className = 'ci-sentinels';
+      sentSlot.dataset.ciSlot = 'sentinels';
+      sumBtn.after(sentSlot);
+    }
+    renderCiSentinelsSlot(sentSlot, p);
+
     let detailEl = li.querySelector(':scope > .ci-detail');
     if (!expanded) {
       if (detailEl) detailEl.remove();
@@ -6090,10 +6355,9 @@ function renderCi() {
       if (!detailEl) {
         detailEl = document.createElement('div');
         detailEl.className = 'ci-detail';
-        detailEl.innerHTML = '<div data-ci-slot="audio" hidden></div><div class="ci-meta-grid" data-ci-slot="meta"></div><div class="ci-actions" data-ci-slot="actions" hidden></div><div data-ci-slot="asserts"></div>';
+        detailEl.innerHTML = '<div class="ci-meta-grid" data-ci-slot="meta"></div><div class="ci-actions" data-ci-slot="actions" hidden></div><div data-ci-slot="asserts"></div>';
         li.appendChild(detailEl);
       }
-      const audioSlot = detailEl.querySelector('[data-ci-slot="audio"]');
       const metaSlot = detailEl.querySelector('[data-ci-slot="meta"]');
       const actionsSlot = detailEl.querySelector('[data-ci-slot="actions"]');
       const assertsSlot = detailEl.querySelector('[data-ci-slot="asserts"]');
@@ -6133,43 +6397,6 @@ function renderCi() {
       setHtmlIfChanged(metaSlot, metaBits);
 
       const audioUrl = p.audio_url || '';
-      const baseAudioUrl = p.baseline_audio_url && p.baseline_audio_url !== audioUrl ? p.baseline_audio_url : '';
-      const existingAudio = audioSlot.querySelector('.ci-audio[data-ci-audio-key]');
-      const audioPlaying = existingAudio && [...existingAudio.querySelectorAll('audio')].some((a) => !a.paused);
-      if (!audioUrl) {
-        if (!audioPlaying) {
-          audioSlot.hidden = true;
-          setHtmlIfChanged(audioSlot, '');
-        }
-      } else {
-        audioSlot.hidden = false;
-        const audioBuild = p.audio_cno_build || (p.last_cno_sha ? `cno ${p.last_cno_sha.slice(0, 7)}` : '');
-        const audioWhen = p.audio_finished_at ? `${fmtAgo(p.audio_finished_at)} ago` : '';
-        const audioMeta = [audioBuild, audioWhen].filter(Boolean).join(' · ');
-        const audioKey = `${slug}|${audioUrl}|${baseAudioUrl}`;
-        if (existingAudio && (existingAudio.dataset.ciAudioKey === audioKey || audioPlaying)) {
-          // Keep the live <audio> node untouched in place so playback and focus never break.
-          const lblEl = existingAudio.querySelector('.ci-audio-label');
-          if (lblEl && lblEl.textContent !== excerptLabel) {
-            lblEl.textContent = excerptLabel;
-            lblEl.title = excerptLabel;
-          }
-          const metaEl = existingAudio.querySelector('.ci-audio-meta');
-          if (metaEl && metaEl.textContent !== audioMeta) {
-            metaEl.textContent = audioMeta;
-            metaEl.title = audioMeta;
-          }
-        } else {
-          const takesHtml = baseAudioUrl
-            ? `<div class="mix-takes"><button type="button" class="mix-take on" data-take="0"><span>Latest${p.audio_cno_build ? ` (${esc(p.audio_cno_build.split(' ')[1] || p.audio_cno_build)})` : ''}</span></button><button type="button" class="mix-take" data-take="1"><span>Baseline${p.baseline_audio_cno_build ? ` (${esc(p.baseline_audio_cno_build.split(' ')[1] || p.baseline_audio_cno_build)})` : ''}</span></button></div>`
-            : '';
-          const audioEls = baseAudioUrl
-            ? `<audio preload="none" src="${esc(audioUrl)}"></audio><audio preload="none" src="${esc(baseAudioUrl)}"></audio>`
-            : `<audio preload="none" src="${esc(audioUrl)}"></audio>`;
-          const audioHtml = `<div class="ci-audio" data-ci-audio-key="${esc(audioKey)}"><div class="ci-audio-head"><span class="ci-audio-label" title="${esc(excerptLabel)}">${esc(excerptLabel)}</span><span class="ci-audio-meta" title="${esc(audioMeta)}">${esc(audioMeta)}</span></div><div class="mix ci-mix" data-on="0">${takesHtml}<div class="mix-bar"><button type="button" class="mix-play" aria-label="Play or pause"><span></span></button><input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Place in the mix"><span class="mix-time">0:00</span></div>${audioEls}</div></div>`;
-          setHtmlIfChanged(audioSlot, audioHtml);
-        }
-      }
 
       if (LIVE) {
         actionsSlot.hidden = false;
@@ -6871,6 +7098,14 @@ document.addEventListener('click', async (e) => {
   if (ciDelBtn) {
     const slug = ciDelBtn.dataset.ciDeliver;
     ciPost('deliver', { slug }, `Started continuo.fm delivery for ${slug}`);
+    return;
+  }
+  const ciApproveBtn = e.target.closest('[data-ci-approve-slug]');
+  if (ciApproveBtn) {
+    const slug = ciApproveBtn.dataset.ciApproveSlug;
+    const mixKey = ciApproveBtn.dataset.ciApproveMix;
+    const nextApproved = ciApproveBtn.dataset.ciApproved !== '1';
+    ciPost('sentinels/approve', { slug, mix_key: mixKey, approved: nextApproved }, nextApproved ? `Approved ${mixKey}` : `Unapproved ${mixKey}`);
     return;
   }
   if (e.target.closest('#clear-person')) {

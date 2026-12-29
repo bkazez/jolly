@@ -7028,4 +7028,232 @@ with tempfile.TemporaryDirectory() as s7034_tmp:
     finally:
         att_srv.shutdown()
 
+# 36. Per-mix sentinels backfill, computed solo+residual stems, JSONL sync, HTTP streaming, and inline /#ci rendering (#6620, #6834)
+with tempfile.TemporaryDirectory(prefix="board-sentinels-6620-") as stmp_str:
+    stmp = Path(stmp_str)
+    s_db_a = stmp / "a.db"
+    s_db_b = stmp / "b.db"
+    s_cache = stmp / "ci-cache"
+    s_proj_dir = stmp / "laurens-cd"
+    (s_proj_dir / "Media").mkdir(parents=True, exist_ok=True)
+    s_cno = s_proj_dir / "Laurens CD.cno"
+    with contextlib.closing(sqlite3.connect(str(s_cno))) as mc:
+        mc.execute("CREATE TABLE sequence (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, ord INTEGER)")
+        mc.execute("CREATE TABLE region (id INTEGER PRIMARY KEY, sequence_id INTEGER, name TEXT, start REAL, finish REAL, ord INTEGER)")
+        mc.executemany(
+            "INSERT INTO sequence VALUES (?, ?, ?, ?)",
+            [
+                (1, "voc", "mix", 0),
+                (2, "solo-org", "mix", 1),
+                (3, "horn", "mix", 2),
+                (4, "vln", "mix", 3),
+                (5, "Master", "master", 4),
+            ],
+        )
+        mc.executemany(
+            "INSERT INTO region VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (1, 1, "Brahms1 T1", 0.0, 120.0, 0),
+                (2, 2, "Schumann Org 1", 0.0, 95.0, 0),
+                (3, 3, "Kirchner Horn 1", 0.0, 110.0, 0),
+                (4, 4, "Rontgen Vln 1", 0.0, 130.0, 0),
+                (5, 5, "Album Track 1", 0.0, 120.0, 0),
+            ],
+        )
+        mc.commit()
+
+    # Stub cno binary: renders valid WAV on `render` and writes lead.wav + accomp.wav on `mix --dump-stems` (skipping solo-org to test no-stem mixes)
+    stub_bin_dir = stmp / "bin"
+    stub_bin_dir.mkdir(parents=True, exist_ok=True)
+    import wave as _wave
+    stub_wav_path = stmp / "stub-sentinel.wav"
+    with _wave.open(str(stub_wav_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(48000)
+        wf.writeframes(b"\x00\x00\x00\x00" * 4800)
+    stub_wav_bytes = stub_wav_path.read_bytes()
+    stub_cno = stub_bin_dir / "cno"
+    stub_cno.write_text(
+        f"""#!{sys.executable}
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+wav_bytes = Path({str(stub_wav_path)!r}).read_bytes()
+if args and args[0] == "render":
+    out = args[args.index("--out") + 1]
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    Path(out).write_bytes(wav_bytes)
+    sys.exit(0)
+if args and args[0] == "mix":
+    seq = args[args.index("--sequence") + 1] if "--sequence" in args else ""
+    if "--dump-stems" in args and seq != "solo-org":
+        d = Path(args[args.index("--dump-stems") + 1])
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "lead.wav").write_bytes(wav_bytes)
+        (d / "accomp.wav").write_bytes(wav_bytes)
+    sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    stub_cno.chmod(0o755)
+
+    s_env_a = {
+        **os.environ,
+        "BOARD_DB": str(s_db_a),
+        "BOARD_CI_CACHE_DIR": str(s_cache),
+        "BOARD_HOST": "homebase",
+        "BOARD_NO_CONTINUO": "1",
+        "BOARD_NO_REMOTE_PROBE": "1",
+        "JOLLY_NO_CONFIG": "1",
+        "PATH": f"{stub_bin_dir}:{os.environ.get('PATH', '')}",
+    }
+    s_env_b = {
+        **s_env_a,
+        "BOARD_DB": str(s_db_b),
+        "BOARD_HOST": "laptop",
+    }
+
+    run(
+        s_env_a,
+        "ci", "register", "laurens-cd",
+        "--name", "Laurens CD",
+        "--dir", str(s_proj_dir),
+        "--file", "Laurens CD.cno",
+        "--sequence", "voc",
+        "--region-a", "Brahms1 T1",
+        "--from", "30", "--to", "60",
+    )
+    sync_out = json.loads(
+        run(s_env_a, "ci", "sync-sentinels", "--no-simq", "--no-continuo", "--json").stdout
+    )
+    check(
+        "board ci sync-sentinels backfills ALL 4 mix sequences in laurens-cd with audio & stems (#6620, #6834)",
+        sync_out.get("ok") is True
+        and sync_out.get("sentinel_count") == 4
+        and sync_out.get("with_audio") == 4
+        and sync_out.get("with_stems") == 3,
+        sync_out,
+    )
+
+    # Verify alias `discover-sentinels` also works cleanly
+    disc_out = json.loads(
+        run(s_env_a, "ci", "discover-sentinels", "--no-render", "--no-stems", "--no-continuo", "--json").stdout
+    )
+    check("board ci discover-sentinels alias works", disc_out.get("ok") is True and disc_out.get("sentinel_count") == 4, disc_out)
+
+    # Verify JSONL export/import syncs ci_mix_sentinels across hosts
+    exported = run(s_env_a, "export").stdout
+    check("board export includes ci_mix_sentinel records", '"kind": "ci_mix_sentinel"' in exported)
+    run(s_env_b, "import", stdin=exported)
+    b_status = json.loads(run(s_env_b, "ci", "status", "--json").stdout)
+    b_proj = next((p for p in b_status.get("projects") or [] if p["slug"] == "laurens-cd"), None)
+    b_sents = (b_proj or {}).get("sentinels") or []
+    check(
+        "board import syncs all 4 ci_mix_sentinels + stem paths to peer DB",
+        [s["mix_key"] for s in b_sents] == ["voc", "solo-org", "horn", "vln"]
+        and b_sents[0]["has_lead_stem"] is True
+        and b_sents[0]["has_residual_stem"] is True
+        and b_sents[1]["has_lead_stem"] is False,
+        b_sents,
+    )
+
+    # Serve live web UI and verify /api/ci, sentinel audio+stem streaming, approve endpoint, and headless Chrome rendering
+    s_port = free_port()
+    s_proc = subprocess.Popen(
+        [sys.executable, str(BOARD), "serve", "--host", "127.0.0.1", "--port", str(s_port)],
+        env=s_env_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        base_s = f"http://127.0.0.1:{s_port}"
+        wait_http(f"{base_s}/api/ci")
+        api_ci = json.loads(urllib.request.urlopen(f"{base_s}/api/ci", timeout=5).read().decode())
+        api_proj = next((p for p in api_ci.get("projects") or [] if p["slug"] == "laurens-cd"), None)
+        api_sents = (api_proj or {}).get("sentinels") or []
+        check(
+            "/api/ci exposes all 4 mix sentinels with mix/lead/residual URLs",
+            len(api_sents) == 4
+            and api_sents[0]["audio_url"] == "/api/ci/sentinels/laurens-cd/voc/audio"
+            and api_sents[0]["stem_lead_url"] == "/api/ci/sentinels/laurens-cd/voc/audio?track=lead"
+            and api_sents[0]["stem_residual_url"] == "/api/ci/sentinels/laurens-cd/voc/audio?track=residual"
+            and api_sents[1]["stem_lead_url"] == "",
+            api_sents,
+        )
+
+        # Stream mix, lead, and residual WAVs over HTTP (and verify 404 on absent solo-org lead stem)
+        for label, url_path, expect_code in (
+            ("mix", "/api/ci/sentinels/laurens-cd/voc/audio", 200),
+            ("lead", "/api/ci/sentinels/laurens-cd/voc/audio?track=lead", 200),
+            ("residual", "/api/ci/sentinels/laurens-cd/voc/audio?track=residual", 200),
+            ("secondary-mix", "/api/ci/sentinels/laurens-cd/horn/audio", 200),
+            ("missing-stem", "/api/ci/sentinels/laurens-cd/solo-org/audio?track=lead", 404),
+        ):
+            try:
+                with urllib.request.urlopen(f"{base_s}{url_path}", timeout=5) as resp:
+                    code = resp.status
+                    nbytes = len(resp.read())
+            except urllib.error.HTTPError as he:
+                code = he.code
+                nbytes = 0
+            check(
+                f"GET {url_path} ({label}) returns {expect_code}",
+                code == expect_code and (expect_code != 200 or nbytes == len(stub_wav_bytes)),
+                f"code={code} bytes={nbytes}",
+            )
+
+        # Approve a specific mix sentinel via POST /api/ci/sentinels/approve
+        app_req = urllib.request.Request(
+            f"{base_s}/api/ci/sentinels/approve",
+            data=json.dumps({"slug": "laurens-cd", "mix_key": "horn", "approved": True}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        app_res = json.loads(urllib.request.urlopen(app_req, timeout=5).read().decode())
+        horn_s = next(
+            (s for p in (app_res.get("ci") or {}).get("projects") or [] if p["slug"] == "laurens-cd"
+             for s in p.get("sentinels") or [] if s["mix_key"] == "horn"),
+            None,
+        )
+        check("POST /api/ci/sentinels/approve persists per-mix approval", bool(horn_s and horn_s.get("approved") is True), horn_s)
+
+        # Headless Chrome verification (desktop 1440x900 + mobile 390x844) if pageeval is installed
+        pageeval_bin = Path.home() / "Projects/visual-test-tools/bin/pageeval"
+        if pageeval_bin.is_file():
+            for vp_name, vp_size, is_mob in (("desktop", "1440x900", False), ("mobile", "390x844", True)):
+                js_probe = """(async () => {
+                  await new Promise(r => setTimeout(r, 350));
+                  const rows = [...document.querySelectorAll('.ci-sentinel-row[data-ci-project-slug="laurens-cd"]')];
+                  const keys = rows.map(r => r.dataset.ciMixKey);
+                  const voc = rows.find(r => r.dataset.ciMixKey === 'voc');
+                  const org = rows.find(r => r.dataset.ciMixKey === 'solo-org');
+                  const vocTakes = voc ? [...voc.querySelectorAll('.mix-take')].map(b => b.textContent.trim()) : [];
+                  const orgTakes = org ? [...org.querySelectorAll('.mix-take')].map(b => b.textContent.trim()) : [];
+                  const leftBorders = rows.map(r => getComputedStyle(r).borderLeftWidth);
+                  const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
+                  const minTouch = rows.length ? Math.min(...[...rows[0].querySelectorAll('button')].map(b => b.getBoundingClientRect().height)) : 0;
+                  return JSON.stringify({ count: rows.length, keys, vocTakes, orgTakes, leftBorders, overflow, minTouch: Math.round(minTouch) });
+                })()"""
+                pe = subprocess.run(
+                    [str(pageeval_bin), "-s", vp_size, f"{base_s}/#ci", js_probe],
+                    capture_output=True, text=True, timeout=30,
+                )
+                probe = json.loads(pe.stdout.strip()) if pe.returncode == 0 and pe.stdout.strip() else {"raw": pe.stdout, "err": pe.stderr}
+                if isinstance(probe, str):
+                    probe = json.loads(probe)
+                check(
+                    f"board.html/#ci renders all 4 laurens-cd sentinels inline + Mix/Solo/Residual on {vp_name} ({vp_size})",
+                    probe.get("count") == 4
+                    and probe.get("keys") == ["voc", "solo-org", "horn", "vln"]
+                    and probe.get("vocTakes") == ["Mix", "Solo", "Residual"]
+                    and probe.get("orgTakes") == []
+                    and all(b == "0px" for b in (probe.get("leftBorders") or []))
+                    and probe.get("overflow") is False
+                    and (not is_mob or (probe.get("minTouch") or 0) >= 44),
+                    probe,
+                )
+    finally:
+        s_proc.kill()
+        s_proc.wait()
+
 sys.exit(1 if failures else 0)

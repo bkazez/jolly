@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -118,20 +119,24 @@ CREATE INDEX IF NOT EXISTS idx_ci_runs_status ON ci_runs(status, started_at DESC
 CREATE INDEX IF NOT EXISTS idx_ci_results_run ON ci_stage_results(run_uid, ok);
 
 CREATE TABLE IF NOT EXISTS ci_mix_sentinels (
-    project_slug   TEXT NOT NULL REFERENCES ci_projects(slug) ON DELETE CASCADE,
-    mix_key        TEXT NOT NULL,
-    mix_name       TEXT NOT NULL,
-    sequence_name  TEXT NOT NULL,
-    excerpt_title  TEXT NOT NULL DEFAULT '',
-    from_s         REAL,
-    to_s           REAL,
-    wav_path       TEXT NOT NULL DEFAULT '',
-    run_uid        TEXT NOT NULL DEFAULT '',
-    cno_sha        TEXT NOT NULL DEFAULT '',
-    project_sha    TEXT NOT NULL DEFAULT '',
-    status         TEXT NOT NULL DEFAULT 'pending',
-    sort_order     INTEGER NOT NULL DEFAULT 0,
-    updated_at     TEXT NOT NULL,
+    project_slug       TEXT NOT NULL REFERENCES ci_projects(slug) ON DELETE CASCADE,
+    mix_key            TEXT NOT NULL,
+    mix_name           TEXT NOT NULL,
+    sequence_name      TEXT NOT NULL,
+    excerpt_title      TEXT NOT NULL DEFAULT '',
+    from_s             REAL,
+    to_s               REAL,
+    wav_path           TEXT NOT NULL DEFAULT '',
+    stem_lead_path     TEXT NOT NULL DEFAULT '',
+    stem_residual_path TEXT NOT NULL DEFAULT '',
+    rendered_at        TEXT NOT NULL DEFAULT '',
+    approved_at        TEXT NOT NULL DEFAULT '',
+    run_uid            TEXT NOT NULL DEFAULT '',
+    cno_sha            TEXT NOT NULL DEFAULT '',
+    project_sha        TEXT NOT NULL DEFAULT '',
+    status             TEXT NOT NULL DEFAULT 'pending',
+    sort_order         INTEGER NOT NULL DEFAULT 0,
+    updated_at         TEXT NOT NULL,
     PRIMARY KEY (project_slug, mix_key)
 );
 CREATE INDEX IF NOT EXISTS idx_ci_mix_sentinels_project ON ci_mix_sentinels(project_slug, sort_order);
@@ -320,6 +325,15 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
     ):
         if col not in run_cols:
             conn.execute(f"ALTER TABLE ci_runs ADD COLUMN {col} {ddl}")
+    sent_cols = {r[1] for r in conn.execute("PRAGMA table_info(ci_mix_sentinels)").fetchall()}
+    for col, ddl in (
+        ("stem_lead_path", "TEXT NOT NULL DEFAULT ''"),
+        ("stem_residual_path", "TEXT NOT NULL DEFAULT ''"),
+        ("rendered_at", "TEXT NOT NULL DEFAULT ''"),
+        ("approved_at", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in sent_cols:
+            conn.execute(f"ALTER TABLE ci_mix_sentinels ADD COLUMN {col} {ddl}")
 
 
 def map_paths_to_subsystems(paths: list[str]) -> list[str]:
@@ -1792,12 +1806,17 @@ def _execute_project_ci_body(
     total_run_s = 0.0
 
     # Step 1: Run `cno mix` on isolated clone (preserving git-tracked intent & hand FX)
+    primary_lead_wav: Path | None = None
+    primary_residual_wav: Path | None = None
     if has_media and not skip_mix:
         mix_prof_path = renders_dir / f"{run_uid}-prof-mix.json"
+        stems_tmp_dir = (renders_dir / f".stems-{run_uid}") if eff_stage == "a" else None
         mix_cmd = [
             cno_bin, "mix", str(proj_path), *span_args, *(proj.get("mix_args") or []),
             "--profile-json", str(mix_prof_path),
         ]
+        if stems_tmp_dir is not None:
+            mix_cmd += ["--dump-stems", str(stems_tmp_dir)]
         t_mix = time.monotonic()
         mix_timing: dict[str, float] = {}
         r_mix = _run_cmd(mix_cmd, env=run_env, timeout=1800, use_simq=use_simq, heavy=True, timing_out=mix_timing)
@@ -1813,6 +1832,12 @@ def _execute_project_ci_body(
         }
         if r_mix.returncode != 0:
             mix_err = (r_mix.stderr or r_mix.stdout or "cno mix failed").strip()[-600:]
+        elif stems_tmp_dir is not None:
+            lp, rp = _stage_dumped_stems(stems_tmp_dir, renders_dir, run_uid)
+            primary_lead_wav = Path(lp) if lp else None
+            primary_residual_wav = Path(rp) if rp else None
+        if stems_tmp_dir is not None:
+            shutil.rmtree(stems_tmp_dir, ignore_errors=True)
 
     # Step 2: Render sentinel WAV (for stage a A/B comparison & WAV ARCM/ARCV audit)
     rendered_ok = False
@@ -1836,7 +1861,7 @@ def _execute_project_ci_body(
             "rc": r_rend.returncode, **({"cno": rend_prof} if rend_prof else {}),
         }
         rendered_ok = r_rend.returncode == 0 and render_wav_path.is_file()
-        # Record primary sentinel + render additional per-mix sentinels for multi-mix projects (#6450).
+        # Record primary sentinel + render additional per-mix sentinels for multi-mix projects (#6450, #6834).
         if rendered_ok:
             with contextlib.suppress(Exception):
                 record_and_render_mix_sentinels(
@@ -1844,6 +1869,8 @@ def _execute_project_ci_body(
                     proj,
                     proj_path,
                     primary_wav=render_wav_path,
+                    primary_lead_wav=primary_lead_wav,
+                    primary_residual_wav=primary_residual_wav,
                     run_uid=run_uid,
                     cno_bin=cno_bin,
                     run_env=run_env,
@@ -1852,6 +1879,7 @@ def _execute_project_ci_body(
                     proj_sha=proj_sha,
                     status="pass",
                     use_simq=use_simq,
+                    dump_stems=True,
                 )
 
     # Step 3: Run deterministic `cno check PROJ --mix --json` (skip when cno mix failed
@@ -1924,6 +1952,13 @@ def _execute_project_ci_body(
 
     status = "pass" if (failed_count == 0 and not mix_err and chk_rc == 0) else "fail"
     ts_end = now_utc()
+    if rendered_ok and eff_stage == "a":
+        with contextlib.suppress(Exception):
+            primary_key = normalize_mix_key(proj.get("sequence") or "Mix")
+            conn.execute(
+                "UPDATE ci_mix_sentinels SET status = ?, updated_at = ? WHERE project_slug = ? AND mix_key = ?",
+                (status, ts_end, slug, primary_key),
+            )
 
     for a in assertions:
         a_uid = f"res-{uuid.uuid4().hex[:12]}"
@@ -3648,9 +3683,11 @@ def _run_project_on_ops(
     # cloud-script.js runs cno with shell:false and rejects redirects (>); read cno check JSON from streamed stdout.
     # Use a slash path (`renders/ci-sentinel.wav`) so `cno render --out` writes inside projectDir instead of cno scratch.
     out_rel = "renders/ci-sentinel.wav"
+    stems_rel = "renders/stems"
+    dump_flag = f" --dump-stems {stems_rel}" if stage == "a" else ""
     script = (
         f"cno version\n"
-        f"cno mix {shlex.quote(pfile)} {span}\n"
+        f"cno mix {shlex.quote(pfile)} {span}{dump_flag}\n"
         f"cno render {shlex.quote(pfile)} {span} --no-tests --out {out_rel}\n"
         f"cno check {shlex.quote(pfile)} --mix {span} --wav {out_rel} --json"
     )
@@ -3660,6 +3697,8 @@ def _run_project_on_ops(
         "--output", out_rel,
         "--download", str(dl_dir),
     ]
+    if stage == "a":
+        cmd += ["--output", f"{stems_rel}/lead.wav", "--output", f"{stems_rel}/accomp.wav"]
     if skip_cno_check:
         cmd.append("--skip-cno-check")
     if proj_sha:
@@ -3695,9 +3734,27 @@ def _run_project_on_ops(
         dl_wav = dl_dir / out_rel
         if not dl_wav.is_file():
             dl_wav = dl_dir / "ci-sentinel.wav"
+        dl_lead = next(
+            (p for p in (dl_dir / stems_rel / "lead.wav", dl_dir / "lead.wav") if p.is_file() and p.stat().st_size > 0),
+            None,
+        )
+        dl_residual = next(
+            (
+                p for p in (
+                    dl_dir / stems_rel / "residual.wav",
+                    dl_dir / stems_rel / "accomp.wav",
+                    dl_dir / "residual.wav",
+                    dl_dir / "accomp.wav",
+                )
+                if p.is_file() and p.stat().st_size > 0
+            ),
+            None,
+        )
         return {
             "chk_data": chk_data,
             "wav_path": str(dl_wav) if dl_wav.is_file() else "",
+            "stem_lead_path": str(dl_lead) if dl_lead else "",
+            "stem_residual_path": str(dl_residual) if dl_residual else "",
             "runner_host": "ops-cno-worker",
             "project_sha": proj_sha[:12],
             "cno_sha": actual_sha,
@@ -3811,17 +3868,52 @@ def _record_external_ci_result(
                 a.get("at_s"), str(a.get("detail") or ""), str(a.get("fix") or ""), ts,
             ),
         )
-    # Stage downloaded ops WAV into <cache_root>/renders/<run_uid>.wav so board.html plays it seamlessly.
+    # Stage downloaded ops WAV + computed stems into <cache_root>/renders/ so board.html plays them seamlessly.
     staged_wav = ""
+    staged_lead = ""
+    staged_residual = ""
+    croot = cache_root or default_cache_root()
+    renders_dir = croot / "renders"
     raw_wav = str(ext.get("wav_path") or "")
     if raw_wav and Path(raw_wav).is_file():
-        croot = cache_root or default_cache_root()
-        renders_dir = croot / "renders"
         renders_dir.mkdir(parents=True, exist_ok=True)
         dest_wav = renders_dir / f"{run_uid}.wav"
         with contextlib.suppress(OSError):
             shutil.copy2(raw_wav, dest_wav)
             staged_wav = str(dest_wav)
+    raw_lead = str(ext.get("stem_lead_path") or "")
+    if raw_lead and Path(raw_lead).is_file():
+        renders_dir.mkdir(parents=True, exist_ok=True)
+        dest_lead = renders_dir / f"{run_uid}-lead.wav"
+        with contextlib.suppress(OSError):
+            shutil.copy2(raw_lead, dest_lead)
+            staged_lead = str(dest_lead)
+    raw_res = str(ext.get("stem_residual_path") or "")
+    if raw_res and Path(raw_res).is_file():
+        renders_dir.mkdir(parents=True, exist_ok=True)
+        dest_res = renders_dir / f"{run_uid}-residual.wav"
+        with contextlib.suppress(OSError):
+            shutil.copy2(raw_res, dest_res)
+            staged_residual = str(dest_res)
+    if stage == "a" and staged_wav:
+        with contextlib.suppress(Exception):
+            loc_proj = _locate_project_file(proj, croot)
+            record_and_render_mix_sentinels(
+                conn,
+                proj,
+                loc_proj,
+                primary_wav=Path(staged_wav),
+                primary_lead_wav=Path(staged_lead) if staged_lead else None,
+                primary_residual_wav=Path(staged_residual) if staged_residual else None,
+                run_uid=run_uid,
+                renders_dir=renders_dir,
+                cno_sha=str(ext.get("cno_sha") or ""),
+                proj_sha=str(ext.get("project_sha") or ""),
+                status=status,
+                use_simq=False,
+                render_secondary=bool(loc_proj is not None and loc_proj.is_file()),
+                dump_stems=False,
+            )
     if status == "pass":
         new_base_wav = staged_wav or raw_wav or proj.get("baseline_wav_path") or ""
         conn.execute(
@@ -4066,6 +4158,19 @@ def build_ci_state(
     for r in runs:
         runs_by_slug.setdefault(r["project_slug"], []).append(r)
 
+    sentinels_by_slug: dict[str, list[dict[str, Any]]] = {}
+    for srow in list_mix_sentinels(conn):
+        sentinels_by_slug.setdefault(srow["project_slug"], []).append(srow)
+
+    def _sentinel_file_available(raw_path: str) -> bool:
+        if not raw_path:
+            return False
+        p_file = Path(raw_path).expanduser()
+        with contextlib.suppress(OSError):
+            if p_file.is_file() and p_file.stat().st_size > 0:
+                return True
+        return bool(has_remote_peer)
+
     for p in projects:
         uid = p.get("last_run_uid") or ""
         base_uid = p.get("baseline_run_uid") or ""
@@ -4102,6 +4207,94 @@ def build_ci_state(
             p["baseline_audio_url"] = ""
             p["baseline_audio_cno_build"] = ""
             p["baseline_audio_finished_at"] = ""
+
+        # Attach per-mix sentinels (with inline audio + optional computed solo stem & accompaniment residual).
+        raw_sents = sentinels_by_slug.get(p["slug"]) or []
+        primary_mix_key = normalize_mix_key(p.get("sequence") or "Mix")
+        encoded_sents: list[dict[str, Any]] = []
+        for idx, s in enumerate(raw_sents):
+            mk = str(s.get("mix_key") or "default")
+            is_primary = bool(mk == primary_mix_key or (idx == 0 and len(raw_sents) == 1))
+            s_uid = str(s.get("run_uid") or "")
+            s_run = runs_by_uid.get(s_uid) if s_uid else None
+            has_mix_audio = _sentinel_file_available(str(s.get("wav_path") or ""))
+            audio_u = (
+                f"/api/ci/sentinels/{urllib.parse.quote(p['slug'], safe='')}/{urllib.parse.quote(mk, safe='')}/audio"
+                if has_mix_audio
+                else (p["audio_url"] if is_primary and p["audio_url"] else "")
+            )
+            has_lead = _sentinel_file_available(str(s.get("stem_lead_path") or ""))
+            has_res = _sentinel_file_available(str(s.get("stem_residual_path") or ""))
+            lead_u = (
+                f"/api/ci/sentinels/{urllib.parse.quote(p['slug'], safe='')}/{urllib.parse.quote(mk, safe='')}/audio?track=lead"
+                if has_lead else ""
+            )
+            res_u = (
+                f"/api/ci/sentinels/{urllib.parse.quote(p['slug'], safe='')}/{urllib.parse.quote(mk, safe='')}/audio?track=residual"
+                if has_res else ""
+            )
+            rendered_at = str(s.get("rendered_at") or (s_run or {}).get("finished_at") or s.get("updated_at") or "")
+            approved_at = str(s.get("approved_at") or (p.get("approved_at") if is_primary else "") or "")
+            encoded_sents.append({
+                "project_slug": p["slug"],
+                "mix_key": mk,
+                "mix_name": str(s.get("mix_name") or s.get("sequence_name") or mk),
+                "sequence_name": str(s.get("sequence_name") or ""),
+                "excerpt_title": str(s.get("excerpt_title") or ""),
+                "from_s": s.get("from_s"),
+                "to_s": s.get("to_s"),
+                "run_uid": s_uid,
+                "cno_sha": str(s.get("cno_sha") or ""),
+                "cno_build": str((s_run or {}).get("cno_build") or (p["audio_cno_build"] if is_primary else "")),
+                "project_sha": str(s.get("project_sha") or ""),
+                "status": str(s.get("status") or "pending"),
+                "sort_order": int(s.get("sort_order") or idx),
+                "rendered_at": rendered_at if audio_u else "",
+                "updated_at": str(s.get("updated_at") or ""),
+                "approved_at": approved_at,
+                "approved": bool(approved_at),
+                "is_primary": is_primary,
+                "has_audio": bool(audio_u),
+                "audio_url": audio_u,
+                "has_lead_stem": has_lead,
+                "stem_lead_url": lead_u,
+                "has_residual_stem": has_res,
+                "stem_residual_url": res_u,
+                "baseline_audio_url": p["baseline_audio_url"] if is_primary else "",
+                "baseline_audio_cno_build": p["baseline_audio_cno_build"] if is_primary else "",
+            })
+        if not encoded_sents and p.get("status") != "pending-remote":
+            seq_lbl = str(p.get("sequence") or "Mix")
+            reg_lbl = str(p.get("stage_a_region") or p.get("stage_b_region") or "")
+            encoded_sents.append({
+                "project_slug": p["slug"],
+                "mix_key": primary_mix_key,
+                "mix_name": seq_lbl,
+                "sequence_name": seq_lbl,
+                "excerpt_title": reg_lbl,
+                "from_s": p.get("stage_a_from_s"),
+                "to_s": p.get("stage_a_to_s"),
+                "run_uid": primary_uid,
+                "cno_sha": str(p.get("last_cno_sha") or ""),
+                "cno_build": p["audio_cno_build"],
+                "project_sha": str(p.get("last_project_sha") or ""),
+                "status": str(p.get("last_status") or "pending"),
+                "sort_order": 0,
+                "rendered_at": p["audio_finished_at"] if p["audio_url"] else "",
+                "updated_at": str(p.get("updated_at") or ""),
+                "approved_at": str(p.get("approved_at") or ""),
+                "approved": bool(p.get("approved_at")),
+                "is_primary": True,
+                "has_audio": bool(p["audio_url"]),
+                "audio_url": p["audio_url"],
+                "has_lead_stem": False,
+                "stem_lead_url": "",
+                "has_residual_stem": False,
+                "stem_residual_url": "",
+                "baseline_audio_url": p["baseline_audio_url"],
+                "baseline_audio_cno_build": p["baseline_audio_cno_build"],
+            })
+        p["sentinels"] = encoded_sents
 
     attach_ci_owners(conn, projects, runs_by_uid, orders=orders, workers=workers)
 
@@ -4268,6 +4461,79 @@ def discover_project_mixes(proj_path: Path | None, proj: dict[str, Any]) -> list
     return unique
 
 
+def _stage_dumped_stems(stems_dir: Path, out_dir: Path, prefix: str) -> tuple[str, str]:
+    """Copy computed `lead.wav` and accompaniment residual (`residual.wav` or `accomp.wav`)
+    from `cno mix --dump-stems` into `out_dir` with stable sentinel filenames."""
+    lead_out = ""
+    res_out = ""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lead_src = stems_dir / "lead.wav"
+    if lead_src.is_file() and lead_src.stat().st_size > 0:
+        dest = out_dir / f"{prefix}-lead.wav"
+        with contextlib.suppress(OSError):
+            shutil.copy2(lead_src, dest)
+            if dest.is_file() and dest.stat().st_size > 0:
+                lead_out = str(dest)
+    res_src = next(
+        (p for p in (stems_dir / "residual.wav", stems_dir / "accomp.wav") if p.is_file() and p.stat().st_size > 0),
+        None,
+    )
+    if res_src is not None:
+        dest = out_dir / f"{prefix}-residual.wav"
+        with contextlib.suppress(OSError):
+            shutil.copy2(res_src, dest)
+            if dest.is_file() and dest.stat().st_size > 0:
+                res_out = str(dest)
+    return lead_out, res_out
+
+
+def _locate_project_file(proj: dict[str, Any], cache_root: Path | None = None) -> Path | None:
+    """Locate a Mix CI project's `.cno`/`.arc` file on disk (preferring a local dir with Media,
+    else the isolated CI clone)."""
+    croot = cache_root or default_cache_root()
+    pfile = str(proj.get("project_file") or "").strip()
+    ldir = str(proj.get("local_dir") or "").strip()
+    local_cand = (Path(ldir).expanduser() / pfile) if (ldir and pfile) else None
+    iso_cand = _locate_existing_isolated_project(proj, croot)
+    # Prefer a checkout whose parent directory has a Media/ folder so renders/stems have source audio.
+    for cand in (local_cand, iso_cand):
+        if cand is not None and cand.is_file() and (cand.parent / "Media").exists():
+            return cand
+    for cand in (iso_cand, local_cand):
+        if cand is not None and cand.is_file():
+            return cand
+    return None
+
+
+def _dump_stems_dry_run(
+    proj_path: Path,
+    span_args: list[str],
+    out_dir: Path,
+    prefix: str,
+    *,
+    cno_bin: str = "cno",
+    run_env: dict[str, str] | None = None,
+    use_simq: bool = False,
+    mix_args: list[str] | None = None,
+) -> tuple[str, str]:
+    """Extract computed lead + accompaniment residual stems for a sentinel span without mutating
+    the `.cno` document (`cno mix --dry-run --dump-stems`)."""
+    stems_tmp = out_dir / f".stems-{prefix}-{uuid.uuid4().hex[:6]}"
+    try:
+        r = _run_cmd(
+            [cno_bin, "mix", str(proj_path), *span_args, *(mix_args or []), "--dry-run", "--dump-stems", str(stems_tmp)],
+            env=run_env,
+            timeout=600,
+            use_simq=use_simq,
+            heavy=True,
+        )
+        if r.returncode == 0 and stems_tmp.is_dir():
+            return _stage_dumped_stems(stems_tmp, out_dir, prefix)
+        return "", ""
+    finally:
+        shutil.rmtree(stems_tmp, ignore_errors=True)
+
+
 def list_mix_sentinels(conn: sqlite3.Connection, project_slug: str = "") -> list[dict[str, Any]]:
     ensure_ci_schema(conn)
     if project_slug:
@@ -4282,12 +4548,59 @@ def list_mix_sentinels(conn: sqlite3.Connection, project_slug: str = "") -> list
     return [dict(r) for r in rows]
 
 
+discover_mix_sentinels = discover_project_mixes
+
+
+def set_sentinel_approval(
+    conn: sqlite3.Connection,
+    project_slug: str,
+    mix_key: str,
+    *,
+    approved: bool = True,
+) -> dict[str, Any]:
+    """Set or clear approval on a per-mix sentinel in `ci_mix_sentinels`."""
+    ensure_ci_schema(conn)
+    mk = normalize_mix_key(mix_key)
+    row = conn.execute(
+        "SELECT * FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?",
+        (project_slug, mk),
+    ).fetchone()
+    if not row:
+        raise KeyError(f"unknown sentinel '{project_slug}/{mk}'")
+    ts = now_utc()
+    app_ts = ts if approved else ""
+    conn.execute(
+        "UPDATE ci_mix_sentinels SET approved_at = ?, updated_at = ? WHERE project_slug = ? AND mix_key = ?",
+        (app_ts, ts, project_slug, mk),
+    )
+    proj = get_project(conn, project_slug)
+    if proj and normalize_mix_key(proj.get("sequence") or "Mix") == mk:
+        if approved:
+            conn.execute(
+                "UPDATE ci_projects SET approved_run_uid = COALESCE(NULLIF(?, ''), last_run_uid), approved_stage = stage, approved_cno_sha = last_cno_sha, approved_at = ?, updated_at = ? WHERE slug = ?",
+                (str(row["run_uid"] or ""), app_ts, ts, project_slug),
+            )
+        else:
+            conn.execute(
+                "UPDATE ci_projects SET approved_at = '', updated_at = ? WHERE slug = ?",
+                (ts, project_slug),
+            )
+    conn.commit()
+    updated = conn.execute(
+        "SELECT * FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?",
+        (project_slug, mk),
+    ).fetchone()
+    return dict(updated)
+
+
 def record_and_render_mix_sentinels(
     conn: sqlite3.Connection,
     proj: dict[str, Any],
     proj_path: Path | None,
     *,
     primary_wav: Path | None = None,
+    primary_lead_wav: Path | None = None,
+    primary_residual_wav: Path | None = None,
     run_uid: str = "",
     cno_bin: str = "cno",
     run_env: dict[str, str] | None = None,
@@ -4296,53 +4609,111 @@ def record_and_render_mix_sentinels(
     proj_sha: str = "",
     status: str = "pass",
     use_simq: bool = False,
+    render_secondary: bool = True,
+    dump_stems: bool = True,
+    force_render: bool = False,
 ) -> list[dict[str, Any]]:
-    """Record the primary mix sentinel and render 30s sentinels for every additional
-    mix in a multi-mix project (`#6450`)."""
+    """Record the primary mix sentinel and render 30s sentinels + computed stems for every
+    mix in a project (`#6450`, `#6620`, `#6834`)."""
     ensure_ci_schema(conn)
     slug = proj["slug"]
     mixes = discover_project_mixes(proj_path, proj)
+    existing_by_key = {s["mix_key"]: s for s in list_mix_sentinels(conn, slug)}
     ts = now_utc()
     out_dir = renders_dir or (default_cache_root() / "renders")
     out_dir.mkdir(parents=True, exist_ok=True)
     saved: list[dict[str, Any]] = []
+    has_media = bool(proj_path is not None and proj_path.is_file() and (proj_path.parent / "Media").exists())
+
+    def _valid_file(p: str | Path | None) -> bool:
+        if not p:
+            return False
+        fp = Path(p)
+        return fp.is_file() and fp.stat().st_size > 0
 
     for m in mixes:
         mix_key = m["mix_key"]
+        prev = existing_by_key.get(mix_key) or {}
         wav_path = ""
+        lead_path = ""
+        residual_path = ""
         mix_status = status
-        if m["is_primary"] and primary_wav and primary_wav.is_file():
-            wav_path = str(primary_wav)
-        elif not m["is_primary"] and proj_path is not None and proj_path.is_file():
-            target = out_dir / f"{run_uid or slug}-{mix_key}.wav"
-            span: list[str] = []
-            if m["sequence"]:
-                span += ["--sequence", m["sequence"]]
-            if m["region"]:
-                span += ["--region", m["region"]]
-            if m["from_s"] is not None:
-                span += ["--from", str(m["from_s"])]
-            if m["to_s"] is not None:
-                span += ["--to", str(m["to_s"])]
-            r = _run_cmd(
-                [cno_bin, "render", str(proj_path), *span, "--no-tests", "--out", str(target)],
-                env=run_env,
-                timeout=300,
-                use_simq=use_simq,
-                heavy=False,
-            )
-            if r.returncode == 0 and target.is_file() and target.stat().st_size > 0:
-                wav_path = str(target)
-                mix_status = "pass"
+        rendered_at = ""
+        span: list[str] = []
+        if m["sequence"]:
+            span += ["--sequence", m["sequence"]]
+        if m["region"]:
+            span += ["--region", m["region"]]
+        if m["from_s"] is not None:
+            span += ["--from", str(m["from_s"])]
+        if m["to_s"] is not None:
+            span += ["--to", str(m["to_s"])]
+        prefix = f"{run_uid or slug}-{mix_key}"
+
+        if m["is_primary"]:
+            if _valid_file(primary_wav):
+                wav_path = str(primary_wav)
+                rendered_at = ts
+            elif _valid_file(prev.get("wav_path")):
+                wav_path = str(prev["wav_path"])
+                rendered_at = str(prev.get("rendered_at") or prev.get("updated_at") or "")
+            if _valid_file(primary_lead_wav):
+                lead_path = str(primary_lead_wav)
+            if _valid_file(primary_residual_wav):
+                residual_path = str(primary_residual_wav)
+            if dump_stems and has_media and (force_render or (not lead_path and not _valid_file(prev.get("stem_lead_path")))):
+                lp, rp = _dump_stems_dry_run(
+                    proj_path, span, out_dir, run_uid or prefix,
+                    cno_bin=cno_bin, run_env=run_env, use_simq=use_simq, mix_args=proj.get("mix_args"),
+                )
+                if lp:
+                    lead_path = lp
+                if rp:
+                    residual_path = rp
+        else:
+            prev_ok = _valid_file(prev.get("wav_path")) and str(prev.get("status") or "") == "pass"
+            need_render = bool(render_secondary and proj_path is not None and proj_path.is_file() and (force_render or not prev_ok))
+            if need_render:
+                target = out_dir / f"{prefix}.wav"
+                r = _run_cmd(
+                    [cno_bin, "render", str(proj_path), *span, "--no-tests", "--out", str(target)],
+                    env=run_env,
+                    timeout=300,
+                    use_simq=use_simq,
+                    heavy=False,
+                )
+                if r.returncode == 0 and _valid_file(target):
+                    wav_path = str(target)
+                    mix_status = "pass"
+                    rendered_at = ts
+                else:
+                    mix_status = "fail"
+            elif _valid_file(prev.get("wav_path")):
+                wav_path = str(prev["wav_path"])
+                mix_status = str(prev.get("status") or "pass")
+                rendered_at = str(prev.get("rendered_at") or prev.get("updated_at") or "")
             else:
-                mix_status = "fail"
+                mix_status = str(prev.get("status") or "pending")
+
+            if dump_stems and has_media and mix_status == "pass" and (
+                force_render or (not _valid_file(prev.get("stem_lead_path")) and not _valid_file(prev.get("stem_residual_path")))
+            ):
+                lp, rp = _dump_stems_dry_run(
+                    proj_path, span, out_dir, prefix,
+                    cno_bin=cno_bin, run_env=run_env, use_simq=use_simq,
+                )
+                if lp:
+                    lead_path = lp
+                if rp:
+                    residual_path = rp
 
         conn.execute(
             """INSERT INTO ci_mix_sentinels (
                 project_slug, mix_key, mix_name, sequence_name, excerpt_title,
-                from_s, to_s, wav_path, run_uid, cno_sha, project_sha,
+                from_s, to_s, wav_path, stem_lead_path, stem_residual_path,
+                rendered_at, approved_at, run_uid, cno_sha, project_sha,
                 status, sort_order, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(project_slug, mix_key) DO UPDATE SET
                 mix_name=excluded.mix_name,
                 sequence_name=excluded.sequence_name,
@@ -4350,15 +4721,19 @@ def record_and_render_mix_sentinels(
                 from_s=excluded.from_s,
                 to_s=excluded.to_s,
                 wav_path=CASE WHEN excluded.wav_path != '' THEN excluded.wav_path ELSE ci_mix_sentinels.wav_path END,
+                stem_lead_path=CASE WHEN excluded.stem_lead_path != '' THEN excluded.stem_lead_path ELSE ci_mix_sentinels.stem_lead_path END,
+                stem_residual_path=CASE WHEN excluded.stem_residual_path != '' THEN excluded.stem_residual_path ELSE ci_mix_sentinels.stem_residual_path END,
+                rendered_at=CASE WHEN excluded.rendered_at != '' THEN excluded.rendered_at ELSE ci_mix_sentinels.rendered_at END,
                 run_uid=CASE WHEN excluded.run_uid != '' THEN excluded.run_uid ELSE ci_mix_sentinels.run_uid END,
-                cno_sha=excluded.cno_sha,
-                project_sha=excluded.project_sha,
+                cno_sha=CASE WHEN excluded.cno_sha != '' THEN excluded.cno_sha ELSE ci_mix_sentinels.cno_sha END,
+                project_sha=CASE WHEN excluded.project_sha != '' THEN excluded.project_sha ELSE ci_mix_sentinels.project_sha END,
                 status=excluded.status,
                 sort_order=excluded.sort_order,
                 updated_at=excluded.updated_at""",
             (
                 slug, mix_key, m["mix_name"], m["sequence"], m["region"],
-                m["from_s"], m["to_s"], wav_path, run_uid, cno_sha, proj_sha,
+                m["from_s"], m["to_s"], wav_path, lead_path, residual_path,
+                rendered_at, "", run_uid, cno_sha, proj_sha,
                 mix_status, int(m["sort_order"]), ts,
             ),
         )
@@ -4366,9 +4741,145 @@ def record_and_render_mix_sentinels(
             "project_slug": slug,
             "mix_key": mix_key,
             "mix_name": m["mix_name"],
+            "sequence_name": m["sequence"],
             "excerpt_title": m["region"],
-            "wav_path": wav_path,
+            "wav_path": wav_path or str(prev.get("wav_path") or ""),
+            "stem_lead_path": lead_path or str(prev.get("stem_lead_path") or ""),
+            "stem_residual_path": residual_path or str(prev.get("stem_residual_path") or ""),
             "status": mix_status,
         })
+
+    # Prune stale mix keys removed/renamed in the project document (only when proj_path was readable).
+    if proj_path is not None and proj_path.is_file() and mixes:
+        valid_keys = {m["mix_key"] for m in mixes}
+        for old_k in set(existing_by_key) - valid_keys:
+            conn.execute(
+                "DELETE FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?",
+                (slug, old_k),
+            )
+
     conn.commit()
     return saved
+
+
+def sync_all_mix_sentinels(
+    conn: sqlite3.Connection,
+    *,
+    slugs: list[str] | None = None,
+    render_missing: bool = True,
+    dump_stems: bool = True,
+    force: bool = False,
+    use_simq: bool = True,
+    cache_root: Path | None = None,
+    cno_bin: str = "cno",
+) -> dict[str, Any]:
+    """Discover and backfill `ci_mix_sentinels` (plus computed solo/residual stems) across
+    all active Mix CI projects (`#6620`, `#6834`)."""
+    ensure_ci_schema(conn)
+    croot = cache_root or default_cache_root()
+    renders_dir = croot / "renders"
+    renders_dir.mkdir(parents=True, exist_ok=True)
+    run_env = os.environ.copy()
+    want = {s.strip().lower() for s in (slugs or []) if s and s.strip()} or None
+    projects = [
+        p for p in list_projects(conn)
+        if p.get("status") == "active" and (want is None or p["slug"].lower() in want)
+    ]
+
+    results: list[dict[str, Any]] = []
+    total_sentinels = 0
+    with_audio = 0
+    with_stems = 0
+    for proj in projects:
+        slug = proj["slug"]
+        proj_path = _locate_project_file(proj, croot)
+        # Resolve existing primary WAV if available from latest or baseline run.
+        primary_wav: Path | None = None
+        run_uid = str(proj.get("last_run_uid") or "")
+        for cand_uid, fb in (
+            (run_uid, ""),
+            (str(proj.get("baseline_run_uid") or ""), str(proj.get("baseline_wav_path") or "")),
+        ):
+            if cand_uid:
+                w = ci_run_wav_path(cand_uid, cache_root=croot, fallback_path=fb)
+                if w is not None:
+                    primary_wav = w
+                    run_uid = cand_uid
+                    break
+        # If primary WAV is missing and render_missing=True and project file exists locally, render primary too.
+        if primary_wav is None and render_missing and proj_path is not None and proj_path.is_file():
+            mixes_preview = discover_project_mixes(proj_path, proj)
+            if mixes_preview:
+                pm = mixes_preview[0]
+                span: list[str] = []
+                if pm["sequence"]:
+                    span += ["--sequence", pm["sequence"]]
+                if pm["region"]:
+                    span += ["--region", pm["region"]]
+                if pm["from_s"] is not None:
+                    span += ["--from", str(pm["from_s"])]
+                if pm["to_s"] is not None:
+                    span += ["--to", str(pm["to_s"])]
+                p_uid = run_uid or f"ci-{slug}-a-sync"
+                target = renders_dir / f"{p_uid}.wav"
+                r = _run_cmd(
+                    [cno_bin, "render", str(proj_path), *span, "--no-tests", "--out", str(target)],
+                    env=run_env,
+                    timeout=300,
+                    use_simq=use_simq,
+                    heavy=False,
+                )
+                if r.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+                    primary_wav = target
+                    run_uid = p_uid
+
+        primary_lead: Path | None = None
+        primary_res: Path | None = None
+        if run_uid:
+            cand_l = renders_dir / f"{run_uid}-lead.wav"
+            cand_r = renders_dir / f"{run_uid}-residual.wav"
+            if cand_l.is_file() and cand_l.stat().st_size > 0:
+                primary_lead = cand_l
+            if cand_r.is_file() and cand_r.stat().st_size > 0:
+                primary_res = cand_r
+
+        p_status = str(proj.get("last_status") or "pending")
+        if p_status not in ("pass", "fail", "running", "queued"):
+            p_status = "pass" if primary_wav else "pending"
+
+        saved = record_and_render_mix_sentinels(
+            conn,
+            proj,
+            proj_path,
+            primary_wav=primary_wav,
+            primary_lead_wav=primary_lead,
+            primary_residual_wav=primary_res,
+            run_uid=run_uid or f"ci-{slug}-a-sync",
+            cno_bin=cno_bin,
+            run_env=run_env,
+            renders_dir=renders_dir,
+            cno_sha=str(proj.get("last_cno_sha") or ""),
+            proj_sha=str(proj.get("last_project_sha") or ""),
+            status=p_status,
+            use_simq=use_simq,
+            render_secondary=render_missing,
+            dump_stems=dump_stems,
+            force_render=force,
+        )
+        total_sentinels += len(saved)
+        with_audio += sum(1 for s in saved if s.get("wav_path"))
+        with_stems += sum(1 for s in saved if s.get("stem_lead_path") or s.get("stem_residual_path"))
+        results.append({
+            "slug": slug,
+            "project_file_found": bool(proj_path is not None and proj_path.is_file()),
+            "sentinels": saved,
+        })
+
+    return {
+        "ok": True,
+        "projects": results,
+        "project_count": len(results),
+        "sentinel_count": total_sentinels,
+        "with_audio": with_audio,
+        "with_stems": with_stems,
+    }
