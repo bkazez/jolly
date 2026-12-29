@@ -121,9 +121,8 @@ USER_ACTIVE_CPU_CAP_PCT = 50.0  # 50% real CPU busy cap on AC power while Ben is
 HOMEBASE_USER_ACTIVE_SCALE = 0.90  # homebase stays at ~90% even when touched via Screen Sharing / keyboard (#5634)
 BATTERY_SCALE = 0.25          # ~25% of unattended AC budget (~0.4x cores) on laptop battery
 LOW_BATTERY_PCT = 20          # <=20% on a laptop (even on AC / weak charger): hard brake (load_cap=0, pause non-urgent)
-NOT_CHARGING_WARN_PCT = 75    # below 75% and not charging/discharging on AC: weak charger throttle
-NET_DISCHARGE_MA = -50        # InstantAmperage <= -50 mA on AC (below 95%): charger cannot keep up with load
-NET_DISCHARGE_MAX_PCT = 95    # ignore tiny trickle discharges near 100% full charge
+NOT_CHARGING_WARN_PCT = 75    # weak charger on AC: full speed at or above this, ramping down to BATTERY_SCALE at LOW_BATTERY_PCT
+NET_DISCHARGE_MA = -50        # InstantAmperage <= -50 mA on AC: charger cannot keep up with load
 MEM_WARN_SCALE = 0.50
 MEM_CRIT_SCALE = 0.25
 THERM_THROTTLE_THRESHOLD = 95
@@ -598,6 +597,15 @@ def format_load_status(policy, waiting_count=0):
     return f"Full · {pct}%"
 
 
+def weak_charger_factor(battery_pct):
+    """Share of the AC budget to use while the battery drains on AC. A gradual ramp settles at the
+    load the charger can sustain; a cliff to BATTERY_SCALE stalled homebase's queue at 89%."""
+    if battery_pct is None:
+        return BATTERY_SCALE
+    charge = (battery_pct - LOW_BATTERY_PCT) / (NOT_CHARGING_WARN_PCT - LOW_BATTERY_PCT)
+    return BATTERY_SCALE + (1.0 - BATTERY_SCALE) * max(0.0, min(1.0, charge))
+
+
 def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_count=0):
     """Compute automatic hardware-appropriate CPU + load ceilings and plain-English status.
 
@@ -612,7 +620,8 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
         conversely, saturated CPU (>= cpu_cap_pct) throttles even if load average lags.
     Adaptive scaling:
       - Laptop critically low battery (<=20%, even plugged into a weak charger): pauses all non-urgent jobs.
-      - Laptop on battery (>20%) or AC discharging/not charging (<75%): 25% of AC budget, pauses low-priority work.
+      - Laptop on battery (>20%): 25% of AC budget, pauses low-priority work.
+      - AC discharging/not charging (<75%): 100% of AC budget at 75% ramping to 25% at 20%, pauses low-priority work.
       - Laptop with user active (HIDIdleTime < 5m and display awake): 50% while active (<3m) leaving >55% real CPU
         idle for interactive use, smoothly ramping back to 100% by 5m idle.
       - macOS memory pressure: 50% on warn (2), 25% on critical (4) (never bypassed by idle CPU).
@@ -668,7 +677,7 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
     net_discharging_ac = bool(
         info["has_battery"] and not info["on_battery"]
         and amp is not None and amp <= NET_DISCHARGE_MA
-        and (bp is None or bp < NET_DISCHARGE_MAX_PCT)
+        and (bp is None or bp < NOT_CHARGING_WARN_PCT)
     )
     not_charging_eff = bool(info["not_charging"] or net_discharging_ac)
     info["not_charging"] = not_charging_eff
@@ -686,7 +695,7 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
         cpu_cap_pct = 0.0
     else:
         if battery_throttled:
-            power_factor = BATTERY_SCALE
+            power_factor = BATTERY_SCALE if info["on_battery"] else weak_charger_factor(bp)
             cpu_base = BASE_CPU_CAP_PCT * power_factor
         elif user_active:
             power_factor = user_factor

@@ -186,17 +186,25 @@ with tempfile.TemporaryDirectory(prefix="simq-cap-unit-") as cap_tmp:
               and not ok_batt_hi and "on battery" in why_batt
               and not ok_batt_low and "paused" in why_batt_low
               and simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=4.0, disk_free_gb=100.0, hw=hw_laptop_batt)[0])
-        # Weak charger (AC attached, not charging OR net-discharging InstantAmperage <= -50 mA while <95%) throttles like battery
+        # Weak charger (AC attached, not charging OR net-discharging InstantAmperage <= -50 mA while <75%) ramps down with charge
         hw_laptop_ac_drain = {**hw_laptop_idle, "on_battery": False, "battery_pct": 55, "instant_amperage_ma": -277}
         hw_laptop_ac_full_trickle = {**hw_laptop_idle, "on_battery": False, "battery_pct": 100, "instant_amperage_ma": -20}
         p_weak = simq.hardware_load_policy(hw_laptop_weak_charger, load_1m=4.0)
         p_drain = simq.hardware_load_policy(hw_laptop_ac_drain, load_1m=4.0)
         p_full_trickle = simq.hardware_load_policy(hw_laptop_ac_full_trickle, load_1m=4.0)
-        check("weak charger (<75% not charging OR net-discharging -277mA on AC) throttles to 25%; 100% trickle stays full",
-              p_weak["mode"] == "battery" and p_weak["load_cap"] == 7.0 and p_weak["status"] == "Low power (42% · not charging)"
-              and p_drain["mode"] == "battery" and p_drain["load_cap"] == 7.0 and p_drain["not_charging"] is True and p_drain["reason"] == "draining on AC"
+        hw_hb_60w = {**hw_homebase, "is_homebase": True, "battery_pct": 89, "instant_amperage_ma": -2433}
+        p_hb_60w = simq.hardware_load_policy(hw_hb_60w, load_1m=12.0, cpu_idle_pct=50.0)
+        check("homebase draining on a weak charger at 89% keeps full speed and still admits low-priority work",
+              p_hb_60w["mode"] == "full"
+              and simq.slot_available({"id": 16, "kind": "heavy", "priority": "low"}, run_old, 0, now=now_t, load_1m=12.0, cpu_idle_pct=50.0, disk_free_gb=100.0, hw=hw_hb_60w)[0])
+        ramp = [simq.hardware_load_policy({**hw_laptop_ac_drain, "battery_pct": b}, load_1m=4.0)["load_cap"] for b in (75, 74, 55, 42, 21, 20)]
+        check("weak-charger budget falls steadily from full at 75% to a quarter just above 20%, then stops at 20%",
+              ramp == sorted(ramp, reverse=True) and ramp[0] == 28.0 and ramp[1] > 27.0 and 7.0 <= ramp[4] < 7.5 and ramp[5] == 0.0)
+        check("weak charger (<75% not charging OR net-discharging -277mA on AC) throttles by charge; 100% trickle stays full",
+              p_weak["mode"] == "battery" and p_weak["load_cap"] == 15.4 and p_weak["status"] == "Low power (42% · not charging)"
+              and p_drain["mode"] == "battery" and p_drain["load_cap"] == 20.4 and p_drain["not_charging"] is True and p_drain["reason"] == "draining on AC"
               and p_full_trickle["mode"] == "full" and p_full_trickle["load_cap"] == 28.0
-              and not simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=8.0, disk_free_gb=100.0, hw=hw_laptop_ac_drain)[0]
+              and not simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=21.0, disk_free_gb=100.0, hw=hw_laptop_ac_drain)[0]
               and simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=4.0, disk_free_gb=100.0, hw=hw_laptop_ac_drain)[0])
         # Critically low battery (<=20%, EVEN ON AC POWER): hard brake load_cap=0, pauses non-urgent jobs even when idle
         hw_laptop_low_ac_charging = {**hw_laptop_idle, "on_battery": False, "battery_pct": 20, "not_charging": False, "instant_amperage_ma": 500}
@@ -304,13 +312,6 @@ import os, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory(prefix="simq-heavy-") as td:
     simq_env = {k: v for k, v in os.environ.items() if k not in ("SIMQ_LOAD_CAP", "SIMQ_JOB", "SIMQ")}
     simq_env["SIMQ_DIR"] = td
-    res = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve().parent / "simq"), "run", "--heavy", "--priority", "low",
-         "--label", "test heavy", "--", sys.executable, "-c", "print('heavy-ok')"],
-        env=simq_env, capture_output=True, text=True,
-    )
-    check("simq run --heavy executes cleanly with nice", res.returncode == 0 and "heavy-ok" in res.stdout)
-    (Path(td) / "load_cap").write_text("88")
     test_hw_env = {
         **simq_env,
         "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_P_CORES": "8", "SIMQ_TEST_E_CORES": "2",
@@ -318,6 +319,13 @@ with tempfile.TemporaryDirectory(prefix="simq-heavy-") as td:
         "SIMQ_TEST_HID_IDLE_SEC": "600",
         "SIMQ_TEST_MEM_PRESSURE": "1", "SIMQ_TEST_THERMAL_LIMIT": "100", "SIMQ_TEST_LOAD_1M": "9.4",
     }
+    res = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parent / "simq"), "run", "--heavy", "--priority", "low",
+         "--label", "test heavy", "--", sys.executable, "-c", "print('heavy-ok')"],
+        env=test_hw_env, capture_output=True, text=True,
+    )
+    check("simq run --heavy executes cleanly with nice", res.returncode == 0 and "heavy-ok" in res.stdout)
+    (Path(td) / "load_cap").write_text("88")
     r_cap = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "simq"), "cap"],
                            env=test_hw_env, capture_output=True, text=True)
     r_ls_j = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "simq"), "ls", "--json"],
