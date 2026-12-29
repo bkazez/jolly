@@ -181,7 +181,7 @@ const assert = require('assert');
       && etaInit.ciVariant.includes('lining-nums') && etaInit.ciVariant.includes('tabular-nums'),
       `expected single-row Active + CI tab group and right-aligned ETA beside gear (#6872): ${JSON.stringify(etaInit)}`);
 
-    // Under 5m: switches to m:ss and ticks live; anchored non-rolling estimate ticks down and shows honest '—'/overdue when past median (#5658); parked workers excluded; clearing all hides #next-eta
+    // Under 1m: uses unified 'Ns' format matching Running time and ticks live (#7348); anchored non-rolling estimate ticks down and shows honest '—'/overdue when past median (#5658); parked workers excluded; clearing all hides #next-eta
     const etaDynamic = await page.evaluate(async () => {
       const savedAw = structuredClone(DATA.active_work);
       const savedOrders = structuredClone(DATA.orders);
@@ -192,7 +192,7 @@ const assert = require('assert');
         const el = document.getElementById('next-eta');
         const val = document.getElementById('next-eta-val');
         const now0 = Date.now();
-        const soonIso = new Date(now0 + 95_000).toISOString();
+        const soonIso = new Date(now0 + 45_000).toISOString();
         DATA.workers = [];
         DATA.orders = [{ id: 901, title: 'Earlier order ETA', status: 'running', eta_at: soonIso, host: 'homebase' }];
         renderWorkers();
@@ -200,6 +200,9 @@ const assert = require('assert');
         const title1 = el.title;
         await new Promise((r) => setTimeout(r, 2300));
         const t2 = val.textContent.trim();
+        const h1m32 = fmtCountdown(1 * 3600 + 32 * 60);
+        const h27m15 = fmtCountdown(27 * 3600 + 15 * 60);
+        const m2 = fmtCountdown(135);
         // Running order WITHOUT explicit eta_at (started 5m ago, within 25m median) shows anchored countdown that ticks down
         const start5mAgo = new Date(now0 - 300_000).toISOString();
         DATA.orders = [{ id: 905, title: 'Running order no explicit eta', status: 'running', eta_at: '', started_at: start5mAgo, updated_at: start5mAgo, host: 'homebase' }];
@@ -244,7 +247,7 @@ const assert = require('assert');
         renderWorkers();
         const hiddenWhenEmpty = el.hidden;
         return {
-          t1, t2, title1, fallbackVisible, estTicksDown, estDropsPastMedian,
+          t1, t2, h1m32, h27m15, m2, title1, fallbackVisible, estTicksDown, estDropsPastMedian,
           pastMedianHeader, orderEtaText, pastExpWorkerRow, activeHasOverdue,
           parkedHidesHeader, parkedWorkerText, unparkedShowsHeader, hiddenWhenEmpty,
         };
@@ -257,8 +260,9 @@ const assert = require('assert');
       }
     });
     const visibleAfterRestore = await page.evaluate(() => !document.getElementById('next-eta').hidden);
-    assert(/^\d:\d{2}$/.test(etaDynamic.t1) && /^\d:\d{2}$/.test(etaDynamic.t2)
+    assert(/^\d+s$/.test(etaDynamic.t1) && /^\d+s$/.test(etaDynamic.t2)
       && etaDynamic.t1 !== etaDynamic.t2
+      && etaDynamic.h1m32 === '1h 32m' && etaDynamic.h27m15 === '27h 15m' && etaDynamic.m2 === '2m'
       && etaDynamic.title1.includes('Order #901')
       && etaDynamic.fallbackVisible && etaDynamic.estTicksDown && etaDynamic.estDropsPastMedian
       && etaDynamic.pastMedianHeader && etaDynamic.orderEtaText === '—'

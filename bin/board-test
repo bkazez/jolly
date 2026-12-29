@@ -2570,6 +2570,57 @@ def test_scripts(stmp):
            and mob_eta_planted["hides_cols"] and not mob_eta_planted["uniform_grid"] and not mob_eta_planted["sort_44"]),
           json.dumps({"real": mob_eta_real, "planted": mob_eta_planted}))
 
+    # Unified Running / ETA duration format (#7348), barren attention rows (#7320), and automatic dismissible audio context (#7308)
+    def _check_unified_duration_src(src: str) -> dict:
+        fn_dur = re.search(r"function fmtDuration\(sec\)\s*\{(.*?)\n\}", src, re.DOTALL)
+        fn_el = re.search(r"function fmtElapsed\([^\n]*\)\s*\{(.*?)\n\}", src, re.DOTALL)
+        fn_cd = re.search(r"function fmtCountdown\([^\n]*\)\s*\{(.*?)\n\}", src, re.DOTALL)
+        cd_body = fn_cd.group(1) if fn_cd else ""
+        return {
+            "has_fmt_duration": bool(fn_dur),
+            "elapsed_uses_shared": bool(fn_el and "fmtDuration(" in fn_el.group(1)),
+            "countdown_uses_shared": bool(fn_cd and "fmtDuration(" in cd_body),
+            "countdown_has_colon": "padStart(2, '0')" in cd_body or "d}d" in cd_body,
+        }
+    dur_real = _check_unified_duration_src(board_html_src)
+    dur_planted = _check_unified_duration_src(
+        "function fmtDuration(sec) {\n  return sec + 's';\n}\n"
+        "function fmtElapsed(iso, nowMs = Date.now()) {\n  return fmtDuration(1);\n}\n"
+        "function fmtCountdown(sec) {\n  return `${Math.floor(sec/60)}:${String(sec%60).padStart(2, '0')}`;\n}\n"
+    )
+    check("lib/board.html unifies Running time and ETA via shared fmtDuration ('1h 32m', no m:ss colon or d/h mismatch) (bidirectional #7348)",
+          (dur_real["has_fmt_duration"] and dur_real["elapsed_uses_shared"] and dur_real["countdown_uses_shared"]
+           and not dur_real["countdown_has_colon"]
+           and not dur_planted["countdown_uses_shared"] and dur_planted["countdown_has_colon"]),
+          json.dumps({"real": dur_real, "planted": dur_planted}))
+
+    def _check_barren_attention_src(src: str) -> dict:
+        return {
+            "filters_useless_choices": "isUselessAttentionChoice(" in src and "needs?" in src.lower(),
+            "no_stacked_choices_row": '<div class="att-choices">' not in src,
+            "single_actions_row": "${choiceBtnsHtml}" in src and '<div class="att-actions">' in src,
+        }
+    att_ui_real = _check_barren_attention_src(board_html_src)
+    att_ui_planted = _check_barren_attention_src('<div class="att-choices"></div><div class="att-actions"></div>')
+    check("lib/board.html trims 'Needs work'/'Needs changes' buttons and merges attention choices into one barren row (bidirectional #7320)",
+          (att_ui_real["filters_useless_choices"] and att_ui_real["no_stacked_choices_row"] and att_ui_real["single_actions_row"]
+           and not att_ui_planted["filters_useless_choices"] and not att_ui_planted["no_stacked_choices_row"]),
+          json.dumps({"real": att_ui_real, "planted": att_ui_planted}))
+
+    def _check_audio_ctx_src(src: str) -> dict:
+        return {
+            "has_tracker": "function recordMediaContext(" in src and "function getActiveMediaContext(" in src,
+            "has_pill_and_dismiss": 'id="media-ctx-pill"' in src and 'id="dismiss-media-ctx"' in src,
+            "has_att_reply_pill": "att-media-ctx" in src and "data-att-media-dismiss" in src,
+            "attaches_on_submit": "appendMediaContext(" in src and "activeMedia?.postId" in src,
+            "tags_ci_and_post_audio": 'data-media-source="post"' in src and 'data-media-source="ci"' in src and 'data-media-source="attention"' in src,
+        }
+    ctx_real = _check_audio_ctx_src(board_html_src)
+    ctx_planted = _check_audio_ctx_src("<div>plain composer</div>")
+    check("lib/board.html tracks post/attention/CI playback with dismissible composer context pill and auto-attach on submit (bidirectional #7308)",
+          all(ctx_real.values()) and not any(ctx_planted.values()),
+          json.dumps({"real": ctx_real, "planted": ctx_planted}))
+
     # Mix CI external seed loader parity: BOARD_CI_SEED_FILE loads JSON catalog cleanly without hardcoded private projects
     sys.path.insert(0, str(repo_root / "lib"))
     import mix_ci as _mci_seed_check
@@ -5596,7 +5647,7 @@ def test_audio(ci_audio_tmp_s):
                 and "#4947" not in noisy_prompt["question"]
                 and len(noisy_prompt["cues"]) == 1
                 and noisy_prompt["cues"][0]["t"] == 30.0
-                and noisy_prompt["choices"] == ["Sounds good", "Needs work"],
+                and noisy_prompt["choices"] == ["Sounds good"],
                 json.dumps(noisy_prompt),
             )
 
@@ -5636,7 +5687,7 @@ def test_audio(ci_audio_tmp_s):
                 and ci_item.get("source_kind") == "mix_ci"
                 and ci_item.get("title") == "Dover Beach"
                 and "Barber Dover Beach (0:30–1:00)" in (ci_item.get("question") or "")
-                and ci_item.get("choices") == ["Sounds good", "Needs work"],
+                and ci_item.get("choices") == ["Sounds good"],
                 json.dumps({"res": ci_sync_res, "item": ci_item}),
             )
 
@@ -7092,7 +7143,7 @@ def test_attention(atmp):
     _th.Thread(target=stub_srv.serve_forever, daemon=True).start()
     with socket.create_server(("127.0.0.1", 0)) as _aud_s:
         aud_port = _aud_s.getsockname()[1]
-    aud_env = {**se_env, "BOARD_ATT_AUDIO_CACHE": str(a_dir / "att-audio-cache")}
+    aud_env = {**se_env, "BOARD_ATT_AUDIO_CACHE": str(a_dir / "att-audio-cache"), "BOARD_SHARE_DIR": str(a_dir / "shared")}
     aud_item = json.loads(run(
         aud_env, "attention", "open",
         "--source", "continuo.fm",
@@ -7132,6 +7183,197 @@ def test_attention(atmp):
             and r2.status == 206 and b2 == wav_bytes[:12] and r2.headers.get("Accept-Ranges") == "bytes",
             {"r1": (r1.status, len(b1), r1.headers.get("Content-Type")), "r2": (r2.status, len(b2), r2.headers.get("Content-Range"))},
         )
+
+        # Headless Chrome DOM/behavior proof for #7308 (audio context pill + submit + dismiss + control),
+        # #7320 (barren attention row without "Needs work"/"Needs changes"), and #7348 (unified Running/ETA format)
+        vtt_root = Path.home() / "Projects/visual-test-tools"
+        vtt_chrome = vtt_root / "lib/chrome.mjs"
+        vtt_mods = vtt_root / "node_modules"
+        node_bin = shutil.which("node")
+        if node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir():
+            # Seed a post with an audio attachment in #continuo-mix and a second attention item with "Needs changes"
+            clip_dir = a_dir / "clip-share"
+            clip_dir.mkdir(exist_ok=True)
+            clip_wav = clip_dir / "03-uithuizen-current-voice.wav"
+            # Generate a 20-second silent WAV so seeking to 0:14 works deterministically
+            sr = 8000
+            n_samp = sr * 20
+            pcm = b"\x00\x00" * n_samp
+            clip_wav.write_bytes(
+                b"RIFF" + (36 + len(pcm)).to_bytes(4, "little")
+                + b"WAVEfmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (1).to_bytes(2, "little")
+                + sr.to_bytes(4, "little") + (sr * 2).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+                + b"data" + len(pcm).to_bytes(4, "little") + pcm
+            )
+            share_out = run(
+                aud_env, "share", str(clip_wav), "-b", "continuo-mix", "--from", "mix-agent",
+                "--not-a-mix", "unit test wav", "-m", "@ben Check hall texture on Uithuizen", "--json",
+            )
+            share_post = json.loads(share_out.stdout)
+            share_post_id = int(share_post["id"])
+            run(
+                aud_env, "attention", "open",
+                "--source", "continuo.fm", "--owner", "mix-ci", "--kind", "mix_sentinel",
+                "--subject-key", "mix-ci:needs-changes-test", "--title", "Laurens CD — horn",
+                "--payload", json.dumps({"choices": ["Approve", "Needs changes"]}),
+                "--json",
+            )
+            ui_js = f"""
+const puppeteer = require("puppeteer");
+const base = {json.dumps(f"http://127.0.0.1:{aud_port}")};
+const sharePostId = {share_post_id};
+(async () => {{
+  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
+  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, "--autoplay-policy=no-user-gesture-required", "--mute-audio"] }});
+  try {{
+    const page = await browser.newPage();
+    page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
+    // 1. Control: no recent playback -> #reply-bar hidden and normal post untouched
+    await page.setViewport({{ width: 1440, height: 900 }});
+    await page.goto(base + "/#continuo-mix", {{ waitUntil: "networkidle0" }});
+    await page.waitForSelector(`#msgs .msg[data-id="${{sharePostId}}"] .mix audio`, {{ timeout: 10000 }});
+    const ctrlHidden = await page.evaluate(() => document.getElementById("reply-bar").hidden);
+    await page.type("#msg-input", "Control unrelated note");
+    const [ctrlRes] = await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith("/api/posts") && r.status() === 200),
+      page.click('#compose-bar [type="submit"]'),
+    ]);
+    const ctrlPost = await ctrlRes.json();
+
+    // 2. Play clip & seek to 14s -> dismissible context pill populates with clip name, @ 0:14, and source post
+    await page.evaluate(async (pid) => {{
+      const a = document.querySelector(`#msgs .msg[data-id="${{pid}}"] .mix audio`);
+      a.preload = "auto";
+      a.load();
+      await new Promise((res) => {{ a.addEventListener("loadedmetadata", res, {{ once: true }}); setTimeout(res, 3000); }});
+      await a.play();
+      a.currentTime = 14;
+      a.dispatchEvent(new Event("seeked", {{ bubbles: true }}));
+      a.pause();
+    }}, sharePostId);
+    await page.waitForSelector("#media-ctx-pill", {{ timeout: 5000 }});
+    const pillDesktop = await page.evaluate(() => ({{
+      hidden: document.getElementById("reply-bar").hidden,
+      text: document.getElementById("media-ctx-pill")?.textContent?.trim() || "",
+      hasDismiss: !!document.getElementById("dismiss-media-ctx"),
+      overflow: document.getElementById("reply-bar").scrollWidth > document.getElementById("reply-bar").clientWidth + 1,
+    }}));
+
+    // Check 375px mobile geometry for the pill + >=44px dismiss button + zero overflow
+    await page.setViewport({{ width: 375, height: 812, isMobile: true, hasTouch: true }});
+    await new Promise((r) => setTimeout(r, 150));
+    const pillMobile = await page.evaluate(() => {{
+      const bar = document.getElementById("reply-bar");
+      const btn = document.getElementById("dismiss-media-ctx");
+      const r = btn.getBoundingClientRect();
+      return {{
+        overflow: bar.scrollWidth > bar.clientWidth + 1 || document.documentElement.scrollWidth > window.innerWidth + 1,
+        dismissW: Math.round(r.width),
+        dismissH: Math.round(r.height),
+      }};
+    }});
+
+    // 3. Submit top-level post while pill is active -> auto-threads under sharePostId and attaches clip + @ 0:14 + source post
+    await page.type("#msg-input", "Hall sounds a bit unnaturally smooth");
+    const [ctxRes] = await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith("/api/posts") && r.status() === 200),
+      page.click('#compose-bar [type="submit"]'),
+    ]);
+    const ctxPost = await ctxRes.json();
+
+    // 4. Click dismiss × -> pill clears cleanly; next top-level post carries NO stale clip reference and parent_id null
+    await page.click("#dismiss-media-ctx");
+    await page.waitForFunction(() => document.getElementById("reply-bar").hidden, {{ timeout: 5000 }});
+    const afterDismissHidden = await page.evaluate(() => document.getElementById("reply-bar").hidden);
+    await page.type("#msg-input", "Fresh unrelated topic after dismiss");
+    const [cleanRes] = await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith("/api/posts") && r.status() === 200),
+      page.click('#compose-bar [type="submit"]'),
+    ]);
+    const cleanPost = await cleanRes.json();
+
+    // 5. #7320: Barren attention rows in @ben -> Needs reply: zero "Needs work" / "Needs changes", single action row
+    await page.goto(base + "/#ben", {{ waitUntil: "networkidle0" }});
+    await page.click("#ben-filter-reply");
+    await page.waitForSelector(".att-item", {{ timeout: 5000 }});
+    const attAudit = await page.evaluate(() => {{
+      const items = [...document.querySelectorAll(".att-item")];
+      const labels = [...document.querySelectorAll(".att-item button")].map((b) => b.textContent.trim());
+      const hasUseless = labels.some((t) => /^(needs?\\s+(work|changes?)|neither)$/i.test(t));
+      const hasDoubleRow = document.querySelectorAll(".att-choices").length > 0;
+      const hasApproveOrGood = labels.some((t) => /^(Approve|Sounds good)$/i.test(t));
+      const hasReply = labels.includes("Reply");
+      const overflow375 = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {{ count: items.length, hasUseless, hasDoubleRow, hasApproveOrGood, hasReply, overflow375 }};
+    }});
+
+    // 6. #7348: Unified duration format across fmtElapsed and fmtCountdown (1h 32m, 35m, 45s, 27h 15m; zero colons)
+    const fmtAudit = await page.evaluate(() => {{
+      const now = Date.now();
+      const samples = [45, 135, 35 * 60, 1 * 3600 + 32 * 60, 27 * 3600 + 15 * 60];
+      const pairs = samples.map((sec) => ({{
+        sec,
+        elapsed: fmtElapsed(new Date(now - sec * 1000).toISOString(), now),
+        eta: fmtCountdown(sec),
+      }}));
+      return {{
+        pairs,
+        allMatch: pairs.every((p) => p.elapsed === p.eta),
+        noColons: pairs.every((p) => !p.eta.includes(":") && !p.elapsed.includes(":")),
+        h1m32: fmtCountdown(1 * 3600 + 32 * 60),
+      }};
+    }});
+
+    console.log(JSON.stringify({{ ctrlHidden, ctrlPost, pillDesktop, pillMobile, ctxPost, afterDismissHidden, cleanPost, attAudit, fmtAudit }}));
+  }} finally {{
+    await browser.close();
+  }}
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+            ui_script = a_dir / "audio_ctx_7308_test.cjs"
+            ui_script.write_text(ui_js, encoding="utf-8")
+            ui_env = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
+            up = subprocess.run([node_bin, str(ui_script)], env=ui_env, capture_output=True, text=True, timeout=60)
+            uout = json.loads(up.stdout.strip().splitlines()[-1]) if up.returncode == 0 and up.stdout.strip() else {}
+            check(
+                "headless Chrome (#7308): audio playback populates dismissible composer context pill (desktop & 375px mobile), auto-threads + attaches clip/time/post on submit, dismiss clears cleanly, control untouched",
+                up.returncode == 0
+                and uout.get("ctrlHidden") is True
+                and uout.get("ctrlPost", {}).get("parent_id") is None
+                and "About:" not in (uout.get("ctrlPost", {}).get("body") or "")
+                and uout.get("pillDesktop", {}).get("hidden") is False
+                and "03-uithuizen-current-voice.wav" in (uout.get("pillDesktop", {}).get("text") or "")
+                and "@ 0:14" in (uout.get("pillDesktop", {}).get("text") or "")
+                and f"#{share_post_id}" in (uout.get("pillDesktop", {}).get("text") or "")
+                and uout.get("pillDesktop", {}).get("hasDismiss") is True
+                and uout.get("pillDesktop", {}).get("overflow") is False
+                and uout.get("pillMobile", {}).get("overflow") is False
+                and uout.get("pillMobile", {}).get("dismissW", 0) >= 44
+                and uout.get("pillMobile", {}).get("dismissH", 0) >= 44
+                and uout.get("ctxPost", {}).get("parent_id") == share_post_id
+                and "03-uithuizen-current-voice.wav" in (uout.get("ctxPost", {}).get("body") or "")
+                and "@ 0:14" in (uout.get("ctxPost", {}).get("body") or "")
+                and f"#{share_post_id}" in (uout.get("ctxPost", {}).get("body") or "")
+                and uout.get("afterDismissHidden") is True
+                and uout.get("cleanPost", {}).get("parent_id") is None
+                and "About:" not in (uout.get("cleanPost", {}).get("body") or "")
+                and "03-uithuizen-current-voice.wav" not in (uout.get("cleanPost", {}).get("body") or ""),
+                {"rc": up.returncode, "stderr": up.stderr[:1200], "uout": uout},
+            )
+            check(
+                "headless Chrome (#7320 & #7348): attention rows drop 'Needs work'/'Needs changes' into one barren row, and Running/ETA share exact '1h 32m' format",
+                up.returncode == 0
+                and uout.get("attAudit", {}).get("count", 0) >= 2
+                and uout.get("attAudit", {}).get("hasUseless") is False
+                and uout.get("attAudit", {}).get("hasDoubleRow") is False
+                and uout.get("attAudit", {}).get("hasApproveOrGood") is True
+                and uout.get("attAudit", {}).get("hasReply") is True
+                and uout.get("attAudit", {}).get("overflow375") is False
+                and uout.get("fmtAudit", {}).get("allMatch") is True
+                and uout.get("fmtAudit", {}).get("noColons") is True
+                and uout.get("fmtAudit", {}).get("h1m32") == "1h 32m",
+                {"rc": up.returncode, "attAudit": uout.get("attAudit"), "fmtAudit": uout.get("fmtAudit")},
+            )
     finally:
         aud_srv.terminate()
         aud_srv.wait(timeout=5)

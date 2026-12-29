@@ -310,11 +310,11 @@ def extract_review_prompt(raw_title: str, raw_body: str, track_names: list[str])
         t1 = clean_plain_title(track_names[0]) or "Version 1"
         t2 = clean_plain_title(track_names[1]) or "Version 2"
         if t1.lower() != t2.lower() and len(t1) <= 36 and len(t2) <= 36:
-            choices = [t1, t2, "Neither"]
+            choices = [t1, t2]
         else:
-            choices = ["Version 1", "Version 2", "Neither"]
+            choices = ["Version 1", "Version 2"]
     elif len(track_names) == 1:
-        choices = ["Sounds good", "Needs work"]
+        choices = ["Sounds good"]
     return {
         "title": title,
         "question": question,
@@ -707,14 +707,14 @@ def _build_mix_ci_prompt(
     run_status = str(run.get("status") or "").lower()
     if has_ab_pair:
         question = f"Compare the previous and latest {excerpt_desc} mixes — does the new mix sound better?"
-        choices = ["Latest mix", "Previous mix", "Needs work"]
+        choices = ["Latest mix", "Previous mix"]
     elif run_status == "pass":
         question = f"Automated checks passed on {excerpt_desc}. Does the balance, tone, and room sound right to you?"
-        choices = ["Sounds good", "Needs work"]
+        choices = ["Sounds good"]
     else:
         issue = _plain_ci_issue(assertions, str(run.get("summary") or ""))
         question = f"Listen to {excerpt_desc} — automated checks flagged {issue}. How does it sound to your ears?"
-        choices = ["Sounds fine", "Needs work"]
+        choices = ["Sounds fine"]
 
     cues: list[dict] = []
     seen: set[int] = set()

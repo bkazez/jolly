@@ -788,16 +788,14 @@ h1 {
   font-variant-numeric: lining-nums tabular-nums;
 }
 .att-src {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: var(--hover);
   color: var(--body);
   font-size: var(--font-size-sm);
   font-weight: 500;
-  line-height: 1.4;
   white-space: nowrap;
+}
+.att-head-sep {
+  color: var(--dim);
+  font-size: var(--font-size-sm);
 }
 .att-kind, .att-owner, .att-age {
   font-size: var(--font-size-sm);
@@ -847,12 +845,6 @@ h1 {
   display: inline-flex;
   align-items: baseline;
   gap: 6px;
-}
-.att-choices {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 2px;
 }
 .att-choice-btn {
   background: none;
@@ -928,7 +920,7 @@ h1 {
     align-items: center;
     justify-content: center;
   }
-  .att-choices, .att-actions { gap: 16px; margin-top: 0; }
+  .att-actions { gap: 16px; margin-top: 0; }
   .att-choice-btn, .att-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
   .att-ext-link { min-height: 44px; padding: 0 6px; }
 }
@@ -939,6 +931,53 @@ h1 {
   margin-top: 4px;
 }
 .att-reply-form[hidden] { display: none; }
+.att-media-ctx {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 4px 10px;
+  border-radius: 8px;
+  background: var(--hover);
+  font-size: var(--font-size-sm);
+  color: var(--dim);
+  min-width: 0;
+}
+.att-media-ctx[hidden] { display: none; }
+.att-media-ctx-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.att-media-ctx-clip {
+  color: var(--fg);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.att-media-ctx-at {
+  flex: none;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+.att-media-ctx-dismiss {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.att-media-ctx-dismiss:hover { background: var(--line); color: var(--fg); }
 .att-reply-input {
   width: 100%;
   min-height: 40px;
@@ -1118,6 +1157,41 @@ h1 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.media-ctx-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 0 1 auto;
+  padding: 2px 6px 2px 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--dim);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+button.media-ctx-pill { cursor: pointer; }
+button.media-ctx-pill:hover { color: var(--fg); }
+.media-ctx-lbl { flex: none; color: var(--dim); }
+.media-ctx-clip {
+  color: var(--fg);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.media-ctx-at {
+  flex: none;
+  font-variant-numeric: lining-nums tabular-nums;
+  color: var(--fg);
+}
+.media-ctx-src {
+  flex: none;
+  color: var(--dim);
 }
 .reply-cancel {
   flex: none;
@@ -2809,9 +2883,11 @@ button.act-row:hover { background: var(--hover); }
   .ben-filter { padding: 4px 16px; gap: 16px; }
   .waiting-strip { min-height: 44px; padding: 8px 16px; margin-bottom: 4px; }
   .att-item { padding: 16px 12px; }
-  .att-choices, .att-actions, .att-reply-row { gap: 16px; }
+  .att-actions, .att-reply-row { gap: 16px; }
   .att-choice-btn, .att-btn, .att-ext-link { min-height: 44px; min-width: 44px; padding: 8px 14px; }
   .att-reply-input { min-height: 44px; }
+  .att-media-ctx { padding: 2px 4px 2px 10px; gap: 12px; }
+  .att-media-ctx-dismiss { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .order-note-inline { max-width: 36%; }
   .ben-filter-btn {
     min-height: 44px;
@@ -3019,6 +3095,12 @@ button.act-row:hover { background: var(--hover); }
   .reply-jump {
     min-height: 44px;
     min-width: 44px;
+    flex: 1 1 auto;
+    justify-content: flex-start;
+    padding: 0;
+  }
+  .media-ctx-pill {
+    min-height: 44px;
     flex: 1 1 auto;
     justify-content: flex-start;
     padding: 0;
@@ -3326,6 +3408,30 @@ const canUseFinder = () => {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
 };
 
+const MEDIA_CONTEXT_KEY = 'board_media_ctx_v1';
+const MEDIA_CONTEXT_TTL_MS = 5 * 60 * 1000;
+function loadMediaContext() {
+  if (!LIVE) return { ctx: null, dismissed: false };
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(MEDIA_CONTEXT_KEY) || 'null');
+    if (!raw || typeof raw !== 'object' || !raw.ctx) return { ctx: null, dismissed: false };
+    if ((Date.now() - Number(raw.ctx.playedAt || 0)) > MEDIA_CONTEXT_TTL_MS) {
+      sessionStorage.removeItem(MEDIA_CONTEXT_KEY);
+      return { ctx: null, dismissed: false };
+    }
+    return { ctx: { ...raw.ctx, playing: false }, dismissed: !!raw.dismissed };
+  } catch {
+    return { ctx: null, dismissed: false };
+  }
+}
+function saveMediaContext() {
+  if (!LIVE) return;
+  try {
+    if (!state.mediaContext) sessionStorage.removeItem(MEDIA_CONTEXT_KEY);
+    else sessionStorage.setItem(MEDIA_CONTEXT_KEY, JSON.stringify({ ctx: state.mediaContext, dismissed: !!state.mediaContextDismissed }));
+  } catch {}
+}
+const _initMedia = loadMediaContext();
 const state = {
   view: 'room',
   side: 'ci',
@@ -3341,6 +3447,8 @@ const state = {
   everywhere: true,
   replyTo: null,
   replyCleared: false,
+  mediaContext: _initMedia.ctx,
+  mediaContextDismissed: _initMedia.dismissed,
   forYouSent: new Set(),
   read: loadReadMap(),
 };
@@ -3358,17 +3466,21 @@ function fmtAgo(iso) {
   return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
-function fmtElapsed(iso, nowMs = Date.now()) {
-  if (!iso) return '';
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return '';
-  const sec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (sec < 60) return `${sec}s`;
-  const min = Math.floor(sec / 60);
+function fmtDuration(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return `${s}s`;
+  const min = Math.floor(s / 60);
   if (min < 60) return `${min}m`;
   const hr = Math.floor(min / 60);
   const rem = min % 60;
   return rem ? `${hr}h ${rem}m` : `${hr}h`;
+}
+
+function fmtElapsed(iso, nowMs = Date.now()) {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  return fmtDuration((nowMs - ts) / 1000);
 }
 
 let lastAppliedHash = '';
@@ -3538,11 +3650,11 @@ function renderMix(group, postId) {
     .replace(/(?<![\d:])(\d{1,2}):([0-5]\d(?:\.\d{1,2})?)(?![\d:]| [A-Z]{2,4}\b)/g, (t, m, sec) => `<button type="button" class="mix-at" data-at="${m * 60 + parseFloat(sec)}">${t}</button>`)}</span>
     ${LIVE ? `<button type="button" class="mix-answer" data-answer="${esc(q.numbers)}" data-answer-id="${postId}"><span class="btn">Answer</span></button>` : ''}</div>`).join('');
   const heading = !asks && title ? `<div class="mix-title">${esc(title)}</div>` : '';
-  return `<div class="mix" data-on="0">${asks}${heading}
+  return `<div class="mix" data-on="0" data-media-source="post"${postId ? ` data-post-id="${postId}"` : ''}>${asks}${heading}
     <div class="mix-takes">${group.files.map((f, i) => `<button type="button" class="mix-take ${i ? '' : 'on'}" data-take="${i}" title="${esc(f.name)}"><span>${esc(names[i])}</span></button>`).join('')}</div>
     <div class="mix-bar"><button type="button" class="mix-play" aria-label="Play or pause"><span></span></button>
       <input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Place in the music"><span class="mix-time"></span></div>
-    ${group.files.map((f) => `<audio preload="none" src="${fileHref(f.rel)}"></audio>`).join('')}
+    ${group.files.map((f, i) => `<audio preload="none" src="${fileHref(f.rel)}" data-clip-name="${esc(f.name)}" data-clip-label="${esc(names[i] || f.name)}" data-clip-rel="${esc(f.rel)}"></audio>`).join('')}
   </div>`;
 }
 
@@ -3596,7 +3708,7 @@ function renderAttachmentFiles(files, asked = [], postId = 0) {
         const previewRel = previewByMasterRel.get(f.rel) || '';
         if (previewRel) {
           const previewHref = fileHref(previewRel);
-          return `<div class="att-video-wrap"><video class="att-video" controls playsinline preload="metadata"><source src="${previewHref}" type="video/mp4"></video><div class="att-video-foot"><a href="${href}" download="${esc(f.name)}">Download master (${esc(f.name)} · ${humanSize(f.size)})</a></div></div>`;
+          return `<div class="att-video-wrap"><video class="att-video" controls playsinline preload="metadata" data-media-source="post"${postId ? ` data-post-id="${postId}"` : ''} data-clip-name="${esc(f.name)}" data-clip-rel="${esc(f.rel)}"><source src="${previewHref}" type="video/mp4"></video><div class="att-video-foot"><a href="${href}" download="${esc(f.name)}">Download master (${esc(f.name)} · ${humanSize(f.size)})</a></div></div>`;
         }
         const isWebm = /\.webm$/i.test(f.name || '');
         const isAlreadySafe = f.web_ok === true || /\.web\.mp4$/i.test(f.name || '') || isWebm;
@@ -3606,7 +3718,7 @@ function renderAttachmentFiles(files, asked = [], postId = 0) {
         const foot = isMasterWrap
           ? `<div class="att-video-foot"><a href="${href}" download="${esc(f.name)}">Download master (${esc(f.name)} · ${humanSize(f.size)})</a></div>`
           : '';
-        return `<div class="att-video-wrap"><video class="att-video" controls playsinline preload="metadata"><source src="${src}" type="${mime}"></video>${foot}</div>`;
+        return `<div class="att-video-wrap"><video class="att-video" controls playsinline preload="metadata" data-media-source="post"${postId ? ` data-post-id="${postId}"` : ''} data-clip-name="${esc(f.name)}" data-clip-rel="${esc(f.rel)}"><source src="${src}" type="${mime}"></video>${foot}</div>`;
       }).join('');
     }
     if (others.length) {
@@ -4243,26 +4355,253 @@ function jumpToReplyTarget(id) {
   target.classList.add('jump-flash');
 }
 
+function getActiveMediaContext(nowMs = Date.now()) {
+  const ctx = state.mediaContext;
+  if (!ctx || state.mediaContextDismissed) return null;
+  if (!ctx.playing && (nowMs - ctx.playedAt) > MEDIA_CONTEXT_TTL_MS) return null;
+  return ctx;
+}
+
+function mediaContextAppliesToCompose(ctx, replyTo) {
+  if (!ctx) return false;
+  if (!replyTo) return true;
+  if (ctx.postId && Number(replyTo.id) === Number(ctx.postId)) return true;
+  if (ctx.threadId && replyTo.id) {
+    const p = activePosts().find((x) => x.id === Number(replyTo.id));
+    if (p && Number(p.thread_id || p.id) === Number(ctx.threadId)) return true;
+  }
+  return false;
+}
+
+function mediaContextParts(ctx) {
+  if (!ctx) return { clip: '', time: '', source: '' };
+  const time = `@ ${clock(ctx.timeSec || 0)}`;
+  if (ctx.source === 'ci') {
+    const proj = ctx.projectName || ctx.project || 'Mix CI';
+    const mixLbl = ctx.sentinelLabel || ctx.mixKey || '';
+    const stem = ctx.clipLabel && !/^mix$/i.test(ctx.clipLabel) ? ` (${ctx.clipLabel})` : '';
+    const clip = mixLbl && mixLbl.toLowerCase() !== proj.toLowerCase()
+      ? `${proj} · ${mixLbl}${stem}`
+      : `${proj}${stem}`;
+    return { clip, time, source: ctx.project ? `Mix CI: ${ctx.project}` : 'Mix CI' };
+  }
+  if (ctx.source === 'attention') {
+    const rawClip = ctx.clipName || ctx.clipLabel || '';
+    const title = ctx.sourceTitle || '';
+    const clip = title && rawClip && title.toLowerCase() !== rawClip.toLowerCase()
+      ? `${title} · ${rawClip}`
+      : (rawClip || title || 'Audio clip');
+    const source = ctx.postId ? `from #${ctx.postId}` : (ctx.project || '');
+    return { clip, time, source };
+  }
+  const clip = ctx.clipName || ctx.clipLabel || 'Audio clip';
+  const source = ctx.postId ? `from #${ctx.postId}` : '';
+  return { clip, time, source };
+}
+
+function formatMediaContextLine(ctx) {
+  const parts = mediaContextParts(ctx);
+  if (!parts.clip) return '';
+  return `About: ${parts.clip} ${parts.time}${parts.source ? ` (${parts.source})` : ''}`;
+}
+
+function appendMediaContext(body, ctx) {
+  const line = formatMediaContextLine(ctx);
+  if (!line) return body;
+  const low = String(body || '').toLowerCase();
+  if (low.includes(line.toLowerCase())) return body;
+  return `${body}\n${line}`;
+}
+
+function extractMediaContext(mediaEl) {
+  if (!mediaEl) return null;
+  const mix = mediaEl.closest?.('.mix');
+  const source = mix?.dataset.mediaSource || mediaEl.dataset.mediaSource || 'post';
+  let activeAudio = mediaEl;
+  if (mix) {
+    const takes = [...mix.querySelectorAll('audio')];
+    const idx = Math.max(0, Number(mix.dataset.on) || 0);
+    activeAudio = (mediaEl.tagName === 'AUDIO' ? mediaEl : null) || heard(mix) || takes[idx] || takes[0];
+  }
+  const clipName = String(activeAudio?.dataset.clipName || '').trim();
+  const clipLabel = String(activeAudio?.dataset.clipLabel || '').trim() || clipName;
+  const clipRel = String(activeAudio?.dataset.clipRel || '').trim();
+  const msgEl = (mix || mediaEl).closest?.('.msg');
+  const attEl = (mix || mediaEl).closest?.('.att-item');
+  const ciRow = (mix || mediaEl).closest?.('.ci-sentinel-row');
+  const rawPostId = Number(mix?.dataset.postId || mediaEl.dataset.postId || msgEl?.dataset.id || 0);
+  const postId = Number.isFinite(rawPostId) && rawPostId > 0 ? rawPostId : null;
+  const postObj = postId ? activePosts().find((p) => p.id === postId) : null;
+  const threadId = postObj ? Number(postObj.thread_id || postObj.id) : postId;
+  const project = String(mix?.dataset.projectSlug || ciRow?.dataset.ciProjectSlug || '').trim();
+  const projectName = String(mix?.dataset.projectName || '').trim();
+  const mixKey = String(mix?.dataset.mixKey || ciRow?.dataset.ciMixKey || '').trim();
+  const sentinelLabel = String(mix?.dataset.sentinelLabel || '').trim();
+  const attUid = String(mix?.dataset.attUid || attEl?.dataset.attUid || '').trim();
+  const sourceTitle = String(mix?.dataset.sourceTitle || '').trim();
+  const channel = postObj?.channel || (source === 'ci' ? 'continuo-mix' : '');
+  const author = postObj?.author || '';
+  const timeSec = Math.max(0, Math.floor(Number(activeAudio?.currentTime) || 0));
+  const key = source === 'ci'
+    ? `ci:${project}:${mixKey}:${clipLabel}`
+    : (source === 'attention'
+      ? `att:${attUid}:${clipName || clipLabel}`
+      : `post:${postId || 0}:${clipRel || clipName || clipLabel}`);
+  return {
+    key,
+    source,
+    postId,
+    threadId,
+    channel,
+    author,
+    project,
+    projectName,
+    mixKey,
+    sentinelLabel,
+    attUid,
+    sourceTitle,
+    clipName: clipName || clipLabel,
+    clipLabel: clipLabel || clipName,
+    timeSec,
+    playing: !!(activeAudio && !activeAudio.paused && !activeAudio.ended),
+    playedAt: Date.now(),
+  };
+}
+
+function updateLiveMediaContextTime(ctx) {
+  if (!ctx) return;
+  const txt = `@ ${clock(ctx.timeSec || 0)}`;
+  const atEl = $('media-ctx-at');
+  if (atEl && atEl.textContent !== txt) atEl.textContent = txt;
+  for (const el of document.querySelectorAll('.att-media-ctx:not([hidden]) .att-media-ctx-at')) {
+    const form = el.closest('.att-reply-form');
+    if (form && form.dataset.attMediaKey === ctx.key && el.textContent !== txt) el.textContent = txt;
+  }
+}
+
+function syncAttentionReplyMediaBanner(form, uid) {
+  if (!form) return;
+  const pill = form.querySelector('.att-media-ctx');
+  if (!pill) return;
+  const ctx = getActiveMediaContext();
+  const formPostId = Number(form.dataset.attPostId || 0);
+  const matches = !!(ctx && (
+    (ctx.attUid && ctx.attUid === uid)
+    || (formPostId > 0 && ctx.postId && Number(ctx.postId) === formPostId)
+  ));
+  if (!matches || form.dataset.attMediaDismissed === ctx.key) {
+    pill.hidden = true;
+    delete form.dataset.attMediaKey;
+    return;
+  }
+  const clip = ctx.clipName || ctx.clipLabel || ctx.sourceTitle || 'Audio clip';
+  form.dataset.attMediaKey = ctx.key;
+  pill.hidden = false;
+  const clipEl = pill.querySelector('.att-media-ctx-clip');
+  const atEl = pill.querySelector('.att-media-ctx-at');
+  if (clipEl) clipEl.textContent = clip;
+  if (atEl) atEl.textContent = `@ ${clock(ctx.timeSec || 0)}`;
+}
+
+function recordMediaContext(mediaEl, { forceShow = false, playing = null } = {}) {
+  const ctx = extractMediaContext(mediaEl);
+  if (!ctx) return;
+  if (playing !== null) ctx.playing = !!playing;
+  const prev = state.mediaContext;
+  const keyChanged = !prev || prev.key !== ctx.key;
+  if (forceShow || keyChanged) state.mediaContextDismissed = false;
+  state.mediaContext = ctx;
+  saveMediaContext();
+  if (forceShow || keyChanged) {
+    renderReplyBanner();
+    for (const form of document.querySelectorAll('.att-reply-form:not([hidden])')) {
+      syncAttentionReplyMediaBanner(form, form.dataset.attReplyForm);
+    }
+  } else {
+    updateLiveMediaContextTime(ctx);
+  }
+}
+
+const CLOSE_X_SVG = '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg>';
+
 function renderReplyBanner() {
   const el = $('reply-bar');
-  if (!LIVE || state.worker || state.view !== 'room') {
+  if (!LIVE || state.worker || (!WIDE_2_MQ.matches && state.view !== 'room')) {
     el.hidden = true;
     el.innerHTML = '';
+    delete el.dataset.bannerSig;
     syncReplyingHighlight();
     return;
   }
+  const mediaCtx = getActiveMediaContext();
   if (state.replyTo) {
     const target = state.room === FOR_YOU ? activePosts().find((p) => p.id === state.replyTo.id) : null;
     const where = target ? `<span class="reply-sep" aria-hidden="true">·</span><span class="reply-room">#${esc(target.channel)}</span>` : '';
     const who = state.replyTo.author ? `<span class="reply-sep" aria-hidden="true">·</span><span class="reply-who">${esc(state.replyTo.author)}</span>` : '';
+    const showMedia = mediaContextAppliesToCompose(mediaCtx, state.replyTo);
+    const mediaParts = showMedia ? mediaContextParts(mediaCtx) : null;
+    const mediaInline = mediaParts
+      ? `<span class="reply-sep" aria-hidden="true">·</span><span class="media-ctx-clip">${esc(mediaParts.clip)}</span><span class="media-ctx-at" id="media-ctx-at">${esc(mediaParts.time)}</span>`
+      : '';
+    const sig = `reply:${state.replyTo.id}:${state.replyTo.author || ''}:${target?.channel || ''}:${showMedia ? mediaCtx.key : ''}`;
     el.hidden = false;
-    el.innerHTML = `<button type="button" class="reply-jump" id="reply-jump" title="Scroll to #${state.replyTo.id}" aria-label="Scroll to message #${state.replyTo.id}"><span class="reply-icon" aria-hidden="true"></span><strong class="reply-id">#${state.replyTo.id}</strong>${who}${where}</button><button type="button" class="reply-cancel" id="cancel-reply" aria-label="Cancel reply" title="Cancel reply"><svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg></button>`;
-    const jumpBtn = $('reply-jump');
-    const cancelBtn = $('cancel-reply');
-    jumpBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
-    cancelBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
-    jumpBtn.onclick = () => { if (state.replyTo) jumpToReplyTarget(state.replyTo.id); };
-    cancelBtn.onclick = () => { clearReplyVisibility(); state.replyTo = null; state.replyCleared = true; renderReplyBanner(); };
+    if (el.dataset.bannerSig !== sig) {
+      el.dataset.bannerSig = sig;
+      el.innerHTML = `<button type="button" class="reply-jump" id="reply-jump" title="Scroll to #${state.replyTo.id}" aria-label="Scroll to message #${state.replyTo.id}"><span class="reply-icon" aria-hidden="true"></span><strong class="reply-id">#${state.replyTo.id}</strong>${who}${where}${mediaInline}</button><button type="button" class="reply-cancel" id="cancel-reply" aria-label="Cancel reply" title="Cancel reply">${CLOSE_X_SVG}</button>`;
+      const jumpBtn = $('reply-jump');
+      const cancelBtn = $('cancel-reply');
+      jumpBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
+      cancelBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
+      jumpBtn.onclick = () => { if (state.replyTo) jumpToReplyTarget(state.replyTo.id); };
+      cancelBtn.onclick = () => {
+        clearReplyVisibility();
+        state.replyTo = null;
+        state.replyCleared = true;
+        if (showMedia) {
+          state.mediaContextDismissed = true;
+          saveMediaContext();
+        }
+        renderReplyBanner();
+      };
+    } else if (showMedia) {
+      updateLiveMediaContextTime(mediaCtx);
+    }
+    syncReplyingHighlight();
+    return;
+  }
+  if (mediaCtx) {
+    const parts = mediaContextParts(mediaCtx);
+    const srcText = parts.source ? `(${parts.source})` : '';
+    const sig = `media:${mediaCtx.key}:${parts.clip}:${parts.source}`;
+    el.hidden = false;
+    if (el.dataset.bannerSig !== sig) {
+      el.dataset.bannerSig = sig;
+      const inner = `<span class="media-ctx-lbl">About: </span><span class="media-ctx-clip">${esc(parts.clip)}</span> <span class="media-ctx-at" id="media-ctx-at">${esc(parts.time)}</span>${srcText ? ` <span class="media-ctx-src">${esc(srcText)}</span>` : ''}`;
+      const pillHtml = mediaCtx.postId
+        ? `<button type="button" class="media-ctx-pill" id="media-ctx-pill" title="Scroll to #${mediaCtx.postId}" aria-label="About ${esc(parts.clip)} ${esc(parts.time)} ${esc(srcText)}">${inner}</button>`
+        : `<span class="media-ctx-pill" id="media-ctx-pill">${inner}</span>`;
+      el.innerHTML = `${pillHtml}<button type="button" class="reply-cancel" id="dismiss-media-ctx" aria-label="Clear audio context" title="Clear audio context">${CLOSE_X_SVG}</button>`;
+      const pillBtn = $('media-ctx-pill');
+      const dismissBtn = $('dismiss-media-ctx');
+      if (pillBtn && pillBtn.tagName === 'BUTTON') {
+        pillBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
+        pillBtn.onclick = () => {
+          const cur = getActiveMediaContext();
+          if (!cur?.postId) return;
+          const post = activePosts().find((p) => p.id === cur.postId);
+          if (post && state.room !== FOR_YOU && state.room !== post.channel) goTo(cur.postId);
+          else jumpToReplyTarget(cur.postId);
+        };
+      }
+      dismissBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
+      dismissBtn.onclick = () => {
+        state.mediaContextDismissed = true;
+        saveMediaContext();
+        renderReplyBanner();
+      };
+    } else {
+      updateLiveMediaContextTime(mediaCtx);
+    }
     syncReplyingHighlight();
     return;
   }
@@ -4270,14 +4609,20 @@ function renderReplyBanner() {
     const val = ($('msg-input')?.value || '').trim();
     const mRoom = explicitMentionRoom(val);
     if (mRoom || val) {
+      const dest = mRoom || DATA.home;
+      const sig = `dest:${dest}`;
       el.hidden = false;
-      el.innerHTML = `<span class="reply-post-dest">Posting to <strong>#${esc(mRoom || DATA.home)}</strong></span>`;
+      if (el.dataset.bannerSig !== sig) {
+        el.dataset.bannerSig = sig;
+        el.innerHTML = `<span class="reply-post-dest">Posting to <strong>#${esc(dest)}</strong></span>`;
+      }
       syncReplyingHighlight();
       return;
     }
   }
   el.hidden = true;
   el.innerHTML = '';
+  delete el.dataset.bannerSig;
   syncReplyingHighlight();
 }
 
@@ -4378,18 +4723,28 @@ function renderAttentionAudio(it, payload, titleText, rawSummary) {
 
   const firstDur = Number(tracks[0].duration);
   const initTime = Number.isFinite(firstDur) && firstDur > 0 ? `0:00 / ${clock(firstDur)}` : '';
+  const postId = Number(payload.post_id || 0);
+  const projSlug = String(payload.project_slug || '').trim()
+    || (String(payload.source_id || '').startsWith('mix-ci:') ? String(payload.source_id).slice('mix-ci:'.length) : '');
   const audiosHtml = tracks.map((t, i) => {
     const src = LIVE
       ? `/api/attention/${encodeURIComponent(it.uid)}/audio/${i}`
       : String(t.url || t.stream_url || '');
-    return `<audio preload="none" src="${esc(src)}"></audio>`;
+    const cName = String(t.filename || t.label || `Take ${i + 1}`).trim();
+    const cLabel = String(t.label || t.filename || `Take ${i + 1}`).trim();
+    return `<audio preload="none" src="${esc(src)}" data-clip-name="${esc(cName)}" data-clip-label="${esc(cLabel)}"></audio>`;
   }).join('');
 
-  return `<div class="att-audio"><div class="mix" data-on="0">${cuesHtml}${topHtml}
+  return `<div class="att-audio"><div class="mix" data-on="0" data-media-source="attention" data-att-uid="${esc(it.uid)}"${postId ? ` data-post-id="${postId}"` : ''}${projSlug ? ` data-project-slug="${esc(projSlug)}"` : ''} data-source-title="${esc(titleText)}">${cuesHtml}${topHtml}
     <div class="mix-bar"><button type="button" class="mix-play" aria-label="Play or pause"><span></span></button>
       <input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Place in the music"><span class="mix-time">${esc(initTime)}</span></div>
     ${audiosHtml}
   </div></div>`;
+}
+
+const USELESS_ATT_CHOICE_RE = /^(?:needs?\s+(?:work|changes?|revision|fixes?)|neither)$/i;
+function isUselessAttentionChoice(label) {
+  return USELESS_ATT_CHOICE_RE.test(String(label || '').trim());
 }
 
 function attentionItemHtml(it, byId) {
@@ -4403,8 +4758,11 @@ function attentionItemHtml(it, byId) {
   const roomAction = (postId > 0 && channel)
     ? `<button type="button" class="att-btn att-btn-quiet" data-go="${postId}" title="Open in #${esc(channel)}">#${esc(channel)}</button>`
     : '';
+  const normKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  const ownerNorm = normKey(it.owner);
   const ownerBit = it.owner && it.owner !== srcRaw && it.owner !== 'jolly'
-    ? `<span class="att-owner">${shortName(it.owner)}</span>`
+    && ownerNorm !== normKey(srcLabel) && ownerNorm !== normKey(kindLabel)
+    ? `<span class="att-head-sep" aria-hidden="true">·</span><span class="att-owner">${shortName(it.owner)}</span>`
     : '';
   const due = fmtAttentionDue(it);
   const dueHtml = due ? `<span class="att-due${due.cls ? ` ${due.cls}` : ''}">${esc(due.text)}</span>` : '';
@@ -4421,9 +4779,11 @@ function attentionItemHtml(it, byId) {
   }
   const inlineAudioHtml = !attachmentsHtml ? renderAttentionAudio(it, payload, titleText, rawSummary) : '';
 
-  const choices = Array.isArray(payload.choices) ? payload.choices.filter((c) => String(c || '').trim()) : [];
-  const choicesHtml = (LIVE && choices.length)
-    ? `<div class="att-choices">${choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${esc(c)}</button>`).join('')}</div>`
+  const choices = Array.isArray(payload.choices)
+    ? payload.choices.map((c) => String(c || '').trim()).filter((c) => c && !isUselessAttentionChoice(c))
+    : [];
+  const choiceBtnsHtml = (LIVE && choices.length)
+    ? choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${esc(c)}</button>`).join('')
     : '';
 
   const extUrl = String(payload.url || '').trim();
@@ -4437,12 +4797,14 @@ function attentionItemHtml(it, byId) {
 
   const actionsHtml = LIVE
     ? `<div class="att-actions">
+        ${choiceBtnsHtml}
         <button type="button" class="att-btn" data-att-reply-toggle="${esc(it.uid)}">Reply</button>
         <button type="button" class="att-btn att-btn-quiet" data-att-dismiss="${esc(it.uid)}">Dismiss</button>
         ${roomAction}
         ${extLinkHtml}
       </div>
-      <form class="att-reply-form" data-att-reply-form="${esc(it.uid)}" hidden>
+      <form class="att-reply-form" data-att-reply-form="${esc(it.uid)}"${postId ? ` data-att-post-id="${postId}"` : ''} hidden>
+        <div class="att-media-ctx" hidden><span class="att-media-ctx-text"><span>About:</span><span class="att-media-ctx-clip"></span><span class="att-media-ctx-at"></span></span><button type="button" class="att-media-ctx-dismiss" data-att-media-dismiss="${esc(it.uid)}" aria-label="Clear audio context" title="Clear audio context">${CLOSE_X_SVG}</button></div>
         <textarea class="att-reply-input" rows="2" placeholder="Reply…" aria-label="Reply to ${esc(titleText)}"></textarea>
         <div class="att-reply-row">
           <button type="submit" class="att-btn att-btn-primary">Send</button>
@@ -4455,6 +4817,7 @@ function attentionItemHtml(it, byId) {
     <div class="att-head">
       <span class="att-head-left">
         <span class="att-src">${esc(srcLabel)}</span>
+        <span class="att-head-sep" aria-hidden="true">·</span>
         <span class="att-kind">${esc(kindLabel)}</span>
         ${ownerBit}
       </span>
@@ -4467,7 +4830,6 @@ function attentionItemHtml(it, byId) {
     ${showSummary ? `<div class="att-summary">${renderMarkdown(rawSummary)}</div>` : ''}
     ${attachmentsHtml}
     ${inlineAudioHtml}
-    ${choicesHtml}
     ${actionsHtml}
   </li>`;
 }
@@ -5056,21 +5418,7 @@ function reorderOrderByDrop(dragId, targetId, position = 'before') {
 }
 
 function fmtCountdown(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  if (s >= 86400) {
-    const d = Math.floor(s / 86400);
-    const h = Math.floor((s % 86400) / 3600);
-    return h ? `${d}d ${h}h` : `${d}d`;
-  }
-  if (s >= 3600) {
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    return m ? `${h}h ${m}m` : `${h}h`;
-  }
-  if (s >= 300) return `${Math.floor(s / 60)}m`;
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${m}:${String(rem).padStart(2, '0')}`;
+  return fmtDuration(sec);
 }
 
 function isOrderParked(o, workers = null) {
@@ -5495,7 +5843,7 @@ function renderWorkers() {
         const a = item.a;
         const isRun = a.state === 'running';
         const dotCls = isRun ? 'working' : 'waiting';
-        const stateTxt = isRun ? (a.updated_at ? fmtAgo(a.updated_at) : 'running') : 'waiting';
+        const stateTxt = isRun ? (a.updated_at ? fmtElapsed(a.updated_at, nowMs) : 'running') : 'waiting';
         const subLine = a.status_line || a.project || '';
         return `<li class="act-item"><div class="act-row worker-summary task-static-summary" data-subagent="${esc(a.id || a.short_id || '')}" data-host="${esc(a.host || '')}">
           <span class="worker-col-main">
@@ -6272,8 +6620,8 @@ function renderCiSentinelsSlot(slot, p) {
       const takesHtml = tracks.length > 1
         ? `<div class="mix-takes">${tracks.map((t, i) => `<button type="button" class="mix-take${i === 0 ? ' on' : ''}" data-take="${i}"><span>${esc(t.label)}</span></button>`).join('')}</div>`
         : '';
-      const audioEls = tracks.map((t) => `<audio preload="none" src="${esc(t.url)}"></audio>`).join('');
-      const playerHtml = `<div class="mix ci-mix" data-on="0">${takesHtml}<div class="mix-bar"><button type="button" class="mix-play" aria-label="Play ${esc(primary)}"><span></span></button><input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Seek ${esc(primary)}"><span class="mix-time">0:00</span></div>${audioEls}</div>`;
+      const audioEls = tracks.map((t) => `<audio preload="none" src="${esc(t.url)}" data-clip-name="${esc(t.label)}" data-clip-label="${esc(t.label)}"></audio>`).join('');
+      const playerHtml = `<div class="mix ci-mix" data-on="0" data-media-source="ci" data-project-slug="${esc(p.slug)}" data-project-name="${esc(p.name || p.slug)}" data-mix-key="${esc(s.mix_key)}" data-sentinel-label="${esc(primary)}">${takesHtml}<div class="mix-bar"><button type="button" class="mix-play" aria-label="Play ${esc(primary)}"><span></span></button><input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Seek ${esc(primary)}"><span class="mix-time">0:00</span></div>${audioEls}</div>`;
       playerEl.dataset.ciAudioSig = audioSig;
       setHtmlIfChanged(playerEl, playerHtml);
     }
@@ -7547,7 +7895,22 @@ $('msgs').addEventListener('click', (e) => {
     const form = $('msgs').querySelector(`.att-reply-form[data-att-reply-form="${CSS.escape(uid)}"]`);
     if (form) {
       form.hidden = !form.hidden;
-      if (!form.hidden) form.querySelector('.att-reply-input')?.focus();
+      if (!form.hidden) {
+        delete form.dataset.attMediaDismissed;
+        syncAttentionReplyMediaBanner(form, uid);
+        form.querySelector('.att-reply-input')?.focus();
+      }
+    }
+    return;
+  }
+  const attMediaDismiss = e.target.closest('[data-att-media-dismiss]');
+  if (attMediaDismiss) {
+    e.preventDefault();
+    const uid = attMediaDismiss.dataset.attMediaDismiss;
+    const form = $('msgs').querySelector(`.att-reply-form[data-att-reply-form="${CSS.escape(uid)}"]`);
+    if (form) {
+      if (form.dataset.attMediaKey) form.dataset.attMediaDismissed = form.dataset.attMediaKey;
+      syncAttentionReplyMediaBanner(form, uid);
     }
     return;
   }
@@ -7577,10 +7940,17 @@ $('msgs').addEventListener('submit', (e) => {
   e.preventDefault();
   const uid = form.dataset.attReplyForm;
   const input = form.querySelector('.att-reply-input');
-  const answer = (input?.value || '').trim();
+  let answer = (input?.value || '').trim();
   if (!answer) {
     input?.focus();
     return;
+  }
+  const pill = form.querySelector('.att-media-ctx');
+  const ctx = getActiveMediaContext();
+  if (pill && !pill.hidden && ctx && form.dataset.attMediaKey === ctx.key) {
+    const clip = ctx.clipName || ctx.clipLabel || ctx.sourceTitle || 'Audio clip';
+    const note = `About: ${clip} @ ${clock(ctx.timeSec || 0)}`;
+    if (!answer.toLowerCase().includes(note.toLowerCase())) answer = `${answer}\n${note}`;
   }
   resolveAttentionItem(uid, { answer });
 });
@@ -7613,6 +7983,9 @@ document.addEventListener('play', (e) => {
     if (el !== e.target && !el.paused && !(mix && el.closest('.mix') === mix)) el.pause();
   });
   document.querySelectorAll('.mix').forEach((m) => { if (m !== mix) cancelMixRetry(m); });
+  if (e.target.matches?.('audio, video') && !(mix && e.target.muted && e.target !== heard(mix))) {
+    recordMediaContext(e.target, { forceShow: true, playing: true });
+  }
 }, true);
 
 // Takes of one performance play as one: the open take is `data-on`, and `heard` is the one sounding now.
@@ -7631,8 +8004,20 @@ function paintMix(mix) {
   mix.querySelector('.mix-seek').value = 1000 * a.currentTime / a.duration;
   mix.querySelector('.mix-time').textContent = `${clock(a.currentTime)} / ${clock(a.duration)}`;
 }
-for (const on of ['play', 'pause', 'ended', 'timeupdate', 'loadedmetadata']) {
-  document.addEventListener(on, (e) => { const mix = e.target.closest?.('.mix'); if (mix) paintMix(mix); }, true);
+for (const on of ['play', 'pause', 'ended', 'timeupdate', 'seeked', 'loadedmetadata']) {
+  document.addEventListener(on, (e) => {
+    const mix = e.target.closest?.('.mix');
+    if (mix) paintMix(mix);
+    if (!e.target.matches?.('audio, video')) return;
+    if (mix && e.target !== heard(mix)) return;
+    if (on === 'pause' || on === 'ended') {
+      if (state.mediaContext && (!mix || e.target === heard(mix))) {
+        recordMediaContext(e.target, { forceShow: false, playing: false });
+      }
+    } else if (on === 'timeupdate' || on === 'seeked') {
+      if (state.mediaContext) recordMediaContext(e.target, { forceShow: false });
+    }
+  }, true);
 }
 document.addEventListener('error', (e) => {
   const mix = e.target.closest?.('.mix');
@@ -7715,7 +8100,9 @@ async function openTake(mix, n) {
     const at = from.currentTime;
     mix._heard = to;
     if (at || to.readyState) await seekMix(to, () => at);
-    return paintMix(mix);
+    paintMix(mix);
+    recordMediaContext(to, { forceShow: true, playing: false });
+    return;
   }
   to.muted = true;
   if (to.error || to.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) to.load();
@@ -7734,10 +8121,11 @@ async function openTake(mix, n) {
   if (mix._turn !== turn) { if (mixTakes(mix)[mix.dataset.on] !== to && heard(mix) !== to) to.pause(); return; }
   mix._turn = null;
   mix._heard = to;
-  if (from.paused) { to.pause(); to.muted = false; return paintMix(mix); }
+  if (from.paused) { to.pause(); to.muted = false; paintMix(mix); recordMediaContext(to, { forceShow: true, playing: false }); return; }
   to.muted = false;
   from.pause();
   paintMix(mix);
+  recordMediaContext(to, { forceShow: true, playing: true });
 }
 
 document.addEventListener('input', (e) => {
@@ -7902,11 +8290,17 @@ document.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (e.target.id === 'msg-input' && e.key === 'Escape' && state.replyTo) {
+  if (e.target.id === 'msg-input' && e.key === 'Escape' && (state.replyTo || getActiveMediaContext())) {
     e.preventDefault();
-    clearReplyVisibility();
-    state.replyTo = null;
-    state.replyCleared = true;
+    if (state.replyTo) {
+      clearReplyVisibility();
+      state.replyTo = null;
+      state.replyCleared = true;
+    }
+    if (getActiveMediaContext()) {
+      state.mediaContextDismissed = true;
+      saveMediaContext();
+    }
     renderReplyBanner();
     return;
   }
@@ -8142,10 +8536,15 @@ if (LIVE) {
       syncPlaceBeforeComposeChange();
     }
     const mRoom = inForYou ? explicitMentionRoom(body) : '';
-    const target = inForYou && state.replyTo ? activePosts().find((p) => p.id === state.replyTo.id) : null;
-    const room = inForYou ? (target?.channel || mRoom || DATA.home) : state.room;
-    const replyId = state.replyTo ? state.replyTo.id : null;
+    const rawMediaCtx = getActiveMediaContext();
+    const activeMedia = mediaContextAppliesToCompose(rawMediaCtx, state.replyTo) ? rawMediaCtx : null;
+    const replyId = state.replyTo ? state.replyTo.id : (activeMedia?.postId || null);
     const replyTo = state.replyTo;
+    const target = replyId ? activePosts().find((p) => p.id === replyId) : null;
+    const room = inForYou
+      ? (target?.channel || mRoom || (activeMedia?.channel && !mRoom ? activeMedia.channel : '') || DATA.home)
+      : ((!state.replyTo && activeMedia?.postId && target?.channel) ? target.channel : state.room);
+    const sendBody = activeMedia ? appendMediaContext(body, activeMedia) : body;
     clearReplyVisibility();
     state.replyTo = null;
     state.replyCleared = false;
@@ -8159,7 +8558,7 @@ if (LIVE) {
     const optimistic = {
       id: tempId,
       _optimistic: true,
-      thread_id: replyId || tempId,
+      thread_id: target?.thread_id || replyId || tempId,
       parent_id: replyId,
       created_at: new Date().toISOString(),
       channel: room,
@@ -8167,7 +8566,7 @@ if (LIVE) {
       to_agent: '',
       tags: '',
       title: '',
-      body,
+      body: sendBody,
       status: 'open',
     };
     DATA.posts = [...(DATA.posts || []), optimistic];
@@ -8191,7 +8590,7 @@ if (LIVE) {
     try {
       const r = await fetch('/api/posts', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ board: room, body, author: ME_LOWER, reply: replyId }),
+        body: JSON.stringify({ board: room, body: sendBody, author: ME_LOWER, reply: replyId }),
       });
       if (!r.ok) throw new Error('send failed');
       if (r.status === 202) {
@@ -8250,6 +8649,11 @@ setInterval(() => {
   const nowMs = Date.now();
   renderNextEta(nowMs);
   tickActiveTimes(nowMs);
+  if (state.mediaContext && !state.mediaContextDismissed && !getActiveMediaContext(nowMs)) {
+    state.mediaContext = null;
+    saveMediaContext();
+    renderReplyBanner();
+  }
 }, 1000);
 // iOS slides the whole page up behind its keyboard instead of shrinking it, and the head goes with it.
 const VIEWPORT_CONTENT = document.querySelector('meta[name="viewport"]')?.getAttribute('content') || 'width=device-width,initial-scale=1,viewport-fit=cover';

@@ -358,8 +358,8 @@ const assert = require('assert');
           const nowIso = new Date(now).toISOString();
           const longAgoIso = new Date(now - (19 * 3600 + 35 * 60) * 1000).toISOString();
           const medAgoIso = new Date(now - (14 * 3600 + 22 * 60) * 1000).toISOString();
-          const futureLongIso = new Date(now + (1 * 3600 + 45 * 60 + 30) * 1000).toISOString();
-          const futureShortIso = new Date(now + 135 * 1000).toISOString();
+          const futureLongIso = new Date(now + (1 * 3600 + 32 * 60 + 30) * 1000).toISOString();
+          const futureShortIso = new Date(now + 45 * 1000).toISOString();
           const futureOrderIso = new Date(now + (35 * 60 + 30) * 1000).toISOString();
           DATA.orders = [
             ...structuredClone(savedOrders),
@@ -447,10 +447,12 @@ const assert = require('assert');
       assert(!mobActive.hostsOverflow && !mobActive.viewOverflow && !mobActive.docOverflow
         && mobActive.wHeadH >= 44 && mobActive.wHeadGap1 >= 16 && mobActive.wHeadGap2 >= 16
         && mobActive.demoEl.disp !== 'none' && !mobActive.demoEl.clipped && mobActive.demoEl.headDelta <= 1 && mobActive.demoEl.txt === '19h 35m'
-        && mobActive.demoEta.disp !== 'none' && !mobActive.demoEta.clipped && mobActive.demoEta.headDelta <= 1 && mobActive.demoEta.txt === '1h 45m'
+        && mobActive.demoEta.disp !== 'none' && !mobActive.demoEta.clipped && mobActive.demoEta.headDelta <= 1 && mobActive.demoEta.txt === '1h 32m'
         && mobActive.ordEl.disp !== 'none' && !mobActive.ordEl.clipped && mobActive.ordEl.headDelta <= 1 && mobActive.ordEl.txt === '14h 22m'
         && mobActive.ordEta.disp !== 'none' && !mobActive.ordEta.clipped && mobActive.ordEta.headDelta <= 1 && mobActive.ordEta.txt === '35m'
         && mobActive.openEta === '—'
+        && /^\d+s$/.test(mobActive.lapElBefore) && /^\d+s$/.test(mobActive.lapEtaBefore)
+        && !mobActive.lapEtaBefore.includes(':')
         && mobActive.lapElBefore !== mobActive.lapElAfter && mobActive.lapEtaBefore !== mobActive.lapEtaAfter,
         `mobile ${vp.width}px Active ETA/running time check failed: ${JSON.stringify(mobActive)}`);
     }
