@@ -80,40 +80,7 @@ CLAUDE_VALUE_FLAGS = ("--permission-mode", "--model", "--add-dir", "--settings")
 CLAUDE_BOOL_FLAGS = ("--dangerously-skip-permissions",)
 PATH_VALUE_FLAGS = ("--add-dir", "--project", "--settings")
 
-ITERM_OPEN_SAME_WINDOW = """on run argv
-  set ownerId to item 1 of argv
-  set tabCmd to item 2 of argv
-  tell application "iTerm2"
-    if (count of windows) = 0 then
-      set w to (create window with default profile command tabCmd)
-      return unique id of current session of w
-    end if
-    set targetWin to current window
-    set wasTab to current tab of targetWin
-    set ownerActive to false
-    if ownerId is not "" then
-      repeat with w in windows
-        repeat with t in tabs of w
-          repeat with s in sessions of t
-            if unique id of s is ownerId then
-              set targetWin to w
-              set wasTab to current tab of w
-              if wasTab is t then set ownerActive to true
-              exit repeat
-            end if
-          end repeat
-        end repeat
-      end repeat
-    end if
-    tell targetWin to set nt to (create tab with default profile command tabCmd)
-    if not ownerActive then
-      try
-        select wasTab
-      end try
-    end if
-    return unique id of current session of nt
-  end tell
-end run"""
+ITERM_OPEN_SAME_WINDOW = iterm_tab_title.ITERM_OPEN_SAME_WINDOW
 
 ITERM_SESSION_TEXT = """on run argv
   set targetId to item 1 of argv
@@ -583,21 +550,12 @@ def build_shell_command(
 
 def write_launcher_script(shell_line: str, launcher_dir: str = "/tmp") -> str:
     """Write a self-deleting script in a space-free dir so iTerm2 never parses nested quotes."""
-    fd, path = tempfile.mkstemp(prefix="self-resume-run-", suffix=".sh", dir=launcher_dir)
-    try:
-        os.fchmod(fd, 0o700)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(f"rm -f {shlex.quote(path)}\n{shell_line}\n")
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.unlink(path)
-        raise
-    return path
+    return iterm_tab_title.write_launcher_script(shell_line, launcher_dir=launcher_dir, prefix="self-resume-run-")
 
 
 def build_tab_command(shell_bin: str, launcher_path: str) -> str:
     """Flat, quote-free command line for iTerm2's AppleScript command parser."""
-    return shlex.join([shell_bin, "-li", launcher_path])
+    return iterm_tab_title.build_tab_command(shell_bin, launcher_path)
 
 
 def _list_iterm_session_ttys() -> list[dict[str, str]]:

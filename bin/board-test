@@ -5632,4 +5632,394 @@ with tempfile.TemporaryDirectory() as qtmp:
           and str(Path(tempfile.gettempdir()).resolve()) in def_tmps,
           {"mode": dh_mode, "paths": sorted(dh_paths), "def_tmps": sorted(def_tmps)})
 
+    # 31. Deterministic network-disconnect detection, capped auto-resume, and `--iterm` graphical launch (#6862, #6928)
+    import net_resume as _nr
+    import iterm_tab_title as _itt
+
+    agy_net_pane = [
+        "● Edited 7 files (unmaskfx.h, mix_unmask.h, mix_unmask.cpp, +4)",
+        "● Explored 1 file (cmd_mix.cpp) (ctrl+o to expand)",
+        "",
+        "⚠ There was a network issue connecting to the server, please try again.",
+        "Error ID: 08258a76-5390-412a-aca0-f906d69a64ab-116",
+        "",
+        "────────────────────────────────────────────────────",
+        "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        "────────────────────────────────────────────────────",
+        "? for shortcuts                                        auto · Gemini Neon · high",
+    ]
+    agy_deadline_pane = [
+        "● Ran (board worker eta \"+30m\") (ctrl+o to expand)",
+        "⚠ agent executor error: generating and executing: request failed: Post",
+        "\"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": Post",
+        "\"https://oauth2.googleapis.com/token\": context deadline exceeded",
+        "Error ID: 25a48c8a-e38e-48a2-a520-51e235a545ed-247",
+        "────────────────────────────────────────────────────",
+        "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        "────────────────────────────────────────────────────",
+        "? for shortcuts                                        auto · Gemini Neon · high",
+    ]
+    claude_econn_pane = [
+        "API Error: Connection error (ECONNRESET: socket hang up)",
+        "❯",
+        "? for shortcuts",
+    ]
+    http_503_pane = [
+        "API Error: HTTP 503 Service Unavailable",
+        ">",
+    ]
+    auth_login_pane = [
+        "Welcome to the Antigravity CLI. You are currently not signed in.",
+        "Select login method:",
+        "> 1. Google OAuth",
+        "  2. Use a Google Cloud project",
+        "  ↑/↓ Navigate · enter Select",
+    ]
+    quota_stop_pane = [
+        "⚠ You have exceeded your current quota. Check your billing and credit balance.",
+        "Error ID: 99999999-aaaa-bbbb-cccc-1234567890ab",
+        "────────────────────────────────────────────────────",
+        "> Auto mode: edits & safe commands auto-approved",
+        "────────────────────────────────────────────────────",
+        "? for shortcuts",
+    ]
+    clean_idle_pane = [
+        "All tests passed cleanly. Standing by for next instruction.",
+        "────────────────────────────────────────────────────",
+        ">",
+        "────────────────────────────────────────────────────",
+        "? for shortcuts",
+    ]
+    stale_err_recovered_pane = [
+        "⚠ There was a network issue connecting to the server, please try again.",
+        "Error ID: 11111111-2222-3333-4444-555555555555",
+        "● Ran (pytest tests/)",
+        "All 42 tests passed.",
+        "────────────────────────────────────────────────────",
+        ">",
+        "────────────────────────────────────────────────────",
+        "? for shortcuts",
+    ]
+    active_over_err_pane = [
+        "⚠ There was a network issue connecting to the server, please try again.",
+        "Error ID: 11111111-2222-3333-4444-555555555555",
+        "⣾  Running command... 4s",
+        "esc to cancel          auto · Gemini Neon · high · 1 task(s)",
+    ]
+
+    det_agy = _nr.detect_network_disconnect(agy_net_pane)
+    det_deadline = _nr.detect_network_disconnect(agy_deadline_pane)
+    det_econn = _nr.detect_network_disconnect(claude_econn_pane)
+    det_503 = _nr.detect_network_disconnect(http_503_pane)
+    cls_net = bmod.classify_worker_state(agy_net_pane)
+    cls_auth = bmod.classify_worker_state(auth_login_pane)
+    check("detect_network_disconnect & classify_worker_state match transient disconnects (incl. Error ID / deadline / ECONNRESET / 503) and reject auth, quota, clean idle, recovered, and active panes",
+          det_agy is not None and det_agy["error_sig"] == "error-id:08258a76-5390-412a-aca0-f906d69a64ab-116"
+          and det_deadline is not None and det_deadline["kind"] == "context_deadline"
+          and det_econn is not None and det_503 is not None
+          and cls_net == ("parked", "network disconnect")
+          and cls_auth == ("parked", "auth required")
+          and _nr.detect_network_disconnect(auth_login_pane) is None
+          and _nr.detect_network_disconnect(quota_stop_pane) is None
+          and _nr.detect_network_disconnect(clean_idle_pane) is None
+          and _nr.detect_network_disconnect(stale_err_recovered_pane) is None
+          and _nr.detect_network_disconnect(active_over_err_pane) is None,
+          {"agy": det_agy, "deadline": det_deadline, "cls_net": cls_net, "cls_auth": cls_auth})
+
+    # Sweep guardrails: running-order positive resume, auth/idle/finished/offline/battery/cap exclusions, cooldown/cap/active-reset
+    nr_dir = Path(tmp) / "net-resume-test"
+    nr_dir.mkdir(parents=True)
+    nr_db = nr_dir / "board.db"
+    nr_env = {
+        **env,
+        "BOARD_DB": str(nr_db),
+        "BOARD_HOST": "homebase",
+        "BOARD_NO_SYNC": "1",
+        "BOARD_NO_TMUX": "1",
+        "BOARD_NO_ITERM": "1",
+    }
+    o_run_hb = json.loads(run(nr_env, "order", "add", "HB net drop", "--deliverable", "Fix", "--room", "agent-ops", "--json").stdout)["id"]
+    o_run_lap1 = json.loads(run(nr_env, "order", "add", "Lap net drop 1", "--deliverable", "Fix 1", "--room", "agent-ops", "--json").stdout)["id"]
+    o_run_lap2 = json.loads(run(nr_env, "order", "add", "Lap net drop 2", "--deliverable", "Fix 2", "--room", "agent-ops", "--json").stdout)["id"]
+    o_auth = json.loads(run(nr_env, "order", "add", "Auth prompt", "--deliverable", "Auth", "--room", "agent-ops", "--json").stdout)["id"]
+    o_idle = json.loads(run(nr_env, "order", "add", "Clean idle", "--deliverable", "Idle", "--room", "agent-ops", "--json").stdout)["id"]
+    o_done = json.loads(run(nr_env, "order", "add", "Done order", "--deliverable", "Done", "--room", "agent-ops", "--json").stdout)["id"]
+    o_cancel = json.loads(run(nr_env, "order", "add", "Cancel order", "--deliverable", "Cancel", "--room", "agent-ops", "--json").stdout)["id"]
+    o_batt = json.loads(run(nr_env, "order", "add", "Battery host", "--deliverable", "Batt", "--room", "agent-ops", "--json").stdout)["id"]
+    o_off = json.loads(run(nr_env, "order", "add", "Offline host", "--deliverable", "Off", "--room", "agent-ops", "--json").stdout)["id"]
+    run(nr_env, "order", "done", str(o_done))
+    run(nr_env, "order", "cancel", str(o_cancel), "test")
+
+    nr_conn = sqlite3.connect(nr_db)
+    nr_conn.row_factory = sqlite3.Row
+    _nr.ensure_net_resume_schema(nr_conn)
+    with nr_conn:
+        for oid, wname, hname, st in (
+            (o_run_hb, "w-hb-drop", "homebase", "running"),
+            (o_run_lap1, "w-lap-drop1", "Beethovens-MacBook-Pro", "running"),
+            (o_run_lap2, "w-lap-drop2", "Beethovens-MacBook-Pro", "running"),
+            (o_auth, "w-lap-auth", "Beethovens-MacBook-Pro", "running"),
+            (o_idle, "w-lap-idle", "Beethovens-MacBook-Pro", "running"),
+            (o_done, "w-hb-done", "homebase", "delivered"),
+            (o_cancel, "w-hb-cancel", "homebase", "cancelled"),
+            (o_batt, "w-batt-drop", "Batt-MacBook", "running"),
+            (o_off, "w-off-drop", "Offline-MacBook", "running"),
+        ):
+            nr_conn.execute("UPDATE orders SET worker = ?, host = ?, status = ? WHERE id = ?", (wname, hname, st, oid))
+
+    local_sent: list[tuple[str, str]] = []
+    remote_queued: list[tuple[str, str, str]] = []
+
+    def _fake_local_send(short, text):
+        local_sent.append((short, text))
+        return f"w-{short}"
+
+    def _fake_remote_enq(c, host, short, text, meta):
+        remote_queued.append((host, short, text))
+        return {"uid": f"ra-{host}-{short}-{len(remote_queued)}"}
+
+    cap_hb_ready = bmod.evaluate_host_capacity(
+        "homebase",
+        host_load={"cpus": 10, "p_cores": 8, "e_cores": 2, "cpu_idle_pct": 55.0, "cpu_cap_pct": 90.0, "at_cap": False},
+        active_workers=2, parked_workers=3, disk_free_gb=90.0, is_local=True,
+    )
+    # Laptop [user-active] with 16 cores (12P+4E -> eff 14 -> user-active cap 7) and 6 active -> EXACTLY 1 free slot!
+    cap_lap_one_slot = bmod.evaluate_host_capacity(
+        "Beethovens-MacBook-Pro",
+        host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": True, "cpu_idle_pct": 55.0, "cpu_cap_pct": 67.5, "at_cap": False},
+        active_workers=6, parked_workers=4, disk_free_gb=500.0,
+    )
+    cap_batt = bmod.evaluate_host_capacity(
+        "Batt-MacBook",
+        host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": True, "battery_pct": 70},
+        active_workers=0, parked_workers=1, disk_free_gb=500.0,
+    )
+    nr_caps = {
+        "homebase": cap_hb_ready,
+        "beethovens-macbook-pro": cap_lap_one_slot,
+        "batt-macbook": cap_batt,
+        # offline-macbook intentionally omitted to simulate stale/offline host_state
+    }
+    nr_cands = [
+        {"host": "homebase", "is_local": True, "name": "hb-drop", "session": "w-hb-drop", "state": "parked", "tail": "\n".join(agy_net_pane), "order": {"id": o_run_hb, "status": "running"}},
+        {"host": "Beethovens-MacBook-Pro", "is_local": False, "name": "lap-drop1", "session": "w-lap-drop1", "state": "parked", "tail": "\n".join(agy_deadline_pane), "order": {"id": o_run_lap1, "status": "running"}},
+        {"host": "Beethovens-MacBook-Pro", "is_local": False, "name": "lap-drop2", "session": "w-lap-drop2", "state": "parked", "tail": "\n".join(claude_econn_pane), "order": {"id": o_run_lap2, "status": "running"}},
+        {"host": "Beethovens-MacBook-Pro", "is_local": False, "name": "lap-auth", "session": "w-lap-auth", "state": "parked", "tail": "\n".join(auth_login_pane), "order": {"id": o_auth, "status": "running"}},
+        {"host": "Beethovens-MacBook-Pro", "is_local": False, "name": "lap-idle", "session": "w-lap-idle", "state": "parked", "tail": "\n".join(clean_idle_pane), "order": {"id": o_idle, "status": "running"}},
+        {"host": "homebase", "is_local": True, "name": "hb-done", "session": "w-hb-done", "state": "parked", "tail": "\n".join(agy_net_pane), "order": {"id": o_done, "status": "delivered"}},
+        {"host": "homebase", "is_local": True, "name": "hb-cancel", "session": "w-hb-cancel", "state": "parked", "tail": "\n".join(agy_net_pane), "order": {"id": o_cancel, "status": "cancelled"}},
+        {"host": "Batt-MacBook", "is_local": False, "name": "batt-drop", "session": "w-batt-drop", "state": "parked", "tail": "\n".join(agy_net_pane), "order": {"id": o_batt, "status": "running"}},
+        {"host": "Offline-MacBook", "is_local": False, "name": "off-drop", "session": "w-off-drop", "state": "parked", "tail": "\n".join(agy_net_pane), "order": {"id": o_off, "status": "running"}},
+    ]
+    t0 = 1798500000.0
+    sw1 = _nr.sweep_network_resumes(
+        nr_conn,
+        candidates=nr_cands,
+        host_capacities=nr_caps,
+        send_local_fn=_fake_local_send,
+        enqueue_remote_fn=_fake_remote_enq,
+        cooldown_sec=180.0,
+        max_attempts=2,
+        now=t0,
+        log_path=nr_dir / "net-resume.jsonl",
+    )
+    sk_by_w = {s["worker"]: s["reason"] for s in sw1["skipped"]}
+    check("sweep_network_resumes resumes running local & remote workers within [user-active] slot headroom while skipping auth, idle, finished, battery, offline, and overflow workers",
+          [r["worker"] for r in sw1["resumed"]] == ["w-hb-drop", "w-lap-drop1"]
+          and len(local_sent) == 1 and local_sent[0][0] == "hb-drop"
+          and len(remote_queued) == 1 and remote_queued[0][:2] == ("Beethovens-MacBook-Pro", "lap-drop1")
+          and sk_by_w.get("w-lap-drop2") == "host_full"
+          and sk_by_w.get("w-hb-done") == "order_not_running"
+          and sk_by_w.get("w-hb-cancel") == "order_not_running"
+          and sk_by_w.get("w-batt-drop") == "host_ineligible"
+          and sk_by_w.get("w-off-drop") == "host_offline"
+          and "w-lap-auth" not in sk_by_w and "w-lap-idle" not in sk_by_w,
+          {"resumed": sw1["resumed"], "skipped": sw1["skipped"], "local": local_sent, "remote": remote_queued})
+
+    # Cooldown blocks immediate retry; attempt #2 succeeds after cooldown; attempt #3 hits retry cap; active state resets counter
+    single_hb = [nr_cands[0]]
+    sw_cd = _nr.sweep_network_resumes(
+        nr_conn, candidates=single_hb, host_capacities=nr_caps,
+        send_local_fn=_fake_local_send, enqueue_remote_fn=_fake_remote_enq,
+        cooldown_sec=180.0, max_attempts=2, now=t0 + 60.0,
+    )
+    sw_att2 = _nr.sweep_network_resumes(
+        nr_conn, candidates=single_hb, host_capacities=nr_caps,
+        send_local_fn=_fake_local_send, enqueue_remote_fn=_fake_remote_enq,
+        cooldown_sec=180.0, max_attempts=2, now=t0 + 200.0,
+    )
+    sw_cap1 = _nr.sweep_network_resumes(
+        nr_conn, candidates=single_hb, host_capacities=nr_caps,
+        send_local_fn=_fake_local_send, enqueue_remote_fn=_fake_remote_enq,
+        cooldown_sec=180.0, max_attempts=2, now=t0 + 400.0,
+    )
+    sw_cap2 = _nr.sweep_network_resumes(
+        nr_conn, candidates=single_hb, host_capacities=nr_caps,
+        send_local_fn=_fake_local_send, enqueue_remote_fn=_fake_remote_enq,
+        cooldown_sec=180.0, max_attempts=2, now=t0 + 600.0,
+    )
+    cap_ev_cnt = nr_conn.execute(
+        "SELECT COUNT(*) FROM worker_net_resume_events WHERE worker = 'w-hb-drop' AND action = 'skipped_cap'"
+    ).fetchone()[0]
+    # Now worker becomes active -> resets consecutive attempts -> later disconnect resumes cleanly!
+    sw_active = _nr.sweep_network_resumes(
+        nr_conn,
+        candidates=[{**single_hb[0], "state": "active", "tail": "\n".join(active_over_err_pane)}],
+        host_capacities=nr_caps,
+        send_local_fn=_fake_local_send, enqueue_remote_fn=_fake_remote_enq,
+        cooldown_sec=180.0, max_attempts=2, now=t0 + 650.0,
+    )
+    sw_after_reset = _nr.sweep_network_resumes(
+        nr_conn, candidates=single_hb, host_capacities=nr_caps,
+        send_local_fn=_fake_local_send, enqueue_remote_fn=_fake_remote_enq,
+        cooldown_sec=180.0, max_attempts=2, now=t0 + 900.0,
+    )
+    ben_spam_cnt = nr_conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+    nr_conn.close()
+    check("auto-resume enforces cooldown, stops at retry cap (logging cap once, never spamming @ben), and resets attempts once worker returns to active",
+          not sw_cd["resumed"] and sw_cd["skipped"][0]["reason"] == "cooldown"
+          and len(sw_att2["resumed"]) == 1 and sw_att2["resumed"][0]["attempt"] == 2
+          and not sw_cap1["resumed"] and sw_cap1["skipped"][0]["reason"] == "retry_cap"
+          and not sw_cap2["resumed"] and sw_cap2["skipped"][0]["reason"] == "retry_cap"
+          and cap_ev_cnt == 1
+          and "homebase:w-hb-drop" in sw_active["reset"]
+          and len(sw_after_reset["resumed"]) == 1 and sw_after_reset["resumed"][0]["attempt"] == 1
+          and ben_spam_cnt == 0,
+          {"cd": sw_cd["skipped"], "att2": sw_att2["resumed"], "cap1": sw_cap1["skipped"], "cap_ev": cap_ev_cnt, "reset": sw_active["reset"], "after": sw_after_reset["resumed"]})
+
+    # End-to-end `_sync-exchange` reconnect auto-resume: peer sends fresh host_state with network-errored worker -> homebase immediately returns queued worker_send!
+    sx_dir = Path(tmp) / "sx-net-resume"
+    sx_dir.mkdir(parents=True)
+    sx_hb_env = {**env, "BOARD_DB": str(sx_dir / "hb.db"), "BOARD_HOST": "homebase", "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1", "BOARD_NO_ITERM": "1"}
+    sx_lp_env = {**env, "BOARD_DB": str(sx_dir / "lp.db"), "BOARD_HOST": "Beethovens-MacBook-Pro", "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1", "BOARD_NO_ITERM": "1"}
+    sx_ord = json.loads(run(sx_hb_env, "order", "add", "Reconnect test", "--deliverable", "Auto resume", "--room", "agent-ops", "--json").stdout)["id"]
+    with contextlib.closing(sqlite3.connect(sx_dir / "hb.db")) as _sxc:
+        with _sxc:
+            _sxc.execute("UPDATE orders SET status = 'running', worker = 'w-reconn', host = 'Beethovens-MacBook-Pro' WHERE id = ?", (sx_ord,))
+    now_iso_sx = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    lp_payload_lines = [
+        json.dumps({"kind": "host", "host": "Beethovens-MacBook-Pro", "at": now_iso_sx}),
+        json.dumps({
+            "kind": "host_state",
+            "host": "Beethovens-MacBook-Pro",
+            "updated_at": now_iso_sx,
+            "workers": [{
+                "name": "reconn",
+                "session": "w-reconn",
+                "host": "Beethovens-MacBook-Pro",
+                "cwd": "/tmp",
+                "state": "parked",
+                "parked": True,
+                "parked_reason": "network disconnect",
+                "tail": "\n".join(agy_net_pane),
+            }],
+            "active_workers": 1,
+            "parked_workers": 1,
+            "host_load": {"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": False, "cpu_idle_pct": 80.0, "cpu_cap_pct": 90.0, "at_cap": False},
+            "disk_free_gb": 400.0,
+        }),
+    ]
+    sx_resp = run(sx_hb_env, "_sync-exchange", stdin="\n".join(lp_payload_lines) + "\n").stdout
+    sx_actions = [
+        json.loads(ln) for ln in sx_resp.splitlines()
+        if ln.strip() and json.loads(ln).get("kind") == "remote_action" and json.loads(ln).get("action_kind") == "worker_send"
+    ]
+    check("_sync-exchange auto-resumes reconnecting laptop's network-stalled worker in the very same sync round-trip",
+          len(sx_actions) == 1
+          and sx_actions[0]["target_host"] == "Beethovens-MacBook-Pro"
+          and json.loads(sx_actions[0]["payload_json"])["name"] == "reconn"
+          and "Network reconnected" in json.loads(sx_actions[0]["payload_json"])["text"],
+          sx_actions)
+
+    # `--iterm` graphical iTerm2 launch mode: command generation, local launch via fake osascript, and remote worker_spawn dispatch (bidirectional)
+    it_dir = Path(tmp) / "iterm-spawn-test"
+    it_dir.mkdir(parents=True)
+    it_work = it_dir / "proj"
+    it_work.mkdir()
+    fake_osa_log = it_dir / "osa.log"
+    fake_osa = it_dir / "fake-osascript"
+    fake_osa.write_text(
+        f"#!/bin/sh\n"
+        f"printf '%s\\n' \"$2\" > {shlex.quote(str(it_dir / 'osa-script.txt'))}\n"
+        f"printf '%s\\t%s\\n' \"$3\" \"$4\" >> {shlex.quote(str(fake_osa_log))}\n"
+        f"echo 'ITERM-FAKE-UUID-6928'\n"
+    )
+    fake_osa.chmod(0o755)
+
+    it_shell = bmod.build_worker_iterm_shell_command("ui-mock", it_work, env={"TMUX_TMPDIR": str(it_dir / "tmux"), "BOARD_DB": str(it_dir / "b.db")})
+    it_launcher_res = bmod.launch_worker_iterm_tab(
+        "ui-mock", it_work, owner_id="", env={"SHELL": "/bin/sh", "BOARD_ITERM_OSASCRIPT": str(fake_osa), "TMUX_TMPDIR": str(it_dir / "tmux")},
+    )
+    osa_script_txt = (it_dir / "osa-script.txt").read_text() if (it_dir / "osa-script.txt").is_file() else ""
+    osa_log_txt = fake_osa_log.read_text() if fake_osa_log.is_file() else ""
+    # Clean up the temp launcher script written by launch_worker_iterm_tab (since fake osascript did not execute it)
+    if it_launcher_res.get("launcher_path"):
+        Path(it_launcher_res["launcher_path"]).unlink(missing_ok=True)
+    check("build_worker_iterm_shell_command & launch_worker_iterm_tab reuse self-resume AppleScript with quote-free attach launcher",
+          "unset TMUX TMUX_PANE" in it_shell
+          and "worker attach ui-mock" in it_shell
+          and "tab-title" in it_shell
+          and it_launcher_res["ok"] is True
+          and it_launcher_res["session_id"] == "ITERM-FAKE-UUID-6928"
+          and 'tell application "iTerm2"' in osa_script_txt
+          and "/bin/sh -li " in it_launcher_res["tab_command"]
+          and "/bin/sh -li " in osa_log_txt,
+          {"shell": it_shell, "res": it_launcher_res, "log": osa_log_txt})
+
+    # Remote `--iterm` vs default (no `--iterm`) dispatch in `board worker spawn --host` + peer execution
+    it_hb_env = {**env, "BOARD_DB": str(it_dir / "hb.db"), "BOARD_HOST": "homebase", "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1"}
+    it_lp_env = {**env, "BOARD_DB": str(it_dir / "lp.db"), "BOARD_HOST": "Beethovens-MacBook-Pro", "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1", "BOARD_ITERM_OSASCRIPT": str(fake_osa)}
+    sp_it = json.loads(run(it_hb_env, "worker", "spawn", "design-ui", "--dir", str(it_work), "--host", "Beethovens-MacBook-Pro", "--iterm", "--json").stdout)
+    sp_plain = json.loads(run(it_hb_env, "worker", "spawn", "plain-bg", "--dir", str(it_work), "--host", "Beethovens-MacBook-Pro", "--json").stdout)
+    ra_rows = json.loads(run(it_hb_env, "sql", "--json", "SELECT uid, target_host, kind, payload_json FROM remote_actions WHERE kind = 'worker_spawn' ORDER BY created_at ASC").stdout)
+    p_it = json.loads(ra_rows[0]["payload_json"])
+    p_plain = json.loads(ra_rows[1]["payload_json"])
+    check("board worker spawn --host --iterm queues iterm=true in remote worker_spawn payload while plain spawn omits it (#6928)",
+          sp_it.get("queued") is True and sp_it.get("iterm") is True and p_it.get("iterm") is True
+          and sp_plain.get("queued") is True and not sp_plain.get("iterm") and "iterm" not in p_plain,
+          {"sp_it": sp_it, "sp_plain": sp_plain, "p_it": p_it, "p_plain": p_plain})
+
+    # Also test real local tmux spawn + `--iterm` when tmux is installed (proving live spawn + fake osascript + no-iterm silence)
+    if shutil.which("tmux"):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="bt-it-") as it_tmux_dir:
+            fake_osa_live_log = it_dir / "osa-live.log"
+            fake_osa_live = it_dir / "fake-osascript-live"
+            fake_osa_live.write_text(
+                f"#!/bin/sh\n"
+                f"printf '%s\\n' \"$4\" >> {shlex.quote(str(fake_osa_live_log))}\n"
+                f"echo 'ITERM-LIVE-TAB-1'\n"
+            )
+            fake_osa_live.chmod(0o755)
+            it_live_env = {
+                **it_lp_env,
+                "BOARD_NO_TMUX": "0",
+                "TMUX_TMPDIR": str(it_tmux_dir),
+                "BOARD_WORKER_CMD": "sleep 30",
+                "BOARD_ITERM_OSASCRIPT": str(fake_osa_live),
+            }
+            try:
+                live_plain = json.loads(run(it_live_env, "worker", "spawn", "live-no-iterm", "--dir", str(it_work), "--json").stdout)
+                plain_called = fake_osa_live_log.exists()
+                live_it = json.loads(run(it_live_env, "worker", "spawn", "live-with-iterm", "--dir", str(it_work), "--iterm", "--json").stdout)
+                it_called = fake_osa_live_log.exists() and bool(fake_osa_live_log.read_text().strip())
+                # Also verify peer remote_action execution passes `iterm=True` to spawn_tmux_worker
+                run(it_live_env, "import", stdin=run(it_hb_env, "export").stdout)
+                lp_ra_done = json.loads(run(it_live_env, "sql", "--json", "SELECT uid, result_json FROM remote_actions WHERE kind = 'worker_spawn' ORDER BY created_at ASC").stdout)
+                lp_res_it = json.loads(lp_ra_done[0]["result_json"] or "{}")
+                lp_res_plain = json.loads(lp_ra_done[1]["result_json"] or "{}")
+                check("local and remote-executed board worker spawn --iterm opens iTerm2 attached to tmux worker while omitting --iterm never invokes osascript",
+                      not plain_called and not live_plain.get("iterm")
+                      and it_called and live_it.get("iterm") is True and live_it.get("iterm_opened") is True
+                      and live_it.get("iterm_session_id") == "ITERM-LIVE-TAB-1"
+                      and lp_res_it.get("ok") is True and lp_res_it.get("iterm") is True and lp_res_it.get("iterm_opened") is True
+                      and lp_res_plain.get("ok") is True and not lp_res_plain.get("iterm"),
+                      {"plain_called": plain_called, "live_it": live_it, "lp_res_it": lp_res_it, "lp_res_plain": lp_res_plain})
+            finally:
+                for wn in ("live-no-iterm", "live-with-iterm", "design-ui", "plain-bg"):
+                    subprocess.run(["tmux", "kill-session", "-t", f"w-{wn}"], env=it_live_env, capture_output=True)
+                for p in Path("/tmp").glob("board-iterm-*.sh"):
+                    with contextlib.suppress(OSError):
+                        if p.stat().st_mtime > time.time() - 120:
+                            p.unlink(missing_ok=True)
+
 sys.exit(1 if failures else 0)

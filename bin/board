@@ -92,8 +92,10 @@ import agy_tokens
 import continuo_review
 import deadlines
 import disk_hygiene
+import iterm_tab_title
 import mix_ci
 import mix_showcase
+import net_resume
 import tmux_reaper
 import trust
 import watchdog
@@ -452,6 +454,14 @@ TABLE watchdog_runs (Hourly deterministic fleet & performance snapshots from `bo
   ops_cpu_pct, ops_idle_flagged, simq_stale_count, disk_free_gb, cno_drift_min,
   findings_count, findings_json, actions_json, metrics_json, alert_post_id
 
+TABLE worker_net_resumes (Per-worker transient network-disconnect auto-resume cooldown & retry state, synced by worker_key):
+  worker_key, host, worker, order_id, attempts, window_attempts, window_started_at,
+  last_attempt_at, last_error_sig, last_error_kind, last_error_excerpt, last_seen_state,
+  last_active_at, capped_logged_sig, updated_at
+
+TABLE worker_net_resume_events (Structured audit log of automatic network-disconnect worker resumes):
+  id, ts, host, worker, order_id, action, error_sig, error_kind, attempt_no, detail
+
 VIRTUAL TABLE posts_fts (FTS5 porter unicode61, synced via triggers):
   columns: title, body, channel, author, to_agent, tags, project (rowid = posts.id)
 """
@@ -694,12 +704,13 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE boards SET updated_at = created_at WHERE updated_at = ''")
     mix_ci.ensure_ci_schema(conn)
     watchdog.ensure_watchdog_schema(conn)
+    net_resume.ensure_net_resume_schema(conn)
 
 
 def connect(readonly: bool = False) -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "ci_projects", "ci_runs", "ci_stage_results", "watchdog_runs"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "ci_projects", "ci_runs", "ci_stage_results", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events"}
     if readonly:
         if not path.exists():
             connect(readonly=False).close()
@@ -3149,6 +3160,7 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                                 fresh_reason=payload.get("fresh_reason"),
                                 no_resume=bool(payload.get("no_resume")),
                                 tool_explicit=bool(payload.get("tool_explicit")),
+                                iterm=bool(payload.get("iterm")),
                             )
                             result = {"ok": True, "host": local_host(), **info}
                         elif kind == "worker_migrate":
@@ -4303,6 +4315,7 @@ def cmd_watchdog(args) -> int:
             act=bool(getattr(args, "act", False)),
             record=not bool(getattr(args, "no_record", False)),
             post_alert_fn=None if getattr(args, "no_alert", False) else _post_alert,
+            auto_resume_fn=(lambda: run_network_auto_resume(conn, trigger_sync=False)) if getattr(args, "act", False) else None,
         )
         if res.get("alert_post_id"):
             refresh_html_snapshot(conn)
@@ -5071,13 +5084,19 @@ def classify_worker_state(
     tail = nonempty[-12:]
     if any(WORKER_ACTIVE_SIGNAL_RE.search(ln) for ln in tail):
         return "active", ""
+    if net_resume.is_auth_prompt(nonempty):
+        return "parked", "auth required"
     # Strip pure box-drawing rules so the bottom input prompt and shortcut hint are adjacent.
     content_tail = [ln for ln in tail if not re.fullmatch(r"[─━═\-–—│┌┐└┘├┤┬┴┼\s]+", ln)]
     bottom = content_tail[-5:]
     has_prompt = any(WORKER_IDLE_PROMPT_RE.match(ln) for ln in bottom)
     has_shortcuts = any(WORKER_IDLE_HINT_RE.search(ln) for ln in bottom)
     if has_prompt and (has_shortcuts or WORKER_IDLE_PROMPT_RE.match(bottom[-1])):
-        return "parked", ("order blocked" if ord_blocked else "waiting at prompt")
+        if ord_blocked:
+            return "parked", "order blocked"
+        if net_resume.detect_network_disconnect(nonempty):
+            return "parked", "network disconnect"
+        return "parked", "waiting at prompt"
     if ord_blocked:
         return "parked", "order blocked"
     return "active", ""
@@ -7267,6 +7286,258 @@ def _build_worker_run_line(
     return f'{direnv_prefix}{" ".join(cli)}' + (' -i "$PROMPT"' if has_prompt else "")
 
 
+def build_worker_iterm_shell_command(
+    short: str,
+    work_dir: Path | str,
+    *,
+    board_bin: str | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Build the shell line run inside a graphical iTerm2 tab to attach to `w-<short>`."""
+    env = os.environ if env is None else env
+    clean_short = _worker_short_name(short)
+    sess = f"w-{clean_short}"
+    cwd_abs = os.path.abspath(os.path.expanduser(str(work_dir)))
+    b_bin = board_bin or str(Path(__file__).resolve())
+    parts = [f"cd {shlex.quote(cwd_abs)}", "unset TMUX TMUX_PANE"]
+    for key in ("TMUX_TMPDIR", "BOARD_DB", "BOARD_HOST"):
+        val = (env.get(key) or "").strip()
+        if val:
+            parts.append(f"export {key}={shlex.quote(val)}")
+    tab_title_bin = shutil.which("tab-title") or str(Path(__file__).resolve().parent / "tab-title")
+    parts.append(
+        f'{{ [ -x {shlex.quote(tab_title_bin)} ] && {shlex.quote(tab_title_bin)} worker {shlex.quote(sess)} || true; }}'
+    )
+    parts.append(f"exec {shlex.quote(b_bin)} worker attach {shlex.quote(clean_short)}")
+    return " && ".join(parts)
+
+
+def launch_worker_iterm_tab(
+    short: str,
+    work_dir: Path | str,
+    *,
+    owner_id: str | None = None,
+    env: dict[str, str] | None = None,
+) -> dict:
+    """Open a real graphical iTerm2 tab attached to tmux worker `w-<short>`."""
+    env = os.environ if env is None else env
+    shell_line = build_worker_iterm_shell_command(short, work_dir, env=env)
+    if env.get("BOARD_NO_ITERM") == "1":
+        return {"ok": False, "skipped": True, "error": "BOARD_NO_ITERM=1", "shell_line": shell_line}
+    osascript_bin = (env.get("BOARD_ITERM_OSASCRIPT") or "").strip() or shutil.which("osascript") or "/usr/bin/osascript"
+    if not Path(osascript_bin).is_file():
+        return {"ok": False, "error": f"osascript not found: {osascript_bin}", "shell_line": shell_line}
+    eff_owner = ("" if iterm_tab_title.in_tmux(env) else iterm_tab_title.session_uuid(env)) if owner_id is None else owner_id
+    res = iterm_tab_title.open_iterm_tab(
+        shell_line,
+        owner_id=eff_owner,
+        shell_bin=env.get("SHELL", "/bin/zsh"),
+        prefix=f"board-iterm-{_worker_short_name(short)}-",
+        osascript_bin=osascript_bin,
+    )
+    res["shell_line"] = shell_line
+    return res
+
+
+def run_network_auto_resume(
+    conn: sqlite3.Connection,
+    *,
+    host_filter: str = "",
+    dry_run: bool = False,
+    cooldown_sec: float | None = None,
+    max_attempts: int | None = None,
+    window_sec: float | None = None,
+    max_window_attempts: int | None = None,
+    local_workers: list[dict] | None = None,
+    now: float | None = None,
+    trigger_sync: bool = True,
+    send_local_fn=None,
+    enqueue_remote_fn=None,
+) -> dict:
+    """Inspect local and fresh remote workers and auto-resume any parked by transient network errors."""
+    me = local_host()
+    want_host = (host_filter or "").strip().lower()
+    local_w = list_tmux_workers(conn, tail_lines=100) if local_workers is None else list(local_workers)
+    remote_states = load_remote_host_states(conn)
+
+    active_orders_by_host_worker: dict[tuple[str, str], dict] = {}
+    active_orders_by_worker: dict[str, dict] = {}
+    finished_orders_by_worker: dict[str, dict] = {}
+    pending_sends: set[tuple[str, str]] = set()
+    killed_workers: dict[tuple[str, str], str] = {}
+    with contextlib.suppress(sqlite3.Error):
+        for r in conn.execute(
+            "SELECT id, title, status, worker, host, room, updated_at, delivered_at "
+            "FROM orders WHERE worker != '' ORDER BY id DESC"
+        ):
+            d = row_to_dict(r)
+            wkey = str(d["worker"])
+            if d["status"] in ("running", "blocked"):
+                active_orders_by_worker.setdefault(wkey, d)
+                if d.get("host"):
+                    active_orders_by_host_worker.setdefault((str(d["host"]).lower(), wkey), d)
+            else:
+                finished_orders_by_worker.setdefault(wkey, d)
+        for r in conn.execute(
+            "SELECT target_host, kind, payload_json, done_at FROM remote_actions "
+            "WHERE kind IN ('worker_send', 'worker_kill') ORDER BY created_at ASC"
+        ):
+            with contextlib.suppress(ValueError, TypeError):
+                p = json.loads(r["payload_json"] or "{}")
+                if not isinstance(p, dict) or not p.get("name"):
+                    continue
+                th = str(r["target_host"] or "").strip().lower()
+                sn = _worker_short_name(str(p["name"]))
+                if r["kind"] == "worker_send" and r["done_at"] is None:
+                    pending_sends.add((th, sn))
+                elif r["kind"] == "worker_kill":
+                    mark_ts = "9999" if r["done_at"] is None else str(r["done_at"])
+                    if mark_ts > killed_workers.get((th, sn), ""):
+                        killed_workers[(th, sn)] = mark_ts
+
+    # Compute deterministic host capacities across local + fresh remote peers.
+    aw = merged_active_work(conn, local_workers=local_w, include_live=True)
+    host_caps: dict[str, dict] = {}
+    for h in aw.get("hosts") or []:
+        hname = str(h.get("host") or "").strip()
+        if not hname:
+            continue
+        cap = evaluate_host_capacity(
+            hname,
+            host_load=h.get("host_load") or h,
+            active_workers=int(h.get("active_workers") if h.get("active_workers") is not None else h.get("workers") or 0),
+            parked_workers=int(h.get("parked_workers") or 0),
+            disk_free_gb=h.get("disk_free_gb"),
+            is_local=bool(h.get("local")),
+            updated_at=str(h.get("updated_at") or ""),
+        )
+        host_caps[hname.lower()] = cap
+
+    candidates: list[dict] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    def _add_candidate(raw_w: dict, host_name: str, *, is_local: bool, hs_updated_at: str = "") -> None:
+        if not isinstance(raw_w, dict) or not raw_w.get("name"):
+            return
+        h_low = host_name.strip().lower()
+        if want_host and h_low != want_host:
+            return
+        short = str(raw_w["name"])
+        sess = str(raw_w.get("session") or f"w-{short}")
+        if (h_low, sess) in seen_keys:
+            return
+        seen_keys.add((h_low, sess))
+        kill_ts = killed_workers.get((h_low, short))
+        killed = bool(kill_ts and (kill_ts == "9999" or (hs_updated_at and kill_ts >= hs_updated_at)))
+        tail_src = str(raw_w.get("tail") or raw_w.get("last_line") or "")
+        handed_off = bool(tail_src and _pane_completed_handoff(tail_src.splitlines(), host_name))
+        ord_rec = (
+            active_orders_by_host_worker.get((h_low, sess))
+            or active_orders_by_worker.get(sess)
+            or finished_orders_by_worker.get(sess)
+        )
+        st_cls = str(raw_w.get("state") or "").strip().lower()
+        if st_cls not in ("active", "parked", "exited"):
+            st_cls, _ = classify_worker_state(
+                tail_src.splitlines() if tail_src else [],
+                exited=bool(raw_w.get("exited")),
+                order=ord_rec if isinstance(ord_rec, dict) else None,
+                created_at=str(raw_w.get("created_at") or ""),
+            )
+        candidates.append({
+            "host": host_name,
+            "is_local": is_local,
+            "name": short,
+            "session": sess,
+            "state": st_cls,
+            "tail": tail_src,
+            "order": ord_rec if isinstance(ord_rec, dict) else None,
+            "exited": bool(raw_w.get("exited") or raw_w.get("order_finished") or st_cls == "exited"),
+            "killed": killed,
+            "handed_off": handed_off,
+        })
+
+    for lw in local_w:
+        _add_candidate(lw, str(lw.get("host") or me), is_local=True)
+    for hs in remote_states:
+        rhost = str(hs.get("host") or "").strip()
+        if not rhost:
+            continue
+        hs_upd = str(hs.get("updated_at") or "")
+        for rw in hs.get("workers") or []:
+            _add_candidate(rw, rhost, is_local=False, hs_updated_at=hs_upd)
+
+    def _default_enqueue(c: sqlite3.Connection, target_host: str, short_name: str, text: str, meta: dict) -> dict:
+        payload = {"name": short_name, "text": text, **(meta or {})}
+        return enqueue_remote_action(c, target_host, "worker_send", payload)
+
+    res = net_resume.sweep_network_resumes(
+        conn,
+        candidates=candidates,
+        host_capacities=host_caps,
+        send_local_fn=send_local_fn or send_to_tmux_worker,
+        enqueue_remote_fn=enqueue_remote_fn or _default_enqueue,
+        pending_remote_sends=pending_sends,
+        cooldown_sec=cooldown_sec,
+        max_attempts=max_attempts,
+        window_sec=window_sec,
+        max_window_attempts=max_window_attempts,
+        dry_run=dry_run,
+        now=now,
+        log_path=state_dir() / "net-resume.jsonl",
+    )
+    if res.get("resumed") and not dry_run:
+        refresh_html_snapshot(conn)
+        if trigger_sync:
+            trigger_bg_sync()
+    return res
+
+
+def maybe_auto_resume_network_workers(
+    conn: sqlite3.Connection | None = None,
+    *,
+    min_interval_sec: float | None = None,
+    trigger_sync: bool = True,
+) -> dict | None:
+    """Rate-limited automatic network-disconnect worker resume sweep for board serve / sync hooks."""
+    if os.environ.get("BOARD_NO_AUTO_RESUME") == "1":
+        return None
+    if min_interval_sec is None:
+        try:
+            min_interval_sec = float(os.environ.get("BOARD_NET_RESUME_SWEEP_INTERVAL_SEC", str(net_resume.DEFAULT_SWEEP_INTERVAL_SEC)))
+        except ValueError:
+            min_interval_sec = net_resume.DEFAULT_SWEEP_INTERVAL_SEC
+    stamp = state_dir() / ".net-resume.stamp"
+    lock_path = state_dir() / ".net-resume.lock"
+    with contextlib.suppress(OSError):
+        state_dir().mkdir(parents=True, exist_ok=True)
+    try:
+        with open(lock_path, "a+") as lf:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            try:
+                now_ts = time.time()
+                if min_interval_sec > 0 and stamp.exists():
+                    with contextlib.suppress(OSError):
+                        if now_ts - stamp.stat().st_mtime < min_interval_sec:
+                            return None
+                if conn is not None:
+                    res = run_network_auto_resume(conn, trigger_sync=trigger_sync)
+                else:
+                    with contextlib.closing(connect()) as c_nr:
+                        res = run_network_auto_resume(c_nr, trigger_sync=trigger_sync)
+                with contextlib.suppress(OSError):
+                    stamp.write_text(f"{res['checked_at']} resumed={len(res['resumed'])}\n")
+                return res
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return None
+
+
 def spawn_tmux_worker(
     conn: sqlite3.Connection, *, name: str, directory: str = "", worktree_branch: str = "",
     order_id: int | None = None, tool: str | None = "agy", prompt: str = "", prompt_file: str = "",
@@ -7276,6 +7547,7 @@ def spawn_tmux_worker(
     max_idle_sec: int = worker_rollover.DEFAULT_MAX_IDLE_SEC,
     max_context_k: int | None = None,
     tool_explicit: bool = False,
+    iterm: bool = False,
     inspected_resume_tx: dict | None = None,
     inspected_live_worker: dict | None = None,
 ) -> dict:
@@ -7436,7 +7708,7 @@ def spawn_tmux_worker(
                     )
         refresh_html_snapshot(conn)
         trigger_bg_sync()
-        return {
+        out_reuse: dict = {
             "name": _worker_short_name(prior_worker),
             "session": prior_worker,
             "cwd": live_cwd,
@@ -7451,6 +7723,19 @@ def spawn_tmux_worker(
             "resume_summary": resume_decision["summary"],
             "decision": resume_decision,
         }
+        if iterm:
+            it_res = launch_worker_iterm_tab(_worker_short_name(prior_worker), live_cwd or raw_dir or str(Path.home()))
+            out_reuse["iterm"] = True
+            out_reuse["iterm_opened"] = bool(it_res.get("ok"))
+            if it_res.get("session_id"):
+                out_reuse["iterm_session_id"] = it_res["session_id"]
+            if it_res.get("tab_command"):
+                out_reuse["iterm_command"] = it_res["tab_command"]
+            if it_res.get("shell_line"):
+                out_reuse["iterm_shell_line"] = it_res["shell_line"]
+            if it_res.get("error"):
+                out_reuse["iterm_error"] = it_res["error"]
+        return out_reuse
 
     if not raw_dir:
         raise ValueError("directory is required")
@@ -7551,6 +7836,18 @@ def spawn_tmux_worker(
     refresh_html_snapshot(conn)
     trigger_bg_sync()
     out: dict = {"name": short, "session": sess, "cwd": str(work_dir), "tool": eff_tool, "order_id": order_id}
+    if iterm:
+        it_res = launch_worker_iterm_tab(short, work_dir)
+        out["iterm"] = True
+        out["iterm_opened"] = bool(it_res.get("ok"))
+        if it_res.get("session_id"):
+            out["iterm_session_id"] = it_res["session_id"]
+        if it_res.get("tab_command"):
+            out["iterm_command"] = it_res["tab_command"]
+        if it_res.get("shell_line"):
+            out["iterm_shell_line"] = it_res["shell_line"]
+        if it_res.get("error"):
+            out["iterm_error"] = it_res["error"]
     if direnv_note:
         out["direnv"] = direnv_note
     if resume_decision is not None:
@@ -7584,6 +7881,7 @@ def spawn_worker(
     max_idle_sec: int = worker_rollover.DEFAULT_MAX_IDLE_SEC,
     max_context_k: int | None = None,
     tool_explicit: bool = False,
+    iterm: bool = False,
 ) -> dict:
     """Spawn a local or remote `w-*` worker (supporting `--host auto` AC-laptop overflow and thread-aware auto-resume)."""
     short = _worker_short_name(name)
@@ -7647,6 +7945,8 @@ def spawn_worker(
             payload["fresh_reason"] = str(fresh_reason).strip()
         if no_resume:
             payload["no_resume"] = True
+        if iterm:
+            payload["iterm"] = True
         if combined_prompt:
             payload["prompt"] = combined_prompt
         queued = enqueue_remote_action(conn, target_host, "worker_spawn", payload)
@@ -7662,6 +7962,8 @@ def spawn_worker(
             "host": target_host,
             "uid": queued["uid"],
         }
+        if iterm:
+            res["iterm"] = True
         if auto_plan is not None:
             res["overflow"] = bool(auto_plan.get("overflow"))
             res["routing_reason"] = auto_plan.get("reason", "")
@@ -7672,7 +7974,7 @@ def spawn_worker(
         resume_order=resume_order, resume_session_id=resume_session_id,
         fresh_reason=fresh_reason, no_resume=no_resume,
         expected_turns=expected_turns, max_idle_sec=max_idle_sec, max_context_k=max_context_k,
-        tool_explicit=tool_explicit,
+        tool_explicit=tool_explicit, iterm=iterm,
     )
     res = {"ok": True, "host": local_host(), **info}
     if auto_plan is not None:
@@ -8045,24 +8347,53 @@ def cmd_worker(args) -> int:
                     max_idle_sec=getattr(args, "max_idle_sec", worker_rollover.DEFAULT_MAX_IDLE_SEC),
                     max_context_k=getattr(args, "max_context_k", None),
                     tool_explicit=args.tool is not None,
+                    iterm=bool(getattr(args, "iterm", False)),
                 )
             except (KeyError, ValueError, RuntimeError) as exc:
                 sys.exit(f"board worker spawn: {exc}")
             if args.json:
                 print(json.dumps(info))
             elif info.get("queued"):
-                print(f"queued spawn for {info['session']} on {info['host']} in {info['cwd']}" + (f" (order #{info['order_id']})" if info.get("order_id") else ""))
+                it_s = " in iTerm2" if info.get("iterm") else ""
+                print(f"queued spawn for {info['session']}{it_s} on {info['host']} in {info['cwd']}" + (f" (order #{info['order_id']})" if info.get("order_id") else ""))
             elif info.get("resume_mode") == "reuse_live":
                 ord_s = f" (order #{info['order_id']})" if info.get("order_id") else ""
-                print(f"reused live {info['session']}{ord_s}: {info.get('resume_summary') or ''}")
+                it_s = " (opened in iTerm2)" if info.get("iterm_opened") else (f" (iTerm2 failed: {info['iterm_error']})" if info.get("iterm") and info.get("iterm_error") else "")
+                print(f"reused live {info['session']}{ord_s}{it_s}: {info.get('resume_summary') or ''}")
             elif info.get("resume_mode") == "resume_session":
                 ord_s = f" (order #{info['order_id']})" if info.get("order_id") else ""
-                print(f"resumed {info['session']} in {info['cwd']}{ord_s}: {info.get('resume_summary') or ''}")
+                it_s = " (opened in iTerm2)" if info.get("iterm_opened") else (f" (iTerm2 failed: {info['iterm_error']})" if info.get("iterm") and info.get("iterm_error") else "")
+                print(f"resumed {info['session']} in {info['cwd']}{ord_s}{it_s}: {info.get('resume_summary') or ''}")
             elif info.get("resume_mode") == "fresh_fallback":
                 ord_s = f" (order #{info['order_id']})" if info.get("order_id") else ""
-                print(f"spawned fresh {info['session']} in {info['cwd']}{ord_s}: {info.get('resume_summary') or ''}")
+                it_s = " (opened in iTerm2)" if info.get("iterm_opened") else (f" (iTerm2 failed: {info['iterm_error']})" if info.get("iterm") and info.get("iterm_error") else "")
+                print(f"spawned fresh {info['session']} in {info['cwd']}{ord_s}{it_s}: {info.get('resume_summary') or ''}")
             else:
-                print(f"spawned {info['session']} in {info['cwd']}" + (f" (order #{info['order_id']})" if info.get("order_id") else ""))
+                it_s = " (opened in iTerm2)" if info.get("iterm_opened") else (f" (iTerm2 failed: {info['iterm_error']})" if info.get("iterm") and info.get("iterm_error") else "")
+                print(f"spawned {info['session']} in {info['cwd']}" + (f" (order #{info['order_id']})" if info.get("order_id") else "") + it_s)
+            return 0
+        if action == "auto-resume":
+            res = run_network_auto_resume(
+                conn,
+                host_filter=getattr(args, "host", "") or "",
+                dry_run=bool(getattr(args, "dry_run", False)),
+                cooldown_sec=getattr(args, "cooldown", None),
+                max_attempts=getattr(args, "max_attempts", None),
+            )
+            if args.json:
+                print(json.dumps(res))
+            else:
+                prefix = "[dry-run] " if res.get("dry_run") else ""
+                if not res["resumed"] and not res["skipped"] and not res["errors"]:
+                    print(f"{prefix}(no network-stalled workers)")
+                for r in res["resumed"]:
+                    ord_s = f" (order #{r['order_id']})" if r.get("order_id") is not None else ""
+                    print(f"{prefix}{r['mode']} {r['worker']}@{r['host']}{ord_s} attempt #{r['attempt']} [{r['error_kind']}]: {r['excerpt']}")
+                for s in res["skipped"]:
+                    ord_s = f" (order #{s['order_id']})" if s.get("order_id") is not None else ""
+                    print(f"{prefix}skip {s['worker']}@{s['host']}{ord_s}: {s['reason']}")
+                for e in res["errors"]:
+                    print(f"{prefix}error {e['worker']}@{e['host']}: {e['error']}")
             return 0
         if action == "run":
             try:
@@ -10068,6 +10399,8 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
             lines.append(json.dumps({"kind": "ci_stage_result", **row_to_dict(r)}))
         for r in conn.execute("SELECT * FROM watchdog_runs ORDER BY checked_at DESC LIMIT 100"):
             lines.append(json.dumps({"kind": "watchdog_run", **row_to_dict(r)}))
+        for r in conn.execute("SELECT * FROM worker_net_resumes ORDER BY updated_at DESC LIMIT 200"):
+            lines.append(json.dumps({"kind": "worker_net_resume", **row_to_dict(r)}))
     bpath = broadcast_path()
     if bpath.exists():
         with contextlib.suppress(OSError, ValueError):
@@ -10079,7 +10412,7 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
 
 def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
     me, remote_host, req_since = local_host(), None, None
-    buckets: dict[str, list[dict]] = {k: [] for k in ("board", "post", "attachment", "presence", "name", "setting", "order", "host_state", "remote_action", "ci_project", "ci_run", "ci_stage_result", "watchdog_run")}
+    buckets: dict[str, list[dict]] = {k: [] for k in ("board", "post", "attachment", "presence", "name", "setting", "order", "host_state", "remote_action", "ci_project", "ci_run", "ci_stage_result", "watchdog_run", "worker_net_resume")}
     bcast_in = None
     for line in text.splitlines():
         if not line.strip():
@@ -10471,6 +10804,35 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             str(wr.get("metrics_json") or "{}"), wr.get("alert_post_id"),
                         ),
                     )
+                for wnr in buckets["worker_net_resume"]:
+                    wk = str(wnr.get("worker_key") or "").strip()
+                    if not wk:
+                        continue
+                    conn.execute(
+                        """INSERT INTO worker_net_resumes (
+                            worker_key, host, worker, order_id, attempts, window_attempts,
+                            window_started_at, last_attempt_at, last_error_sig, last_error_kind,
+                            last_error_excerpt, last_seen_state, last_active_at, capped_logged_sig, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(worker_key) DO UPDATE SET
+                            host=excluded.host, worker=excluded.worker, order_id=excluded.order_id,
+                            attempts=excluded.attempts, window_attempts=excluded.window_attempts,
+                            window_started_at=excluded.window_started_at, last_attempt_at=excluded.last_attempt_at,
+                            last_error_sig=excluded.last_error_sig, last_error_kind=excluded.last_error_kind,
+                            last_error_excerpt=excluded.last_error_excerpt, last_seen_state=excluded.last_seen_state,
+                            last_active_at=excluded.last_active_at, capped_logged_sig=excluded.capped_logged_sig,
+                            updated_at=excluded.updated_at
+                        WHERE excluded.updated_at >= worker_net_resumes.updated_at""",
+                        (
+                            wk, str(wnr.get("host") or ""), str(wnr.get("worker") or ""), wnr.get("order_id"),
+                            int(wnr.get("attempts") or 0), int(wnr.get("window_attempts") or 0),
+                            str(wnr.get("window_started_at") or ""), str(wnr.get("last_attempt_at") or ""),
+                            str(wnr.get("last_error_sig") or ""), str(wnr.get("last_error_kind") or ""),
+                            str(wnr.get("last_error_excerpt") or ""), str(wnr.get("last_seen_state") or ""),
+                            str(wnr.get("last_active_at") or ""), str(wnr.get("capped_logged_sig") or ""),
+                            str(wnr.get("updated_at") or now_utc()),
+                        ),
+                    )
 
                 if remote_host and not _is_local_host(remote_host):
                     conn.execute("DELETE FROM presence WHERE host = ?", (remote_host,))
@@ -10630,6 +10992,8 @@ def cmd_sync_exchange(args) -> int:
         maybe_reap_stale_tmux(conn)
         maybe_reclaim_disk()
         maybe_tidy_rooms(conn)
+        with contextlib.suppress(Exception):
+            maybe_auto_resume_network_workers(conn, trigger_sync=False)
         sys.stdout.write(export_jsonl(conn, since=stats.get("req_since")) + json.dumps({"kind": "missing", "slugs": stats.get("missing_slugs") or []}) + "\n")
     return 0
 
@@ -11619,6 +11983,7 @@ def cmd_serve(args) -> int:
                             tool=str(data.get("tool") or "agy"),
                             prompt=str(data.get("prompt") or ""),
                             host=str(data.get("host") or ""),
+                            iterm=bool(data.get("iterm")),
                         )
                         local_w = list_tmux_workers(c)
                         res["workers"] = merged_workers(c, local_workers=local_w)
@@ -11912,7 +12277,7 @@ def cmd_serve(args) -> int:
     try:
         if not os.environ.get("BOARD_DB"):
             me_file = Path(__file__).resolve()
-            changed_at = lambda: [f.stat().st_mtime_ns for f in (me_file, *(TEMPLATE_PATH.with_name(n) for n in ("dictation.py", "publish.py", "mix_ci.py", "continuo_review.py", "mix_showcase.py")), TEMPLATE_PATH.parent.parent / "front" / "front.py")]
+            changed_at = lambda: [f.stat().st_mtime_ns for f in (me_file, *(TEMPLATE_PATH.with_name(n) for n in ("dictation.py", "publish.py", "mix_ci.py", "continuo_review.py", "mix_showcase.py", "net_resume.py", "iterm_tab_title.py")), TEMPLATE_PATH.parent.parent / "front" / "front.py")]
             started_as = changed_at()
 
             def _watch():
@@ -11979,6 +12344,21 @@ def cmd_serve(args) -> int:
                     time.sleep(min(reap_interval, 300.0))
 
             threading.Thread(target=_bg_reap, daemon=True).start()
+        if os.environ.get("BOARD_NO_AUTO_RESUME") != "1" and (not os.environ.get("BOARD_DB") or os.environ.get("BOARD_SERVE_NET_RESUME") == "1"):
+            def _bg_net_resume():
+                try:
+                    nr_interval = max(15.0, float(os.environ.get("BOARD_NET_RESUME_SWEEP_INTERVAL_SEC", "60")))
+                except ValueError:
+                    nr_interval = 60.0
+                while True:
+                    time.sleep(nr_interval)
+                    # Peer hosts let the primary host coordinate via _sync-exchange to avoid duplicate sends.
+                    if default_peer() is not None:
+                        continue
+                    with contextlib.suppress(Exception):
+                        maybe_auto_resume_network_workers(min_interval_sec=min(nr_interval, 30.0))
+
+            threading.Thread(target=_bg_net_resume, daemon=True).start()
         if os.environ.get("BOARD_NO_SCRIPTS") != "1" and (not os.environ.get("BOARD_DB") or os.environ.get("BOARD_SERVE_SCRIPTS") == "1"):
             try:
                 scripts_interval = max(0.5, float(os.environ.get("BOARD_SCRIPTS_INTERVAL", str(SCRIPTS_INTERVAL_SECONDS))))
@@ -12277,6 +12657,7 @@ def build_parser() -> argparse.ArgumentParser:
     w_sp.add_argument("--prompt", default="")
     w_sp.add_argument("--prompt-file", default="")
     w_sp.add_argument("--host", default="", help="target host to spawn on (e.g. 'auto' for AC-laptop overflow, or a peer hostname)")
+    w_sp.add_argument("--iterm", action="store_true", help="also open a real graphical iTerm2 tab attached to the spawned worker (works locally and via --host)")
     w_sp.add_argument("--json", action="store_true")
     w_rn = wsub.add_parser("run", help="reuse warm `w-<name>` when cache-optimal or roll over cleanly to a fresh session")
     w_rn.add_argument("name")
@@ -12329,6 +12710,12 @@ def build_parser() -> argparse.ArgumentParser:
     w_kl.add_argument("name")
     w_kl.add_argument("--host", default="", help="target host if worker runs on another Mac")
     w_kl.add_argument("--json", action="store_true")
+    w_ar = wsub.add_parser("auto-resume", help="detect and auto-resume running-order workers parked by transient network errors")
+    w_ar.add_argument("--host", default="", help="limit sweep to a specific host")
+    w_ar.add_argument("--dry-run", action="store_true", help="report which workers would be resumed without sending")
+    w_ar.add_argument("--cooldown", type=float, default=None, help="override per-worker retry cooldown in seconds (default 180)")
+    w_ar.add_argument("--max-attempts", type=int, default=None, help="override max consecutive auto-resume attempts (default 4)")
+    w_ar.add_argument("--json", action="store_true")
 
     p_web = sub.add_parser("web", aliases=["html", "open"], help="render static HTML snapshot")
     p_web.add_argument("-o", "--output")

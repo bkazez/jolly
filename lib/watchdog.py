@@ -591,6 +591,7 @@ def run_watchdog(
     restart_ci_fn: Callable[[list[int]], dict[str, Any]] | None = None,
     trigger_ops_sync_fn: Callable[[], dict[str, Any]] | None = None,
     trigger_ci_run_fn: Callable[[], dict[str, Any]] | None = None,
+    auto_resume_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run all deterministic fleet & performance checks, persist snapshot, optionally remediate & alert."""
     ensure_watchdog_schema(conn)
@@ -927,6 +928,17 @@ def run_watchdog(
                         start_new_session=True,
                     )
                     actions.append({"action": "trigger_ci_run", "spawned": True})
+
+        if auto_resume_fn is not None:
+            with contextlib.suppress(Exception):
+                nr = auto_resume_fn()
+                resumed_list = (nr or {}).get("resumed") or []
+                if resumed_list:
+                    actions.append({
+                        "action": "auto_resume_network_workers",
+                        "count": len(resumed_list),
+                        "workers": [f"{r.get('worker')}@{r.get('host')}" for r in resumed_list[:10]],
+                    })
 
     # Overall status
     max_sev = max((_SEV_RANK.get(f["severity"], 0) for f in findings), default=0)

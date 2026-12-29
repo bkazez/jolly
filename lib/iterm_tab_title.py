@@ -1,10 +1,116 @@
-"""Shared helpers for iTerm2 tab title state and repo detection."""
+"""Shared helpers for iTerm2 tab title state, repo detection, and graphical tab launching."""
+from __future__ import annotations
+
+import contextlib
 import json
 import os
 import re
+import shlex
 import subprocess
+import tempfile
 import time
 from pathlib import Path
+
+ITERM_OPEN_SAME_WINDOW = """on run argv
+  set ownerId to item 1 of argv
+  set tabCmd to item 2 of argv
+  tell application "iTerm2"
+    if (count of windows) = 0 then
+      set w to (create window with default profile command tabCmd)
+      return unique id of current session of w
+    end if
+    set targetWin to current window
+    set wasTab to current tab of targetWin
+    set ownerActive to false
+    if ownerId is not "" then
+      repeat with w in windows
+        repeat with t in tabs of w
+          repeat with s in sessions of t
+            if unique id of s is ownerId then
+              set targetWin to w
+              set wasTab to current tab of w
+              if wasTab is t then set ownerActive to true
+              exit repeat
+            end if
+          end repeat
+        end repeat
+      end repeat
+    end if
+    tell targetWin to set nt to (create tab with default profile command tabCmd)
+    if not ownerActive then
+      try
+        select wasTab
+      end try
+    end if
+    return unique id of current session of nt
+  end tell
+end run"""
+
+
+def write_launcher_script(shell_line: str, launcher_dir: str = "/tmp", prefix: str = "self-resume-run-") -> str:
+    """Write a self-deleting script in a space-free dir so iTerm2 never parses nested quotes."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=".sh", dir=launcher_dir)
+    try:
+        os.fchmod(fd, 0o700)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"rm -f {shlex.quote(path)}\n{shell_line}\n")
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return path
+
+
+def build_tab_command(shell_bin: str, launcher_path: str) -> str:
+    """Flat, quote-free command line for iTerm2's AppleScript command parser."""
+    return shlex.join([shell_bin, "-li", launcher_path])
+
+
+def open_iterm_tab(
+    shell_line: str,
+    *,
+    owner_id: str = "",
+    shell_bin: str | None = None,
+    launcher_dir: str = "/tmp",
+    prefix: str = "board-iterm-",
+    osascript_bin: str = "osascript",
+    timeout: float = 15.0,
+) -> dict:
+    """Open a graphical iTerm2 tab running `shell_line` via a self-deleting launcher script."""
+    sh_bin = shell_bin or os.environ.get("SHELL", "/bin/zsh")
+    launcher_path = write_launcher_script(shell_line, launcher_dir=launcher_dir, prefix=prefix)
+    tab_cmd = build_tab_command(sh_bin, launcher_path)
+    try:
+        res = subprocess.run(
+            [osascript_bin, "-e", ITERM_OPEN_SAME_WINDOW, owner_id, tab_cmd],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        with contextlib.suppress(OSError):
+            os.unlink(launcher_path)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "tab_command": tab_cmd,
+            "launcher_path": launcher_path,
+        }
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        with contextlib.suppress(OSError):
+            os.unlink(launcher_path)
+        return {
+            "ok": False,
+            "error": (res.stderr or res.stdout or f"osascript exited {res.returncode}").strip(),
+            "tab_command": tab_cmd,
+            "launcher_path": launcher_path,
+        }
+    return {
+        "ok": True,
+        "session_id": res.stdout.strip(),
+        "tab_command": tab_cmd,
+        "launcher_path": launcher_path,
+    }
 
 
 def state_dir(env=None):
