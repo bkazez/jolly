@@ -7224,14 +7224,30 @@ sys.exit(0)
     )
 
     # Serve live web UI and verify /api/ci, sentinel audio+stem streaming, approve endpoint, and headless Chrome rendering
-    s_port = free_port()
+    def _s36_free_port():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _sock:
+            _sock.bind(("127.0.0.1", 0))
+            return _sock.getsockname()[1]
+
+    def _s36_wait_http(url, timeout=15.0):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                with urllib.request.urlopen(url, timeout=2) as r:
+                    if r.status == 200:
+                        return
+            except Exception:
+                time.sleep(0.1)
+        raise AssertionError(f"timed out waiting for {url}")
+
+    s_port = _s36_free_port()
     s_proc = subprocess.Popen(
         [sys.executable, str(BOARD), "serve", "--host", "127.0.0.1", "--port", str(s_port)],
         env=s_env_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
         base_s = f"http://127.0.0.1:{s_port}"
-        wait_http(f"{base_s}/api/ci")
+        _s36_wait_http(f"{base_s}/api/ci")
         api_ci = json.loads(urllib.request.urlopen(f"{base_s}/api/ci", timeout=5).read().decode())
         api_proj = next((p for p in api_ci.get("projects") or [] if p["slug"] == "laurens-cd"), None)
         api_sents = (api_proj or {}).get("sentinels") or []

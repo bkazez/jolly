@@ -4557,8 +4557,8 @@ def _locate_project_file(proj: dict[str, Any], cache_root: Path | None = None) -
     ldir = str(proj.get("local_dir") or "").strip()
     local_cand = (Path(ldir).expanduser() / pfile) if (ldir and pfile) else None
     iso_cand = _locate_existing_isolated_project(proj, croot)
-    # Prefer a checkout whose parent directory has a Media/ folder so renders/stems have source audio.
-    for cand in (local_cand, iso_cand):
+    # Prefer the authoritative git-synced CI repo when it has Media/, falling back to local_dir.
+    for cand in (iso_cand, local_cand):
         if cand is not None and cand.is_file() and (cand.parent / "Media").exists():
             return cand
     for cand in (iso_cand, local_cand):
