@@ -69,7 +69,6 @@ node "$root/test/page/dictation.js" "http://127.0.0.1:$port/"
 node "$root/test/page/search.js" "http://127.0.0.1:$port/"
 node "$root/test/page/settings.js" "http://127.0.0.1:$port/"
 node "$root/test/page/remove-room.js" "http://127.0.0.1:$port/"
-node "$root/test/page/machines.js" "http://127.0.0.1:$port/"
 python3 - <<'PY'
 import os, sqlite3
 c = sqlite3.connect(os.environ["BOARD_DB"]); cols = [r[1] for r in c.execute("PRAGMA table_info(posts)")]
@@ -175,12 +174,17 @@ print(f"{p_run.pid} {p_wait.pid}")
 PY
 )
 node "$root/test/page/simq.js" "http://127.0.0.1:$port/"
-cat >"$work/ci-seed.json" <<'JSON'
-[
+python3 - "$work/ci-seed.json" <<'PY'
+import json, sys
+from pathlib import Path
+items = [
   {"slug": "demo-guitar", "name": "Demo Guitar", "repo": "demo/guitar", "project_file": "Guitar.cno", "local_dir": "~/Projects/demo-guitar", "status": "active", "stage": "a", "sequence": "Voice + guitar", "stage_a_region": "Piece 2", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Piece 2", "stage_c_sequence": "Album", "deliver_set": "album", "deliver_share": "demo-guitar", "subsystems": ["mix"], "mix_args": []},
-  {"slug": "demo-piano", "name": "Demo Piano", "repo": "demo/piano", "project_file": "Piano.cno", "local_dir": "~/Projects/demo-piano", "status": "active", "stage": "a", "sequence": "Voice + Piano", "stage_a_region": "Track 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Track 1", "stage_c_sequence": "Master", "deliver_set": "Master", "deliver_share": "demo-piano", "subsystems": ["mix"], "mix_args": []}
+  {"slug": "demo-piano", "name": "Demo Piano", "repo": "demo/piano", "project_file": "Piano.cno", "local_dir": "~/Projects/demo-piano", "status": "active", "stage": "a", "sequence": "Voice + Piano", "stage_a_region": "Track 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Track 1", "stage_c_sequence": "Master", "deliver_set": "Master", "deliver_share": "demo-piano", "subsystems": ["mix"], "mix_args": []},
 ]
-JSON
+for i in range(3, 18):
+  items.append({"slug": f"demo-piece-{i}", "name": f"Demo Piece {i}", "repo": f"demo/piece-{i}", "project_file": f"Piece{i}.cno", "local_dir": f"~/Projects/demo-piece-{i}", "status": "active", "stage": "a", "sequence": "Main", "stage_a_region": "Track 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Track 1", "stage_c_sequence": "Master", "deliver_set": "album", "deliver_share": f"demo-piece-{i}", "subsystems": ["mix"], "mix_args": []})
+Path(sys.argv[1]).write_text(json.dumps(items, indent=2))
+PY
 export BOARD_CI_SEED_FILE="$work/ci-seed.json"
 "$root/bin/board" ci seed >/dev/null
 mkdir -p "$work/ci-cache/renders"

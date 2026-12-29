@@ -12,7 +12,7 @@ const check = (what, ok, detail) => {
     page.on('pageerror', (e) => check('no script error', false, e.message));
     const url = process.argv[2];
 
-    // 1. Desktop viewport (1280x800): 50/50 split (Chat on left with generous right padding, CI on right, Active/ETA/CI at top of right pane, #5976/#5980)
+    // 1. Desktop viewport (1280x800): 50/50 split with symmetric chat padding (excess right padding removed, #6840) and clean single-row top-right nav (#6872)
     await page.setViewport({ width: 1280, height: 800 });
     await page.goto(url);
     await page.waitForSelector('#ci-tab');
@@ -23,9 +23,10 @@ const check = (what, ok, detail) => {
       const topLeftR = document.querySelector('.topbar-left').getBoundingClientRect();
       const topRightR = document.querySelector('.topbar-right').getBoundingClientRect();
       const msgBodyR = document.querySelector('#msgs .msg-body')?.getBoundingClientRect();
-      const streamPadR = parseFloat(getComputedStyle(document.getElementById('stream')).paddingRight) || 0;
-      const msgPadR = document.querySelector('#msgs .msg') ? (parseFloat(getComputedStyle(document.querySelector('#msgs .msg')).paddingRight) || 0) : 12;
-      const rightPadPx = msgBodyR ? Math.round(chatR.right - msgBodyR.right) : Math.round(streamPadR + msgPadR);
+      const streamCS = getComputedStyle(document.getElementById('stream'));
+      const msgCS = document.querySelector('#msgs .msg') ? getComputedStyle(document.querySelector('#msgs .msg')) : null;
+      const leftPadPx = msgBodyR ? Math.round(msgBodyR.left - chatR.left) : Math.round((parseFloat(streamCS.paddingLeft) || 0) + (parseFloat(msgCS?.paddingLeft) || 12));
+      const rightPadPx = msgBodyR ? Math.round(chatR.right - msgBodyR.right) : Math.round((parseFloat(streamCS.paddingRight) || 0) + (parseFloat(msgCS?.paddingRight) || 12));
       const activeR = document.getElementById('active-tab').getBoundingClientRect();
       const ciTabR = document.getElementById('ci-tab').getBoundingClientRect();
       return {
@@ -35,46 +36,49 @@ const check = (what, ok, detail) => {
         chatW: Math.round(chatR.width),
         ciW: Math.round(ciR.width),
         split5050: Math.abs(chatR.width - ciR.width) <= 2 && Math.abs(chatR.right - ciR.left) <= 1,
+        leftPadPx,
         rightPadPx,
         rightHeaderAligned: Math.abs(topRightR.left - ciR.left) <= 1 && Math.abs(topLeftR.width - topRightR.width) <= 2,
         activeInRightHead: document.querySelector('.topbar-right').contains(document.getElementById('active-tab'))
           && document.querySelector('.topbar-right').contains(document.getElementById('ci-tab'))
           && !document.querySelector('.topbar-left').contains(document.getElementById('active-tab'))
           && !document.querySelector('.topbar-left').contains(document.getElementById('ci-tab')),
-        rightTabsAboveRightPane: activeR.left >= ciR.left - 1 && ciTabR.left > activeR.right - 1,
-        talkNotInCi: !document.getElementById('ci-pane').contains(document.getElementById('talk')),
+        rightTabsAboveRightPane: activeR.left >= ciR.left - 1 && ciTabR.left >= activeR.right - 1 && Math.abs(activeR.top - ciTabR.top) <= 1,
+        noTalkGraph: !document.getElementById('talk'),
         overflow: document.documentElement.scrollWidth > innerWidth,
       };
     });
-    check('desktop 1280px opens with 50/50 split, >=80px chat right padding, Active/ETA/CI at top of right pane (none in chat header), and zero overflow (#5976/#5980)',
+    check('desktop 1280px opens with 50/50 split, symmetric chat padding (<=48px right, zero excess), single-row Active+CI in right header, no comm graph, and zero overflow (#6840/#6872)',
       !split2.streamHidden && !split2.ciHidden && split2.activeHidden
-      && split2.split5050 && split2.rightPadPx >= 80
+      && split2.split5050 && Math.abs(split2.leftPadPx - split2.rightPadPx) <= 2 && split2.rightPadPx <= 48
       && split2.rightHeaderAligned && split2.activeInRightHead && split2.rightTabsAboveRightPane
-      && split2.talkNotInCi && !split2.overflow,
+      && split2.noTalkGraph && !split2.overflow,
       split2);
 
-    // Wide desktop (1600x900): stays clean 50/50 split (not a crowded 3-col squeeze) with >=100px chat right padding (#5976)
+    // Wide desktop (1600x900): stays clean 50/50 split with symmetric chat padding (<=48px right, #6840)
     await page.setViewport({ width: 1600, height: 900 });
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     const splitWide = await page.evaluate(() => {
       const c = document.getElementById('chat-pane').getBoundingClientRect();
       const i = document.getElementById('ci-pane').getBoundingClientRect();
       const msgBodyR = document.querySelector('#msgs .msg-body')?.getBoundingClientRect();
-      const streamPadR = parseFloat(getComputedStyle(document.getElementById('stream')).paddingRight) || 0;
-      const msgPadR = document.querySelector('#msgs .msg') ? (parseFloat(getComputedStyle(document.querySelector('#msgs .msg')).paddingRight) || 0) : 12;
-      const rightPadPx = msgBodyR ? Math.round(c.right - msgBodyR.right) : Math.round(streamPadR + msgPadR);
+      const streamCS = getComputedStyle(document.getElementById('stream'));
+      const msgCS = document.querySelector('#msgs .msg') ? getComputedStyle(document.querySelector('#msgs .msg')) : null;
+      const leftPadPx = msgBodyR ? Math.round(msgBodyR.left - c.left) : Math.round((parseFloat(streamCS.paddingLeft) || 0) + (parseFloat(msgCS?.paddingLeft) || 12));
+      const rightPadPx = msgBodyR ? Math.round(c.right - msgBodyR.right) : Math.round((parseFloat(streamCS.paddingRight) || 0) + (parseFloat(msgCS?.paddingRight) || 12));
       return {
         chatW: Math.round(c.width),
         ciW: Math.round(i.width),
         activeHidden: document.getElementById('active-pane').hidden,
         split5050: !document.getElementById('chat-pane').hidden && !document.getElementById('ci-pane').hidden
           && Math.abs(c.width - i.width) <= 2 && Math.abs(c.right - i.left) <= 1,
+        leftPadPx,
         rightPadPx,
         overflow: document.documentElement.scrollWidth > innerWidth,
       };
     });
-    check('wide desktop 1600px stays 50/50 split with >=100px chat right padding and zero overflow (#5976)',
-      splitWide.split5050 && splitWide.activeHidden && splitWide.rightPadPx >= 100 && !splitWide.overflow,
+    check('wide desktop 1600px stays 50/50 split with symmetric chat padding (<=48px right) and zero overflow (#6840)',
+      splitWide.split5050 && splitWide.activeHidden && Math.abs(splitWide.leftPadPx - splitWide.rightPadPx) <= 2 && splitWide.rightPadPx <= 48 && !splitWide.overflow,
       splitWide);
 
     await page.setViewport({ width: 1000, height: 800 });
@@ -115,45 +119,44 @@ const check = (what, ok, detail) => {
       && initDesktop.leftBorders.every((w) => w === '0px'),
       initDesktop);
 
-    // 1b. Fixed row heights & zero layout jump across statuses, long text, and live poll ticks (#6172)
+    // 1b. Barren 2-line-max fixed row heights, zero hardware runners list, and 0 px shift on long text/status flips (#6172, #6870)
     const desktopStability = await page.evaluate(() => {
       const cv = document.getElementById('ci-view');
       const snap = () => ({
         headH: Math.round(cv.querySelector('.ci-head').getBoundingClientRect().height),
-        runnersH: Math.round(document.getElementById('ci-runners')?.getBoundingClientRect().height || 0),
-        runnerHs: [...cv.querySelectorAll('.ci-runner-row')].map((r) => Math.round(r.getBoundingClientRect().height)),
+        hasRunners: !!document.querySelector('#ci-runners, .ci-runner-row'),
+        ownerRowCount: cv.querySelectorAll('.ci-owner-row').length,
         rowHs: [...cv.querySelectorAll('.ci-row')].map((r) => Math.round(r.getBoundingClientRect().height)),
+        maxLinesPerRow: Math.max(...[...cv.querySelectorAll('.ci-row .ci-summary')].map((btn) => {
+          const topR = btn.querySelector('.ci-proj-top').getBoundingClientRect();
+          const subR = btn.querySelector('.ci-proj-sub').getBoundingClientRect();
+          const lh = parseFloat(getComputedStyle(btn.querySelector('.ci-proj-top')).lineHeight) || 20;
+          return Math.round(topR.height / lh) + Math.round(subR.height / lh);
+        })),
       });
       const before = snap();
-      // Mutate runner notes, CPU%, summaries, failure reasons, and status -> re-render (simulating live /api/ci polls)
-      const origRunners = structuredClone(DATA.ci.runners || []);
       const origProjs = structuredClone(DATA.ci.projects || []);
-      if (DATA.ci.runners && DATA.ci.runners.length) {
-        DATA.ci.runners[0].cpu_pct = 99;
-        DATA.ci.runners[0].reason = 'Extremely long live runner status text that previously wrapped across three or four lines and shifted the entire CI table downward on every 5s poll tick '.repeat(3);
-      }
       const demo_guitar = DATA.ci.projects.find((p) => p.slug === 'demo-guitar');
       const brian = DATA.ci.projects.find((p) => p.slug === 'demo-piano');
       if (demo_guitar) demo_guitar.last_summary = 'PASS 17/17 with a super long summary line '.repeat(8);
       if (brian) brian.failure_reason = 'verify_balance_miss: super long failure message with stack trace and arguments '.repeat(8);
       renderCi();
       const afterLong = snap();
-      // Also flip demo-guitar from pass -> fail (unowned) -> pass and verify 0 px row shift
       if (demo_guitar) demo_guitar.last_status = 'fail';
       renderCi();
       const afterFlip = snap();
-      // Restore original fixture state
-      DATA.ci.runners = origRunners;
       DATA.ci.projects = origProjs;
       renderCi();
       return { before, afterLong, afterFlip };
     });
     const allSame = (arr) => arr.length > 0 && arr.every((v) => v === arr[0]);
-    check('desktop CI header, runner rows, and all project rows have identical fixed heights with 0 px shift on long text and status flips (#6172)',
-      allSame(desktopStability.before.rowHs)
-      && allSame(desktopStability.before.runnerHs)
+    check('desktop CI omits hardware runners list, caps every collapsed row to <=2 lines (<=54px) with 0 px shift on long text and status flips (#6172, #6870)',
+      !desktopStability.before.hasRunners
+      && desktopStability.before.ownerRowCount === 0
+      && desktopStability.before.maxLinesPerRow <= 2
+      && desktopStability.afterLong.maxLinesPerRow <= 2
+      && allSame(desktopStability.before.rowHs) && desktopStability.before.rowHs[0] <= 54
       && desktopStability.before.headH === desktopStability.afterLong.headH
-      && desktopStability.before.runnersH === desktopStability.afterLong.runnersH
       && JSON.stringify(desktopStability.before.rowHs) === JSON.stringify(desktopStability.afterLong.rowHs)
       && JSON.stringify(desktopStability.before.rowHs) === JSON.stringify(desktopStability.afterFlip.rowHs),
       desktopStability);
@@ -189,7 +192,9 @@ const check = (what, ok, detail) => {
     await page.evaluate(() => {
       const cv = document.getElementById('ci-view');
       const row = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"]');
-      cv.scrollTop = Math.max(0, cv.scrollHeight - cv.clientHeight);
+      const btn = row.querySelector('.ci-audio .mix-play');
+      const maxScroll = Math.max(0, cv.scrollHeight - cv.clientHeight);
+      cv.scrollTop = Math.min(maxScroll, Math.max(60, btn.offsetTop - 40));
       window._ciTestAudio = row.querySelector('.ci-audio audio');
       window._ciScrollBeforePlay = cv.scrollTop;
       window._ciAudioBoxHBefore = Math.round(row.querySelector('.ci-audio').getBoundingClientRect().height);
@@ -264,17 +269,14 @@ const check = (what, ok, detail) => {
       demo_guitarStageC.exists && demo_guitarStageC.disabled && demo_guitarStageC.txt.includes('continuo.fm') && demo_guitarStageC.meta.includes('continuo.fm/demo-guitar'),
       demo_guitarStageC);
 
-    // 3. Expand red project (brian), verify unowned pill + Sweep button + failing assertion detail + Dispatch fix creates Order & flips pill to owner
+    // 3. Expand red project (brian), verify zero runners strip + unowned status + Sweep button + failing assertion detail + Dispatch fix creates Order & adds owner action
     const brianUnowned = await page.evaluate(() => ({
-      hasUnownedPill: !!document.querySelector('#ci-view [data-ci-unowned="demo-piano"]'),
+      hasUnownedSub: !!document.querySelector('#ci-view [data-ci-unowned="demo-piano"]'),
       hasSweepBtn: !!document.getElementById('ci-sweep-btn'),
-      hasRunnersStrip: !!document.getElementById('ci-runners'),
-      hasOpsRunner: !!document.querySelector('#ci-runners [data-ci-runner="ops-cno-worker"]'),
-      runnersLeftBorder: document.getElementById('ci-runners') ? getComputedStyle(document.getElementById('ci-runners')).borderLeftWidth : '0px',
+      hasRunnersStrip: !!document.querySelector('#ci-runners, .ci-runner-row'),
     }));
-    check('CI view shows live ops-cno-worker runner strip (zero left border), Unowned badge on red project, and Sweep fixes button',
-      brianUnowned.hasUnownedPill && brianUnowned.hasSweepBtn && brianUnowned.hasRunnersStrip
-      && brianUnowned.hasOpsRunner && brianUnowned.runnersLeftBorder === '0px',
+    check('CI view omits hardware runners list, marks unowned red project inline, and offers Sweep fixes button (#6870)',
+      brianUnowned.hasUnownedSub && brianUnowned.hasSweepBtn && !brianUnowned.hasRunnersStrip,
       brianUnowned);
 
     await page.evaluate(() => document.querySelector('#ci-view .ci-summary[data-ci-toggle="demo-piano"]')?.click());
@@ -315,16 +317,15 @@ const check = (what, ok, detail) => {
       brianOwnedAfter.hasOwnerPill && !brianOwnedAfter.hasUnownedPill && !brianOwnedAfter.hasSweepBtn,
       brianOwnedAfter);
 
-    // 4. Mobile 390x844 viewport check: touch targets >= 44px, zero horizontal overflow, clean 3-col layout, fixed row heights & scroll stability on Play
+    // 4. Mobile 390x844 viewport check: touch targets >= 44px, zero horizontal overflow, clean 3-col 2-line-max rows, zero runners strip
     await page.setViewport({ width: 390, height: 844, hasTouch: true, isMobile: true });
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     const mobile = await page.evaluate(() => {
       const view = document.getElementById('ci-view');
-      const shaHidden = [...view.querySelectorAll('.ci-col-sha')].every((el) => getComputedStyle(el).display === 'none');
       const collapsedRowHs = [...view.querySelectorAll('.ci-row')]
         .filter((r) => !r.querySelector('.ci-detail'))
         .map((r) => Math.round(r.getBoundingClientRect().height));
-      const runnerHs = [...view.querySelectorAll('.ci-runner-row')].map((r) => Math.round(r.getBoundingClientRect().height));
+      const hasRunners = !!document.querySelector('#ci-runners, .ci-runner-row');
       const btns = [...view.querySelectorAll('button:not([disabled])')].map((b) => {
         const r = b.getBoundingClientRect();
         return { txt: b.textContent.trim().slice(0, 24), w: Math.round(r.width), h: Math.round(r.height), right: Math.round(r.right) };
@@ -335,16 +336,15 @@ const check = (what, ok, detail) => {
       });
       return {
         overflow: document.documentElement.scrollWidth > innerWidth || view.scrollWidth > view.clientWidth + 1,
-        shaHidden,
+        hasRunners,
         collapsedRowHs,
-        runnerHs,
         btns,
         topTabs,
       };
     });
-    check('mobile 390px CI view has zero overflow, hides SHA column, keeps uniform fixed row/runner heights, and keeps all interactive targets >= 44px',
-      !mobile.overflow && mobile.shaHidden
-      && allSame(mobile.collapsedRowHs) && allSame(mobile.runnerHs)
+    check('mobile 390px CI view has zero overflow, zero runners list, uniform 2-line-max row heights (<=58px), and keeps all interactive targets >= 44px (#6870)',
+      !mobile.overflow && !mobile.hasRunners
+      && allSame(mobile.collapsedRowHs) && mobile.collapsedRowHs[0] <= 58
       && mobile.topTabs.every((t) => t.h >= 44 && t.right <= 390)
       && mobile.btns.length > 0 && mobile.btns.every((b) => b.h >= 44 && b.right <= 390),
       mobile);
@@ -411,7 +411,7 @@ const check = (what, ok, detail) => {
           if (arr.length < 4) arr.push(`${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}${el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`);
         }
         const ciSizes = [...new Set(
-          [...document.querySelectorAll('#ci-view .ci-proj-name, #ci-view .ci-proj-sub, #ci-view .ci-col-stage, #ci-view .ci-col-state, #ci-view .ci-runner-name')]
+          [...document.querySelectorAll('#ci-view .ci-proj-name, #ci-view .ci-proj-sub, #ci-view .ci-col-stage, #ci-view .ci-col-state')]
             .filter(isVisible)
             .map((el) => getComputedStyle(el).fontSize)
         )];
@@ -423,7 +423,7 @@ const check = (what, ok, detail) => {
         const textInputSizes = [...document.querySelectorAll('input:not([type="range"]), textarea, select')]
           .filter(isVisible)
           .map((el) => parseFloat(getComputedStyle(el).fontSize));
-        const clipped = [...document.querySelectorAll('#ci-view .ci-head, #ci-view .ci-runner-row, #ci-view .ci-summary, #ci-view .ci-proj-top, #ci-view .ci-proj-sub')]
+        const clipped = [...document.querySelectorAll('#ci-view .ci-head, #ci-view .ci-summary, #ci-view .ci-proj-top, #ci-view .ci-proj-sub')]
           .filter(isVisible)
           .filter((el) => el.scrollHeight > el.clientHeight + 2)
           .map((el) => ({ cls: el.className, sh: el.scrollHeight, ch: el.clientHeight }));
@@ -473,8 +473,8 @@ const check = (what, ok, detail) => {
     await auditFontSizes('desktop 1440x900', { width: 1440, height: 900, hasTouch: false, isMobile: false }, '14px', '12px');
     await auditFontSizes('mobile 390x844', { width: 390, height: 844, hasTouch: true, isMobile: true }, '16px', '13px');
 
-    // 6. Bidirectional ETA grey color audit (header #next-eta, Workers/Queue .simq-col-eta, CI owner pill .ci-owner-eta) (#6266)
-    await page.setViewport({ width: 390, height: 844, hasTouch: true, isMobile: true });
+    // 6. Bidirectional ETA grey color audit (header #next-eta, Workers/Tasks .simq-col-eta, CI owner ETA .ci-owner-eta) (#6266)
+    await page.setViewport({ width: 1280, height: 800, hasTouch: false, isMobile: false });
     await page.click('#ci-tab');
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     const etaAudit = await page.evaluate(() => {
@@ -558,6 +558,7 @@ const check = (what, ok, detail) => {
           brian.last_status = 'fail';
           brian.owner = { order_id: 952, worker: 'w-brian-fix', worker_short: 'brian-fix', host: 'homebase', kind: 'fix', summary: 'Fix brian' };
         }
+        ciUi.expanded.add('demo-piano');
         renderCi();
         const cv = document.getElementById('ci-view');
         cv.scrollTop = 160;
