@@ -3748,6 +3748,36 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                       and bool(proj_after_del["last_delivered_at"]),
                       json.dumps({"pre": pre_del_err, "dry": d_dry, "live": d_live}))
 
+                # Comma-separated multi-set video delivery extracts structured JSON URLs per set
+                prev_del_set = proj_after_del["deliver_set"]
+                prev_del_url = proj_after_del["last_delivered_url"]
+                cc.execute("UPDATE ci_projects SET deliver_set=? WHERE slug=?", ("Sea Slumber,Where Corals Lie", "synth-ci"))
+                cc.commit()
+                multi_cno = ci_tmp / "fake_cno_multi_video"
+                multi_cno.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "s = sys.argv[sys.argv.index('--set') + 1]\n"
+                    "slug = s.lower().replace(' ', '-')\n"
+                    "print(json.dumps({'ok': True, 'destinations': [{'kind': 'continuo', "
+                    "'url': f'https://continuo.fm/benkazez/vlieland-1/v/{slug}', "
+                    "'manifest_url': f'https://continuo.fm/benkazez/vlieland-1/v/{slug}/manifest.json'}]}))\n"
+                )
+                multi_cno.chmod(0o755)
+                d_multi = mci.deliver_project_ci(cc, "synth-ci", dry_run=False, use_simq=False,
+                                                 cache_root=ci_tmp / "cache", cno_bin=str(multi_cno))
+                check("Stage c delivery supports comma-separated multiple render sets and extracts canonical video URLs",
+                      d_multi["ok"] and d_multi["deliver_sets"] == ["Sea Slumber", "Where Corals Lie"]
+                      and d_multi["delivery_urls"] == [
+                          "https://continuo.fm/benkazez/vlieland-1/v/sea-slumber",
+                          "https://continuo.fm/benkazez/vlieland-1/v/where-corals-lie",
+                      ]
+                      and d_multi["delivery_url"] == "https://continuo.fm/benkazez/vlieland-1/v/sea-slumber",
+                      json.dumps(d_multi))
+                cc.execute("UPDATE ci_projects SET deliver_set=?, last_delivered_url=? WHERE slug=?",
+                           (prev_del_set, prev_del_url, "synth-ci"))
+                cc.commit()
+
             # 5. Isolated project preparation: .arc -> .cno stem match (not legacy.cno), asset dir symlinks, worktree Media fallback
             iso_repo = ci_tmp / "iso_repo"
             iso_repo.mkdir()

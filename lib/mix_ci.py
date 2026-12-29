@@ -1530,25 +1530,56 @@ def deliver_project_ci(
             )
 
     deliver_only = (proj.get("deliver_only") or "continuo").strip() or "continuo"
-    cmd = [cno_bin, "deliver", str(pfile), "--set", deliver_set, "--only", deliver_only]
-    if dry_run:
-        cmd.append("--dry-run")
-
+    deliver_sets = [s.strip() for s in deliver_set.split(",") if s.strip()]
     del_env = os.environ.copy()
     del_env["BOARD_CI_RUN"] = "1"
-    r_del = _run_cmd(cmd, env=del_env, timeout=1800, use_simq=use_simq and not dry_run, heavy=True)
-    combined = ((r_del.stdout or "") + "\n" + (r_del.stderr or "")).strip()
-    m_url = re.search(r"https://continuo\.fm/[^\s\"'<>]+", combined)
+    combined_parts: list[str] = []
+    delivered_urls: list[str] = []
+    ok = True
+    failed_set = ""
+    last_rc = 0
+    for one_set in deliver_sets:
+        cmd = [cno_bin, "deliver", str(pfile), "--set", one_set, "--only", deliver_only]
+        if dry_run:
+            cmd.append("--dry-run")
+        r_del = _run_cmd(cmd, env=del_env, timeout=1800, use_simq=use_simq and not dry_run, heavy=True)
+        out_s = (r_del.stdout or "").strip()
+        err_s = (r_del.stderr or "").strip()
+        piece = "\n".join(x for x in (out_s, err_s) if x)
+        if piece:
+            combined_parts.append(f"[{one_set}] {piece}" if len(deliver_sets) > 1 else piece)
+        # Prefer structured destinations[].url from cno deliver JSON before regex fallback.
+        found_url = ""
+        if out_s.startswith("{"):
+            try:
+                parsed = json.loads(out_s)
+                for d in parsed.get("destinations") or []:
+                    if isinstance(d, dict) and isinstance(d.get("url"), str) and d["url"].startswith("https://continuo.fm/"):
+                        found_url = d["url"]
+                        break
+            except Exception:
+                pass
+        if not found_url:
+            m_url = re.search(r"https://continuo\.fm/[^\s\"'<>]+", piece)
+            if m_url:
+                found_url = m_url.group(0)
+        if found_url and found_url not in delivered_urls:
+            delivered_urls.append(found_url)
+        if r_del.returncode != 0:
+            ok = False
+            failed_set = one_set
+            last_rc = r_del.returncode
+            break
+    combined = "\n".join(combined_parts).strip()
     share_slug = (proj.get("deliver_share") or "").strip()
-    delivery_url = m_url.group(0) if m_url else (f"https://continuo.fm/{share_slug}" if share_slug else "")
+    delivery_url = delivered_urls[0] if delivered_urls else (f"https://continuo.fm/{share_slug}" if share_slug else "")
     ts = now_utc()
-    ok = r_del.returncode == 0
     if ok:
         del_status = "dry-run" if dry_run else "delivered"
         detail = combined[-400:] if combined else f"delivered set '{deliver_set}' ({deliver_only})"
     else:
         del_status = "failed"
-        detail = combined[-500:] if combined else f"cno deliver exited {r_del.returncode}"
+        detail = combined[-500:] if combined else f"cno deliver --set '{failed_set}' exited {last_rc}"
 
     conn.execute(
         """UPDATE ci_runs SET delivered=?, delivery_status=?, delivery_url=?, delivery_detail=?, updated_at=?
@@ -1568,9 +1599,11 @@ def deliver_project_ci(
         "run_uid": target_uid,
         "dry_run": dry_run,
         "deliver_set": deliver_set,
+        "deliver_sets": deliver_sets,
         "deliver_only": deliver_only,
         "delivery_status": del_status,
         "delivery_url": delivery_url,
+        "delivery_urls": delivered_urls,
         "detail": detail,
     }
 
