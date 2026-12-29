@@ -7428,33 +7428,43 @@ sys.exit(0)
             _sock.bind(("127.0.0.1", 0))
             return _sock.getsockname()[1]
 
-    def _s36_wait_http(url, proc=None, err_log=None, timeout=30.0):
+    def _s36_wait_http(port, path, proc=None, log_path=None, timeout=30.0):
+        import http.client as _hc
         t0 = time.time()
         last_err = None
         while time.time() - t0 < timeout:
             if proc is not None and proc.poll() is not None:
-                err_txt = err_log.read_text(errors="ignore").strip() if err_log and err_log.is_file() else ""
-                raise AssertionError(f"server exited ({proc.returncode}) before serving {url}: {err_txt}")
+                log_txt = log_path.read_text(errors="ignore").strip() if log_path and log_path.is_file() else ""
+                raise AssertionError(f"server exited ({proc.returncode}) before serving 127.0.0.1:{port}{path}: {log_txt!r}")
+            conn_h = None
             try:
-                with urllib.request.urlopen(url, timeout=5) as r:
-                    if r.status == 200:
-                        return
+                conn_h = _hc.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn_h.request("GET", path, headers={"Host": f"127.0.0.1:{port}", "Connection": "close"})
+                resp_h = conn_h.getresponse()
+                resp_h.read()
+                if resp_h.status == 200:
+                    return
+                last_err = f"status={resp_h.status}"
             except Exception as exc:
-                last_err = exc
+                last_err = repr(exc)
                 time.sleep(0.1)
-        err_txt = err_log.read_text(errors="ignore").strip() if err_log and err_log.is_file() else ""
-        raise AssertionError(f"timed out waiting for {url} (last_err={last_err}, stderr={err_txt!r})")
+            finally:
+                if conn_h is not None:
+                    with contextlib.suppress(Exception):
+                        conn_h.close()
+        log_txt = log_path.read_text(errors="ignore").strip() if log_path and log_path.is_file() else ""
+        raise AssertionError(f"timed out waiting for http://127.0.0.1:{port}{path} (last_err={last_err}, rc={proc.poll() if proc else None}, log={log_txt!r})")
 
     s_port = _s36_free_port()
-    s_err_log = stmp / "serve.err"
+    s_err_log = stmp / "serve.log"
     s_err_fh = open(s_err_log, "w", encoding="utf-8")
     s_proc = subprocess.Popen(
         [str(BOARD), "serve", "--host", "127.0.0.1", "--port", str(s_port), "--no-open"],
-        env=s_env_a, stdout=subprocess.DEVNULL, stderr=s_err_fh, text=True,
+        env={**s_env_a, "PYTHONUNBUFFERED": "1"}, stdout=s_err_fh, stderr=s_err_fh, text=True,
     )
     try:
         base_s = f"http://127.0.0.1:{s_port}"
-        _s36_wait_http(f"{base_s}/api/version", proc=s_proc, err_log=s_err_log)
+        _s36_wait_http(s_port, "/api/version", proc=s_proc, log_path=s_err_log)
         api_ci = json.loads(urllib.request.urlopen(f"{base_s}/api/ci", timeout=15).read().decode())
         api_proj = next((p for p in api_ci.get("projects") or [] if p["slug"] == "laurens-cd"), None)
         api_sents = (api_proj or {}).get("sentinels") or []
@@ -7745,6 +7755,22 @@ sys.exit(0)
         "open_in_browser skips launching browser under BOARD_NO_OPEN=1 and runs `open` on macOS when unset (bidirectional)",
         len(_calls_suppressed) == 0 and (sys.platform != "darwin" or (len(_calls_enabled) == 1 and _calls_enabled[0][0] == "open")),
         json.dumps({"suppressed": _calls_suppressed, "enabled": _calls_enabled}),
+    )
+
+    # Verify _BoardServer.server_bind skips blocking socket.getfqdn reverse-DNS lookups on macOS/offline hosts
+    _fqdn_calls = []
+    _orig_getfqdn = _bmod_open.socket.getfqdn
+    try:
+        _bmod_open.socket.getfqdn = lambda *a, **kw: (_fqdn_calls.append(a), "unexpected.invalid")[1]
+        _bsrv = _bmod_open._BoardServer(("127.0.0.1", 0), _bmod_open.BaseHTTPRequestHandler)
+        _bsrv_ok = _bsrv.server_name == "127.0.0.1" and _bsrv.server_port > 0 and _bsrv.daemon_threads is True and _bsrv.request_queue_size >= 64
+        _bsrv.server_close()
+    finally:
+        _bmod_open.socket.getfqdn = _orig_getfqdn
+    check(
+        "_BoardServer.server_bind skips blocking socket.getfqdn lookup and sets daemon_threads + 64-slot queue",
+        _bsrv_ok and len(_fqdn_calls) == 0,
+        json.dumps({"ok": _bsrv_ok, "fqdn_calls": _fqdn_calls}),
     )
 
 sys.exit(1 if failures else 0)

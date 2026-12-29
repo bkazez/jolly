@@ -12540,6 +12540,20 @@ def maybe_auto_sweep_ci() -> dict | None:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+class _BoardServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
+
+    def server_bind(self) -> None:
+        # Skip HTTPServer's socket.getfqdn(host) reverse-DNS lookup, which can stall on macOS/offline hosts.
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 def cmd_serve(args) -> int:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -13522,7 +13536,7 @@ def cmd_serve(args) -> int:
                 if conn is not None:
                     conn.close()
 
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv = _BoardServer((args.host, args.port), Handler)
     front = publisher(args.port)
     shown_host = socket.gethostname().split(".")[0] if args.host == "0.0.0.0" else args.host
     url = f"http://{shown_host}:{args.port}/"
