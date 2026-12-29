@@ -3188,7 +3188,7 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                         elif kind == "worker_spawn":
                             if payload.get("overflow"):
                                 live_hl = collect_simq_snapshot().get("host_load") or {}
-                                from lib.laptop_policy import laptop_daytime_block_reason
+                                from laptop_policy import laptop_daytime_block_reason
                                 daytime_why = laptop_daytime_block_reason(live_hl) if not _is_local_host("homebase") else ""
                                 if (
                                     live_hl.get("on_battery")
@@ -7430,7 +7430,7 @@ def evaluate_host_capacity(
     eligible = True
     ineligible_reason = ""
     if not is_homebase:
-        from lib.laptop_policy import laptop_daytime_block_reason
+        from laptop_policy import laptop_daytime_block_reason
         daytime_why = laptop_daytime_block_reason(hl)
         if on_batt:
             eligible, ineligible_reason = False, "on battery (#5321)"

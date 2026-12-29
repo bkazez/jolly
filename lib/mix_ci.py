@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -472,7 +473,7 @@ def _discover_live_ci_slugs() -> tuple[set[str], set[str]]:
     simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
     if os.path.exists(simq):
         with contextlib.suppress(Exception):
-            r = subprocess.run([simq, "ls", "--json"], capture_output=True, text=True, timeout=5)
+            r = subprocess.run([simq, "ls", "--json"], capture_output=True, text=True, timeout=10)
             if r.returncode == 0 and r.stdout.strip():
                 data = json.loads(r.stdout)
                 for job in (data.get("jobs") or []):
@@ -489,12 +490,107 @@ def _discover_live_ci_slugs() -> tuple[set[str], set[str]]:
         if r_ps.returncode == 0:
             for line in r_ps.stdout.splitlines():
                 if "board-mix-ci/repos/" in line:
+                    is_simq = "simq" in line
                     for m in repo_re.finditer(line):
                         proc_slugs.add(m.group(1))
+                        if is_simq:
+                            simq_slugs.add(m.group(1))
                 if "board" in line and " ci " in line:
                     for m in proj_flag_re.finditer(line):
                         proc_slugs.add(m.group(1))
     return simq_slugs, proc_slugs
+
+
+def _list_local_processes() -> list[tuple[int, int, str]]:
+    """Return [(pid, ppid, args), ...] for all local processes."""
+    procs: list[tuple[int, int, str]] = []
+    with contextlib.suppress(Exception):
+        r_ps = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,args="], capture_output=True, text=True, timeout=5)
+        if r_ps.returncode == 0:
+            for line in r_ps.stdout.splitlines():
+                parts = line.strip().split(None, 2)
+                if len(parts) < 3:
+                    continue
+                try:
+                    procs.append((int(parts[0]), int(parts[1]), parts[2]))
+                except ValueError:
+                    continue
+    return procs
+
+
+def _kill_orphan_ci_processes(
+    uids: set[str],
+    *,
+    ps_fn: Callable[[], list[tuple[int, int, str]]] | None = None,
+    kill_fn: Callable[[int, int], None] | None = None,
+) -> list[int]:
+    """Terminate local cno/simq processes carrying any reaped/aborted CI run uid."""
+    targets = {u.strip() for u in uids if u and u.strip()}
+    if not targets:
+        return []
+    my_pid = os.getpid()
+    my_ppid = os.getppid()
+    matched: list[int] = []
+    for pid, _ppid, args in (ps_fn or _list_local_processes)():
+        if pid <= 1 or pid in (my_pid, my_ppid):
+            continue
+        if "board-test" in args:
+            continue
+        if not any(u in args for u in targets):
+            continue
+        is_ci_proc = (
+            "board-mix-ci/renders/" in args
+            or "cno " in args
+            or "/cno " in args
+            or "simq " in args
+            or "/simq " in args
+        )
+        if not is_ci_proc:
+            continue
+        matched.append(pid)
+    if not matched:
+        return []
+
+    killed: list[int] = []
+    if kill_fn is not None:
+        for pid in sorted(set(matched)):
+            with contextlib.suppress(Exception):
+                kill_fn(pid, signal.SIGTERM)
+                killed.append(pid)
+        return killed
+
+    signalled: list[int] = []
+    for pid in sorted(set(matched)):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            signalled.append(pid)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            continue
+    if not signalled:
+        return []
+
+    deadline = time.monotonic() + 0.5
+    alive = list(signalled)
+    while alive and time.monotonic() < deadline:
+        still_alive: list[int] = []
+        for pid in alive:
+            try:
+                os.kill(pid, 0)
+                still_alive.append(pid)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                continue
+        alive = still_alive
+        if alive:
+            time.sleep(0.05)
+
+    for pid in alive:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
+    return signalled
 
 
 def _parse_iso_utc(ts: str) -> float | None:
@@ -512,76 +608,92 @@ def reap_orphan_running_runs(
     local_host: str = "",
     max_age_sec: float = 2700.0,
     active_slugs_fn: Callable[[], tuple[set[str], set[str]]] | None = None,
+    ps_fn: Callable[[], list[tuple[int, int, str]]] | None = None,
+    kill_fn: Callable[[int, int], None] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Mark orphaned local `ci_runs` rows stuck in `status='running'` as `aborted` and refresh project status."""
+    """Mark orphaned local `ci_runs` rows stuck in `status='running'` as `aborted`, kill orphan OS procs, and refresh project status."""
     ensure_ci_schema(conn)
+    loc = (local_host or "").strip().lower()
     rows = conn.execute(
         "SELECT uid, project_slug, runner_host, started_at, updated_at FROM ci_runs WHERE status = 'running'"
     ).fetchall()
-    if not rows:
-        return {"reaped": [], "refreshed_projects": []}
-
-    loc = (local_host or "").strip().lower()
-    simq_slugs, proc_slugs = (active_slugs_fn or _discover_live_ci_slugs)()
-    live_any = simq_slugs | proc_slugs
-    cur_ts = float(now_ts if now_ts is not None else time.time())
-    ts_str = now_utc()
     reaped: list[str] = []
     affected_slugs: set[str] = set()
 
-    for r in rows:
-        uid = str(r["uid"])
-        slug = str(r["project_slug"])
-        r_host = str(r["runner_host"] or "").strip().lower()
-        if loc and r_host and r_host != loc:
-            continue
-        ref_iso = str(r["updated_at"] or r["started_at"] or "")
-        ref_t = _parse_iso_utc(ref_iso)
-        age_s = (cur_ts - ref_t) if ref_t is not None else (max_age_sec + 1.0)
-        is_dead = (slug not in live_any) or (age_s > max_age_sec and slug not in simq_slugs)
-        if not is_dead:
-            continue
-        conn.execute(
-            """UPDATE ci_runs
-               SET status = 'aborted',
-                   summary = 'reaped orphaned running row after daemon restart',
-                   finished_at = ?,
-                   updated_at = ?
-               WHERE uid = ? AND status = 'running'""",
-            (ts_str, ts_str, uid),
-        )
-        reaped.append(uid)
-        affected_slugs.add(slug)
+    if rows:
+        simq_slugs, proc_slugs = (active_slugs_fn or _discover_live_ci_slugs)()
+        live_any = simq_slugs | proc_slugs
+        cur_ts = float(now_ts if now_ts is not None else time.time())
+        ts_str = now_utc()
+
+        for r in rows:
+            uid = str(r["uid"])
+            slug = str(r["project_slug"])
+            r_host = str(r["runner_host"] or "").strip().lower()
+            if loc and r_host and r_host != loc:
+                continue
+            ref_iso = str(r["updated_at"] or r["started_at"] or "")
+            ref_t = _parse_iso_utc(ref_iso)
+            age_s = (cur_ts - ref_t) if ref_t is not None else (max_age_sec + 1.0)
+            is_dead = (slug not in live_any) or (age_s > max_age_sec and slug not in simq_slugs)
+            if not is_dead:
+                continue
+            conn.execute(
+                """UPDATE ci_runs
+                   SET status = 'aborted',
+                       summary = 'reaped orphaned running row after daemon restart',
+                       finished_at = ?,
+                       updated_at = ?
+                   WHERE uid = ? AND status = 'running'""",
+                (ts_str, ts_str, uid),
+            )
+            reaped.append(uid)
+            affected_slugs.add(slug)
 
     refreshed: list[str] = []
-    for slug in sorted(affected_slugs):
-        latest = conn.execute(
-            """SELECT uid, status, summary FROM ci_runs
-               WHERE project_slug = ? AND status IN ('pass', 'fail', 'error', 'skipped')
-               ORDER BY started_at DESC LIMIT 1""",
-            (slug,),
-        ).fetchone()
-        if latest:
-            new_status = "fail" if str(latest["status"]) == "error" else str(latest["status"])
-            conn.execute(
-                """UPDATE ci_projects
-                   SET last_status = ?, last_run_uid = ?, last_summary = ?, updated_at = ?
-                   WHERE slug = ? AND last_status = 'running'""",
-                (new_status, str(latest["uid"]), str(latest["summary"] or ""), ts_str, slug),
-            )
-        else:
-            conn.execute(
-                """UPDATE ci_projects
-                   SET last_status = 'never', last_run_uid = '', last_summary = '', updated_at = ?
-                   WHERE slug = ? AND last_status = 'running'""",
-                (ts_str, slug),
-            )
-        refreshed.append(slug)
+    if affected_slugs:
+        ts_str = now_utc()
+        for slug in sorted(affected_slugs):
+            latest = conn.execute(
+                """SELECT uid, status, summary FROM ci_runs
+                   WHERE project_slug = ? AND status IN ('pass', 'fail', 'error', 'skipped')
+                   ORDER BY started_at DESC LIMIT 1""",
+                (slug,),
+            ).fetchone()
+            if latest:
+                new_status = "fail" if str(latest["status"]) == "error" else str(latest["status"])
+                conn.execute(
+                    """UPDATE ci_projects
+                       SET last_status = ?, last_run_uid = ?, last_summary = ?, updated_at = ?
+                       WHERE slug = ? AND last_status = 'running'""",
+                    (new_status, str(latest["uid"]), str(latest["summary"] or ""), ts_str, slug),
+                )
+            else:
+                conn.execute(
+                    """UPDATE ci_projects
+                       SET last_status = 'never', last_run_uid = '', last_summary = '', updated_at = ?
+                       WHERE slug = ? AND last_status = 'running'""",
+                    (ts_str, slug),
+                )
+            refreshed.append(slug)
 
     if reaped:
         conn.commit()
-    return {"reaped": reaped, "refreshed_projects": refreshed}
+
+    aborted_uids: set[str] = set(reaped)
+    for ar in conn.execute(
+        """SELECT uid, runner_host FROM ci_runs
+           WHERE status = 'aborted'
+           ORDER BY updated_at DESC LIMIT 50"""
+    ).fetchall():
+        r_host = str(ar["runner_host"] or "").strip().lower()
+        if loc and r_host and r_host != loc:
+            continue
+        aborted_uids.add(str(ar["uid"]))
+
+    killed_pids = _kill_orphan_ci_processes(aborted_uids, ps_fn=ps_fn, kill_fn=kill_fn)
+    return {"reaped": reaped, "refreshed_projects": refreshed, "killed_pids": killed_pids}
 
 
 def summarize_run_profile(run: dict[str, Any]) -> dict[str, Any]:
@@ -5236,7 +5348,7 @@ def select_ci_runners(
         if not hname or hname.lower() in (local_host.lower(), "ops-cno-worker"):
             continue
         hl = h.get("host_load") if isinstance(h.get("host_load"), dict) else h
-        from lib.laptop_policy import laptop_daytime_block_reason
+        from laptop_policy import laptop_daytime_block_reason
         daytime_why = laptop_daytime_block_reason(hl)
         on_batt = bool(hl.get("on_battery"))
         not_chg = bool(hl.get("not_charging"))
