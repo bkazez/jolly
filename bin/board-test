@@ -7200,7 +7200,7 @@ sys.exit(0)
     stub_cno.chmod(0o755)
 
     s_env_a = {
-        **os.environ,
+        **env,
         "BOARD_DB": str(s_db_a),
         "BOARD_SHARE_DIR": str(stmp / "shared"),
         "BOARD_CI_CACHE_DIR": str(s_cache),
@@ -7208,12 +7208,15 @@ sys.exit(0)
         "BOARD_WAKE": "off",
         "BOARD_NO_OPEN": "1",
         "BOARD_NO_OS_SCAN": "1",
+        "BOARD_NO_TMUX": "1",
+        "BOARD_NO_SIMQ": "1",
+        "BOARD_NO_OPS_PROBE": "1",
         "BOARD_NO_SYNC": "1",
         "BOARD_NO_AUTO_CI": "1",
         "BOARD_NO_CONTINUO": "1",
         "BOARD_NO_REMOTE_PROBE": "1",
         "JOLLY_NO_CONFIG": "1",
-        "PATH": f"{stub_bin_dir}:{os.environ.get('PATH', '')}",
+        "PATH": f"{stub_bin_dir}:{env.get('PATH', '')}",
     }
     s_env_b = {
         **s_env_a,
@@ -7271,13 +7274,13 @@ sys.exit(0)
             _sock.bind(("127.0.0.1", 0))
             return _sock.getsockname()[1]
 
-    def _s36_wait_http(url, proc=None, timeout=30.0):
+    def _s36_wait_http(url, proc=None, err_log=None, timeout=30.0):
         t0 = time.time()
         last_err = None
         while time.time() - t0 < timeout:
             if proc is not None and proc.poll() is not None:
-                out, err = proc.communicate(timeout=2)
-                raise AssertionError(f"server exited ({proc.returncode}) before serving {url}: {err or out}")
+                err_txt = err_log.read_text(errors="ignore").strip() if err_log and err_log.is_file() else ""
+                raise AssertionError(f"server exited ({proc.returncode}) before serving {url}: {err_txt}")
             try:
                 with urllib.request.urlopen(url, timeout=5) as r:
                     if r.status == 200:
@@ -7285,17 +7288,20 @@ sys.exit(0)
             except Exception as exc:
                 last_err = exc
                 time.sleep(0.1)
-        raise AssertionError(f"timed out waiting for {url} (last_err={last_err})")
+        err_txt = err_log.read_text(errors="ignore").strip() if err_log and err_log.is_file() else ""
+        raise AssertionError(f"timed out waiting for {url} (last_err={last_err}, stderr={err_txt!r})")
 
     s_port = _s36_free_port()
+    s_err_log = stmp / "serve.err"
+    s_err_fh = open(s_err_log, "w", encoding="utf-8")
     s_proc = subprocess.Popen(
-        [sys.executable, str(BOARD), "serve", "--host", "127.0.0.1", "--port", str(s_port), "--no-open"],
-        env=s_env_a, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        [str(BOARD), "serve", "--host", "127.0.0.1", "--port", str(s_port), "--no-open"],
+        env=s_env_a, stdout=subprocess.DEVNULL, stderr=s_err_fh, text=True,
     )
     try:
         base_s = f"http://127.0.0.1:{s_port}"
-        _s36_wait_http(f"{base_s}/api/ci", proc=s_proc)
-        api_ci = json.loads(urllib.request.urlopen(f"{base_s}/api/ci", timeout=5).read().decode())
+        _s36_wait_http(f"{base_s}/api/version", proc=s_proc, err_log=s_err_log)
+        api_ci = json.loads(urllib.request.urlopen(f"{base_s}/api/ci", timeout=15).read().decode())
         api_proj = next((p for p in api_ci.get("projects") or [] if p["slug"] == "laurens-cd"), None)
         api_sents = (api_proj or {}).get("sentinels") or []
         check(
@@ -7382,6 +7388,7 @@ sys.exit(0)
     finally:
         s_proc.kill()
         s_proc.wait()
+        s_err_fh.close()
 
     # 36b. Regression: never hold a SQLite write lock across _render_sentinel_wav or _dump_stems_dry_run (P0 deadlock fix)
     # + filter scratch/candidate/LUFS/subset/sibling sequences and sync pruned tombstones across hosts (#7256)
