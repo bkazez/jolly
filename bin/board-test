@@ -74,6 +74,44 @@ with tempfile.TemporaryDirectory() as tmp:
         TMUX_TMPDIR=str(tmux_dir),
     )
 
+    # Exercise a separate operator without changing the default-identity fixtures.
+    config = Path(tmp) / "operator-config"
+    config.mkdir()
+    (config / "env").write_text("JOLLY_USER=@Pat_Lee\nJOLLY_DISPLAY_NAME=Pat L.\n")
+    custom = {**env, "BOARD_DB": str(Path(tmp) / "custom.db"), "JOLLY_CONFIG_DIR": str(config)}
+    for key in ("JOLLY_USER", "JOLLY_DISPLAY_NAME", "JOLLY_NO_CONFIG"):
+        custom.pop(key, None)
+    def operator_page():
+        page = Path(tmp) / "operator.html"
+        run(custom, "web", "--no-open", "-o", str(page))
+        return json.loads(page.read_text().split('<script id="board-data" type="application/json">')[1].split("</script>")[0])
+
+    probe = subprocess.run([sys.executable, "-c", """
+import attention, continuo_review
+item = {"owner": "agent"}
+assert attention.can_mutate(item, actor="pat_lee")
+assert not attention.can_mutate(item, actor="ben")
+assert continuo_review.should_sync_share("pat_lee", "review")
+assert not continuo_review.should_sync_share("ben", "review")
+"""], env=custom, cwd=BOARD.parents[1] / "lib", text=True, capture_output=True)
+    check("attention ownership and review routing use the operator", probe.returncode == 0, probe.stderr)
+    run(custom, "create", "demo")
+    rejected = run(custom, "post", "-b", "demo", "@pat_lee please review", expect_ok=False)
+    check("configured handle requires a plan or review", rejected.returncode and "@pat_lee" in rejected.stderr)
+    ask = json.loads(run(custom, "post", "-b", "demo", "--plan", "--json", "@pat_lee ready?").stdout)
+    state = operator_page()
+    check("custom operator appears in web state and receives plans",
+          state["user"] == "pat_lee" and state["display_name"] == "Pat L." and state["waiting"] == [ask["id"]])
+    run(custom, "reply", str(ask["id"]), "--from", "ben", "agent reply")
+    check("the old handle cannot answer for the operator", operator_page()["waiting"] == [ask["id"]])
+    run(custom, "reply", str(ask["id"]), "--from", "pat_lee", "ship this")
+    summary = json.loads(run(custom, "prompt", str(ask["id"]), "--json").stdout)
+    check("operator reply clears inbox and is quoted with the configured name",
+          not operator_page()["waiting"] and "Pat L." in summary["prompt"]
+          and [p["body"] for p in summary["ben_posts"]] == ["ship this"])
+    bad = run({**custom, "JOLLY_USER": "bad,handle"}, "status", expect_ok=False)
+    check("reject invalid operator handles", bad.returncode and "JOLLY_USER" in bad.stderr)
+
     # 1. Empty board status
     st0 = json.loads(run(env, "status", "--json").stdout)
     check("empty board starts with no rooms", st0["posts"] == 0 and st0["threads"] == 0 and not st0["channels"])

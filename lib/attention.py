@@ -31,6 +31,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from jolly_identity import USER, NAME
+
 VALID_KINDS = (
     "decision",
     "audio_review",
@@ -164,7 +166,7 @@ def decode_row(row: sqlite3.Row | dict) -> dict:
 
 
 def is_human_actor(actor: str | None) -> bool:
-    return _norm_actor(actor).lower() == "ben"
+    return _norm_actor(actor).lower() == USER
 
 
 def can_mutate(
@@ -182,7 +184,7 @@ def can_mutate(
       that exact `source_system`, and can NEVER touch another source's items.
     """
     act = _norm_actor(actor).lower()
-    if act == "ben":
+    if act == USER:
         return True
     item_owner = _norm_actor(item["owner"]).lower()
     if act and item_owner and act == item_owner:
@@ -479,7 +481,7 @@ def resolve_item(
     conn: sqlite3.Connection,
     uid: str,
     *,
-    actor: str = "ben",
+    actor: str = USER,
     answer: str = "",
     choice: str = "",
     resolution: dict | None = None,
@@ -515,7 +517,7 @@ def resolve_item(
             (
                 clean_status,
                 json.dumps(res_obj, ensure_ascii=False),
-                _norm_actor(actor) or "ben",
+                _norm_actor(actor) or USER,
                 ts,
                 ts,
                 row["uid"],
@@ -587,12 +589,12 @@ def _age_label(iso_ts: str) -> str:
 def format_plate(conn: sqlite3.Connection, *, compact: bool = False, limit: int = 30) -> str:
     items = list_items(conn, status="open", limit=limit)
     if not items:
-        return "On Ben's plate: nothing open right now."
+        return f"On {NAME}'s plate: nothing open right now."
     by_src: dict[str, int] = {}
     for it in items:
         by_src[it["source_system"]] = by_src.get(it["source_system"], 0) + 1
     src_summary = ", ".join(f"{k}:{v}" for k, v in sorted(by_src.items()))
-    lines = [f"On Ben's plate ({len(items)} open — {src_summary}):"]
+    lines = [f"On {NAME}'s plate ({len(items)} open — {src_summary}):"]
     for it in items:
         pri = "!" if it["priority"] == "urgent" else ("·" if it["priority"] == "low" else "-")
         due = f" due:{it['due_at'][:16]}" if it.get("due_at") else ""
@@ -630,7 +632,7 @@ def format_session_plate_hook(conn: sqlite3.Connection, *, max_items: int = 8) -
     for r in conn.execute("SELECT source_system, COUNT(*) FROM attention_items WHERE status = 'open' GROUP BY source_system"):
         by_src[str(r[0])] = int(r[1])
     src_bits = ", ".join(f"{k}:{v}" for k, v in sorted(by_src.items()))
-    lines = [f"[PLATE] {total} open item(s) on Ben's plate ({src_bits}) — `board attention ls` for details; never withdraw another agent's live item:"]
+    lines = [f"[PLATE] {total} open item(s) on {NAME}'s plate ({src_bits}) — `board attention ls` for details; never withdraw another agent's live item:"]
     for it in shown:
         pri = "[URGENT] " if it["priority"] == "urgent" else ""
         due = f" due {it['due_at'][:10]}" if it.get("due_at") else ""
@@ -675,7 +677,7 @@ def _post_kind(tags: set[str], has_audio: bool) -> str:
 
 def _post_asks_ben(post: sqlite3.Row | dict, by_id: dict[int, dict] | None = None) -> bool:
     author = str(post["author"] or "").strip().lower()
-    if author == "ben":
+    if author == USER:
         return False
     tags = {t.strip().lower() for t in str(post["tags"] or "").split(",") if t.strip()}
     if tags & {"fyi", "no-reply", "withdrawn", "chat", "forward"}:
@@ -683,12 +685,12 @@ def _post_asks_ben(post: sqlite3.Row | dict, by_id: dict[int, dict] | None = Non
     if not (tags & {"needs-reply", "plan", "review", "share"}):
         return False
     to_set = {x.strip().lower() for x in str(post["to_agent"] or "").split(",") if x.strip()}
-    if "ben" in to_set:
+    if USER in to_set:
         return True
     pid = post["parent_id"]
     if pid and by_id is not None:
         par = by_id.get(int(pid))
-        if par and str(par.get("author") or "").lower() == "ben":
+        if par and str(par.get("author") or "").lower() == USER:
             return True
     return False
 
@@ -710,7 +712,7 @@ def open_from_post(
     `subject_key` is provided.
     """
     author = str(post["author"] or "").strip()
-    if author.lower() == "ben":
+    if author.lower() == USER:
         return None
     tags = {t.strip().lower() for t in str(post["tags"] or "").split(",") if t.strip()}
     if tags & {"fyi", "no-reply", "withdrawn", "chat", "forward"}:
@@ -718,12 +720,12 @@ def open_from_post(
     if not (tags & {"needs-reply", "plan", "review", "share"}):
         return None
     to_set = {x.strip().lower() for x in str(post["to_agent"] or "").split(",") if x.strip()}
-    if "ben" not in to_set:
+    if USER not in to_set:
         par_id = post["parent_id"]
         if not par_id:
             return None
         par = conn.execute("SELECT author FROM posts WHERE id = ?", (int(par_id),)).fetchone()
-        if not par or str(par["author"] or "").lower() != "ben":
+        if not par or str(par["author"] or "").lower() != USER:
             return None
 
     atts = attachments
@@ -816,10 +818,10 @@ def resolve_for_ben_reply(
         for r in targets:
             conn.execute(
                 """UPDATE attention_items
-                   SET status = 'answered', resolution_json = ?, resolved_by = 'ben',
+                   SET status = 'answered', resolution_json = ?, resolved_by = ?,
                        resolved_at = ?, updated_at = ?
                    WHERE uid = ?""",
-                (json.dumps(res_obj, ensure_ascii=False), ts, ts, r["uid"]),
+                (json.dumps(res_obj, ensure_ascii=False), USER, ts, ts, r["uid"]),
             )
             resolved.append(get_item(conn, r["uid"]))
     return resolved
@@ -836,7 +838,7 @@ def withdraw_for_post(conn: sqlite3.Connection, post_id: int, *, actor: str, rea
     return out
 
 
-def resolve_for_thread(conn: sqlite3.Connection, thread_id: int, *, actor: str = "ben", reason: str = "") -> list[dict]:
+def resolve_for_thread(conn: sqlite3.Connection, thread_id: int, *, actor: str = USER, reason: str = "") -> list[dict]:
     rows = conn.execute(
         "SELECT * FROM attention_items WHERE status = 'open' AND source_system = 'jolly'"
     ).fetchall()
@@ -852,7 +854,7 @@ def resolve_for_thread(conn: sqlite3.Connection, thread_id: int, *, actor: str =
                        SET status = 'answered', resolution_json = ?, resolved_by = ?,
                            resolved_at = ?, updated_at = ?
                        WHERE uid = ?""",
-                    (json.dumps(res_obj, ensure_ascii=False), _norm_actor(actor) or "ben", ts, ts, r["uid"]),
+                    (json.dumps(res_obj, ensure_ascii=False), _norm_actor(actor) or USER, ts, ts, r["uid"]),
                 )
                 out.append(get_item(conn, r["uid"]))
     return out
@@ -876,7 +878,7 @@ def backfill_from_posts(
     """
     posts = [dict(r) for r in conn.execute("SELECT * FROM posts WHERE status != 'archived' ORDER BY id ASC").fetchall()]
     by_id = {int(p["id"]): p for p in posts}
-    answered = {int(p["parent_id"]) for p in posts if str(p["author"] or "").lower() == "ben" and p["parent_id"]}
+    answered = {int(p["parent_id"]) for p in posts if str(p["author"] or "").lower() == USER and p["parent_id"]}
     withdrawn = {
         int(p["parent_id"])
         for p in posts
@@ -909,12 +911,12 @@ def backfill_from_posts(
         later_ben = [
             int(q["id"])
             for q in posts
-            if int(q["thread_id"] or q["id"]) == tid and int(q["id"]) > pid and str(q["author"] or "").lower() == "ben"
+            if int(q["thread_id"] or q["id"]) == tid and int(q["id"]) > pid and str(q["author"] or "").lower() == USER
         ]
         if is_stale or later_ben:
             final_status = "superseded" if later_ben else "expired"
             reason = (
-                f"answered later in thread #{tid} (Ben post #{later_ben[0]})"
+                f"answered later in thread #{tid} ({NAME} post #{later_ben[0]})"
                 if later_ben
                 else f"retired legacy Dec 23-24 Needs reply backlog (< {stale_before[:10]})"
             )
@@ -1169,7 +1171,7 @@ def apply_continuo_event(
                         str(item.get("summary") or ""),
                         json.dumps(payload, ensure_ascii=False),
                         json.dumps(resolution or item.get("resolution") or {}, ensure_ascii=False),
-                        str(item.get("resolved_by") or "ben"),
+                        str(item.get("resolved_by") or USER),
                         str(item.get("superseded_by") or ""),
                         str(item.get("created_at") or ts),
                         ts,
@@ -1184,7 +1186,7 @@ def apply_continuo_event(
         out = resolve_item(
             conn,
             existing["uid"],
-            actor=str(item.get("resolved_by") or "ben"),
+            actor=str(item.get("resolved_by") or USER),
             answer=str(res_obj.get("answer") or ""),
             choice=str(res_obj.get("choice") or ""),
             resolution=res_obj,
@@ -1267,7 +1269,7 @@ def push_resolution_to_continuo(
             "POST",
             f"{c['url']}/api/v1/attention/items/{urllib.parse.quote(ext_uid, safe='')}/withdraw",
             token=c["token"],
-            payload={"reason": answer or "dismissed from jolly", "actor": "ben"},
+            payload={"reason": answer or "dismissed from jolly", "actor": USER},
             timeout=timeout,
         )
     else:
@@ -1275,7 +1277,7 @@ def push_resolution_to_continuo(
             "POST",
             f"{c['url']}/api/v1/attention/items/{urllib.parse.quote(ext_uid, safe='')}/resolve",
             token=c["token"],
-            payload={"answer": answer, "choice": choice, "resolved_by": "ben", "source": "jolly"},
+            payload={"answer": answer, "choice": choice, "resolved_by": USER, "source": "jolly"},
             timeout=timeout,
         )
     return {"ok": 200 <= st < 300, "status": st, "response": resp}

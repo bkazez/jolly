@@ -17,6 +17,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from jolly_identity import USER
+
 AUDIO_EXTS = {
     ".wav", ".flac", ".aif", ".aiff", ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus",
 }
@@ -127,7 +129,7 @@ def is_enabled(cfg: dict[str, str] | None = None) -> bool:
 
 def should_sync_share(to_val: str | None, tags_raw: str | None) -> bool:
     recipients = {x.strip().lower() for x in (to_val or "").split(",") if x.strip()}
-    if "ben" not in recipients:
+    if USER not in recipients:
         return False
     tags = {x.strip().lower() for x in (tags_raw or "").split(",") if x.strip()}
     if tags & {"fyi", "no-reply", "withdrawn"}:
@@ -1350,10 +1352,10 @@ def is_post_still_pending(conn: sqlite3.Connection, post_id: int) -> bool:
         return False
     replied = conn.execute(
         """SELECT 1 FROM posts
-           WHERE (parent_id = ? AND (LOWER(author) = 'ben' OR ',' || tags || ',' LIKE '%,withdrawn,%'))
-              OR (thread_id = ? AND id > ? AND LOWER(author) = 'ben')
+           WHERE (parent_id = ? AND (LOWER(author) = ? OR ',' || tags || ',' LIKE '%,withdrawn,%'))
+              OR (thread_id = ? AND id > ? AND LOWER(author) = ?)
            LIMIT 1""",
-        (int(post_id), int(row["thread_id"] or row["id"]), int(post_id)),
+        (int(post_id), USER, int(row["thread_id"] or row["id"]), int(post_id), USER),
     ).fetchone()
     return replied is None
 
