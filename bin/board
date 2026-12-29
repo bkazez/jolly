@@ -12470,7 +12470,7 @@ def refresh_html_snapshot(conn: sqlite3.Connection, *, force: bool = False) -> P
 
 
 def open_in_browser(target: str, browser: str | None = "Firefox") -> None:
-    if sys.platform != "darwin":
+    if sys.platform != "darwin" or os.environ.get("BOARD_NO_OPEN") == "1":
         return
     if subprocess.run(["open", "-a", browser, target] if browser else ["open", target], capture_output=True).returncode != 0 and browser:
         subprocess.run(["open", target], capture_output=True)

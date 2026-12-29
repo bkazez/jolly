@@ -7202,8 +7202,14 @@ sys.exit(0)
     s_env_a = {
         **os.environ,
         "BOARD_DB": str(s_db_a),
+        "BOARD_SHARE_DIR": str(stmp / "shared"),
         "BOARD_CI_CACHE_DIR": str(s_cache),
         "BOARD_HOST": "homebase",
+        "BOARD_WAKE": "off",
+        "BOARD_NO_OPEN": "1",
+        "BOARD_NO_OS_SCAN": "1",
+        "BOARD_NO_SYNC": "1",
+        "BOARD_NO_AUTO_CI": "1",
         "BOARD_NO_CONTINUO": "1",
         "BOARD_NO_REMOTE_PROBE": "1",
         "JOLLY_NO_CONFIG": "1",
@@ -7265,25 +7271,30 @@ sys.exit(0)
             _sock.bind(("127.0.0.1", 0))
             return _sock.getsockname()[1]
 
-    def _s36_wait_http(url, timeout=15.0):
+    def _s36_wait_http(url, proc=None, timeout=30.0):
         t0 = time.time()
+        last_err = None
         while time.time() - t0 < timeout:
+            if proc is not None and proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                raise AssertionError(f"server exited ({proc.returncode}) before serving {url}: {err or out}")
             try:
-                with urllib.request.urlopen(url, timeout=2) as r:
+                with urllib.request.urlopen(url, timeout=5) as r:
                     if r.status == 200:
                         return
-            except Exception:
+            except Exception as exc:
+                last_err = exc
                 time.sleep(0.1)
-        raise AssertionError(f"timed out waiting for {url}")
+        raise AssertionError(f"timed out waiting for {url} (last_err={last_err})")
 
     s_port = _s36_free_port()
     s_proc = subprocess.Popen(
-        [sys.executable, str(BOARD), "serve", "--host", "127.0.0.1", "--port", str(s_port)],
-        env=s_env_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        [sys.executable, str(BOARD), "serve", "--host", "127.0.0.1", "--port", str(s_port), "--no-open"],
+        env=s_env_a, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )
     try:
         base_s = f"http://127.0.0.1:{s_port}"
-        _s36_wait_http(f"{base_s}/api/ci")
+        _s36_wait_http(f"{base_s}/api/ci", proc=s_proc)
         api_ci = json.loads(urllib.request.urlopen(f"{base_s}/api/ci", timeout=5).read().decode())
         api_proj = next((p for p in api_ci.get("projects") or [] if p["slug"] == "laurens-cd"), None)
         api_sents = (api_proj or {}).get("sentinels") or []
@@ -7547,6 +7558,32 @@ sys.exit(0)
         "pruned stale sentinels tombstone cleanly and disappear on peers after sync (#7256)",
         "stale-cno-mix" not in b_keys_after and b_keys_after == ["voc", "solo-org", "horn", "vln"],
         b_keys_after,
+    )
+
+    # Bidirectional check: open_in_browser honors BOARD_NO_OPEN=1 (so CI/tests never hang launching a browser)
+    # and invokes `open` on macOS when BOARD_NO_OPEN is unset.
+    _bmod_open = load_board_module()
+    _open_calls = []
+    _orig_sub_run = _bmod_open.subprocess.run
+    _orig_no_open = os.environ.get("BOARD_NO_OPEN")
+    try:
+        _bmod_open.subprocess.run = lambda cmd, **kw: (_open_calls.append(cmd), subprocess.CompletedProcess(cmd, 0))[1]
+        os.environ["BOARD_NO_OPEN"] = "1"
+        _bmod_open.open_in_browser("http://127.0.0.1:7780/")
+        _calls_suppressed = list(_open_calls)
+        os.environ.pop("BOARD_NO_OPEN", None)
+        _bmod_open.open_in_browser("http://127.0.0.1:7780/")
+        _calls_enabled = list(_open_calls)
+    finally:
+        _bmod_open.subprocess.run = _orig_sub_run
+        if _orig_no_open is None:
+            os.environ.pop("BOARD_NO_OPEN", None)
+        else:
+            os.environ["BOARD_NO_OPEN"] = _orig_no_open
+    check(
+        "open_in_browser skips launching browser under BOARD_NO_OPEN=1 and runs `open` on macOS when unset (bidirectional)",
+        len(_calls_suppressed) == 0 and (sys.platform != "darwin" or (len(_calls_enabled) == 1 and _calls_enabled[0][0] == "open")),
+        json.dumps({"suppressed": _calls_suppressed, "enabled": _calls_enabled}),
     )
 
 sys.exit(1 if failures else 0)
