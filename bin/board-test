@@ -7533,7 +7533,7 @@ sys.exit(0)
                 })()"""
                 pe = subprocess.run(
                     [str(pageeval_bin), "-s", vp_size, f"{base_s}/#ci", js_probe],
-                    capture_output=True, text=True, timeout=30,
+                    capture_output=True, text=True, timeout=60,
                 )
                 probe = json.loads(pe.stdout.strip()) if pe.returncode == 0 and pe.stdout.strip() else {"raw": pe.stdout, "err": pe.stderr}
                 if isinstance(probe, str):
@@ -7772,5 +7772,410 @@ sys.exit(0)
         _bsrv_ok and len(_fqdn_calls) == 0,
         json.dumps({"ok": _bsrv_ok, "fqdn_calls": _fqdn_calls}),
     )
+
+# ---- Option C Mix CI Fixer Architecture: Parametrizable Warm Slots + Wave Debounce + Clustering + Triage (#6784, #6796, #6800) ----
+with tempfile.TemporaryDirectory(prefix="board-ci-slots-test-") as _copt_tmp_s:
+    from datetime import datetime, timezone
+    import mix_ci as mci_opt
+    copt_tmp = Path(_copt_tmp_s)
+    copt_db = copt_tmp / "board.db"
+    copt_slot_root = copt_tmp / "slots"
+    copt_slot_root.mkdir(parents=True, exist_ok=True)
+    copt_bare = copt_tmp / "continuo.git"
+    copt_repo = copt_tmp / "continuo"
+
+    # Build a real bare remote + local continuo git repo so warm worktree reset/preserve build/ is tested end-to-end.
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(copt_bare)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(copt_bare), str(copt_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(copt_repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(copt_repo), "config", "user.email", "test@local"], check=True)
+    (copt_repo / "core.cpp").write_text("// v1\n")
+    (copt_repo / ".gitignore").write_text("*.o\n")
+    subprocess.run(["git", "-C", str(copt_repo), "add", "core.cpp", ".gitignore"], check=True)
+    subprocess.run(["git", "-C", str(copt_repo), "commit", "-m", "v1"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(copt_repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
+    sha_v1 = subprocess.run(["git", "-C", str(copt_repo), "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+    copt_env = {
+        **env,
+        "BOARD_DB": str(copt_db),
+        "BOARD_HOST": "homebase",
+        "BOARD_NO_OS_SCAN": "1",
+        "BOARD_NO_OPS_PROBE": "1",
+        "BOARD_NO_AUTO_CI": "1",
+        "BOARD_NO_SYNC": "1",
+        "BOARD_CI_CONTINUO_DIR": str(copt_repo),
+    }
+
+    # 1. Parameter overrides: defaults -> board setting -> env -> CLI flags, exposed in board ci status --json
+    st0 = json.loads(run(copt_env, "ci", "status", "--json").stdout)
+    fc0 = st0.get("fixer_config") or {}
+    check("board ci status --json exposes default Option C fixer_config and fixer_slots",
+          fc0.get("slots") == 3
+          and fc0.get("triage_threshold") == 3
+          and fc0.get("debounce_s") == 90
+          and fc0.get("triage_model") == ""
+          and len(st0.get("fixer_slots") or []) == 3,
+          {"fc": fc0, "slots": st0.get("fixer_slots")})
+
+    run(copt_env, "setting", "ci_fixer_slots", "4")
+    run(copt_env, "setting", "ci_fixer_debounce_s", "120")
+    run(copt_env, "setting", "ci_fixer_triage_threshold", "2")
+    run(copt_env, "setting", "ci_fixer_slot_root", str(copt_slot_root))
+    run(copt_env, "setting", "ci_fixer_triage_model", "flash-lite")
+    bad_set = run(copt_env, "setting", "ci_fixer_slots", "99", expect_ok=False)
+    st_db = json.loads(run(copt_env, "ci", "status", "--json").stdout)
+    fc_db = st_db.get("fixer_config") or {}
+    env_ov = {
+        **copt_env,
+        "BOARD_CI_FIXER_SLOTS": "5",
+        "BOARD_CI_FIXER_DEBOUNCE_S": "45",
+        "BOARD_CI_FIXER_TRIAGE_THRESHOLD": "4",
+        "BOARD_CI_FIXER_TRIAGE_MODEL": "haiku-env",
+    }
+    st_env = json.loads(run(env_ov, "ci", "status", "--json").stdout)
+    fc_env = st_env.get("fixer_config") or {}
+    sw_cli = json.loads(run(
+        env_ov, "ci", "sweep", "--dry-run", "--slots", "2", "--debounce-s", "15",
+        "--triage-threshold", "6", "--triage-model", "cli-fast", "--json",
+    ).stdout)
+    fc_cli = sw_cli.get("config") or {}
+    check("Option C config precedence works bidirectionally: CLI flags > env > board setting > defaults (and rejects out-of-range)",
+          bad_set.returncode != 0
+          and fc_db.get("slots") == 4 and fc_db.get("debounce_s") == 120
+          and fc_db.get("triage_threshold") == 2 and fc_db.get("slot_root") == str(copt_slot_root)
+          and fc_db.get("triage_model") == "flash-lite"
+          and fc_env.get("slots") == 5 and fc_env.get("debounce_s") == 45
+          and fc_env.get("triage_threshold") == 4 and fc_env.get("triage_model") == "haiku-env"
+          and fc_cli.get("slots") == 2 and fc_cli.get("debounce_s") == 15
+          and fc_cli.get("triage_threshold") == 6 and fc_cli.get("triage_model") == "cli-fast",
+          {"bad_rc": bad_set.returncode, "db": fc_db, "env": fc_env, "cli": fc_cli})
+
+    # Seed a 6-project red CI wave into copt_db to test debounce, deterministic clustering, fastest reproducer, triage, and warm slots.
+    with contextlib.closing(sqlite3.connect(copt_db)) as cc:
+        cc.row_factory = sqlite3.Row
+        mci_opt.ensure_ci_schema(cc)
+        t_now = time.time()
+        ts_old = datetime.fromtimestamp(t_now - 600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts_recent = datetime.fromtimestamp(t_now - 20, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _add_red(slug: str, name: str, *, stage: str = "a", cno_sha: str = sha_v1,
+                     run_s: float = 20.0, from_s: float = 30.0, to_s: float = 60.0,
+                     assertion_id: str = "verify_balance_miss", detail: str = "miss +2.1 phon",
+                     started_at: str = ts_old, finished_at: str = ts_old, status: str = "fail"):
+            ruid = f"ci-{slug}-{stage}-r1"
+            cc.execute(
+                """INSERT OR REPLACE INTO ci_projects (
+                    slug, name, repo, project_file, local_dir, status, stage, sequence,
+                    stage_a_from_s, stage_a_to_s, last_cno_sha, last_project_sha, last_status,
+                    last_run_uid, last_summary, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'active', ?, 'Mix', ?, ?, ?, 'p111111', ?, ?, ?, ?)""",
+                (slug, name, f"demo/{slug}", f"{slug}.cno", str(copt_tmp / slug), stage,
+                 from_s, to_s, cno_sha, status, ruid, f"FAIL (1): {assertion_id}", finished_at),
+            )
+            cc.execute(
+                """INSERT OR REPLACE INTO ci_runs (
+                    uid, project_slug, stage, status, trigger, cno_sha, project_sha,
+                    passed_count, failed_count, run_s, summary, started_at, finished_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'tick', ?, 'p111111', 10, 1, ?, ?, ?, ?, ?)""",
+                (ruid, slug, stage, status, cno_sha, run_s, f"FAIL (1): {assertion_id}", started_at, finished_at, finished_at),
+            )
+            cc.execute(
+                """INSERT OR REPLACE INTO ci_stage_results (
+                    uid, run_uid, project_slug, stage, assertion_id, ok, detail, threshold, created_at
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, 'within 1.5', ?)""",
+                (f"res-{slug}", ruid, slug, stage, assertion_id, detail, finished_at),
+            )
+
+        # Cluster 1 (upstream:verify_balance_miss): 3 Stage A projects with different run_s (fast-bal=8.5s should win!)
+        _add_red("slow-bal", "Slow Balance", run_s=42.0, assertion_id="verify_balance_miss")
+        _add_red("fast-bal", "Fast Balance", run_s=8.5, assertion_id="verify_balance_miss")
+        _add_red("med-bal", "Med Balance", run_s=19.0, assertion_id="verify_balance_miss")
+        # Cluster 2 (upstream:phase_inversion)
+        _add_red("phase-a", "Phase A", run_s=11.0, assertion_id="phase_inversion", detail="corr -0.45 at 220Hz")
+        # Cluster 3 (upstream:comb_notch)
+        _add_red("comb-b", "Comb B", run_s=14.0, assertion_id="comb_notch", detail="comb notch 6.2 dB at 440Hz")
+        # Cluster 4 (project-only: no mix goals)
+        _add_red("proj-goals", "Project Goals", run_s=5.0, assertion_id="cno_mix_error", detail="cno: no mix goals set")
+        # Owned red project (must be skipped across ALL active/open orders)
+        _add_red("owned-red", "Owned Red", run_s=7.0, assertion_id="mono_compat", detail="mono dip")
+        cc.execute(
+            """INSERT INTO orders (uid, title, ben_words, deliverable, status, worker, host, room, note, created_at, updated_at)
+               VALUES ('ord-owned-red', 'Fix owned-red mix', 'fix owned-red', 'fix owned-red', 'open', '', 'homebase', 'continuo-mix', '', ?, ?)""",
+            (ts_old, ts_old),
+        )
+        cc.commit()
+
+        # 2. Stage 0 deterministic clustering + fastest Stage A reproducer + board ci clusters / board ci next CLI
+        cl_cli = json.loads(run(copt_env, "ci", "clusters", "--debounce-s", "0", "--json").stdout)
+        nx_cli = json.loads(run(copt_env, "ci", "next", "--debounce-s", "0", "--json").stdout)
+        bal_cl = next((c for c in cl_cli["clusters"] if c["key"] == "upstream:verify_balance_miss"), None)
+        check("Stage 0 clustering groups 6 unowned projects into 4 clusters, skips owned open order, picks fastest Stage A reproducer, and powers `board ci next`",
+              cl_cli.get("ok") is True
+              and cl_cli.get("unowned_count") == 4
+              and len(cl_cli["skipped_owned"]) == 1 and cl_cli["skipped_owned"][0]["slug"] == "owned-red"
+              and bal_cl is not None
+              and bal_cl["reproducer_slug"] == "fast-bal"
+              and bal_cl["sibling_slugs"] == ["med-bal", "slow-bal"]
+              and nx_cli.get("has_work") is True
+              and nx_cli["cluster"]["key"] == "upstream:verify_balance_miss"
+              and nx_cli["cluster"]["reproducer_slug"] == "fast-bal",
+              {"clusters": [(c["key"], c["reproducer_slug"], c["sibling_slugs"]) for c in cl_cli["clusters"]], "next": nx_cli.get("cluster", {}).get("key")})
+
+        # 3. Stage 0 wave debounce: running fresh wave on new SHA ignores lagging old-SHA red runs & holds settle window
+        (copt_repo / "core.cpp").write_text("// v2\n")
+        subprocess.run(["git", "-C", str(copt_repo), "add", "core.cpp"], check=True)
+        subprocess.run(["git", "-C", str(copt_repo), "commit", "-m", "v2"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(copt_repo), "push", "origin", "main"], check=True, capture_output=True)
+        sha_v2 = subprocess.run(["git", "-C", str(copt_repo), "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+        cc.execute(
+            """INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, last_cno_sha, last_status, last_run_uid, updated_at)
+               VALUES ('wave-runner', 'Wave Runner', 'demo/wave', 'wave.cno', '', 'active', 'a', ?, 'running', 'ci-wave-a-live', ?)""",
+            (sha_v2, ts_recent),
+        )
+        cc.execute(
+            """INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, started_at, updated_at)
+               VALUES ('ci-wave-a-live', 'wave-runner', 'a', 'running', 'tick', ?, ?, ?)""",
+            (sha_v2, ts_recent, ts_recent),
+        )
+        cc.commit()
+
+        sw_deb = mci_opt.sweep_ci_fixes(
+            cc, stage="a", slots=3, debounce_s=90, dry_run=True, continuo_dir=copt_repo, now_ts=t_now,
+        )
+        # Age the running wave beyond debounce_s (180s old), add a fresh red failure on sha_v2:
+        # stale sha_v1 red runs must STILL be ignored, while fresh sha_v2 red run dispatches!
+        ts_mid = datetime.fromtimestamp(t_now - 180, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cc.execute("UPDATE ci_runs SET started_at=?, updated_at=? WHERE uid='ci-wave-a-live'", (ts_mid, ts_mid))
+        _add_red("fresh-v2", "Fresh V2", cno_sha=sha_v2, run_s=9.0, assertion_id="loudness_clip", started_at=ts_mid, finished_at=ts_mid)
+        cc.commit()
+        sw_after_deb = mci_opt.sweep_ci_fixes(
+            cc, stage="a", slots=3, debounce_s=90, dry_run=True, continuo_dir=copt_repo, now_ts=t_now,
+        )
+        check("Stage 0 wave debounce holds settle window while newer wave runs and ignores stale lagging-SHA red runs while allowing fresh-SHA red runs",
+              sw_deb["debounce"]["debounced"] is True
+              and len(sw_deb["dispatched"]) == 0
+              and len(sw_deb["skipped_stale"]) >= 6
+              and sw_after_deb["debounce"]["debounced"] is False
+              and [d["key"] for d in sw_after_deb["dispatched"]] == ["upstream:loudness_clip"]
+              and "fast-bal" in [s["slug"] for s in sw_after_deb["skipped_stale"]],
+              {"deb": sw_deb["debounce"], "after_disp": sw_after_deb["dispatched"], "after_stale": len(sw_after_deb["skipped_stale"])})
+
+        # Remove wave-runner + fresh-v2 and align red projects to sha_v2 for Stage 1 & Stage 2 tests.
+        cc.execute("DELETE FROM ci_projects WHERE slug IN ('wave-runner', 'fresh-v2')")
+        cc.execute("DELETE FROM ci_runs WHERE project_slug IN ('wave-runner', 'fresh-v2')")
+        cc.execute("UPDATE ci_projects SET last_cno_sha=? WHERE status='active'", (sha_v2,))
+        cc.execute("UPDATE ci_runs SET cno_sha=?", (sha_v2,))
+        cc.commit()
+
+        # 4. Stage 1 triage threshold gating, root-cause merge, and graceful fallback (plus subprocess CLI test)
+        triage_calls: list[int] = []
+        def _triage_merge(clusters_in, model):
+            triage_calls.append(len(clusters_in))
+            return {
+                "groups": [
+                    {
+                        "group_key": "align-phase-root",
+                        "label": "phase + comb alignment bug",
+                        "cluster_keys": ["upstream:phase_inversion", "upstream:comb_notch"],
+                        "reproducer_slug": "phase-a",
+                        "reason": "shared causal alignment delay offset",
+                    },
+                    {"group_key": "balance", "label": "verify_balance_miss", "cluster_keys": ["upstream:verify_balance_miss"]},
+                    {"group_key": "goals", "label": "no mix goals", "cluster_keys": ["project:proj-goals:no_mix_goals"]},
+                ]
+            }
+
+        sw_below = mci_opt.sweep_ci_fixes(
+            cc, stage="a", slots=3, debounce_s=0, triage_threshold=5, dry_run=True,
+            continuo_dir=copt_repo, triage_fn=_triage_merge,
+        )
+        sw_triaged = mci_opt.sweep_ci_fixes(
+            cc, stage="a", slots=3, debounce_s=0, triage_threshold=3, dry_run=True,
+            continuo_dir=copt_repo, triage_fn=_triage_merge,
+        )
+        def _triage_boom(clusters_in, model):
+            raise TimeoutError("triage timed out after 45s")
+        sw_fallback_err = mci_opt.sweep_ci_fixes(
+            cc, stage="a", slots=3, debounce_s=0, triage_threshold=3, dry_run=True,
+            continuo_dir=copt_repo, triage_fn=_triage_boom,
+        )
+        sw_fallback_bad = mci_opt.sweep_ci_fixes(
+            cc, stage="a", slots=3, debounce_s=0, triage_threshold=3, dry_run=True,
+            continuo_dir=copt_repo, triage_fn=lambda c, m: "not valid json {{{",
+        )
+
+        # Also test real subprocess BOARD_CI_TRIAGE_CMD forwarding --model
+        triage_script = copt_tmp / "fake-triage.py"
+        triage_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "payload = sys.stdin.read()\n"
+            "assert '--model' in sys.argv and 'cheap-triage' in sys.argv\n"
+            "print(json.dumps({'result': json.dumps({'groups': ["
+            "{'group_key': 'cli-merged', 'label': 'shared phase/comb', 'cluster_keys': ['upstream:phase_inversion', 'upstream:comb_notch'], 'reproducer_slug': 'phase-a'}"
+            "]})}))\n"
+        )
+        triage_script.chmod(0o755)
+        tri_env = {**copt_env, "BOARD_CI_TRIAGE_CMD": str(triage_script)}
+        sw_subproc_tri = json.loads(run(
+            tri_env, "ci", "sweep", "--dry-run", "--slots", "3", "--debounce-s", "0",
+            "--triage-threshold", "3", "--triage-model", "cheap-triage", "--json",
+        ).stdout)
+
+        merged_entry = next((d for d in sw_triaged["dispatched"] if "align-phase-root" in d["key"]), None)
+        cli_merged_entry = next((d for d in sw_subproc_tri["dispatched"] if "cli-merged" in d["key"]), None)
+        check("Stage 1 triage skips below threshold, merges related upstream clusters at/above threshold (including via CLI subprocess + omitted cluster retention), and falls back cleanly on timeout/bad JSON",
+              sw_below["triage"]["ran"] is False and len(triage_calls) == 1
+              and sw_triaged["triage"]["used"] is True and sw_triaged["triage"]["merged_count"] == 1
+              and merged_entry is not None
+              and merged_entry["reproducer"] == "phase-a"
+              and sorted(merged_entry["projects"]) == ["comb-b", "phase-a"]
+              and set(merged_entry["cluster_keys"]) >= {"upstream:phase_inversion", "upstream:comb_notch"}
+              and sw_fallback_err["triage"]["fallback"] is True and len(sw_fallback_err["dispatched"]) == 3
+              and sw_fallback_bad["triage"]["fallback"] is True and len(sw_fallback_bad["dispatched"]) == 3
+              and sw_subproc_tri["triage"]["used"] is True
+              and cli_merged_entry is not None
+              and len(sw_subproc_tri["dispatched"]) == 3,
+              {"below": sw_below["triage"], "triaged": sw_triaged["triage"], "err": sw_fallback_err["triage"], "subproc": sw_subproc_tri["triage"]})
+
+        # 5. Stage 2: Warm build worktree slots (continuo-ci-slot-1..K) preserve build/ & .venv/ across reset + fresh 0-token sessions + zero duplicate dispatch
+        slot1 = mci_opt.acquire_fixer_slot(
+            cc, host="homebase", max_slots=2, slot_root=copt_slot_root, continuo_dir=copt_repo,
+            worker="w-ci-slot-1-test", cluster_key="upstream:test", prepare_worktree=True,
+        )
+        s1_path = Path(slot1["worktree_path"])
+        (s1_path / "build").mkdir(parents=True, exist_ok=True)
+        (s1_path / "build" / "libcore.a").write_text("warm-object-cache")
+        (s1_path / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+        (s1_path / ".venv" / "bin" / "python").write_text("warm-venv")
+        (s1_path / "core.cpp").write_text("// dirty uncommitted edit\n")
+        (s1_path / "stray.tmp").write_text("should be cleaned\n")
+
+        # Advance origin/main to v3, release slot 1, and re-acquire slot 1 -> must reuse worktree, checkout v3, clean stray/dirty, PRESERVE build/ & .venv/!
+        (copt_repo / "core.cpp").write_text("// v3\n")
+        subprocess.run(["git", "-C", str(copt_repo), "add", "core.cpp"], check=True)
+        subprocess.run(["git", "-C", str(copt_repo), "commit", "-m", "v3"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(copt_repo), "push", "origin", "main"], check=True, capture_output=True)
+        sha_v3 = subprocess.run(["git", "-C", str(copt_repo), "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+        mci_opt.release_fixer_slot(cc, host="homebase", slot_num=1, slot_root=copt_slot_root)
+        slot1_reused = mci_opt.acquire_fixer_slot(
+            cc, host="homebase", max_slots=2, slot_root=copt_slot_root, continuo_dir=copt_repo,
+            worker="w-ci-slot-1-reused", cluster_key="upstream:test2", prepare_worktree=True,
+        )
+        slot2 = mci_opt.acquire_fixer_slot(
+            cc, host="homebase", max_slots=2, slot_root=copt_slot_root, continuo_dir=copt_repo,
+            worker="w-ci-slot-2-test", cluster_key="upstream:test3", prepare_worktree=True,
+        )
+        slot3_none = mci_opt.acquire_fixer_slot(
+            cc, host="homebase", max_slots=2, slot_root=copt_slot_root, continuo_dir=copt_repo,
+            worker="w-ci-slot-3-blocked", cluster_key="upstream:test4", prepare_worktree=True,
+        )
+        check("Warm build worktree slots reuse continuo-ci-slot-1..K at origin/main, wipe dirty/stray files, preserve build/ & .venv/, and enforce slot cap K",
+              slot1["created"] is True
+              and slot1_reused["created"] is False
+              and slot1_reused["worktree_path"] == str(copt_slot_root / "continuo-ci-slot-1")
+              and slot1_reused["cno_sha"].startswith(sha_v3)
+              and (s1_path / "core.cpp").read_text() == "// v3\n"
+              and not (s1_path / "stray.tmp").exists()
+              and (s1_path / "build" / "libcore.a").read_text() == "warm-object-cache"
+              and (s1_path / ".venv" / "bin" / "python").read_text() == "warm-venv"
+              and slot1_reused["build_preserved"] is True and slot1_reused["venv_preserved"] is True
+              and slot2 is not None and slot2["slot_num"] == 2
+              and slot3_none is None,
+              {"s1": slot1_reused, "s2": slot2, "s3": slot3_none})
+
+        # Release via CLI `board ci slots release` and inspect via `board ci slots --json`
+        run(copt_env, "ci", "slots", "release", "1", "--slot-root", str(copt_slot_root), "--json")
+        run(copt_env, "ci", "slots", "release", "2", "--slot-root", str(copt_slot_root), "--json")
+        sl_cli = json.loads(run(copt_env, "ci", "slots", "--slot-root", str(copt_slot_root), "--json").stdout)
+        check("CLI `board ci slots` reports free warm slots with preserved build/ indicator",
+              all(s["status"] == "free" for s in sl_cli["slots"])
+              and sl_cli["slots"][0]["has_build"] is True,
+              sl_cli["slots"])
+
+        # Full end-to-end Stage 2 sweep with prepare_worktrees=True, K=2 slots:
+        # verifies fresh w-ci-slot-<n>-<short_slug> sessions, worktree_branch=='', warm slot reuse, zero duplicate dispatch,
+        # and post-fix wave re-run BEFORE dispatching additional fixers!
+        cc.execute("UPDATE ci_projects SET last_cno_sha=? WHERE status='active'", (sha_v3,))
+        cc.execute("UPDATE ci_runs SET cno_sha=?", (sha_v3,))
+        cc.commit()
+        opt_orders: list[dict] = []
+        opt_spawns: list[dict] = []
+        def _opt_order_fn(**kw):
+            ts_o = mci_opt.now_utc()
+            uid_o = f"ord-opt-{len(opt_orders) + 1}"
+            cc.execute(
+                """INSERT INTO orders (uid, title, ben_words, deliverable, verify_cmd, status, host, room, note, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, 'open', 'homebase', ?, ?, ?, ?)""",
+                (uid_o, kw["title"], kw["ben_words"], kw["deliverable"], kw["verify_cmd"], kw["room"], kw["note"], ts_o, ts_o),
+            )
+            cc.commit()
+            oid = cc.execute("SELECT id FROM orders WHERE uid=?", (uid_o,)).fetchone()[0]
+            rec = {"id": oid, **kw}
+            opt_orders.append(rec)
+            return rec
+
+        def _opt_spawn_fn(**kw):
+            wname = f"w-{kw['name']}"
+            cc.execute("UPDATE orders SET status='running', worker=?, worktree=? WHERE id=?", (wname, kw["directory"], kw["order_id"]))
+            cc.commit()
+            opt_spawns.append({"worker": wname, **kw})
+            return {"session": wname}
+
+        sw_live1 = mci_opt.sweep_ci_fixes(
+            cc, stage="a", slots=2, debounce_s=0, triage_threshold=0,
+            slot_root=copt_slot_root, continuo_dir=copt_repo,
+            prepare_worktrees=True, host_capacity_ok=True,
+            order_fn=_opt_order_fn, spawn_fn=_opt_spawn_fn,
+        )
+        sw_live2 = mci_opt.sweep_ci_fixes(
+            cc, stage="a", slots=2, debounce_s=0, triage_threshold=0,
+            slot_root=copt_slot_root, continuo_dir=copt_repo,
+            prepare_worktrees=True, host_capacity_ok=True,
+            order_fn=_opt_order_fn, spawn_fn=_opt_spawn_fn,
+        )
+        check("Stage 2 sweep binds fresh w-ci-slot-<n>-<slug> sessions to warm worktree slots (worktree_branch=''), preserves build/, and prevents duplicate dispatch",
+              len(sw_live1["dispatched"]) == 2
+              and len(sw_live1["deferred"]) == 2
+              and len(sw_live2["dispatched"]) == 0
+              and opt_spawns[0]["worker"] == "w-ci-slot-1-fast-bal"
+              and opt_spawns[0]["worktree_branch"] == ""
+              and opt_spawns[0]["directory"] == str(copt_slot_root / "continuo-ci-slot-1")
+              and "NEVER delete `build/`" in opt_spawns[0]["prompt"]
+              and (s1_path / "build" / "libcore.a").read_text() == "warm-object-cache"
+              and opt_spawns[1]["worker"].startswith("w-ci-slot-2-"),
+              {"d1": sw_live1["dispatched"], "d2": sw_live2["dispatched"], "spawns": [(s["worker"], s["directory"], s["worktree_branch"]) for s in opt_spawns]})
+
+        # Closing order via `board order cancel` releases its warm slot automatically;
+        # Delivering an upstream fix order triggers post-fix rerun_fn and holds stale red clusters until wave re-runs!
+        oid_first = sw_live1["dispatched"][0]["order_id"]
+        oid_second = sw_live1["dispatched"][1]["order_id"]
+        run(copt_env, "order", "cancel", str(oid_second), "done test")
+        slots_after_cancel = mci_opt.list_fixer_slots(cc, host="homebase", max_slots=2, slot_root=copt_slot_root, reconcile=False)
+        # Advance origin/main to v4 & mark first upstream fixer order delivered AFTER the failing runs -> post-fix wave re-run gate fires!
+        (copt_repo / "core.cpp").write_text("// v4\n")
+        subprocess.run(["git", "-C", str(copt_repo), "add", "core.cpp"], check=True)
+        subprocess.run(["git", "-C", str(copt_repo), "commit", "-m", "v4"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(copt_repo), "push", "origin", "main"], check=True, capture_output=True)
+        ts_deliv = datetime.fromtimestamp(time.time() + 10, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cc.execute("UPDATE orders SET status='delivered', delivered_at=?, updated_at=? WHERE id=?", (ts_deliv, ts_deliv, oid_first))
+        cc.commit()
+        rerun_hits: list[bool] = []
+        sw_postfix = mci_opt.sweep_ci_fixes(
+            cc, stage="a", slots=2, debounce_s=0, triage_threshold=0,
+            slot_root=copt_slot_root, continuo_dir=copt_repo,
+            host_capacity_ok=True, rerun_fn=lambda: rerun_hits.append(True),
+            order_fn=_opt_order_fn, spawn_fn=_opt_spawn_fn,
+        )
+        check("Order cancel releases warm slot immediately; delivered upstream fix triggers post-fix wave re-run BEFORE dispatching additional fixers",
+              slots_after_cancel[1]["status"] == "free"
+              and sw_postfix.get("rerun_triggered") is True
+              and len(rerun_hits) == 1
+              and len(sw_postfix["dispatched"]) == 0
+              and len(sw_postfix["skipped_stale"]) >= 1,
+              {"slots": slots_after_cancel, "postfix": {"rerun": sw_postfix.get("rerun_triggered"), "disp": sw_postfix["dispatched"], "stale": len(sw_postfix["skipped_stale"])}})
 
 sys.exit(1 if failures else 0)

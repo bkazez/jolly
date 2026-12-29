@@ -140,6 +140,22 @@ CREATE TABLE IF NOT EXISTS ci_mix_sentinels (
     PRIMARY KEY (project_slug, mix_key)
 );
 CREATE INDEX IF NOT EXISTS idx_ci_mix_sentinels_project ON ci_mix_sentinels(project_slug, sort_order);
+
+CREATE TABLE IF NOT EXISTS ci_fixer_slots (
+    host          TEXT NOT NULL,
+    slot_num      INTEGER NOT NULL,
+    worktree_path TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'free',
+    worker        TEXT NOT NULL DEFAULT '',
+    order_id      INTEGER,
+    cluster_key   TEXT NOT NULL DEFAULT '',
+    cno_sha       TEXT NOT NULL DEFAULT '',
+    acquired_at   TEXT NOT NULL DEFAULT '',
+    released_at   TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (host, slot_num)
+);
+CREATE INDEX IF NOT EXISTS idx_ci_fixer_slots_host_status ON ci_fixer_slots(host, status, slot_num);
 """
 
 STAGE_ORDER = ("a", "b", "c")
@@ -2447,6 +2463,515 @@ def run_ci_tick(
     return results
 
 
+# ---- Parametrizable Mix CI Fixer Config, Warm Slots, Wave Debounce, Clustering & Triage ----
+
+CI_FIXER_DEFAULTS: dict[str, Any] = {
+    "ci_fixer_slots": 3,
+    "ci_fixer_triage_threshold": 3,
+    "ci_fixer_debounce_s": 90,
+    "ci_fixer_slot_root": "~/Projects",
+    "ci_fixer_triage_model": "",
+}
+
+# key -> (field_name, env_var, kind, min_val, max_val)
+CI_FIXER_SETTINGS_SPEC: dict[str, tuple[str, str, str, int | None, int | None]] = {
+    "ci_fixer_slots": ("slots", "BOARD_CI_FIXER_SLOTS", "int", 0, 12),
+    "ci_fixer_triage_threshold": ("triage_threshold", "BOARD_CI_FIXER_TRIAGE_THRESHOLD", "int", 0, 50),
+    "ci_fixer_debounce_s": ("debounce_s", "BOARD_CI_FIXER_DEBOUNCE_S", "int", 0, 3600),
+    "ci_fixer_slot_root": ("slot_root", "BOARD_CI_FIXER_SLOT_ROOT", "str", None, 300),
+    "ci_fixer_triage_model": ("triage_model", "BOARD_CI_FIXER_TRIAGE_MODEL", "str", None, 120),
+}
+
+
+def validate_ci_fixer_setting(key: str, raw_value: str) -> str:
+    """Validate and normalize a `ci_fixer_*` setting for `board setting`. Empty string resets to default."""
+    if key not in CI_FIXER_SETTINGS_SPEC:
+        raise ValueError(f"unknown CI fixer setting '{key}'")
+    _, _, kind, lo, hi = CI_FIXER_SETTINGS_SPEC[key]
+    val = " ".join(str(raw_value or "").split())
+    if not val:
+        return ""
+    if kind == "int":
+        if not val.isdecimal():
+            raise ValueError(f"Between {lo} and {hi}")
+        n = int(val)
+        if (lo is not None and n < lo) or (hi is not None and n > hi):
+            raise ValueError(f"Between {lo} and {hi}")
+        return str(n)
+    if hi is not None and len(val) > hi:
+        raise ValueError(f"Up to {hi} characters")
+    return val
+
+
+def _read_settings_map(conn: sqlite3.Connection | None) -> dict[str, str]:
+    if conn is None:
+        return {}
+    try:
+        rows = conn.execute(
+            "SELECT key, value FROM settings WHERE key LIKE 'ci_fixer_%'"
+        ).fetchall()
+        return {str(r["key"]): str(r["value"] or "") for r in rows}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def get_ci_fixer_config(
+    conn: sqlite3.Connection | None = None,
+    *,
+    slots: int | None = None,
+    triage_threshold: int | None = None,
+    debounce_s: int | float | None = None,
+    slot_root: str | Path | None = None,
+    triage_model: str | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective Mix CI fixer parameters with precedence: explicit override > env > settings table > default."""
+    eff_env = os.environ if env is None else env
+    db_settings = _read_settings_map(conn)
+    overrides: dict[str, Any] = {
+        "ci_fixer_slots": slots,
+        "ci_fixer_triage_threshold": triage_threshold,
+        "ci_fixer_debounce_s": int(round(float(debounce_s))) if debounce_s is not None else None,
+        "ci_fixer_slot_root": str(slot_root) if slot_root is not None else None,
+        "ci_fixer_triage_model": triage_model,
+    }
+    resolved: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+
+    for key, (field, env_name, kind, lo, hi) in CI_FIXER_SETTINGS_SPEC.items():
+        default_val = CI_FIXER_DEFAULTS[key]
+        val: Any = default_val
+        src = "default"
+
+        db_raw = db_settings.get(key, "").strip()
+        if db_raw:
+            if kind == "int":
+                with contextlib.suppress(ValueError):
+                    parsed = int(db_raw)
+                    if (lo is None or parsed >= lo) and (hi is None or parsed <= hi):
+                        val = parsed
+                        src = "setting"
+            else:
+                val = db_raw
+                src = "setting"
+
+        env_raw = (eff_env.get(env_name) or "").strip()
+        if not env_raw and key == "ci_fixer_slots":
+            # Honor legacy BOARD_CI_MAX_FIXERS only when BOARD_CI_FIXER_SLOTS is unset and no DB setting exists.
+            legacy_raw = (eff_env.get("BOARD_CI_MAX_FIXERS") or "").strip()
+            if legacy_raw and src == "default":
+                env_raw = legacy_raw
+        if env_raw:
+            if kind == "int":
+                with contextlib.suppress(ValueError):
+                    parsed = int(env_raw)
+                    if (lo is None or parsed >= lo) and (hi is None or parsed <= hi):
+                        val = parsed
+                        src = "env"
+            else:
+                val = env_raw
+                src = "env"
+
+        ov = overrides.get(key)
+        if ov is not None:
+            if kind == "int":
+                parsed = int(ov)
+                if lo is not None:
+                    parsed = max(lo, parsed)
+                if hi is not None:
+                    parsed = min(hi, parsed)
+                val = parsed
+            else:
+                val = str(ov).strip()
+            src = "override"
+
+        if field == "slot_root":
+            val = str(Path(str(val or "~/Projects")).expanduser())
+        resolved[field] = val
+        sources[field] = src
+
+    resolved["sources"] = sources
+    return resolved
+
+
+def fixer_slot_path(slot_num: int, slot_root: str | Path | None = None) -> Path:
+    root = Path(str(slot_root or CI_FIXER_DEFAULTS["ci_fixer_slot_root"])).expanduser()
+    return root / f"continuo-ci-slot-{int(slot_num)}"
+
+
+def _slot_lock_path(slot_root: str | Path | None = None, lock_dir: Path | None = None) -> Path:
+    base = Path(lock_dir).expanduser() if lock_dir is not None else Path(str(slot_root or CI_FIXER_DEFAULTS["ci_fixer_slot_root"])).expanduser()
+    base.mkdir(parents=True, exist_ok=True)
+    return base / ".ci-fixer-slots.lock"
+
+
+@contextlib.contextmanager
+def _fixer_slot_flock(slot_root: str | Path | None = None, lock_dir: Path | None = None):
+    lp = _slot_lock_path(slot_root=slot_root, lock_dir=lock_dir)
+    with open(lp, "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield lp
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _db_is_temp_path(conn: sqlite3.Connection | None) -> bool:
+    if conn is None:
+        return True
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        db_file = str(row[2] or "") if row and len(row) >= 3 else ""
+    except sqlite3.Error:
+        return True
+    if not db_file or db_file == ":memory:":
+        return True
+    norm = os.path.realpath(db_file)
+    tmp_roots = {
+        os.path.realpath(tempfile.gettempdir()),
+        os.path.realpath("/tmp"),
+        os.path.realpath("/private/tmp"),
+    }
+    return any(norm.startswith(tr + os.sep) or norm == tr for tr in tmp_roots)
+
+
+def reconcile_fixer_slots(
+    conn: sqlite3.Connection,
+    *,
+    host: str = "homebase",
+    live_workers: set[str] | list[dict[str, Any]] | None = None,
+    open_order_ids: set[int] | None = None,
+) -> list[int]:
+    """Reclaim any busy warm fixer slot whose order is closed/missing or whose worker exited."""
+    ensure_ci_schema(conn)
+    rows = conn.execute(
+        "SELECT slot_num, worker, order_id FROM ci_fixer_slots WHERE host = ? AND status = 'busy'",
+        (host,),
+    ).fetchall()
+    if not rows:
+        return []
+
+    live_set: set[str] | None = None
+    if live_workers is not None:
+        live_set = set()
+        for item in live_workers:
+            if isinstance(item, str):
+                live_set.add(item)
+                if item.startswith("w-"):
+                    live_set.add(item[2:])
+            elif isinstance(item, dict):
+                for k in ("session", "name"):
+                    v = str(item.get(k) or "").strip()
+                    if v:
+                        live_set.add(v)
+                        if v.startswith("w-"):
+                            live_set.add(v[2:])
+
+    active_oids = open_order_ids
+    if active_oids is None:
+        active_oids = {
+            int(o["id"])
+            for o in _load_open_orders_from_conn(conn)
+            if o.get("id") is not None
+        }
+
+    reclaimed: list[int] = []
+    ts = now_utc()
+    for r in rows:
+        snum = int(r["slot_num"])
+        oid = r["order_id"]
+        wname = str(r["worker"] or "").strip()
+        wshort = wname[2:] if wname.startswith("w-") else wname
+        order_alive = oid is not None and int(oid) in active_oids
+        worker_alive = (
+            True
+            if (live_set is None or not wname)
+            else (wname in live_set or wshort in live_set)
+        )
+        # Reclaim if its linked order is closed/cancelled/delivered, OR if a known worker exited.
+        if (oid is not None and not order_alive) or (wname and live_set is not None and not worker_alive):
+            conn.execute(
+                """UPDATE ci_fixer_slots
+                   SET status = 'free', worker = '', order_id = NULL, cluster_key = '',
+                       released_at = ?, updated_at = ?
+                   WHERE host = ? AND slot_num = ?""",
+                (ts, ts, host, snum),
+            )
+            reclaimed.append(snum)
+    if reclaimed:
+        conn.commit()
+    return reclaimed
+
+
+def list_fixer_slots(
+    conn: sqlite3.Connection,
+    *,
+    host: str = "homebase",
+    max_slots: int | None = None,
+    slot_root: str | Path | None = None,
+    live_workers: set[str] | list[dict[str, Any]] | None = None,
+    open_order_ids: set[int] | None = None,
+    reconcile: bool = True,
+) -> list[dict[str, Any]]:
+    """Return status for warm build worktree slots 1..K on `host`."""
+    ensure_ci_schema(conn)
+    cfg = get_ci_fixer_config(conn, slots=max_slots, slot_root=slot_root)
+    k = max(0, int(cfg["slots"]))
+    sroot = Path(cfg["slot_root"])
+    if reconcile:
+        reconcile_fixer_slots(conn, host=host, live_workers=live_workers, open_order_ids=open_order_ids)
+    by_num = {
+        int(r["slot_num"]): dict(r)
+        for r in conn.execute("SELECT * FROM ci_fixer_slots WHERE host = ? ORDER BY slot_num ASC", (host,)).fetchall()
+    }
+    out: list[dict[str, Any]] = []
+    for n in range(1, k + 1):
+        row = by_num.get(n) or {}
+        spath = Path(str(row.get("worktree_path") or fixer_slot_path(n, sroot)))
+        exists = spath.is_dir() and (spath / ".git").exists()
+        has_build = (spath / "build").is_dir()
+        has_venv = (spath / ".venv").is_dir()
+        out.append({
+            "host": host,
+            "slot_num": n,
+            "worktree_path": str(spath),
+            "status": str(row.get("status") or "free"),
+            "worker": str(row.get("worker") or ""),
+            "order_id": row.get("order_id"),
+            "cluster_key": str(row.get("cluster_key") or ""),
+            "cno_sha": str(row.get("cno_sha") or ""),
+            "acquired_at": str(row.get("acquired_at") or ""),
+            "released_at": str(row.get("released_at") or ""),
+            "exists": exists,
+            "has_build": has_build,
+            "has_venv": has_venv,
+        })
+    return out
+
+
+def reset_fixer_slot(
+    slot_path: Path | str,
+    continuo_dir: Path | str,
+    *,
+    fetch: bool = True,
+    git_fn: Callable[[list[str]], subprocess.CompletedProcess] | None = None,
+) -> dict[str, Any]:
+    """Create or reset warm build slot worktree at `origin/main` while preserving `build/` and `.venv/`."""
+    spath = Path(slot_path).expanduser().resolve()
+    cdir = Path(continuo_dir).expanduser().resolve()
+    if not cdir.is_dir():
+        raise RuntimeError(f"continuo repo not found: {cdir}")
+
+    def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+        cmd = ["git", "-C", str(repo), *args]
+        if git_fn is not None:
+            res = git_fn(cmd)
+        else:
+            env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+            res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+        if check and res.returncode != 0:
+            err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:240]
+            raise RuntimeError(f"git {' '.join(args[:3])} failed in {repo}: {err}")
+        return res
+
+    has_origin = _git(cdir, "remote", "get-url", "origin", check=False).returncode == 0
+    if fetch and has_origin:
+        _git(cdir, "fetch", "origin", "--quiet", check=False)
+
+    ref = "origin/main" if _git(cdir, "rev-parse", "--verify", "--quiet", "origin/main", check=False).returncode == 0 else "HEAD"
+    created = False
+
+    if not (spath / ".git").exists():
+        spath.parent.mkdir(parents=True, exist_ok=True)
+        if spath.exists() and not any(spath.iterdir()):
+            spath.rmdir()
+        # Prune stale git worktree records pointing to this path if any
+        _git(cdir, "worktree", "prune", check=False)
+        _git(cdir, "worktree", "add", "--detach", str(spath), ref, check=True)
+        created = True
+    else:
+        if fetch and has_origin:
+            _git(spath, "fetch", "origin", "--quiet", check=False)
+        slot_ref = "origin/main" if _git(spath, "rev-parse", "--verify", "--quiet", "origin/main", check=False).returncode == 0 else "HEAD"
+        _git(spath, "checkout", "--force", "--detach", slot_ref, check=True)
+        _git(spath, "reset", "--hard", slot_ref, check=True)
+        _git(spath, "clean", "-fd", "--exclude=build", "--exclude=.venv", check=True)
+
+    r_sha = _git(spath, "rev-parse", "--short=12", "HEAD", check=False)
+    head_sha = (r_sha.stdout or "").strip()
+    return {
+        "worktree_path": str(spath),
+        "created": created,
+        "ref": ref,
+        "cno_sha": head_sha,
+        "build_preserved": (spath / "build").is_dir(),
+        "venv_preserved": (spath / ".venv").is_dir(),
+    }
+
+
+def acquire_fixer_slot(
+    conn: sqlite3.Connection,
+    *,
+    host: str = "homebase",
+    max_slots: int | None = None,
+    slot_root: str | Path | None = None,
+    continuo_dir: Path | str | None = None,
+    worker: str = "",
+    order_id: int | None = None,
+    cluster_key: str = "",
+    live_workers: set[str] | list[dict[str, Any]] | None = None,
+    open_order_ids: set[int] | None = None,
+    prepare_worktree: bool = False,
+    fetch: bool = True,
+    lock_dir: Path | None = None,
+    git_fn: Callable[[list[str]], subprocess.CompletedProcess] | None = None,
+) -> dict[str, Any] | None:
+    """Atomically reserve the lowest free warm fixer slot (1..K), optionally preparing/resetting its worktree."""
+    ensure_ci_schema(conn)
+    cfg = get_ci_fixer_config(conn, slots=max_slots, slot_root=slot_root)
+    k = max(0, int(cfg["slots"]))
+    if k <= 0:
+        return None
+    sroot = Path(cfg["slot_root"])
+
+    chosen: dict[str, Any] | None = None
+    with _fixer_slot_flock(slot_root=sroot, lock_dir=lock_dir):
+        reconcile_fixer_slots(conn, host=host, live_workers=live_workers, open_order_ids=open_order_ids)
+        busy_nums = {
+            int(r["slot_num"])
+            for r in conn.execute(
+                "SELECT slot_num FROM ci_fixer_slots WHERE host = ? AND status = 'busy'",
+                (host,),
+            ).fetchall()
+        }
+        free_num = next((n for n in range(1, k + 1) if n not in busy_nums), None)
+        if free_num is None:
+            return None
+        spath = fixer_slot_path(free_num, sroot)
+        ts = now_utc()
+        conn.execute(
+            """INSERT INTO ci_fixer_slots (
+                host, slot_num, worktree_path, status, worker, order_id, cluster_key,
+                cno_sha, acquired_at, released_at, updated_at
+            ) VALUES (?, ?, ?, 'busy', ?, ?, ?, '', ?, '', ?)
+            ON CONFLICT(host, slot_num) DO UPDATE SET
+                worktree_path=excluded.worktree_path,
+                status='busy',
+                worker=excluded.worker,
+                order_id=excluded.order_id,
+                cluster_key=excluded.cluster_key,
+                acquired_at=excluded.acquired_at,
+                updated_at=excluded.updated_at""",
+            (host, free_num, str(spath), worker, order_id, cluster_key, ts, ts),
+        )
+        conn.commit()
+        chosen = {
+            "host": host,
+            "slot_num": free_num,
+            "worktree_path": str(spath),
+            "status": "busy",
+            "worker": worker,
+            "order_id": order_id,
+            "cluster_key": cluster_key,
+            "cno_sha": "",
+            "acquired_at": ts,
+            "prepared": False,
+            "build_preserved": (spath / "build").is_dir(),
+            "venv_preserved": (spath / ".venv").is_dir(),
+        }
+
+    if prepare_worktree and chosen is not None:
+        cdir = Path(continuo_dir).expanduser() if continuo_dir is not None else default_continuo_dir()
+        try:
+            prep = reset_fixer_slot(chosen["worktree_path"], cdir, fetch=fetch, git_fn=git_fn)
+            chosen["prepared"] = True
+            chosen["cno_sha"] = prep.get("cno_sha") or ""
+            chosen["created"] = bool(prep.get("created"))
+            chosen["build_preserved"] = bool(prep.get("build_preserved"))
+            chosen["venv_preserved"] = bool(prep.get("venv_preserved"))
+            conn.execute(
+                "UPDATE ci_fixer_slots SET cno_sha = ?, updated_at = ? WHERE host = ? AND slot_num = ?",
+                (chosen["cno_sha"], now_utc(), host, chosen["slot_num"]),
+            )
+            conn.commit()
+        except Exception:
+            release_fixer_slot(conn, host=host, slot_num=chosen["slot_num"], lock_dir=lock_dir, slot_root=sroot)
+            raise
+
+    return chosen
+
+
+def release_fixer_slot(
+    conn: sqlite3.Connection,
+    *,
+    host: str = "homebase",
+    slot_num: int | None = None,
+    order_id: int | None = None,
+    worker: str = "",
+    reset_worktree: bool = False,
+    continuo_dir: Path | str | None = None,
+    slot_root: str | Path | None = None,
+    fetch: bool = False,
+    lock_dir: Path | None = None,
+    git_fn: Callable[[list[str]], subprocess.CompletedProcess] | None = None,
+) -> list[dict[str, Any]]:
+    """Release busy warm slot(s) matching slot_num, order_id, or worker, optionally resetting worktree."""
+    ensure_ci_schema(conn)
+    conds = ["host = ?"]
+    params: list[Any] = [host]
+    if slot_num is not None:
+        conds.append("slot_num = ?")
+        params.append(int(slot_num))
+    elif order_id is not None:
+        conds.append("order_id = ?")
+        params.append(int(order_id))
+    elif worker:
+        w = worker.strip()
+        w_alt = w[2:] if w.startswith("w-") else f"w-{w}"
+        conds.append("(worker = ? OR worker = ?)")
+        params.extend([w, w_alt])
+    else:
+        return []
+
+    cfg = get_ci_fixer_config(conn, slot_root=slot_root)
+    sroot = Path(cfg["slot_root"])
+    released: list[dict[str, Any]] = []
+    with _fixer_slot_flock(slot_root=sroot, lock_dir=lock_dir):
+        rows = conn.execute(
+            f"SELECT * FROM ci_fixer_slots WHERE {' AND '.join(conds)}",
+            tuple(params),
+        ).fetchall()
+        ts = now_utc()
+        for r in rows:
+            snum = int(r["slot_num"])
+            spath = str(r["worktree_path"] or fixer_slot_path(snum, sroot))
+            reset_info: dict[str, Any] | None = None
+            if reset_worktree and Path(spath).is_dir() and (Path(spath) / ".git").exists():
+                cdir = Path(continuo_dir).expanduser() if continuo_dir is not None else default_continuo_dir()
+                with contextlib.suppress(Exception):
+                    reset_info = reset_fixer_slot(spath, cdir, fetch=fetch, git_fn=git_fn)
+            conn.execute(
+                """UPDATE ci_fixer_slots
+                   SET status = 'free', worker = '', order_id = NULL, cluster_key = '',
+                       cno_sha = COALESCE(NULLIF(?, ''), cno_sha),
+                       released_at = ?, updated_at = ?
+                   WHERE host = ? AND slot_num = ?""",
+                (str((reset_info or {}).get("cno_sha") or ""), ts, ts, host, snum),
+            )
+            released.append({
+                "host": host,
+                "slot_num": snum,
+                "worktree_path": spath,
+                "previous_worker": str(r["worker"] or ""),
+                "previous_order_id": r["order_id"],
+                "reset": reset_info,
+            })
+        if rows:
+            conn.commit()
+    return released
+
+
 # ---- Root-cause grouping, live owner resolution, autonomous fixer sweep, and parallel runners ----
 
 _PROJECT_ONLY_ASSERTIONS = {"hand_mix_fx", "hand_mix_lanes"}
@@ -2505,12 +3030,14 @@ def _order_fingerprints(order: dict[str, Any]) -> set[str]:
 
 
 def _load_all_ci_fixer_orders(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Return historical CI fixer orders (including delivered/cancelled) for anti-loop checks."""
+    """Return historical CI fixer orders (including delivered/cancelled) for anti-loop & post-fix checks."""
     try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+        deliv_col = "delivered_at" if "delivered_at" in cols else "'' AS delivered_at"
         rows = conn.execute(
-            """SELECT id, status, note, title, created_at, updated_at FROM orders
-               WHERE note LIKE '%ci-fp:%' OR note LIKE '%ci-root-cause:%' OR note LIKE '%auto-dispatched from ci_run%'
-               ORDER BY id DESC LIMIT 200"""
+            f"""SELECT id, status, note, title, created_at, updated_at, {deliv_col} FROM orders
+                WHERE note LIKE '%ci-fp:%' OR note LIKE '%ci-root-cause:%' OR note LIKE '%auto-dispatched from ci_run%'
+                ORDER BY id DESC LIMIT 200"""
         ).fetchall()
         return [dict(r) for r in rows]
     except sqlite3.OperationalError:
@@ -2522,11 +3049,15 @@ def classify_failure_group(
     run: dict[str, Any] | None,
     assertions: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Deterministically group a red CI build by root cause for dedup & owner matching."""
+    """Deterministically group a red CI build by (is_upstream, assertion_signature, error_class, scope)."""
     slug = str(proj.get("slug") or "")
     failed = [a for a in assertions if not a.get("ok")]
     fail_ids = sorted({str(a.get("assertion_id") or a.get("id") or "unknown") for a in failed})
-    details = " ".join(str(a.get("detail") or "") for a in failed).lower()
+    raw_details = "\n".join(str(a.get("detail") or "") for a in failed if a.get("detail"))
+    concise_err = extract_concise_error(raw_details) if raw_details else extract_concise_error(
+        str((run or {}).get("summary") or proj.get("last_summary") or "")
+    )
+    details = raw_details.lower()
     summary = str((run or {}).get("summary") or proj.get("last_summary") or "").lower()
     combined = f"{details} {summary}"
 
@@ -2534,51 +3065,75 @@ def classify_failure_group(
         return {
             "key": "infra:stale_cno_install",
             "kind": "infra_stale_cno",
+            "scope": "infra",
+            "error_class": "infra_stale_cno",
+            "assertion_signature": "+".join(fail_ids) or "cno_mix_error",
             "is_upstream": False,
             "skip_sweep": True,
             "label": "waiting for local cno install",
+            "concise_error": concise_err,
             "assertions": fail_ids or ["cno_mix_error"],
         }
     if any(tok in combined for tok in ("git fetch", "git clone", "'git'", "could not resolve host", "unable to access")):
         return {
             "key": "infra:git_fetch_error",
             "kind": "infra_git",
+            "scope": "infra",
+            "error_class": "infra_git",
+            "assertion_signature": "+".join(fail_ids) or "ci_harness_error",
             "is_upstream": False,
             "skip_sweep": True,
             "label": "transient git fetch error",
+            "concise_error": concise_err,
             "assertions": fail_ids or ["ci_harness_error"],
         }
     if any(tok in combined for tok in ("database is locked", "database table is locked", "operationalerror: database")):
         return {
             "key": "infra:sqlite_locked",
             "kind": "infra_sqlite",
+            "scope": "infra",
+            "error_class": "infra_sqlite",
+            "assertion_signature": "+".join(fail_ids) or "ci_harness_error",
             "is_upstream": False,
             "skip_sweep": True,
             "label": "transient sqlite lock",
+            "concise_error": concise_err,
             "assertions": fail_ids or ["ci_harness_error"],
         }
     if "no mix goals set" in combined:
         return {
             "key": f"project:{slug}:no_mix_goals",
             "kind": "project_config",
+            "scope": "project_only",
+            "error_class": "no_mix_goals",
+            "assertion_signature": "+".join(fail_ids) or "cno_mix_error",
             "is_upstream": False,
             "label": "no mix goals set",
+            "concise_error": concise_err,
             "assertions": fail_ids or ["cno_mix_error"],
         }
     if "refusing to mix over legacy hand mix state" in combined:
         return {
             "key": f"project:{slug}:hand_mix_provenance",
             "kind": "project_mix",
+            "scope": "project_only",
+            "error_class": "hand_mix_provenance",
+            "assertion_signature": "+".join(fail_ids) or "cno_mix_error",
             "is_upstream": False,
             "label": "legacy hand mix state (run cno reset)",
+            "concise_error": concise_err,
             "assertions": fail_ids or ["cno_mix_error"],
         }
     if "ci_harness_error" not in fail_ids and any(tok in combined for tok in ("ran past ", "timed out", "exit 124")):
         return {
             "key": "upstream:cno_mix_timeout",
             "kind": "upstream_perf",
+            "scope": "upstream",
+            "error_class": "timeout",
+            "assertion_signature": "cno_mix_timeout",
             "is_upstream": True,
             "label": "cno mix timeout",
+            "concise_error": concise_err,
             "assertions": fail_ids or ["cno_mix_error"],
         }
     if fail_ids and set(fail_ids).issubset(_PROJECT_ONLY_ASSERTIONS):
@@ -2586,8 +3141,12 @@ def classify_failure_group(
         return {
             "key": f"project:{slug}:{sig}",
             "kind": "project_mix",
+            "scope": "project_only",
+            "error_class": "project_assertion",
+            "assertion_signature": sig,
             "is_upstream": False,
             "label": ", ".join(fail_ids),
+            "concise_error": concise_err,
             "assertions": fail_ids,
         }
     upstream_ids = [aid for aid in fail_ids if aid not in _PROJECT_ONLY_ASSERTIONS]
@@ -2595,24 +3154,37 @@ def classify_failure_group(
         # Primary shared root cause: group projects hitting the same upstream assertion set
         # (or common balance/solver failure) into one upstream cno fix order.
         if "verify_balance_miss" in upstream_ids and set(upstream_ids).issubset({"verify_balance_miss", "solver_verify_mismatch"}):
+            sig = "verify_balance_miss"
             key = "upstream:verify_balance_miss"
             lbl = "verify_balance_miss"
+            err_cls = "balance_miss"
         else:
             sig = "+".join(upstream_ids)
             key = f"upstream:{sig}"
             lbl = ", ".join(upstream_ids[:3])
+            err_cls = "cno_mix_error" if "cno_mix_error" in upstream_ids else (
+                "cno_check_error" if "cno_check_error" in upstream_ids else "upstream_dsp"
+            )
         return {
             "key": key,
             "kind": "upstream_dsp",
+            "scope": "upstream",
+            "error_class": err_cls,
+            "assertion_signature": sig,
             "is_upstream": True,
             "label": lbl,
+            "concise_error": concise_err,
             "assertions": upstream_ids,
         }
     return {
         "key": f"project:{slug}:build_error",
         "kind": "build_error",
+        "scope": "project_only",
+        "error_class": "build_error",
+        "assertion_signature": "build_error",
         "is_upstream": False,
         "label": "build error",
+        "concise_error": concise_err,
         "assertions": fail_ids or ["build_error"],
     }
 
@@ -2858,13 +3430,969 @@ def attach_ci_owners(
         p["owner"] = owner
 
 
-def _build_fixer_prompt(group: dict[str, Any], order_id: int) -> str:
+def _estimate_project_run_s(proj: dict[str, Any], run: dict[str, Any] | None) -> tuple[float, float]:
+    """Return (measured_or_est_run_s, stage_span_s) for deterministic fastest-reproducer ranking."""
+    stage = str(proj.get("stage") or "a").strip().lower()
+    from_s = proj.get("stage_a_from_s")
+    to_s = proj.get("stage_a_to_s")
+    if stage == "a" and isinstance(from_s, (int, float)) and isinstance(to_s, (int, float)) and to_s > from_s:
+        span_s = round(float(to_s) - float(from_s), 2)
+    elif stage == "a":
+        span_s = 30.0
+    elif stage == "b":
+        span_s = 300.0
+    else:
+        span_s = 1800.0
+
+    measured = 0.0
+    if isinstance(run, dict):
+        rs = run.get("run_s")
+        if isinstance(rs, (int, float)) and rs > 0:
+            measured = float(rs)
+        elif isinstance(run.get("profile"), dict):
+            pr = run["profile"].get("run_s") or run["profile"].get("total_wall_s")
+            if isinstance(pr, (int, float)) and pr > 0:
+                measured = float(pr)
+        if measured <= 0.0:
+            t0 = _parse_iso_utc(str(run.get("started_at") or ""))
+            t1 = _parse_iso_utc(str(run.get("finished_at") or ""))
+            if t0 is not None and t1 is not None and t1 > t0:
+                measured = float(t1 - t0)
+    est = measured if measured > 0.0 else span_s
+    return (round(est, 2), round(span_s, 2))
+
+
+def _pick_fastest_reproducer(members: list[dict[str, Any]]) -> dict[str, Any]:
+    """Select the single fastest Stage A sentinel reproducer deterministically from cluster members."""
+    def _rank(m: dict[str, Any]) -> tuple[int, float, float, str]:
+        st = str(m.get("stage") or "a").strip().lower()
+        return (
+            0 if st == "a" else (1 if st == "b" else 2),
+            float(m.get("run_s") or 99999.0),
+            float(m.get("span_s") or 99999.0),
+            str(m.get("slug") or ""),
+        )
+    return min(members, key=_rank)
+
+
+def evaluate_ci_wave_debounce(
+    conn: sqlite3.Connection,
+    state: dict[str, Any],
+    *,
+    stage: str = "a",
+    debounce_s: int | float = 90,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate Stage 0 wave debounce & stale lagging-SHA filtering before clustering/dispatch."""
+    deb_s = max(0.0, float(debounce_s))
+    cur_ts = float(now_ts if now_ts is not None else time.time())
+    cno_head = state.get("cno") or {}
+    origin_sha = str(cno_head.get("origin_sha") or "").strip()
+    installed_sha = str(cno_head.get("installed_sha") or "").strip()
+    target_sha = origin_sha or installed_sha
+
+    if deb_s <= 0.0:
+        return {
+            "debounced": False,
+            "wave_in_flight": False,
+            "debounce_s": 0,
+            "wait_remaining_s": 0.0,
+            "target_cno_sha": target_sha[:7],
+            "active_wave_runs": [],
+            "stale_slugs": [],
+            "reason": "debounce_disabled",
+        }
+
+    # Find currently active (running/queued) CI runs that aren't ancient orphans.
+    orphan_cutoff = max(deb_s * 4.0, 1800.0)
+    runs = conn.execute(
+        """SELECT uid, project_slug, stage, status, cno_sha, started_at, finished_at, updated_at
+           FROM ci_runs
+           WHERE status IN ('running', 'queued')
+           ORDER BY COALESCE(NULLIF(updated_at, ''), started_at) DESC
+           LIMIT 50"""
+    ).fetchall()
+
+    active_runs: list[dict[str, Any]] = []
+    newest_active_age: float | None = None
+    active_shas: set[str] = set()
+    for r in runs:
+        if stage and str(r["stage"] or "") != stage:
+            continue
+        ref_t = _parse_iso_utc(str(r["updated_at"] or r["started_at"] or ""))
+        age_s = (cur_ts - ref_t) if ref_t is not None else 0.0
+        if age_s > orphan_cutoff:
+            continue
+        active_runs.append({
+            "uid": str(r["uid"]),
+            "project_slug": str(r["project_slug"]),
+            "stage": str(r["stage"]),
+            "status": str(r["status"]),
+            "cno_sha": str(r["cno_sha"] or "")[:7],
+            "age_s": round(max(0.0, age_s), 1),
+        })
+        if r["cno_sha"]:
+            active_shas.add(str(r["cno_sha"]))
+        if newest_active_age is None or age_s < newest_active_age:
+            newest_active_age = max(0.0, age_s)
+
+    # Also check recently finished runs on target_sha within debounce_s (wave settling between sequential projects).
+    recent_target_age: float | None = None
+    if target_sha:
+        rec_rows = conn.execute(
+            """SELECT uid, project_slug, stage, status, cno_sha, finished_at, updated_at
+               FROM ci_runs
+               WHERE status IN ('pass', 'fail', 'error')
+                 AND cno_sha != ''
+               ORDER BY COALESCE(NULLIF(finished_at, ''), updated_at) DESC
+               LIMIT 30"""
+        ).fetchall()
+        for r in rec_rows:
+            if stage and str(r["stage"] or "") != stage:
+                continue
+            if not _same_sha(str(r["cno_sha"] or ""), target_sha):
+                continue
+            fin_t = _parse_iso_utc(str(r["finished_at"] or r["updated_at"] or ""))
+            if fin_t is None:
+                continue
+            age_s = max(0.0, cur_ts - fin_t)
+            if age_s < deb_s:
+                recent_target_age = age_s if recent_target_age is None else min(recent_target_age, age_s)
+
+    projects = state.get("projects") or []
+    wave_in_flight = bool(active_runs)
+    # Identify stale red projects whose cno_sha lags origin/main (or active wave SHA) while a newer wave is active/settling.
+    newer_wave_sha = ""
+    if target_sha and (
+        any(_same_sha(s, target_sha) for s in active_shas)
+        or recent_target_age is not None
+        or (wave_in_flight and not active_shas)
+    ):
+        newer_wave_sha = target_sha
+    elif active_shas:
+        newer_wave_sha = next(iter(sorted(active_shas)))
+
+    stale_slugs: list[str] = []
+    if newer_wave_sha and (wave_in_flight or recent_target_age is not None):
+        for p in projects:
+            if p.get("status") != "active" or p.get("last_status") != "fail":
+                continue
+            if stage and p.get("stage") != stage:
+                continue
+            p_sha = str(p.get("last_cno_sha") or "").strip()
+            if p_sha and not _same_sha(p_sha, newer_wave_sha):
+                stale_slugs.append(str(p["slug"]))
+
+    debounced = False
+    wait_remaining_s = 0.0
+    reason = "settled"
+    if wave_in_flight and newest_active_age is not None and newest_active_age < deb_s:
+        debounced = True
+        wait_remaining_s = round(max(0.0, deb_s - newest_active_age), 1)
+        reason = f"wave_in_flight ({len(active_runs)} active, settle window {wait_remaining_s}s left)"
+    elif recent_target_age is not None and stale_slugs:
+        debounced = True
+        wait_remaining_s = round(max(0.0, deb_s - recent_target_age), 1)
+        reason = f"wave_settling_on_{target_sha[:7]} ({len(stale_slugs)} lagging red project(s), {wait_remaining_s}s left)"
+
+    return {
+        "debounced": debounced,
+        "wave_in_flight": wave_in_flight,
+        "debounce_s": int(round(deb_s)),
+        "wait_remaining_s": wait_remaining_s,
+        "target_cno_sha": target_sha[:7],
+        "newer_wave_sha": newer_wave_sha[:7],
+        "active_wave_runs": active_runs,
+        "stale_slugs": sorted(stale_slugs),
+        "reason": reason,
+    }
+
+
+def _find_post_fix_stale_slugs(
+    conn: sqlite3.Connection,
+    state: dict[str, Any],
+    hist_orders: list[dict[str, Any]],
+    runs_by_uid: dict[str, dict[str, Any]],
+    *,
+    stage: str = "a",
+) -> list[dict[str, Any]]:
+    """Detect red projects whose latest failing run predates a newly-delivered upstream CI fix order."""
+    cno_head = state.get("cno") or {}
+    cur_sha = str(cno_head.get("origin_sha") or cno_head.get("installed_sha") or "").strip()
+    delivered_upstream: list[tuple[str, int, set[str]]] = []
+    for o in hist_orders:
+        if str(o.get("status") or "") != "delivered":
+            continue
+        rks = _order_root_cause_keys(o)
+        if not any(rk.startswith("upstream:") for rk in rks):
+            continue
+        deliv_ts = str(o.get("delivered_at") or o.get("updated_at") or "").strip()
+        if deliv_ts:
+            delivered_upstream.append((deliv_ts, int(o["id"]), rks))
+    if not delivered_upstream:
+        return []
+    delivered_upstream.sort(key=lambda x: x[0], reverse=True)
+    latest_deliv_ts, latest_oid, _ = delivered_upstream[0]
+    stale: list[dict[str, Any]] = []
+    for p in state.get("projects") or []:
+        if p.get("status") != "active" or p.get("last_status") != "fail":
+            continue
+        if stage and p.get("stage") != stage:
+            continue
+        uid = str(p.get("last_run_uid") or "")
+        run = runs_by_uid.get(uid) or {}
+        run_ts = str(run.get("finished_at") or run.get("started_at") or "").strip()
+        p_sha = str(p.get("last_cno_sha") or run.get("cno_sha") or "").strip()
+        if run_ts and run_ts < latest_deliv_ts:
+            if not cur_sha or not p_sha or not _same_sha(p_sha, cur_sha):
+                stale.append({
+                    "slug": str(p["slug"]),
+                    "run_uid": uid,
+                    "run_cno_sha": p_sha[:7],
+                    "delivered_order_id": latest_oid,
+                    "delivered_at": latest_deliv_ts,
+                    "reason": f"predates delivered upstream fix Order #{latest_oid} (needs wave re-run)",
+                })
+    return stale
+
+
+def build_ci_clusters(
+    conn: sqlite3.Connection,
+    *,
+    stage: str = "a",
+    include_owned: bool = False,
+    continuo_dir: Path | None = None,
+    orders: list[dict[str, Any]] | None = None,
+    workers: list[dict[str, Any]] | None = None,
+    debounce_s: int | float | None = None,
+    slots: int | None = None,
+    triage_threshold: int | None = None,
+    slot_root: str | Path | None = None,
+    triage_model: str | None = None,
+    max_attempts_per_group: int = 2,
+    attempt_window_sec: float = 86400.0,
+    now_ts: float | None = None,
+    state: dict[str, Any] | None = None,
+    host: str = "homebase",
+) -> dict[str, Any]:
+    """Stage 0 deterministic clustering (0 LLM tokens): single-call view of clusters, reproducers, debounce, and slots."""
+    ensure_ci_schema(conn)
+    cfg = get_ci_fixer_config(
+        conn,
+        slots=slots,
+        triage_threshold=triage_threshold,
+        debounce_s=debounce_s,
+        slot_root=slot_root,
+        triage_model=triage_model,
+    )
+    st = state if state is not None else build_ci_state(
+        conn, continuo_dir=continuo_dir, orders=orders, workers=workers, local_host=host,
+    )
+    open_orders = list(orders) if orders is not None else _load_open_orders_from_conn(conn)
+    active_orders = [o for o in open_orders if str(o.get("status") or "") in ("open", "running", "blocked")]
+    active_fixers = [o for o in active_orders if _is_ci_fixer_order(o)]
+    active_order_ids = {int(o["id"]) for o in active_orders if o.get("id") is not None}
+
+    # Respect active order ownership across ALL active/open orders (not just auto-swept fixers).
+    active_rc_keys: dict[str, dict[str, Any]] = {}
+    for o in active_orders:
+        for rk in _order_root_cause_keys(o):
+            active_rc_keys.setdefault(rk, o)
+
+    hist_orders = _load_all_ci_fixer_orders(conn)
+    if orders is not None:
+        known_ids = {int(o["id"]) for o in hist_orders if o.get("id") is not None}
+        for o in orders:
+            if o.get("id") is not None and int(o["id"]) not in known_ids and _is_ci_fixer_order(o):
+                hist_orders.append(o)
+    attempted_fp: dict[str, dict[str, Any]] = {}
+    recent_rc_counts: dict[str, int] = {}
+    cur_ts = float(now_ts if now_ts is not None else time.time())
+    cutoff_iso = datetime.fromtimestamp(cur_ts - max(0.0, attempt_window_sec), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for o in hist_orders:
+        for fp in _order_fingerprints(o):
+            attempted_fp.setdefault(fp, o)
+        created = str(o.get("created_at") or o.get("updated_at") or "")
+        if not created or created >= cutoff_iso:
+            for rk in _order_root_cause_keys(o):
+                recent_rc_counts[rk] = recent_rc_counts.get(rk, 0) + 1
+
+    runs_by_uid: dict[str, dict[str, Any]] = {r["uid"]: r for r in (st.get("runs") or []) if r.get("uid")}
+    missing_uids = {
+        str(p.get("last_run_uid") or "")
+        for p in (st.get("projects") or [])
+        if p.get("last_run_uid") and p.get("last_run_uid") not in runs_by_uid
+    }
+    if missing_uids:
+        placeholders = ",".join("?" for _ in missing_uids)
+        for row in conn.execute(f"SELECT * FROM ci_runs WHERE uid IN ({placeholders})", tuple(missing_uids)):
+            dec = _decode_run_row(row)
+            runs_by_uid[dec["uid"]] = dec
+
+    debounce = evaluate_ci_wave_debounce(conn, st, stage=stage, debounce_s=cfg["debounce_s"], now_ts=cur_ts)
+    stale_wave_set = set(debounce.get("stale_slugs") or [])
+    post_fix_stale = _find_post_fix_stale_slugs(conn, st, hist_orders, runs_by_uid, stage=stage)
+    post_fix_stale_map = {x["slug"]: x for x in post_fix_stale}
+
+    groups: dict[str, dict[str, Any]] = {}
+    skipped_owned: list[dict[str, Any]] = []
+    skipped_infra: list[dict[str, Any]] = []
+    skipped_stale: list[dict[str, Any]] = []
+
+    for p in st.get("projects") or []:
+        if p.get("status") != "active" or p.get("last_status") != "fail":
+            continue
+        if stage and p.get("stage") != stage:
+            continue
+        slug = str(p["slug"])
+        uid = str(p.get("last_run_uid") or "")
+        if not uid:
+            continue
+        latest_run = runs_by_uid.get(uid)
+        if latest_run is not None and str(latest_run.get("status") or "") == "pass":
+            skipped_owned.append({"slug": slug, "reason": "last_run_uid already pass"})
+            continue
+
+        fg = p.get("failure_group") or classify_failure_group(p, latest_run, p.get("latest_assertions") or [])
+        if fg.get("skip_sweep"):
+            rec = {"slug": slug, "key": fg["key"], "reason": fg.get("label") or fg["key"]}
+            skipped_infra.append(rec)
+            skipped_owned.append({"slug": slug, "reason": fg.get("label") or fg["key"]})
+            continue
+
+        if slug in stale_wave_set:
+            skipped_stale.append({
+                "slug": slug,
+                "run_uid": uid,
+                "cno_sha": str(p.get("last_cno_sha") or "")[:7],
+                "reason": f"stale_cno_sha_while_wave_running ({debounce.get('newer_wave_sha') or 'newer'})",
+            })
+            continue
+
+        if slug in post_fix_stale_map:
+            skipped_stale.append(post_fix_stale_map[slug])
+            continue
+
+        owner = p.get("owner")
+        rc_owner_order = active_rc_keys.get(fg["key"])
+        is_owned = owner is not None or rc_owner_order is not None
+        if is_owned and not include_owned:
+            if owner is not None:
+                skipped_owned.append({
+                    "slug": slug,
+                    "order_id": owner["order_id"],
+                    "worker": owner.get("worker") or "",
+                })
+            else:
+                skipped_owned.append({
+                    "slug": slug,
+                    "order_id": int(rc_owner_order["id"]),
+                    "worker": str(rc_owner_order.get("worker") or ""),
+                    "reason": f"active fixer for {fg['key']}",
+                })
+            continue
+
+        run_s, span_s = _estimate_project_run_s(p, latest_run)
+        member_stage = str(p.get("stage") or "a")
+        failed_asserts = [a for a in (p.get("latest_assertions") or []) if not a.get("ok")]
+        member_lines: list[str] = []
+        for a in failed_asserts[:4]:
+            line = f"- {p['name']} ({slug}): {a['assertion_id']}: {a.get('detail') or ''} (threshold: {a.get('threshold') or ''})"
+            if a.get("fix_cmd"):
+                line += f" | fix: {a['fix_cmd']}"
+            member_lines.append(line)
+        if not failed_asserts and p.get("last_summary"):
+            member_lines.append(f"- {p['name']} ({slug}): {p['last_summary']}")
+
+        member_rec = {
+            "slug": slug,
+            "name": str(p.get("name") or slug),
+            "run_uid": uid,
+            "stage": member_stage,
+            "run_s": run_s,
+            "span_s": span_s,
+            "cno_sha": str(p.get("last_cno_sha") or (latest_run or {}).get("cno_sha") or ""),
+            "project_sha": str(p.get("last_project_sha") or (latest_run or {}).get("project_sha") or ""),
+            "local_dir": str(p.get("local_dir") or ""),
+            "repo": str(p.get("repo") or ""),
+            "project_file": str(p.get("project_file") or ""),
+            "failure_reason": str(p.get("failure_reason") or fg.get("concise_error") or p.get("last_summary") or ""),
+            "failure_lines": member_lines,
+            "verify_cmd": f"board ci run --project {slug} --stage {member_stage} --json",
+            "owned": is_owned,
+            "owner": owner,
+        }
+
+        key = fg["key"]
+        g = groups.setdefault(key, {
+            "key": key,
+            "cluster_keys": [key],
+            "kind": fg["kind"],
+            "scope": fg.get("scope") or ("upstream" if fg["is_upstream"] else "project_only"),
+            "error_class": fg.get("error_class") or fg["kind"],
+            "assertion_signature": fg.get("assertion_signature") or "+".join(fg.get("assertions") or []),
+            "is_upstream": bool(fg["is_upstream"]),
+            "label": fg["label"],
+            "stage": member_stage,
+            "members": [],
+            "owned": is_owned,
+            "owner": owner,
+        })
+        g["members"].append(member_rec)
+        if is_owned and not g.get("owned"):
+            g["owned"] = True
+            g["owner"] = owner
+
+    clusters: list[dict[str, Any]] = []
+    for g in groups.values():
+        repro = _pick_fastest_reproducer(g["members"])
+        ordered_members = [repro] + sorted(
+            [m for m in g["members"] if m["slug"] != repro["slug"]],
+            key=lambda m: (float(m["run_s"]), m["slug"]),
+        )
+        slugs = [m["slug"] for m in ordered_members]
+        names = [m["name"] for m in ordered_members]
+        run_uids = [m["run_uid"] for m in ordered_members]
+        cno_shas = [m["cno_sha"] for m in ordered_members if m["cno_sha"]]
+        proj_shas = [m["project_sha"] for m in ordered_members if m["project_sha"]]
+        local_dirs = [m["local_dir"] for m in ordered_members if m["local_dir"]]
+        failure_lines = [ln for m in ordered_members for ln in m["failure_lines"]]
+        cno_sha_key = max(cno_shas, default="") or str((st.get("cno") or {}).get("installed_sha") or "")
+        fp = make_fix_fingerprint(g["key"], cno_sha_key, proj_shas)
+        prior_same = attempted_fp.get(fp)
+        recent_count = recent_rc_counts.get(g["key"], 0)
+        loop_blocked_reason = ""
+        if prior_same is not None:
+            loop_blocked_reason = f"already_attempted_same_sha (Order #{prior_same.get('id')}, status={prior_same.get('status')})"
+        elif max_attempts_per_group > 0 and recent_count >= max_attempts_per_group:
+            loop_blocked_reason = f"attempt_cap_reached ({recent_count}/{max_attempts_per_group} in 24h)"
+
+        clusters.append({
+            "key": g["key"],
+            "cluster_keys": list(g["cluster_keys"]),
+            "kind": g["kind"],
+            "scope": g["scope"],
+            "error_class": g["error_class"],
+            "assertion_signature": g["assertion_signature"],
+            "is_upstream": g["is_upstream"],
+            "label": g["label"],
+            "stage": repro["stage"],
+            "reproducer": {k: v for k, v in repro.items() if k != "failure_lines"},
+            "reproducer_slug": repro["slug"],
+            "reproducer_run_s": repro["run_s"],
+            "sibling_slugs": slugs[1:],
+            "project_slugs": slugs,
+            "project_names": names,
+            "run_uids": run_uids,
+            "cno_shas": cno_shas,
+            "project_shas": proj_shas,
+            "local_dirs": local_dirs,
+            "failure_lines": failure_lines,
+            "concise_errors": sorted({m["failure_reason"] for m in ordered_members if m["failure_reason"]})[:4],
+            "fingerprint": fp,
+            "loop_blocked_reason": loop_blocked_reason,
+            "prior_order_id": prior_same.get("id") if prior_same else None,
+            "prior_status": prior_same.get("status") if prior_same else None,
+            "owned": bool(g.get("owned")),
+            "owner": g.get("owner"),
+        })
+
+    # Prioritize biggest blast radius first, then deterministic cluster key.
+    clusters.sort(key=lambda c: (-len(c["project_slugs"]), c["key"]))
+
+    slot_list = list_fixer_slots(
+        conn,
+        host=host,
+        max_slots=cfg["slots"],
+        slot_root=cfg["slot_root"],
+        live_workers=workers,
+        open_order_ids=active_order_ids,
+    )
+    unowned_clusters = [c for c in clusters if not c.get("owned")]
+    triage_thresh = int(cfg["triage_threshold"])
+
+    return {
+        "ok": True,
+        "stage": stage,
+        "config": cfg,
+        "cno": st.get("cno") or {},
+        "debounce": debounce,
+        "post_fix_rerun_needed": bool(post_fix_stale),
+        "active_fixers": len(active_fixers),
+        "clusters": clusters,
+        "unowned_count": len(unowned_clusters),
+        "triage_eligible": bool(triage_thresh > 0 and len(unowned_clusters) >= triage_thresh),
+        "skipped_owned": skipped_owned,
+        "skipped_infra": skipped_infra,
+        "skipped_stale": skipped_stale,
+        "slots": slot_list,
+    }
+
+
+def get_next_ci_cluster(
+    conn: sqlite3.Connection,
+    *,
+    stage: str = "a",
+    continuo_dir: Path | None = None,
+    orders: list[dict[str, Any]] | None = None,
+    workers: list[dict[str, Any]] | None = None,
+    debounce_s: int | float | None = None,
+    host: str = "homebase",
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Return minimal complete context for the single highest-priority actionable CI failure cluster."""
+    info = build_ci_clusters(
+        conn,
+        stage=stage,
+        include_owned=False,
+        continuo_dir=continuo_dir,
+        orders=orders,
+        workers=workers,
+        debounce_s=debounce_s,
+        host=host,
+        now_ts=now_ts,
+    )
+    free_slots = [s["slot_num"] for s in info["slots"] if s["status"] == "free"]
+    debounce = info["debounce"]
+
+    if debounce.get("debounced"):
+        return {
+            "ok": True,
+            "has_work": False,
+            "reason": "wave_debounced",
+            "cluster": None,
+            "free_slots": free_slots,
+            "slots": info["slots"],
+            "config": info["config"],
+            "debounce": debounce,
+            "cno": info["cno"],
+        }
+    if info.get("post_fix_rerun_needed"):
+        return {
+            "ok": True,
+            "has_work": False,
+            "reason": "post_fix_rerun_needed",
+            "cluster": None,
+            "free_slots": free_slots,
+            "slots": info["slots"],
+            "config": info["config"],
+            "debounce": debounce,
+            "cno": info["cno"],
+            "skipped_stale": info["skipped_stale"],
+        }
+
+    actionable = [c for c in info["clusters"] if not c.get("loop_blocked_reason")]
+    if not actionable:
+        if info["clusters"]:
+            reason = "loop_guarded"
+        elif info["skipped_owned"]:
+            reason = "all_owned"
+        elif info["skipped_stale"]:
+            reason = "stale_only"
+        else:
+            reason = "all_green"
+        return {
+            "ok": True,
+            "has_work": False,
+            "reason": reason,
+            "cluster": None,
+            "free_slots": free_slots,
+            "slots": info["slots"],
+            "config": info["config"],
+            "debounce": debounce,
+            "cno": info["cno"],
+        }
+
+    top = actionable[0]
+    return {
+        "ok": True,
+        "has_work": True,
+        "reason": "ready" if free_slots else "no_free_slot",
+        "cluster": top,
+        "remaining_clusters": len(actionable) - 1,
+        "free_slots": free_slots,
+        "slots": info["slots"],
+        "config": info["config"],
+        "debounce": debounce,
+        "cno": info["cno"],
+    }
+
+
+_TRIAGE_JSON_SCHEMA = json.dumps({
+    "type": "object",
+    "properties": {
+        "groups": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "group_key": {"type": "string"},
+                    "label": {"type": "string"},
+                    "cluster_keys": {"type": "array", "items": {"type": "string"}},
+                    "reproducer_slug": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["cluster_keys"],
+            },
+        }
+    },
+    "required": ["groups"],
+})
+
+
+def _extract_triage_json(text: str) -> dict[str, Any]:
+    """Extract strict triage JSON object from raw CLI output (unwrapping claude/agy JSON envelopes)."""
+    raw = (text or "").strip()
+    if not raw:
+        return {}
+    # Try direct JSON first
+    parsed: Any = None
+    with contextlib.suppress(ValueError):
+        parsed = json.loads(raw)
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("groups"), list):
+            return parsed
+        for envelope_key in ("result", "output", "response", "text", "content"):
+            inner = parsed.get(envelope_key)
+            if isinstance(inner, dict) and isinstance(inner.get("groups"), list):
+                return inner
+            if isinstance(inner, str) and inner.strip():
+                rec = _extract_triage_json(inner)
+                if rec:
+                    return rec
+    # Strip markdown fences if model wrapped JSON
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I | re.M).strip()
+    dec = json.JSONDecoder()
+    idx = 0
+    while idx < len(cleaned):
+        pos = cleaned.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = dec.raw_decode(cleaned, pos)
+            if isinstance(obj, dict) and isinstance(obj.get("groups"), list):
+                return obj
+            idx = max(pos + 1, end)
+        except ValueError:
+            idx = pos + 1
+    return {}
+
+
+def _merge_cluster_group(
+    members_clusters: list[dict[str, Any]],
+    *,
+    group_key: str = "",
+    label: str = "",
+    preferred_repro: str = "",
+    triage_reason: str = "",
+) -> dict[str, Any]:
+    """Merge 2+ deterministic clusters into one triaged root-cause cluster preserving all constituent keys."""
+    if len(members_clusters) == 1:
+        c = dict(members_clusters[0])
+        if triage_reason:
+            c["triage_reason"] = triage_reason
+        return c
+
+    all_keys: list[str] = []
+    for c in members_clusters:
+        for k in (c.get("cluster_keys") or [c["key"]]):
+            if k not in all_keys:
+                all_keys.append(k)
+
+    # Collect per-project metadata across merged clusters, deduping by slug
+    by_slug: dict[str, dict[str, Any]] = {}
+    all_lines: list[str] = []
+    all_errors: list[str] = []
+    all_cno_shas: list[str] = []
+    all_proj_shas: list[str] = []
+    all_local_dirs: list[str] = []
+    for c in members_clusters:
+        repro = c.get("reproducer") or {}
+        if repro.get("slug"):
+            by_slug.setdefault(repro["slug"], dict(repro))
+        for idx, sl in enumerate(c.get("project_slugs") or []):
+            if sl not in by_slug:
+                nm = (c.get("project_names") or [sl])[idx] if idx < len(c.get("project_names") or []) else sl
+                ruid = (c.get("run_uids") or [""])[idx] if idx < len(c.get("run_uids") or []) else ""
+                by_slug[sl] = {
+                    "slug": sl,
+                    "name": nm,
+                    "run_uid": ruid,
+                    "stage": c.get("stage") or "a",
+                    "run_s": float(c.get("reproducer_run_s") or 30.0) + 1.0,
+                    "span_s": 30.0,
+                    "local_dir": "",
+                }
+        all_lines.extend(c.get("failure_lines") or [])
+        all_errors.extend(c.get("concise_errors") or [])
+        all_cno_shas.extend(c.get("cno_shas") or [])
+        all_proj_shas.extend(c.get("project_shas") or [])
+        all_local_dirs.extend(c.get("local_dirs") or [])
+
+    members_list = list(by_slug.values())
+    if preferred_repro and preferred_repro in by_slug:
+        chosen_repro = by_slug[preferred_repro]
+    else:
+        chosen_repro = _pick_fastest_reproducer(members_list)
+    ordered = [chosen_repro] + sorted(
+        [m for m in members_list if m["slug"] != chosen_repro["slug"]],
+        key=lambda m: (float(m.get("run_s") or 99999.0), m["slug"]),
+    )
+
+    is_upstream = any(c.get("is_upstream") for c in members_clusters)
+    slug_clean = re.sub(r"[^a-z0-9._:-]+", "-", (group_key or "").strip().lower()).strip("-")[:48]
+    merged_key = (
+        (slug_clean if slug_clean.startswith(("upstream:", "project:", "triage:")) else f"upstream:triage-{slug_clean}")
+        if slug_clean
+        else members_clusters[0]["key"]
+    )
+    if merged_key not in all_keys:
+        all_keys.insert(0, merged_key)
+
+    eff_label = (label or "").strip()[:80] or ", ".join(c["label"] for c in members_clusters[:3])
+    cno_sha_key = max(all_cno_shas, default="")
+    fp = make_fix_fingerprint(merged_key, cno_sha_key, all_proj_shas)
+    return {
+        "key": merged_key,
+        "cluster_keys": all_keys,
+        "kind": "upstream_dsp" if is_upstream else members_clusters[0]["kind"],
+        "scope": "upstream" if is_upstream else members_clusters[0].get("scope", "project_only"),
+        "error_class": members_clusters[0].get("error_class", "upstream_dsp"),
+        "assertion_signature": "+".join(sorted({c.get("assertion_signature") or c["key"] for c in members_clusters})),
+        "is_upstream": is_upstream,
+        "label": eff_label,
+        "stage": chosen_repro.get("stage") or members_clusters[0].get("stage") or "a",
+        "reproducer": chosen_repro,
+        "reproducer_slug": chosen_repro["slug"],
+        "reproducer_run_s": float(chosen_repro.get("run_s") or 30.0),
+        "sibling_slugs": [m["slug"] for m in ordered[1:]],
+        "project_slugs": [m["slug"] for m in ordered],
+        "project_names": [str(m.get("name") or m["slug"]) for m in ordered],
+        "run_uids": [str(m.get("run_uid") or "") for m in ordered if m.get("run_uid")],
+        "cno_shas": sorted(set(all_cno_shas)),
+        "project_shas": sorted(set(all_proj_shas)),
+        "local_dirs": sorted(set(all_local_dirs)),
+        "failure_lines": all_lines[:24],
+        "concise_errors": sorted(set(all_errors))[:6],
+        "fingerprint": fp,
+        "loop_blocked_reason": "",
+        "triaged": True,
+        "triage_reason": triage_reason,
+        "owned": False,
+        "owner": None,
+    }
+
+
+def _invoke_triage_cli(prompt: str, *, triage_model: str = "", timeout_s: float = 45.0) -> dict[str, Any]:
+    """Run one bounded read-only CLI triage turn (never mutates files or loops)."""
+    custom_cmd = (os.environ.get("BOARD_CI_TRIAGE_CMD") or "").strip()
+    if custom_cmd:
+        cmd = shlex.split(custom_cmd)
+        if triage_model:
+            cmd += ["--model", triage_model]
+        res = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout_s)
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"exit {res.returncode}").strip()[:200])
+        return _extract_triage_json(res.stdout)
+
+    model = (triage_model or "").strip()
+    use_claude = bool(model and any(tok in model.lower() for tok in ("claude", "haiku", "sonnet", "opus")))
+    agy_bin = shutil.which("agy")
+    claude_bin = shutil.which("claude")
+    if use_claude and claude_bin:
+        cmd = [claude_bin, "-p", "--output-format", "json", "--max-turns", "1", "--tools", "", "--model", model]
+    elif agy_bin:
+        cmd = [
+            agy_bin, "--print", "--output-format", "json",
+            "--disable-slash-commands", "--print-timeout", f"{max(5, int(timeout_s))}s",
+            "--json-schema", _TRIAGE_JSON_SCHEMA,
+        ]
+        if model:
+            cmd += ["--model", model]
+    elif claude_bin:
+        cmd = [claude_bin, "-p", "--output-format", "json", "--max-turns", "1", "--tools", ""]
+        if model:
+            cmd += ["--model", model]
+    else:
+        raise RuntimeError("neither agy nor claude CLI available for triage")
+
+    res = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout_s)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout or f"exit {res.returncode}").strip()[:200])
+    return _extract_triage_json(res.stdout)
+
+
+def run_ci_triage_pass(
+    clusters: list[dict[str, Any]],
+    *,
+    triage_threshold: int = 3,
+    triage_model: str = "",
+    timeout_s: float = 45.0,
+    triage_fn: Callable[[list[dict[str, Any]], str], Any] | None = None,
+    allow_live_cli: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Stage 1 optional cheap 1-turn triage pass merging related upstream clusters with strict fallback."""
+    if triage_threshold <= 0 or len(clusters) < triage_threshold:
+        return list(clusters), {
+            "ran": False,
+            "used": False,
+            "fallback": False,
+            "reason": "disabled" if triage_threshold <= 0 else f"below_threshold ({len(clusters)}<{triage_threshold})",
+            "input_clusters": len(clusters),
+            "output_clusters": len(clusters),
+        }
+
+    if triage_fn is None and not allow_live_cli:
+        return list(clusters), {
+            "ran": False,
+            "used": False,
+            "fallback": False,
+            "reason": "skipped_isolated_db",
+            "input_clusters": len(clusters),
+            "output_clusters": len(clusters),
+        }
+
+    compact_in = [
+        {
+            "cluster_key": c["key"],
+            "is_upstream": c["is_upstream"],
+            "label": c["label"],
+            "error_class": c.get("error_class", ""),
+            "assertion_signature": c.get("assertion_signature", ""),
+            "reproducer_slug": c.get("reproducer_slug", ""),
+            "reproducer_run_s": c.get("reproducer_run_s", 30.0),
+            "project_slugs": c.get("project_slugs", []),
+            "concise_errors": c.get("concise_errors", [])[:3],
+        }
+        for c in clusters
+    ]
+    prompt = (
+        "You are a read-only Mix CI failure triager. Do NOT run tools or shell commands.\n"
+        "Merge ONLY upstream clusters that clearly share one underlying cno root cause. "
+        "Keep project-only clusters separate. Pick the fastest reproducer_slug per group.\n"
+        "Respond immediately with ONLY valid JSON matching "
+        '{"groups":[{"group_key":"short-slug","label":"short reason","cluster_keys":["..."],"reproducer_slug":"...","reason":"..."}]}.\n\n'
+        f"Clusters:\n{json.dumps(compact_in, indent=2)}"
+    )
+
+    try:
+        if triage_fn is not None:
+            raw_out = triage_fn(compact_in, triage_model)
+            if isinstance(raw_out, str):
+                parsed = _extract_triage_json(raw_out)
+            elif isinstance(raw_out, dict):
+                parsed = raw_out
+            else:
+                parsed = {}
+        else:
+            parsed = _invoke_triage_cli(prompt, triage_model=triage_model, timeout_s=timeout_s)
+    except Exception as exc:
+        return list(clusters), {
+            "ran": True,
+            "used": False,
+            "fallback": True,
+            "error": str(exc)[:200],
+            "model": triage_model,
+            "input_clusters": len(clusters),
+            "output_clusters": len(clusters),
+        }
+
+    groups_spec = parsed.get("groups") if isinstance(parsed, dict) else None
+    if not isinstance(groups_spec, list) or not groups_spec:
+        return list(clusters), {
+            "ran": True,
+            "used": False,
+            "fallback": True,
+            "error": "invalid_or_empty_triage_json",
+            "model": triage_model,
+            "input_clusters": len(clusters),
+            "output_clusters": len(clusters),
+        }
+
+    by_key = {c["key"]: c for c in clusters}
+    used_keys: set[str] = set()
+    merged_out: list[dict[str, Any]] = []
+    valid = True
+
+    for gs in groups_spec:
+        if not isinstance(gs, dict):
+            valid = False
+            break
+        ckeys = gs.get("cluster_keys")
+        if not isinstance(ckeys, list) or not ckeys:
+            valid = False
+            break
+        resolved_members: list[dict[str, Any]] = []
+        for ck in ckeys:
+            ck_s = str(ck or "").strip()
+            if ck_s not in by_key or ck_s in used_keys:
+                valid = False
+                break
+            resolved_members.append(by_key[ck_s])
+            used_keys.add(ck_s)
+        if not valid:
+            break
+        # Never merge project-only clusters with upstream clusters.
+        if len(resolved_members) > 1 and not all(m.get("is_upstream") for m in resolved_members):
+            for m in resolved_members:
+                merged_out.append(dict(m))
+            continue
+        merged_out.append(
+            _merge_cluster_group(
+                resolved_members,
+                group_key=str(gs.get("group_key") or ""),
+                label=str(gs.get("label") or ""),
+                preferred_repro=str(gs.get("reproducer_slug") or ""),
+                triage_reason=str(gs.get("reason") or ""),
+            )
+        )
+
+    if not valid or not merged_out:
+        return list(clusters), {
+            "ran": True,
+            "used": False,
+            "fallback": True,
+            "error": "triage_schema_validation_failed",
+            "model": triage_model,
+            "input_clusters": len(clusters),
+            "output_clusters": len(clusters),
+        }
+
+    # Never drop any cluster omitted by triage: append untouched.
+    for c in clusters:
+        if c["key"] not in used_keys:
+            merged_out.append(dict(c))
+
+    merged_out.sort(key=lambda c: (-len(c["project_slugs"]), c["key"]))
+    return merged_out, {
+        "ran": True,
+        "used": True,
+        "fallback": False,
+        "model": triage_model,
+        "input_clusters": len(clusters),
+        "output_clusters": len(merged_out),
+        "merged_count": max(0, len(clusters) - len(merged_out)),
+    }
+
+
+def _build_fixer_prompt(group: dict[str, Any], order_id: int, *, slot: dict[str, Any] | None = None) -> str:
     slugs = ", ".join(group["project_slugs"])
     names = ", ".join(group["project_names"])
+    repro_slug = str(group.get("reproducer_slug") or group["project_slugs"][0])
+    siblings = list(group.get("sibling_slugs") or [s for s in group["project_slugs"] if s != repro_slug])
     asserts = "\n".join(group["failure_lines"][:12])
+    repro_verify = f"board ci run --project {repro_slug} --stage {group['stage']} --json"
     verify_cmds = " && ".join(
         f"board ci run --project {s} --stage {group['stage']} --json"
         for s in group["project_slugs"]
+    )
+    eff_slot = slot or group.get("slot")
+    slot_num = eff_slot.get("slot_num") if isinstance(eff_slot, dict) else None
+    slot_path = eff_slot.get("worktree_path") if isinstance(eff_slot, dict) else ""
+    release_hint = (
+        f" (`board ci slots release {slot_num}` or automatically via `board order done {order_id}`)"
+        if slot_num is not None
+        else ""
     )
     share_step = (
         "Once green, ALWAYS attach the passing Stage a audio clip to your delivery post so `@ben` can hear "
@@ -2872,23 +4400,35 @@ def _build_fixer_prompt(group: dict[str, Any], order_id: int) -> str:
         "copy `~/.cache/board-mix-ci/renders/<uid>.wav` (using `uid` from the verify JSON) into a temp folder "
         "with a plain-English name (e.g. `01-<project>-ci-passing.wav`) and share it via `board share` with "
         "1-2 plain-English sentences + listening cue, then run `board order done "
-        f"{order_id} --post <POST_ID>`."
+        f"{order_id} --post <POST_ID>` and exit immediately (do not linger for other failures)."
+    )
+    sibling_note = (
+        f"\nFastest Stage {group['stage']} sentinel reproducer: `{repro_slug}`"
+        + (f" (sibling failing projects in this cluster: {', '.join(siblings)})" if siblings else "")
     )
     if group["is_upstream"]:
+        slot_line = (
+            f"\nWarm build worktree slot #{slot_num}: `{slot_path}` (pre-reset to `origin/main` with incremental `build/` preserved — "
+            f"NEVER delete `build/`, `.venv/`, or this worktree)."
+            if slot_num is not None and slot_path
+            else ""
+        )
         return (
             f"You own Mix CI auto-fix Order #{order_id} for shared upstream root cause `{group['key']}` "
-            f"affecting {names} ({slugs}, stage {group['stage']}).\n\n"
+            f"affecting {names} ({slugs}, stage {group['stage']}).{sibling_note}{slot_line}\n\n"
             f"Failing assertions:\n{asserts}\n\n"
             f"Steps:\n"
-            f"1. Follow `work-the-tracker` + `board` skill; set `board worker eta` early.\n"
-            f"2. Reproduce and diagnose the upstream root cause in `{os.environ.get('BOARD_CI_TOOL_REPO', 'continuo')}` (never a per-song special case).\n"
-            f"3. Land a bidirectional-tested fix on `continuo/main`, install `cno` (`./bin/install ship`), and re-verify with:\n"
+            f"1. Follow `work-the-tracker` + `board` skill; set `board worker eta` early. One-call context: `board ci clusters --json`.\n"
+            f"2. Reproduce on the fastest sentinel `{repro_slug}` and diagnose the upstream root cause in `{os.environ.get('BOARD_CI_TOOL_REPO', 'continuo')}` (never a per-song special case).\n"
+            f"3. Land a bidirectional-tested fix on `continuo/main`, install `cno` (`./bin/install ship`), and re-verify `{repro_slug}` first:\n"
+            f"   {repro_verify}\n"
+            f"   Full cluster check (sibling projects also auto-clear on the post-fix wave re-run):\n"
             f"   {verify_cmds}\n"
-            f"4. {share_step}"
+            f"4. {share_step} Slot #{slot_num or '?'} releases cleanly on completion{release_hint}."
         )
-    slug = group["project_slugs"][0]
+    slug = repro_slug
     return (
-        f"You own Mix CI auto-fix Order #{order_id} for {names} ({slug}, stage {group['stage']}: {group['label']}).\n\n"
+        f"You own Mix CI auto-fix Order #{order_id} for {names} ({slug}, stage {group['stage']}: {group['label']}).{sibling_note}\n\n"
         f"Failing assertions:\n{asserts}\n\n"
         f"Steps:\n"
         f"1. Follow `board` skill; set `board worker eta` early.\n"
@@ -2905,150 +4445,167 @@ def sweep_ci_fixes(
     conn: sqlite3.Connection,
     *,
     stage: str = "a",
-    max_concurrent: int = 2,
+    max_concurrent: int | None = None,
+    slots: int | None = None,
+    triage_threshold: int | None = None,
+    debounce_s: int | float | None = None,
+    slot_root: str | Path | None = None,
+    triage_model: str | None = None,
     max_attempts_per_group: int = 2,
     attempt_window_sec: float = 86400.0,
     dry_run: bool = False,
     spawn_workers: bool = True,
+    prepare_worktrees: bool = False,
+    enable_triage: bool = True,
     host_capacity_ok: bool = True,
+    host: str = "homebase",
     orders: list[dict[str, Any]] | None = None,
     workers: list[dict[str, Any]] | None = None,
     order_fn: Callable[..., dict[str, Any]] | None = None,
     spawn_fn: Callable[..., dict[str, Any] | None] | None = None,
+    triage_fn: Callable[[list[dict[str, Any]], str], Any] | None = None,
+    rerun_fn: Callable[[], Any] | None = None,
     continuo_dir: Path | None = None,
+    now_ts: float | None = None,
+    lock_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Find unowned red CI projects, dedup by root cause, guard against infinite loops, respect cap, and dispatch fixes."""
+    """Option C 3-stage Mix CI fixer sweep:
+    Stage 0: Wave debounce + deterministic root-cause clustering + fastest sentinel reproducer.
+    Stage 1: Optional cheap 1-turn triage pass when unowned clusters >= triage_threshold.
+    Stage 2: Reusable warm build worktree slots (continuo-ci-slot-1..K) + fresh 0-token session per cluster.
+    """
     ensure_ci_schema(conn)
-    state = build_ci_state(conn, continuo_dir=continuo_dir, orders=orders, workers=workers)
+    eff_slots_ov = slots if slots is not None else max_concurrent
+    cfg = get_ci_fixer_config(
+        conn,
+        slots=eff_slots_ov,
+        triage_threshold=triage_threshold,
+        debounce_s=debounce_s,
+        slot_root=slot_root,
+        triage_model=triage_model,
+    )
+    cap = max(0, int(cfg["slots"]))
+
+    cinfo = build_ci_clusters(
+        conn,
+        stage=stage,
+        include_owned=False,
+        continuo_dir=continuo_dir,
+        orders=orders,
+        workers=workers,
+        debounce_s=cfg["debounce_s"],
+        slots=cap,
+        triage_threshold=cfg["triage_threshold"],
+        slot_root=cfg["slot_root"],
+        triage_model=cfg["triage_model"],
+        max_attempts_per_group=max_attempts_per_group,
+        attempt_window_sec=attempt_window_sec,
+        now_ts=now_ts,
+        host=host,
+    )
+    debounce = cinfo["debounce"]
+    active_fixers_count = int(cinfo["active_fixers"])
+    skipped_owned = list(cinfo["skipped_owned"])
+    skipped_stale = list(cinfo["skipped_stale"])
     open_orders = list(orders) if orders is not None else _load_open_orders_from_conn(conn)
-    active_orders = [o for o in open_orders if str(o.get("status") or "") in ("open", "running", "blocked")]
-    active_fixers = [o for o in active_orders if _is_ci_fixer_order(o)]
-    active_rc_keys: set[str] = set()
-    for o in active_fixers:
-        active_rc_keys.update(_order_root_cause_keys(o))
+    active_order_ids = {
+        int(o["id"])
+        for o in open_orders
+        if str(o.get("status") or "") in ("open", "running", "blocked") and o.get("id") is not None
+    }
 
-    # Anti-infinite-loop history: inspect ALL prior CI fixer orders (including delivered/cancelled)
-    # so a failure on the same (root_cause, cno_sha, project_sha) is NEVER re-dispatched in a loop.
-    hist_orders = _load_all_ci_fixer_orders(conn)
-    if orders is not None:
-        known_ids = {int(o["id"]) for o in hist_orders if o.get("id") is not None}
-        for o in orders:
-            if o.get("id") is not None and int(o["id"]) not in known_ids and _is_ci_fixer_order(o):
-                hist_orders.append(o)
-    attempted_fp: dict[str, dict[str, Any]] = {}
-    recent_rc_counts: dict[str, int] = {}
-    cutoff_iso = datetime.fromtimestamp(time.time() - max(0.0, attempt_window_sec), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for o in hist_orders:
-        for fp in _order_fingerprints(o):
-            attempted_fp.setdefault(fp, o)
-        created = str(o.get("created_at") or o.get("updated_at") or "")
-        if not created or created >= cutoff_iso:
-            for rk in _order_root_cause_keys(o):
-                recent_rc_counts[rk] = recent_rc_counts.get(rk, 0) + 1
+    # If a recently delivered upstream fix predates stale red runs, trigger wave re-run BEFORE dispatching more fixers.
+    rerun_triggered = False
+    if cinfo.get("post_fix_rerun_needed") and not dry_run and rerun_fn is not None:
+        with contextlib.suppress(Exception):
+            rerun_fn()
+            rerun_triggered = True
 
-    cap = max(0, int(max_concurrent))
-    slots = max(0, cap - len(active_fixers))
+    if debounce.get("debounced"):
+        deferred_wave = [
+            {
+                "key": c["key"],
+                "projects": c["project_slugs"],
+                "reproducer": c["reproducer_slug"],
+                "reason": f"wave_debounced ({debounce['reason']})",
+            }
+            for c in cinfo["clusters"]
+        ]
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "config": cfg,
+            "max_concurrent": cap,
+            "active_fixers": active_fixers_count,
+            "debounce": debounce,
+            "triage": {"ran": False, "used": False, "fallback": False, "reason": "wave_debounced"},
+            "rerun_triggered": rerun_triggered,
+            "slots": cinfo["slots"],
+            "dispatched": [],
+            "skipped_owned": skipped_owned,
+            "skipped_stale": skipped_stale,
+            "skipped_already_attempted": [],
+            "deferred": deferred_wave,
+        }
 
-    # Group unowned red projects by root cause key
-    groups: dict[str, dict[str, Any]] = {}
-    skipped_owned: list[dict[str, Any]] = []
+    # Separate loop-guarded clusters before triage so triage only sees actionable unowned clusters.
+    actionable_clusters: list[dict[str, Any]] = []
     skipped_already_attempted: list[dict[str, Any]] = []
-    for p in state["projects"]:
-        if p["status"] != "active" or p["last_status"] != "fail":
-            continue
-        if stage and p.get("stage") != stage:
-            continue
-        if p.get("owner") is not None:
-            skipped_owned.append({
-                "slug": p["slug"],
-                "order_id": p["owner"]["order_id"],
-                "worker": p["owner"].get("worker") or "",
+    for c in cinfo["clusters"]:
+        if c.get("loop_blocked_reason"):
+            skipped_already_attempted.append({
+                "key": c["key"],
+                "fingerprint": c["fingerprint"],
+                "projects": c["project_slugs"],
+                **({"prior_order_id": c["prior_order_id"]} if c.get("prior_order_id") is not None else {}),
+                **({"prior_status": c["prior_status"]} if c.get("prior_status") is not None else {}),
+                "reason": c["loop_blocked_reason"],
             })
-            continue
-        uid = p.get("last_run_uid") or ""
-        if not uid:
-            continue
-        run_row = conn.execute("SELECT status FROM ci_runs WHERE uid = ?", (uid,)).fetchone()
-        if run_row is not None and str(run_row["status"] or "") == "pass":
-            skipped_owned.append({"slug": p["slug"], "reason": "last_run_uid already pass"})
-            continue
-        fg = p.get("failure_group") or classify_failure_group(p, None, p.get("latest_assertions") or [])
-        if fg.get("skip_sweep"):
-            skipped_owned.append({"slug": p["slug"], "reason": fg.get("label") or fg["key"]})
-            continue
-        key = fg["key"]
-        if key in active_rc_keys:
-            skipped_owned.append({"slug": p["slug"], "reason": f"active fixer for {key}"})
-            continue
-        g = groups.setdefault(key, {
-            "key": key,
-            "kind": fg["kind"],
-            "is_upstream": fg["is_upstream"],
-            "label": fg["label"],
-            "stage": p.get("stage") or "a",
-            "project_slugs": [],
-            "project_names": [],
-            "run_uids": [],
-            "cno_shas": [],
-            "project_shas": [],
-            "local_dirs": [],
-            "failure_lines": [],
-        })
-        g["project_slugs"].append(p["slug"])
-        g["project_names"].append(p["name"])
-        g["run_uids"].append(uid)
-        if p.get("last_cno_sha"):
-            g["cno_shas"].append(str(p["last_cno_sha"]))
-        if p.get("last_project_sha"):
-            g["project_shas"].append(str(p["last_project_sha"]))
-        if p.get("local_dir"):
-            g["local_dirs"].append(p["local_dir"])
-        failed_asserts = [a for a in (p.get("latest_assertions") or []) if not a.get("ok")]
-        for a in failed_asserts[:4]:
-            line = f"- {p['name']} ({p['slug']}): {a['assertion_id']}: {a.get('detail') or ''} (threshold: {a.get('threshold') or ''})"
-            if a.get("fix_cmd"):
-                line += f" | fix: {a['fix_cmd']}"
-            g["failure_lines"].append(line)
-        if not failed_asserts and p.get("last_summary"):
-            g["failure_lines"].append(f"- {p['name']} ({p['slug']}): {p['last_summary']}")
+        else:
+            actionable_clusters.append(c)
 
+    # Stage 1: Optional cheap 1-turn triage pass when len(actionable_clusters) >= triage_threshold.
+    allow_live_triage = (
+        enable_triage
+        and os.environ.get("BOARD_CI_NO_TRIAGE") != "1"
+        and (
+            bool(os.environ.get("BOARD_CI_TRIAGE_CMD"))
+            or os.environ.get("BOARD_CI_TRIAGE_LIVE") == "1"
+            or (not _db_is_temp_path(conn) and not os.environ.get("BOARD_DB"))
+        )
+    )
+    if enable_triage:
+        ordered_groups, triage_meta = run_ci_triage_pass(
+            actionable_clusters,
+            triage_threshold=int(cfg["triage_threshold"]),
+            triage_model=str(cfg["triage_model"] or ""),
+            triage_fn=triage_fn,
+            allow_live_cli=allow_live_triage,
+        )
+    else:
+        ordered_groups = list(actionable_clusters)
+        triage_meta = {"ran": False, "used": False, "fallback": False, "reason": "disabled_by_caller"}
+
+    slots_available = max(0, cap - active_fixers_count)
     dispatched: list[dict[str, Any]] = []
     deferred_cap: list[dict[str, Any]] = []
-    ordered_groups = sorted(groups.values(), key=lambda g: (-len(g["project_slugs"]), g["key"]))
+    cdir = continuo_dir or default_continuo_dir()
+    preview_free_nums = [s["slot_num"] for s in cinfo["slots"] if s["status"] == "free"]
 
     for g in ordered_groups:
-        cno_sha_key = max(g["cno_shas"], default="") or str((state.get("cno") or {}).get("installed_sha") or "")
-        fp = make_fix_fingerprint(g["key"], cno_sha_key, g["project_shas"])
-        if fp in attempted_fp:
-            prev_o = attempted_fp[fp]
-            skipped_already_attempted.append({
-                "key": g["key"],
-                "fingerprint": fp,
-                "projects": g["project_slugs"],
-                "prior_order_id": prev_o.get("id"),
-                "prior_status": prev_o.get("status"),
-                "reason": f"already_attempted_same_sha (Order #{prev_o.get('id')}, status={prev_o.get('status')})",
-            })
-            continue
-        if max_attempts_per_group > 0 and recent_rc_counts.get(g["key"], 0) >= max_attempts_per_group:
-            skipped_already_attempted.append({
-                "key": g["key"],
-                "fingerprint": fp,
-                "projects": g["project_slugs"],
-                "reason": f"attempt_cap_reached ({recent_rc_counts.get(g['key'], 0)}/{max_attempts_per_group} in 24h)",
-            })
-            continue
+        fp = g["fingerprint"]
         if not host_capacity_ok:
-            deferred_cap.append({"key": g["key"], "projects": g["project_slugs"], "reason": "host_at_capacity"})
+            deferred_cap.append({"key": g["key"], "projects": g["project_slugs"], "reproducer": g["reproducer_slug"], "reason": "host_at_capacity"})
             continue
-        if len(dispatched) >= slots:
-            deferred_cap.append({"key": g["key"], "projects": g["project_slugs"], "reason": f"concurrency_cap ({cap})"})
+        if len(dispatched) >= slots_available:
+            deferred_cap.append({"key": g["key"], "projects": g["project_slugs"], "reproducer": g["reproducer_slug"], "reason": f"concurrency_cap ({cap})"})
             continue
 
         proj_str = ", ".join(g["project_names"][:3]) + (f" +{len(g['project_names']) - 3}" if len(g["project_names"]) > 3 else "")
         title = f"Mix CI red ({proj_str} stage {g['stage']}): {g['label']}"[:120]
         ben_words = "\n".join([
-            f"Auto-swept Mix CI red group `{g['key']}` affecting {', '.join(g['project_slugs'])} (stage {g['stage']}):",
+            f"Auto-swept Mix CI red cluster `{g['key']}` (fastest reproducer: {g['reproducer_slug']}; "
+            f"projects: {', '.join(g['project_slugs'])}, stage {g['stage']}):",
             *g["failure_lines"][:10],
         ])
         verify_cmd = " && ".join(
@@ -3056,23 +4613,59 @@ def sweep_ci_fixes(
         )
         deliverable = (
             f"Fix {'upstream cno root cause' if g['is_upstream'] else 'project CI failure'} ({g['label']}) "
-            f"for {proj_str} (stage {g['stage']}), verify green via `{verify_cmd}`."
+            f"starting from fastest sentinel `{g['reproducer_slug']}` for {proj_str} (stage {g['stage']}), "
+            f"verify green via `{verify_cmd}`."
         )
-        note = f"ci-root-cause:{g['key']} ci-fp:{fp} auto-dispatched from ci_run {','.join(g['run_uids'])}"
+        rc_tokens = " ".join(f"ci-root-cause:{rk}" for rk in (g.get("cluster_keys") or [g["key"]]))
+        note = f"{rc_tokens} ci-fp:{fp} repro:{g['reproducer_slug']} auto-dispatched from ci_run {','.join(g['run_uids'])}"
+
+        repro_slug = str(g["reproducer_slug"])
+        slug_part = re.sub(r"[^a-z0-9-]+", "-", repro_slug.lower()).strip("-")[:18] or "mix"
 
         if dry_run:
+            preview_slot_num = preview_free_nums.pop(0) if preview_free_nums else None
+            preview_slot_path = str(fixer_slot_path(preview_slot_num, cfg["slot_root"])) if preview_slot_num is not None else ""
             dispatched.append({
                 "key": g["key"],
+                "cluster_keys": g.get("cluster_keys") or [g["key"]],
                 "fingerprint": fp,
+                "reproducer": repro_slug,
+                "siblings": g.get("sibling_slugs") or [],
                 "projects": g["project_slugs"],
                 "run_uids": g["run_uids"],
                 "title": title,
                 "is_upstream": g["is_upstream"],
+                "slot_num": preview_slot_num,
+                "slot_path": preview_slot_path,
                 "dry_run": True,
                 "order_id": None,
-                "worker": "",
+                "worker": f"w-ci-slot-{preview_slot_num}-{slug_part}" if preview_slot_num is not None else "",
             })
             continue
+
+        # Stage 2: Reserve warm slot atomically (prepare/reset git worktree preserving build/ for upstream fixes).
+        slot_info: dict[str, Any] | None = None
+        if spawn_workers and spawn_fn is not None:
+            slot_info = acquire_fixer_slot(
+                conn,
+                host=host,
+                max_slots=cap,
+                slot_root=cfg["slot_root"],
+                continuo_dir=cdir,
+                cluster_key=g["key"],
+                live_workers=workers,
+                open_order_ids=active_order_ids,
+                prepare_worktree=bool(prepare_worktrees and g["is_upstream"]),
+                lock_dir=lock_dir,
+            )
+            if slot_info is None:
+                deferred_cap.append({
+                    "key": g["key"],
+                    "projects": g["project_slugs"],
+                    "reproducer": repro_slug,
+                    "reason": f"concurrency_cap ({cap} warm slots busy)",
+                })
+                continue
 
         order_id = None
         if order_fn is not None:
@@ -3082,10 +4675,11 @@ def sweep_ci_fixes(
                 deliverable=deliverable,
                 verify_cmd=verify_cmd,
                 room="continuo-mix",
-                note=note,
+                note=note + (f" ci-slot:{slot_info['slot_num']}" if slot_info else ""),
             )
             order_id = created.get("id")
         if order_id is not None:
+            active_order_ids.add(int(order_id))
             ts = now_utc()
             for ruid in g["run_uids"]:
                 conn.execute(
@@ -3093,23 +4687,36 @@ def sweep_ci_fixes(
                     (int(order_id), ts, ruid),
                 )
             conn.commit()
-            attempted_fp[fp] = {"id": order_id, "status": "open"}
-            recent_rc_counts[g["key"]] = recent_rc_counts.get(g["key"], 0) + 1
 
         worker_name = ""
         spawn_err = ""
         if spawn_workers and spawn_fn is not None and order_id is not None:
-            slug_part = re.sub(r"[^a-z0-9-]+", "-", g["project_slugs"][0].lower()).strip("-")[:18] or "mix"
-            worker_short = f"ci-fix-{slug_part}-{order_id}"
-            cdir = continuo_dir or default_continuo_dir()
-            target_dir = str(cdir) if g["is_upstream"] else (g["local_dirs"][0] if g["local_dirs"] else str(cdir))
-            prompt = _build_fixer_prompt(g, int(order_id))
+            snum = slot_info["slot_num"] if slot_info else (len(dispatched) + 1)
+            worker_short = f"ci-slot-{snum}-{slug_part}"
+            if slot_info is not None:
+                conn.execute(
+                    "UPDATE ci_fixer_slots SET worker = ?, order_id = ?, updated_at = ? WHERE host = ? AND slot_num = ?",
+                    (f"w-{worker_short}", int(order_id), now_utc(), host, snum),
+                )
+                conn.commit()
+                slot_info["worker"] = f"w-{worker_short}"
+                slot_info["order_id"] = int(order_id)
+                g["slot"] = slot_info
+
+            if g["is_upstream"] and slot_info is not None and (prepare_worktrees or Path(slot_info["worktree_path"]).is_dir()):
+                target_dir = slot_info["worktree_path"]
+            elif g["is_upstream"]:
+                target_dir = slot_info["worktree_path"] if slot_info is not None else str(cdir)
+            else:
+                target_dir = g["local_dirs"][0] if g["local_dirs"] else str(cdir)
+
+            prompt = _build_fixer_prompt(g, int(order_id), slot=slot_info)
             try:
                 sp = spawn_fn(
                     name=worker_short,
                     order_id=int(order_id),
                     directory=target_dir,
-                    worktree_branch=f"ci-fix-{slug_part}-{order_id}" if g["is_upstream"] else "",
+                    worktree_branch="",
                     prompt=prompt,
                     group=g,
                 )
@@ -3117,14 +4724,25 @@ def sweep_ci_fixes(
                     worker_name = str(sp.get("session") or sp.get("worker") or f"w-{worker_short}")
             except Exception as exc:
                 spawn_err = str(exc)[:200]
+                if slot_info is not None:
+                    release_fixer_slot(conn, host=host, slot_num=slot_info["slot_num"], slot_root=cfg["slot_root"], lock_dir=lock_dir)
+                    slot_info = None
+        elif slot_info is not None and order_id is None:
+            release_fixer_slot(conn, host=host, slot_num=slot_info["slot_num"], slot_root=cfg["slot_root"], lock_dir=lock_dir)
+            slot_info = None
 
         dispatched.append({
             "key": g["key"],
+            "cluster_keys": g.get("cluster_keys") or [g["key"]],
             "fingerprint": fp,
+            "reproducer": repro_slug,
+            "siblings": g.get("sibling_slugs") or [],
             "projects": g["project_slugs"],
             "run_uids": g["run_uids"],
             "title": title,
             "is_upstream": g["is_upstream"],
+            "slot_num": slot_info["slot_num"] if slot_info else None,
+            "slot_path": slot_info["worktree_path"] if slot_info else "",
             "order_id": order_id,
             "worker": worker_name,
             **({"spawn_error": spawn_err} if spawn_err else {}),
@@ -3133,10 +4751,24 @@ def sweep_ci_fixes(
     return {
         "ok": True,
         "dry_run": dry_run,
+        "config": cfg,
         "max_concurrent": cap,
-        "active_fixers": len(active_fixers),
+        "active_fixers": active_fixers_count,
+        "debounce": debounce,
+        "triage": triage_meta,
+        "rerun_triggered": rerun_triggered,
+        "slots": list_fixer_slots(
+            conn,
+            host=host,
+            max_slots=cap,
+            slot_root=cfg["slot_root"],
+            live_workers=workers,
+            open_order_ids=active_order_ids,
+            reconcile=False,
+        ),
         "dispatched": dispatched,
         "skipped_owned": skipped_owned,
+        "skipped_stale": skipped_stale,
         "skipped_already_attempted": skipped_already_attempted,
         "deferred": deferred_cap,
     }
@@ -4522,6 +6154,15 @@ def build_ci_state(
             and not p["last_cno_sha"].startswith(cno_head["origin_sha"][:7])
         ),
     }
+    fixer_cfg = get_ci_fixer_config(conn)
+    fixer_slots = list_fixer_slots(
+        conn,
+        host=local_host,
+        max_slots=fixer_cfg["slots"],
+        slot_root=fixer_cfg["slot_root"],
+        live_workers=workers,
+        reconcile=False,
+    )
     return {
         "cno": cno_head,
         "counts": counts,
@@ -4529,6 +6170,8 @@ def build_ci_state(
         "runs": runs,
         "runners": runner_plan["runners"],
         "ops_worker": ops_worker,
+        "fixer_config": fixer_cfg,
+        "fixer_slots": fixer_slots,
     }
 
 

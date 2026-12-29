@@ -456,6 +456,10 @@ TABLE ci_stage_results (Per-assertion pass/fail rows from `cno check --mix`, syn
   uid, run_uid, project_slug, stage, assertion_id, ok, measured, threshold, unit,
   at_s, detail, fix_cmd, created_at
 
+TABLE ci_fixer_slots (Per-host reusable warm build worktree slots `continuo-ci-slot-1..K` for Mix CI fixers):
+  host, slot_num, worktree_path, status (free|busy), worker, order_id, cluster_key,
+  cno_sha, acquired_at, released_at, updated_at
+
 TABLE watchdog_runs (Hourly deterministic fleet & performance snapshots from `board watchdog`, synced by uid):
   uid, host, status (ok|warn|degraded), checked_at, ci_median_s, ci_p95_s, ci_median_rtf,
   ci_slowest_slug, ci_slowest_s, ci_top_phase, orders_done_24h, orders_stalled,
@@ -805,7 +809,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
 def connect(readonly: bool = False) -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items"}
     if readonly:
         if not path.exists():
             connect(readonly=False).close()
@@ -880,6 +884,8 @@ def save_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
         _, least, most = LIMITS[key]
         if value and not (value.isdecimal() and least <= int(value) <= most):
             raise ValueError(f"Between {least} and {most}")
+    elif key in mix_ci.CI_FIXER_SETTINGS_SPEC:
+        value = mix_ci.validate_ci_fixer_setting(key, value)
     elif key == "mix_hold":
         if len(value) > 300:
             raise ValueError("Up to 300 characters")
@@ -907,7 +913,14 @@ def cmd_setting(args) -> int:
             return 0
         if args.value is None:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (args.key,)).fetchone()
-            val = row["value"] if row else (str(LIMITS[args.key][0]) if args.key in LIMITS else "")
+            if row and row["value"] != "":
+                val = row["value"]
+            elif args.key in LIMITS:
+                val = str(LIMITS[args.key][0])
+            elif args.key in mix_ci.CI_FIXER_DEFAULTS:
+                val = str(mix_ci.CI_FIXER_DEFAULTS[args.key])
+            else:
+                val = ""
             print(val)
             return 0
         save_setting(conn, args.key, args.value)
@@ -4328,9 +4341,11 @@ def _ci_spawn_fixer_worker(
     prompt: str,
     group: dict,
 ) -> dict:
-    expanded_dir = str(Path(directory).expanduser()) if directory else str(Path.home() / "Projects" / "continuo")
+    expanded_dir = str(Path(directory).expanduser()) if directory else str(mix_ci.default_continuo_dir())
     if not Path(expanded_dir).is_dir():
-        expanded_dir = str(Path.home() / "Projects" / "continuo")
+        expanded_dir = str(mix_ci.default_continuo_dir())
+    slot = group.get("slot") if isinstance(group, dict) else None
+    slot_bit = f" warm slot #{slot['slot_num']}" if isinstance(slot, dict) and slot.get("slot_num") else ""
     return spawn_tmux_worker(
         conn,
         name=name,
@@ -4339,7 +4354,7 @@ def _ci_spawn_fixer_worker(
         order_id=order_id,
         tool="agy",
         prompt=prompt,
-        fresh_reason=f"Mix CI auto-fix sweep ({group.get('key') or order_id})",
+        fresh_reason=f"Mix CI fresh 0-token cluster fix{slot_bit} ({group.get('key') or order_id})",
     )
 
 
@@ -4347,7 +4362,13 @@ def _ci_sweep_now(
     conn: sqlite3.Connection,
     *,
     stage: str = "a",
-    max_fixers: int = 2,
+    max_fixers: int | None = None,
+    slots: int | None = None,
+    debounce_s: int | float | None = None,
+    triage_threshold: int | None = None,
+    slot_root: str | None = None,
+    triage_model: str | None = None,
+    enable_triage: bool = True,
     dry_run: bool = False,
     spawn_workers: bool = True,
 ) -> dict:
@@ -4355,17 +4376,28 @@ def _ci_sweep_now(
     w_list = merged_workers(conn, local_workers=local_w)
     o_list = list_orders(conn, reconcile=True)
     cap_ok = True if dry_run else _ci_host_has_fixer_capacity(conn)
+    eff_slots = slots if slots is not None else max_fixers
+    cdir = mix_ci.default_continuo_dir()
+    prep_wt = bool(spawn_workers and not dry_run and cdir.is_dir() and (cdir / ".git").exists())
     return mix_ci.sweep_ci_fixes(
         conn,
         stage=stage,
-        max_concurrent=max_fixers,
+        slots=eff_slots,
+        debounce_s=debounce_s,
+        triage_threshold=triage_threshold,
+        slot_root=slot_root,
+        triage_model=triage_model,
         dry_run=dry_run,
         spawn_workers=spawn_workers,
+        prepare_worktrees=prep_wt,
+        enable_triage=enable_triage,
         host_capacity_ok=cap_ok,
+        host=local_host(),
         orders=o_list,
         workers=w_list,
         order_fn=lambda **kw: _ci_create_order(conn, **kw),
         spawn_fn=(lambda **kw: _ci_spawn_fixer_worker(conn, **kw)) if spawn_workers else None,
+        rerun_fn=(lambda: maybe_auto_rerun_ci()) if not dry_run else None,
     )
 
 
@@ -4512,6 +4544,15 @@ def cmd_ci(args) -> int:
             if runners:
                 r_bits = [f"{r['id']}={'READY' if r.get('ready') else 'wait'}({r.get('reason', '')})" for r in runners]
                 print("  runners: " + " | ".join(r_bits))
+            fcfg = state.get("fixer_config") or {}
+            fslots = state.get("fixer_slots") or []
+            if fcfg:
+                busy_s = sum(1 for s in fslots if s.get("status") == "busy")
+                mdl_bit = f" model={fcfg['triage_model']}" if fcfg.get("triage_model") else ""
+                print(
+                    f"  fixers: slots={busy_s}/{fcfg.get('slots', 3)}  debounce={fcfg.get('debounce_s', 90)}s  "
+                    f"triage>={fcfg.get('triage_threshold', 3)}{mdl_bit}  root={fcfg.get('slot_root', '~/Projects')}"
+                )
             if not state["projects"]:
                 print("  (no projects registered; run `board ci seed`)")
                 return 0
@@ -4657,11 +4698,140 @@ def cmd_ci(args) -> int:
                 print(f"dispatched order #{res.get('order_id')} for {res['run_uid']} ({res.get('failures') or 'already dispatched'})")
             return 0
 
+        if action == "clusters":
+            local_w = list_tmux_workers(conn)
+            w_list = merged_workers(conn, local_workers=local_w)
+            o_list = list_orders(conn, reconcile=True)
+            eff_stage = "" if bool(getattr(args, "all", False)) else (getattr(args, "stage", "a") or "")
+            res = mix_ci.build_ci_clusters(
+                conn,
+                stage=eff_stage,
+                include_owned=bool(getattr(args, "include_owned", False)),
+                orders=o_list,
+                workers=w_list,
+                debounce_s=getattr(args, "debounce_s", None),
+                host=local_host(),
+            )
+            if args.json:
+                print(json.dumps(res))
+                return 0
+            cfg = res["config"]
+            deb = res["debounce"]
+            free_n = sum(1 for s in res["slots"] if s["status"] == "free")
+            print(
+                f"Mix CI clusters  unowned={res['unowned_count']}  active_fixers={res['active_fixers']}/{cfg['slots']}  "
+                f"free_slots={free_n}  debounce={deb['reason']}  triage={'eligible' if res['triage_eligible'] else 'off'}"
+            )
+            if not res["clusters"]:
+                print("  (no failing clusters)")
+            for c in res["clusters"]:
+                sib_txt = f" (+{len(c['sibling_slugs'])}: {', '.join(c['sibling_slugs'][:3])})" if c.get("sibling_slugs") else ""
+                own_txt = f" [owner=#{c['owner']['order_id']}]" if c.get("owned") and c.get("owner") else ""
+                blk_txt = f" [loop-guard: {c['loop_blocked_reason']}]" if c.get("loop_blocked_reason") else ""
+                print(
+                    f"  {c['key']:<36} repro={c['reproducer_slug']} ({c['reproducer_run_s']}s){sib_txt}{own_txt}{blk_txt}"
+                )
+            return 0
+
+        if action == "next":
+            local_w = list_tmux_workers(conn)
+            w_list = merged_workers(conn, local_workers=local_w)
+            o_list = list_orders(conn, reconcile=True)
+            res = mix_ci.get_next_ci_cluster(
+                conn,
+                stage=getattr(args, "stage", "a") or "a",
+                orders=o_list,
+                workers=w_list,
+                debounce_s=getattr(args, "debounce_s", None),
+                host=local_host(),
+            )
+            if bool(getattr(args, "claim", False)) and res.get("has_work") and res.get("cluster"):
+                cl = res["cluster"]
+                cdir = mix_ci.default_continuo_dir()
+                prep_wt = bool(cl.get("is_upstream") and cdir.is_dir() and (cdir / ".git").exists())
+                slot_res = mix_ci.acquire_fixer_slot(
+                    conn,
+                    host=local_host(),
+                    worker=str(getattr(args, "worker", "") or os.environ.get("BOARD_WORKER") or ""),
+                    cluster_key=cl["key"],
+                    live_workers=w_list,
+                    continuo_dir=cdir,
+                    prepare_worktree=prep_wt,
+                )
+                res["claimed_slot"] = slot_res
+            if args.json:
+                print(json.dumps(res))
+                return 0
+            if not res.get("has_work"):
+                print(f"ci next: idle ({res['reason']})")
+                return 0
+            cl = res["cluster"]
+            sib_txt = f" (+{len(cl['sibling_slugs'])} siblings: {', '.join(cl['sibling_slugs'])})" if cl.get("sibling_slugs") else ""
+            print(
+                f"ci next: {cl['key']}  repro={cl['reproducer_slug']} ({cl['reproducer_run_s']}s){sib_txt}  "
+                f"free_slots={res['free_slots']}"
+            )
+            if res.get("claimed_slot"):
+                cs = res["claimed_slot"]
+                print(f"  claimed slot #{cs['slot_num']}: {cs['worktree_path']}")
+            return 0
+
+        if action == "slots":
+            sact = getattr(args, "slot_action", None) or "ls"
+            local_w = list_tmux_workers(conn)
+            w_list = merged_workers(conn, local_workers=local_w)
+            sroot = getattr(args, "slot_root", None)
+            if sact == "release":
+                snum = getattr(args, "slot_num", None)
+                rel = mix_ci.release_fixer_slot(
+                    conn,
+                    host=local_host(),
+                    slot_num=snum,
+                    worker=str(getattr(args, "worker", "") or ""),
+                    reset_worktree=bool(getattr(args, "reset_worktree", False)),
+                    slot_root=sroot,
+                )
+                if args.json:
+                    print(json.dumps({"ok": True, "released": rel}))
+                else:
+                    print(f"released {len(rel)} slot(s): {', '.join(str(x['slot_num']) for x in rel) or 'none'}")
+                return 0
+            if sact == "reset":
+                snum = getattr(args, "slot_num", None)
+                if snum is None:
+                    sys.exit("board ci slots reset: slot number required")
+                cfg = mix_ci.get_ci_fixer_config(conn, slot_root=sroot)
+                spath = mix_ci.fixer_slot_path(int(snum), cfg["slot_root"])
+                info = mix_ci.reset_fixer_slot(spath, mix_ci.default_continuo_dir(), fetch=not bool(getattr(args, "no_fetch", False)))
+                if args.json:
+                    print(json.dumps({"ok": True, "slot_num": int(snum), **info}))
+                else:
+                    print(f"reset slot #{snum} ({info['worktree_path']}) @ {info['cno_sha']} build_preserved={info['build_preserved']}")
+                return 0
+            slots_ls = mix_ci.list_fixer_slots(conn, host=local_host(), slot_root=sroot, live_workers=w_list)
+            cfg = mix_ci.get_ci_fixer_config(conn, slot_root=sroot)
+            if args.json:
+                print(json.dumps({"ok": True, "config": cfg, "slots": slots_ls}))
+                return 0
+            print(f"Mix CI warm slots (K={cfg['slots']}, root={cfg['slot_root']}):")
+            for s in slots_ls:
+                bld = "+build" if s["has_build"] else "-build"
+                ex = "ready" if s["exists"] else "uninit"
+                own = f" order=#{s['order_id']} {s['worker']} [{s['cluster_key']}]" if s["status"] == "busy" else ""
+                print(f"  slot #{s['slot_num']}  {s['status']:<5}  {ex:<6} {bld:<7} {s['worktree_path']}{own}")
+            return 0
+
         if action in ("sweep", "fix-all"):
             res = _ci_sweep_now(
                 conn,
                 stage=getattr(args, "stage", "a") or "",
-                max_fixers=int(getattr(args, "max_fixers", 2)),
+                slots=getattr(args, "slots", None),
+                max_fixers=getattr(args, "max_fixers", None),
+                debounce_s=getattr(args, "debounce_s", None),
+                triage_threshold=getattr(args, "triage_threshold", None),
+                slot_root=getattr(args, "slot_root", None),
+                triage_model=getattr(args, "triage_model", None),
+                enable_triage=not bool(getattr(args, "no_triage", False)),
                 dry_run=bool(getattr(args, "dry_run", False)),
                 spawn_workers=not bool(getattr(args, "no_spawn", False)),
             )
@@ -4671,13 +4841,22 @@ def cmd_ci(args) -> int:
             if args.json:
                 print(json.dumps(res))
             else:
+                deb = res.get("debounce") or {}
+                tri = res.get("triage") or {}
+                deb_bit = f" debounced={deb.get('reason')}" if deb.get("debounced") else ""
+                tri_bit = f" triage={tri.get('input_clusters')}->{tri.get('output_clusters')}" if tri.get("used") else ""
                 print(f"ci sweep: dispatched={len(res['dispatched'])} skipped_owned={len(res['skipped_owned'])} "
+                      f"skipped_stale={len(res.get('skipped_stale') or [])} "
                       f"skipped_attempted={len(res.get('skipped_already_attempted') or [])} "
-                      f"deferred={len(res['deferred'])} (active_fixers={res['active_fixers']}/{res['max_concurrent']})")
+                      f"deferred={len(res['deferred'])} (active_fixers={res['active_fixers']}/{res['max_concurrent']}){deb_bit}{tri_bit}")
                 for d in res["dispatched"]:
                     w_txt = f" @{d['worker']}" if d.get("worker") else ""
                     oid_txt = f"#{d['order_id']}" if d.get("order_id") else "(dry-run)"
-                    print(f"  dispatch {oid_txt}{w_txt} [{d['key']}] -> {', '.join(d['projects'])}")
+                    sl_txt = f" slot#{d['slot_num']}" if d.get("slot_num") else ""
+                    rp_txt = f" repro={d['reproducer']}" if d.get("reproducer") else ""
+                    print(f"  dispatch {oid_txt}{w_txt}{sl_txt} [{d['key']}]{rp_txt} -> {', '.join(d['projects'])}")
+                for sk in (res.get("skipped_stale") or []):
+                    print(f"  skipped-stale [{sk['slug']}] ({sk.get('reason', '')})")
                 for sk in (res.get("skipped_already_attempted") or []):
                     print(f"  skipped-loop-guard [{sk['key']}] ({sk['reason']}) -> {', '.join(sk['projects'])}")
                 for df in res["deferred"]:
@@ -4705,7 +4884,7 @@ def cmd_ci(args) -> int:
                 return 0
             sweep_res = None
             if bool(args.auto_fix) and not bool(args.dry_run):
-                sweep_res = _ci_sweep_now(conn, stage="a", max_fixers=int(os.environ.get("BOARD_CI_MAX_FIXERS", "2") or 2))
+                sweep_res = _ci_sweep_now(conn, stage="a")
             refresh_html_snapshot(conn)
             trigger_bg_sync()
             if not bool(args.dry_run) and any(r.get("status") in ("pass", "fail") for r in runs):
@@ -4891,7 +5070,7 @@ def cmd_ci(args) -> int:
                 )
             )
             if should_sweep:
-                sweep_res = _ci_sweep_now(conn, stage=args.stage or "a", max_fixers=int(os.environ.get("BOARD_CI_MAX_FIXERS", "2") or 2))
+                sweep_res = _ci_sweep_now(conn, stage=args.stage or "a")
             refresh_html_snapshot(conn)
             trigger_bg_sync()
             if not bool(args.dry_run) and any(r.get("status") in ("pass", "fail") for r in runs):
@@ -5157,6 +5336,8 @@ def cmd_order(args) -> int:
                 with contextlib.suppress(ValueError, OSError):
                     write_worker_eta_marker(old_worker, "")
                 _close_tabs_for_worker(conn, old_worker)
+            with contextlib.suppress(Exception):
+                mix_ci.release_fixer_slot(conn, host=local_host(), order_id=oid)
             updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
             refresh_html_snapshot(conn)
             trigger_bg_sync()
@@ -5229,6 +5410,12 @@ def cmd_order(args) -> int:
                 with contextlib.suppress(ValueError, OSError):
                     write_worker_eta_marker(str(row["worker"]).strip(), "")
                 _close_tabs_for_worker(conn, str(row["worker"]).strip())
+            with contextlib.suppress(Exception):
+                mix_ci.release_fixer_slot(conn, host=local_host(), order_id=oid)
+            # When an upstream Mix CI fixer ships, re-run the affected CI wave so sibling red projects clear before next sweep.
+            if any(rk.startswith("upstream:") for rk in mix_ci._order_root_cause_keys(row_to_dict(row))):
+                with contextlib.suppress(Exception):
+                    maybe_auto_rerun_ci()
             updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
             refresh_html_snapshot(conn)
             trigger_bg_sync()
@@ -8302,6 +8489,8 @@ def kill_tmux_worker(conn: sqlite3.Connection, name: str) -> dict:
             for oid in reopened:
                 conn.execute("UPDATE orders SET status = 'open', worker = '', updated_at = ? WHERE id = ? AND status = 'running'", (ts, oid))
     tabs = _close_tabs_for_worker(conn, sess) if (killed or reopened) else {"local": None, "queued_hosts": []}
+    with contextlib.suppress(Exception):
+        mix_ci.release_fixer_slot(conn, host=local_host(), worker=sess)
     refresh_html_snapshot(conn)
     trigger_bg_sync()
     out = {"name": short, "session": sess, "killed": killed, "reopened_orders": reopened, "tabs": tabs}
@@ -12527,9 +12716,8 @@ def maybe_auto_sweep_ci() -> dict | None:
         try:
             if stamp_path.exists() and (time.time() - stamp_path.stat().st_mtime) < min_interval:
                 return None
-            max_fixers = int(os.environ.get("BOARD_CI_MAX_FIXERS", "2") or 2)
             with contextlib.closing(connect()) as c_ci:
-                res = _ci_sweep_now(c_ci, stage="a", max_fixers=max_fixers, dry_run=False, spawn_workers=True)
+                res = _ci_sweep_now(c_ci, stage="a", dry_run=False, spawn_workers=True)
                 if res.get("dispatched"):
                     refresh_html_snapshot(c_ci)
                     trigger_bg_sync()
@@ -14201,9 +14389,35 @@ def build_parser() -> argparse.ArgumentParser:
     ci_fx = cisub.add_parser("fix", help="dispatch bugfix Order for a failing CI run")
     ci_fx.add_argument("run_uid")
     ci_fx.add_argument("--json", action="store_true")
-    ci_sw = cisub.add_parser("sweep", aliases=["fix-all"], help="auto-dispatch & spawn capped fixers for unowned red CI failures (deduped by root cause)")
+    ci_cl = cisub.add_parser("clusters", help="deterministic Stage 0 root-cause clusters + fastest reproducers (0 tokens)")
+    ci_cl.add_argument("--stage", default="a", help="filter by stage (default a)")
+    ci_cl.add_argument("--all", action="store_true", help="include all stages")
+    ci_cl.add_argument("--include-owned", action="store_true", help="include already-owned failure clusters")
+    ci_cl.add_argument("--debounce-s", dest="debounce_s", type=int, default=None, help="override wave debounce window in seconds")
+    ci_cl.add_argument("--json", action="store_true")
+    ci_nx = cisub.add_parser("next", help="single-call highest-priority actionable CI failure cluster + slot availability")
+    ci_nx.add_argument("--stage", default="a", help="filter by stage (default a)")
+    ci_nx.add_argument("--debounce-s", dest="debounce_s", type=int, default=None, help="override wave debounce window in seconds")
+    ci_nx.add_argument("--claim", action="store_true", help="atomically reserve a free warm build worktree slot for the next cluster")
+    ci_nx.add_argument("--worker", default="", help="worker name when using --claim")
+    ci_nx.add_argument("--json", action="store_true")
+    ci_sl = cisub.add_parser("slots", help="inspect, release, or reset reusable warm build worktree slots (continuo-ci-slot-1..K)")
+    ci_sl.add_argument("slot_action", nargs="?", choices=("ls", "release", "reset"), default="ls")
+    ci_sl.add_argument("slot_num", nargs="?", type=int, default=None)
+    ci_sl.add_argument("--worker", default="", help="release slot(s) held by worker name")
+    ci_sl.add_argument("--slot-root", dest="slot_root", default=None, help="override warm slot base directory")
+    ci_sl.add_argument("--reset-worktree", dest="reset_worktree", action="store_true", help="reset worktree to origin/main when releasing")
+    ci_sl.add_argument("--no-fetch", dest="no_fetch", action="store_true", help="skip git fetch when resetting")
+    ci_sl.add_argument("--json", action="store_true")
+    ci_sw = cisub.add_parser("sweep", aliases=["fix-all"], help="Option C 3-stage fixer sweep: wave debounce + clustering + optional triage + warm build slots")
     ci_sw.add_argument("--stage", default="a", help="filter by stage (default a; empty for all)")
-    ci_sw.add_argument("--max-fixers", type=int, default=2, help="max concurrent CI fixer orders (default 2)")
+    ci_sw.add_argument("--slots", type=int, default=None, help="max concurrent warm build slots K (default from setting/env/3)")
+    ci_sw.add_argument("--max-fixers", dest="max_fixers", type=int, default=None, help="alias for --slots")
+    ci_sw.add_argument("--debounce-s", dest="debounce_s", type=int, default=None, help="wave settle debounce window in seconds (default 90)")
+    ci_sw.add_argument("--triage-threshold", dest="triage_threshold", type=int, default=None, help="min unowned clusters before 1-turn triage pass (default 3; 0 disables)")
+    ci_sw.add_argument("--slot-root", dest="slot_root", default=None, help="base directory for continuo-ci-slot-1..K (default ~/Projects)")
+    ci_sw.add_argument("--triage-model", dest="triage_model", default=None, help="optional cheap/fast model override for 1-turn triage pass")
+    ci_sw.add_argument("--no-triage", dest="no_triage", action="store_true", help="skip Stage 1 triage pass")
     ci_sw.add_argument("--dry-run", action="store_true")
     ci_sw.add_argument("--no-spawn", action="store_true", help="open deduped Orders without spawning fixer workers")
     ci_sw.add_argument("--json", action="store_true")
