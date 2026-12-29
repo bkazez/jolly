@@ -982,30 +982,18 @@ def scan_staged_files(root: Path, dest: Path) -> tuple[int, int, list[dict]]:
         sz = dest.stat().st_size
         master = {"rel": dest.relative_to(root).as_posix(), "sub": "", "name": dest.name, "kind": classify_file(dest), "size": sz}
         listed = [master]
-        total_bytes = sz
         if master["kind"] == "video":
             sib = sibling_web_video(dest)
             if sib and sib != dest:
                 try:
                     sib_res = sib.resolve()
                     if sib_res.is_relative_to(root):
-                        sib_sz = sib_res.stat().st_size
-                        sib_rel = sib_res.relative_to(root).as_posix()
-                        master["web_rel"] = sib_rel
-                        listed.append({
-                            "rel": sib_rel,
-                            "sub": "",
-                            "name": sib_res.name,
-                            "kind": "video",
-                            "size": sib_sz,
-                            "web_preview_for": master["rel"],
-                        })
-                        total_bytes += sib_sz
+                        master["web_rel"] = sib_res.relative_to(root).as_posix()
                 except OSError:
                     pass
             elif is_web_playable_mp4(dest):
                 master["web_ok"] = True
-        return total_bytes, len(listed), listed
+        return sz, len(listed), listed
     total_bytes, total_count, listed = 0, 0, []
     for cur_dir, dirs, files in os.walk(dest):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_NAMES and not d.startswith("."))
@@ -1029,8 +1017,17 @@ def scan_staged_files(root: Path, dest: Path) -> tuple[int, int, list[dict]]:
                     "kind": kind,
                     "size": sz,
                 }
-                if kind == "video" and not fpath.name.lower().endswith(".web.mp4") and is_web_playable_mp4(fpath):
-                    entry["web_ok"] = True
+                if kind == "video" and not fpath.name.lower().endswith(".web.mp4"):
+                    sib = sibling_web_video(fpath)
+                    if sib and sib != fpath:
+                        try:
+                            sib_res = sib.resolve()
+                            if sib_res.is_relative_to(root):
+                                entry["web_rel"] = sib_res.relative_to(root).as_posix()
+                        except OSError:
+                            pass
+                    elif is_web_playable_mp4(fpath):
+                        entry["web_ok"] = True
                 listed.append(entry)
     _link_web_video_previews(listed)
     mark_same_music(root, listed)

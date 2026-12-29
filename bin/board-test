@@ -864,31 +864,45 @@ with tempfile.TemporaryDirectory() as tmp:
                 with urllib.request.urlopen(req_web_rng, timeout=5) as resp:
                     check("board serve /files?web=1 supports HTTP Range 206", resp.status == 206 and resp.read() == b"ftyp")
 
-                # Deterministic process fix (#6030): board share auto-creates & verifies sibling .web.mp4 for .mov+PCM
-                # (including Unicode filenames) and does NOT duplicate-encode an already-web-playable .mp4.
+                # Deterministic process fix (#6030, #7024): board share auto-creates & verifies hidden
+                # .web-previews/<stem>.web.mp4 for .mov+PCM (zero visible .mp4 duplicate beside .mov in Finder),
+                # and does NOT duplicate-encode an already-web-playable .mp4 (even if moov metadata has major_brand=qt).
                 mov_files = sh_mov["attachment"]["files"]
                 mov_master_entry = next((f for f in mov_files if f["name"] == "clip.mov"), {})
-                mov_preview_entry = next((f for f in mov_files if f["name"] == "clip.web.mp4"), {})
-                mov_preview_disk = Path(sh_mov["attachment"]["abs_path"]).with_name("clip.web.mp4")
+                mov_abs = Path(sh_mov["attachment"]["abs_path"])
+                mov_preview_disk = mov_abs.parent / ".web-previews" / "clip.web.mp4"
+                mov_visible_dup = mov_abs.with_name("clip.web.mp4")
                 sys.path.insert(0, str(BOARD.parent.parent / "front"))
                 import front as _front_vid_mod
-                check("board share auto-generates verified sibling .web.mp4 for .mov+PCM and links web_rel/web_preview_for",
+                check("board share auto-generates verified hidden .web-previews/<stem>.web.mp4 for .mov+PCM with zero visible .mp4 duplicate",
                       mov_preview_disk.is_file()
+                      and not mov_visible_dup.exists()
+                      and len(mov_files) == 1
                       and _front_vid_mod.is_web_playable_mp4(mov_preview_disk)
-                      and mov_master_entry.get("web_rel") == mov_preview_entry.get("rel")
-                      and mov_preview_entry.get("web_preview_for") == mov_master_entry.get("rel"),
-                      json.dumps({"files": mov_files, "disk": mov_preview_disk.is_file()}))
-                # Bidirectional control: sharing an already-web-playable .mp4 creates NO duplicate .web.mp4 sibling
+                      and str(mov_master_entry.get("web_rel") or "").endswith("/.web-previews/clip.web.mp4"),
+                      json.dumps({"files": mov_files, "hidden": mov_preview_disk.is_file(), "vis": mov_visible_dup.exists()}))
+                # Bidirectional control: sharing an already-web-playable .mp4 (including one whose moov tags
+                # carry copied QuickTime major_brand=qt while ftyp is isom) creates NO duplicate .web.mp4 preview
                 clean_mp4 = Path(tmp) / "already_clean.mp4"
-                shutil.copy2(mov_preview_disk, clean_mp4)
+                subprocess.run([
+                    ffmpeg_bin, "-nostdin", "-v", "error", "-y",
+                    "-i", str(mov_preview_disk), "-c", "copy",
+                    "-movflags", "+faststart+use_metadata_tags",
+                    "-metadata", "major_brand=qt  ",
+                    str(clean_mp4),
+                ], check=True)
                 sh_mp4 = json.loads(run(
                     srv_env, "share", str(clean_mp4), "-b", "continuo", "--to", "",
                     "--not-a-mix", "clean mp4 control", "--json",
                 ).stdout)
                 mp4_files = sh_mp4["attachment"]["files"]
-                mp4_dup_disk = Path(sh_mp4["attachment"]["abs_path"]).with_name("already_clean.web.mp4")
-                check("board share skips duplicate encoding for an already web-playable H.264/AAC/+faststart .mp4",
-                      not mp4_dup_disk.exists() and len(mp4_files) == 1 and not mp4_files[0].get("web_rel"),
+                mp4_abs = Path(sh_mp4["attachment"]["abs_path"])
+                mp4_dup_disk = mp4_abs.parent / ".web-previews" / "already_clean.web.mp4"
+                mp4_vis_dup = mp4_abs.with_name("already_clean.web.mp4")
+                check("board share skips duplicate encoding for an already web-playable H.264/AAC/+faststart .mp4 even with qt metadata tag",
+                      not mp4_dup_disk.exists() and not mp4_vis_dup.exists()
+                      and len(mp4_files) == 1 and not mp4_files[0].get("web_rel")
+                      and mp4_files[0].get("web_ok") is True,
                       json.dumps({"files": mp4_files, "dup": mp4_dup_disk.exists()}))
 
                 # Unicode .mov + /api/open-finder (local OK, missing 404, remote IP 400)
@@ -898,8 +912,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     srv_env, "share", str(uni_mov), "-b", "continuo", "--to", "",
                     "--not-a-mix", "unicode mov test", "--json",
                 ).stdout)
-                uni_pv = next((f for f in sh_uni["attachment"]["files"] if f["name"].endswith(".web.mp4")), None)
-                uni_pv_url = f"http://127.0.0.1:{port}/files/{urllib.parse.quote(uni_pv['rel'])}" if uni_pv else ""
+                uni_master = next((f for f in sh_uni["attachment"]["files"] if f["name"].endswith(".mov")), None)
+                uni_pv_rel = (uni_master or {}).get("web_rel") or ""
+                uni_pv_url = f"http://127.0.0.1:{port}/files/{urllib.parse.quote(uni_pv_rel)}" if uni_pv_rel else ""
                 uni_pv_status = 0
                 uni_pv_ct = ""
                 if uni_pv_url:
@@ -934,11 +949,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     urllib.request.urlopen(req_of_rem, timeout=5)
                 except urllib.error.HTTPError as err:
                     of_remote_code = err.code
-                check("Unicode .mov gets playable .web.mp4 (Range 206) and /api/open-finder handles Unicode locally while rejecting missing (404) and remote (400)",
-                      bool(uni_pv) and uni_pv_status == 206 and uni_pv_ct == "video/mp4"
+                check("Unicode .mov gets playable hidden .web.mp4 (Range 206) and /api/open-finder handles Unicode locally while rejecting missing (404) and remote (400)",
+                      bool(uni_pv_rel) and uni_pv_status == 206 and uni_pv_ct == "video/mp4"
                       and of_ok.get("ok") is True and "Fauré Requiem — Libera me.mov" in of_ok.get("path", "")
                       and of_miss_code == 404 and of_remote_code == 400,
-                      json.dumps({"pv": uni_pv, "st": uni_pv_status, "ct": uni_pv_ct, "of_ok": of_ok, "miss": of_miss_code, "rem": of_remote_code}))
+                      json.dumps({"pv": uni_pv_rel, "st": uni_pv_status, "ct": uni_pv_ct, "of_ok": of_ok, "miss": of_miss_code, "rem": of_remote_code}))
 
                 # Comprehensive codec/container torture matrix: ProRes .mov, non-faststart .mp4, HDR HLG 10-bit odd-dim .mov,
                 # plus board repair-videos + peer import_jsonl upgrade + fail-closed corrupt .mov rejection (#6432).
@@ -1013,7 +1028,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 subprocess.run([str(BOARD), "import"], input=pre_export, env=peer_env, text=True, capture_output=True, check=True)
                 dry_rep = json.loads(run(srv_env, "repair-videos", "--post", str(hist_post["id"]), "--dry-run", "--json").stdout)
                 did_rep = json.loads(run(srv_env, "repair-videos", "--post", str(hist_post["id"]), "--json").stdout)
-                hist_pv = hist_dir / "Fauré — Historical.web.mp4"
+                hist_pv = hist_dir / ".web-previews" / "Fauré — Historical.web.mp4"
                 post_export = run(srv_env, "export").stdout
                 subprocess.run([str(BOARD), "import"], input=post_export, env=peer_env, text=True, capture_output=True, check=True)
                 with sqlite3.connect(peer_db) as _pc:

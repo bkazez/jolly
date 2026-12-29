@@ -115,23 +115,43 @@ MEDIA_MIME_TYPES = {
 }
 
 
+WEB_PREVIEW_DIR = ".web-previews"
+
+
 def web_preview_rel(rel: str) -> str:
-    """Canonical relative path for a video's sibling browser-playable `.web.mp4` preview."""
+    """Canonical relative path for a video's hidden browser-playable `.web.mp4` preview."""
     clean = unquote(rel).lstrip("/")
     if not clean or clean.lower().endswith(".web.mp4"):
         return clean
     p = Path(clean)
-    return p.with_name(f"{p.stem}.web.mp4").as_posix()
+    return (p.parent / WEB_PREVIEW_DIR / f"{p.stem}.web.mp4").as_posix()
 
 
 def sibling_web_video(target: Path) -> Path | None:
-    """Return an existing verified-style sibling `<stem>.web.mp4` preview if present."""
+    """Return an existing verified-style `.web.mp4` preview if present
+    (hidden `.web-previews/<stem>.web.mp4` preferred, legacy visible sibling fallback)."""
     if target.name.lower().endswith(".web.mp4"):
         return target if target.is_file() and target.stat().st_size > 0 else None
-    cand = target.with_name(f"{target.stem}.web.mp4")
-    if cand.is_file() and cand.stat().st_size > 0:
-        return cand
+    for cand in (
+        target.parent / WEB_PREVIEW_DIR / f"{target.stem}.web.mp4",
+        target.with_name(f"{target.stem}.web.mp4"),
+    ):
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
     return None
+
+
+def mp4_ftyp_major_brand(path: Path) -> str:
+    """Read the actual ISOBMFF `ftyp` box major brand (bytes 8..12) directly from the file,
+    immune to copied QuickTime metadata tags (`major_brand=qt  `) inside `moov`."""
+    try:
+        with path.open("rb") as f:
+            hdr = f.read(12)
+            if len(hdr) >= 12 and hdr[4:8] == b"ftyp":
+                return hdr[8:12].decode("ascii", "ignore").strip().lower()
+    except OSError:
+        pass
+    return ""
 
 
 def mp4_has_faststart(path: Path) -> bool:
@@ -261,7 +281,8 @@ def is_web_playable_mp4(path: Path) -> bool:
         if info:
             fmt = info.get("format") or {}
             fmt_names = {s.strip() for s in str(fmt.get("format_name") or "").split(",") if s.strip()}
-            major = str((fmt.get("tags") or {}).get("major_brand") or "").strip().lower()
+            ftyp_brand = mp4_ftyp_major_brand(path)
+            major = ftyp_brand or str((fmt.get("tags") or {}).get("major_brand") or "").strip().lower()
             v, a = _primary_av_streams(info)
             ok = ("mp4" in fmt_names) and (not major.startswith("qt")) and _video_stream_web_safe(v) and _audio_stream_web_safe(a)
     with _WEB_PLAYABLE_CACHE_GUARD:
@@ -339,7 +360,7 @@ def ensure_web_playable_mp4(target: Path, dest: Path | None = None) -> Path | No
         return target if is_web_playable_mp4(target) else None
     if target.suffix.lower() == ".mp4" and is_web_playable_mp4(target):
         return None
-    out = dest or target.with_name(f"{target.stem}.web.mp4")
+    out = dest or (target.parent / WEB_PREVIEW_DIR / f"{target.stem}.web.mp4")
     try:
         if out.is_file() and out.stat().st_size > 0 and out.stat().st_mtime_ns >= target.stat().st_mtime_ns and is_web_playable_mp4(out):
             return out
@@ -513,6 +534,9 @@ class Board:
                 continue
             for a in p.get("attachments", []):
                 for f in a.get("files", []):
+                    web_rel = f.get("web_rel") or ""
+                    if web_rel and not (self.files / web_rel).exists():
+                        previews.append(web_rel)
                     rel = f.get("rel") or ""
                     if not rel or (self.files / rel).exists():
                         continue
