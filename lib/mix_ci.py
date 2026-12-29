@@ -518,13 +518,29 @@ def _list_local_processes() -> list[tuple[int, int, str]]:
     return procs
 
 
+_INTERPRETER_RE = re.compile(r"(?:python[\d.]*|bash|zsh|sh)", re.I)
+
+
+def _process_program(args: str) -> str:
+    """Name of the program a `ps` args line runs, looking through an interpreter to its script."""
+    tokens = args.split()
+    program = os.path.basename(tokens[0]) if tokens else ""
+    if _INTERPRETER_RE.fullmatch(program) and len(tokens) > 1 and not tokens[1].startswith("-"):
+        program = os.path.basename(tokens[1])
+    return program
+
+
 def _kill_orphan_ci_processes(
     uids: set[str],
     *,
     ps_fn: Callable[[], list[tuple[int, int, str]]] | None = None,
     kill_fn: Callable[[int, int], None] | None = None,
 ) -> list[int]:
-    """Terminate local cno/simq processes carrying any reaped/aborted CI run uid."""
+    """Terminate local cno/simq processes carrying any reaped/aborted CI run uid.
+
+    Matches the program, never words in its arguments: an agent's prompt sits on its command line,
+    and one that named an aborted run got the agent itself killed.
+    """
     targets = {u.strip() for u in uids if u and u.strip()}
     if not targets:
         return []
@@ -534,18 +550,9 @@ def _kill_orphan_ci_processes(
     for pid, _ppid, args in (ps_fn or _list_local_processes)():
         if pid <= 1 or pid in (my_pid, my_ppid):
             continue
-        if "board-test" in args:
+        if _process_program(args) not in ("cno", "simq"):
             continue
         if not any(u in args for u in targets):
-            continue
-        is_ci_proc = (
-            "board-mix-ci/renders/" in args
-            or "cno " in args
-            or "/cno " in args
-            or "simq " in args
-            or "/simq " in args
-        )
-        if not is_ci_proc:
             continue
         matched.append(pid)
     if not matched:
