@@ -2802,16 +2802,18 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
         # Upgrade origin/main so the newly pulled bin/board knows `future_send_v2` during `_drain-actions`
         (up_work / "bin" / "board").write_text("#!/usr/bin/env python3\n" + textwrap.dedent(f"""\
             import json, os, sqlite3, sys
+            from datetime import datetime, timezone
             from pathlib import Path
             db = os.environ["BOARD_DB"]
             conn = sqlite3.connect(db)
             conn.row_factory = sqlite3.Row
             out = []
+            ts_done = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             with conn:
                 for r in conn.execute("SELECT uid, kind FROM remote_actions WHERE done_at IS NULL AND kind = 'future_send_v2'"):
                     Path({str(up_order_log)!r}).open("a").write("future_send_v2\\n")
                     res = {{"ok": True, "handled_by": "upgraded_board"}}
-                    conn.execute("UPDATE remote_actions SET done_at = '2026-12-28T02:00:00Z', result_json = ? WHERE uid = ?", (json.dumps(res), r["uid"]))
+                    conn.execute("UPDATE remote_actions SET done_at = ?, result_json = ? WHERE uid = ?", (ts_done, json.dumps(res), r["uid"]))
                     out.append({{"uid": r["uid"], "kind": r["kind"], "result": res}})
             print(json.dumps(out))
         """))
@@ -2822,11 +2824,12 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
 
         # Control: first sync ONLY `future_send_v2` (no self_update) -> must remain pending (done_at IS NULL)
         fut_uid = "homebase-futsend000001"
+        fut_created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
         hb_db_p = Path(hb_env["BOARD_DB"])
         with contextlib.closing(sqlite3.connect(hb_db_p)) as hc, hc:
             hc.execute(
                 "INSERT INTO remote_actions (uid, target_host, kind, payload_json, created_at, done_at, result_json) VALUES (?, ?, ?, ?, ?, NULL, NULL)",
-                (fut_uid, "peer-laptop", "future_send_v2", "{}", "2026-12-27T17:00:00Z"),
+                (fut_uid, "peer-laptop", "future_send_v2", "{}", fut_created),
             )
         lap_up_env = {**lap_env, "BOARD_SELF_UPDATE_REPO": str(up_peer)}
         ex_u1 = run(hb_env, "_sync-exchange", stdin=run(lap_up_env, "export").stdout).stdout
