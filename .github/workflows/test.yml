@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: brew install tmux ffmpeg
+        run: brew install tmux ffmpeg rsync rsync
       - name: Run test suites
         run: |
           ./bin/tab-title-test
