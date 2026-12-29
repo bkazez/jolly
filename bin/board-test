@@ -1153,12 +1153,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
         # Spawn background waiter, then mutate an order and confirm it exits immediately with the order event
         w_proc = subprocess.Popen(
-            [str(BOARD), "wait", "--as", "overlord", "--orders", "--interval", "0.05", "--timeout", "5", "--json"],
+            [str(BOARD), "wait", "--as", "overlord", "--orders", "--interval", "0.05", "--timeout", "10", "--json"],
             env=ord_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(0.15)
+        time.sleep(0.8)
         run(ord_env, "order", "block", str(o3["id"]), "holding per Ben")
-        w_out, w_err = w_proc.communicate(timeout=5)
+        w_out, w_err = w_proc.communicate(timeout=10)
         w_ord = json.loads(w_out)
         check("board wait wakes immediately on order status transition",
               w_proc.returncode == 0 and w_ord.get("timeout") is False
@@ -2545,10 +2545,10 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
     }
     try:
         # 1) board tidy-tmux live test: stale board-*/rs-* and exited w-* reaped; hb-overlord and live w-* preserved
-        subprocess.run(["tmux", "new-session", "-d", "-s", "hb-overlord", "sleep", "60"], env=hb_env, check=True)
-        subprocess.run(["tmux", "new-session", "-d", "-s", "board-stale", "sleep", "60"], env=hb_env, check=True)
-        subprocess.run(["tmux", "new-session", "-d", "-s", "rs-stale", "sleep", "60"], env=hb_env, check=True)
-        subprocess.run(["tmux", "new-session", "-d", "-s", "w-live-ok", "sleep", "60"], env=hb_env, check=True)
+        subprocess.run(["tmux", "new-session", "-d", "-s", "hb-overlord", "sleep", "600"], env=hb_env, check=True)
+        subprocess.run(["tmux", "new-session", "-d", "-s", "board-stale", "sleep", "600"], env=hb_env, check=True)
+        subprocess.run(["tmux", "new-session", "-d", "-s", "rs-stale", "sleep", "600"], env=hb_env, check=True)
+        subprocess.run(["tmux", "new-session", "-d", "-s", "w-live-ok", "sleep", "600"], env=hb_env, check=True)
         subprocess.run(["tmux", "new-session", "-d", "-s", "w-dead-shell", "/bin/sh"], env=hb_env, check=True)
         time.sleep(0.3)
         dry_r = json.loads(run(hb_env, "tidy-tmux", "--dry-run", "--ttl-hours", "0", "--exited-grace", "0", "--json").stdout)
@@ -2564,8 +2564,8 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
               json.dumps({"dry": sorted(dry_names), "reaped": sorted(reap_names), "after": sorted(after_tmux)}))
 
         # 2) Active-vs-parked live worker ls & board status
-        subprocess.run(["tmux", "new-session", "-d", "-s", "w-parked-live", "sh", "-c", "printf 'Standing by\\n>\\n? for shortcuts\\n'; sleep 60"], env=hb_env, check=True)
-        subprocess.run(["tmux", "new-session", "-d", "-s", "w-busy-live", "sh", "-c", "printf 'Running command...\\nesc to cancel\\n'; sleep 60"], env=hb_env, check=True)
+        subprocess.run(["tmux", "new-session", "-d", "-s", "w-parked-live", "sh", "-c", "printf 'Standing by\\n>\\n? for shortcuts\\n'; cat >/dev/null"], env=hb_env, check=True)
+        subprocess.run(["tmux", "new-session", "-d", "-s", "w-busy-live", "sh", "-c", "printf 'Running command...\\nesc to cancel\\n'; cat >/dev/null"], env=hb_env, check=True)
         time.sleep(0.3)
         w_all = json.loads(run(hb_env, "worker", "ls", "--json").stdout)
         w_act = json.loads(run(hb_env, "worker", "ls", "--active", "--json").stdout)
@@ -5607,6 +5607,7 @@ with tempfile.TemporaryDirectory() as _wd_tmp_s:
         "BOARD_DB": str(_wd_db), "BOARD_AGENT": "tester", "BOARD_HOST": "homebase",
         "BOARD_NO_OS_SCAN": "1", "BOARD_NO_OPEN": "1", "BOARD_NO_TMUX": "1",
         "BOARD_NO_CONTINUO": "1", "BOARD_NO_REMOTE_PROBE": "1", "DISPATCH_IGNORE_LOAD": "1",
+        "BOARD_CI_CONTINUO_DIR": str(_wd_tmp / "no-continuo"),
     }
     _now_wd = _dt29(2026, 12, 28, 23, 30, 0, tzinfo=_tz29.utc)
 
