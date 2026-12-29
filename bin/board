@@ -82,7 +82,19 @@ STATE_SHARE_DIR = Path("~/.local/state/board/shared").expanduser()
 DESKTOP_SHARE_DIR = Path("~/Desktop/From Agents").expanduser()
 DEFAULT_SHARE_DIR = STATE_SHARE_DIR
 TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "lib" / "board.html"
-PAGE_SCRIPTS = {
+WEB_DIR = TEMPLATE_PATH.parent / "web"
+# Inline sources in the same order and script scope for live, published and offline boards.
+PAGE_ASSETS = {
+    "__BOARD_CSS__\n": WEB_DIR / "board.css",
+    "__ATTACHMENTS_JS__\n": WEB_DIR / "attachments.js",
+    "__MARKDOWN_JS__\n": WEB_DIR / "markdown.js",
+    "__SETTINGS_JS__\n": WEB_DIR / "settings.js",
+    "__CHAT_JS__\n": WEB_DIR / "chat.js",
+    "__WORKERS_JS__\n": WEB_DIR / "workers.js",
+    "__REFRESH_JS__\n": WEB_DIR / "refresh.js",
+    "__NAVIGATION_JS__\n": WEB_DIR / "navigation.js",
+    "__PLAYBACK_JS__\n": WEB_DIR / "playback.js",
+    "__VIEWPORT_JS__\n": WEB_DIR / "viewport.js",
     "__SMOOTH_CORNERS__": TEMPLATE_PATH.with_name("smooth-corners.js"),
     "__DICTATION__": TEMPLATE_PATH.with_name("dictation.js"),
 }
@@ -12107,7 +12119,7 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
     return {
         "generated_at": now_utc(),
         "version": db_version_token(),
-        "page": format(zlib.crc32(b"".join(p.read_bytes() for p in (TEMPLATE_PATH, *PAGE_SCRIPTS.values()))), "x"),
+        "page": format(zlib.crc32(b"".join(p.read_bytes() for p in (TEMPLATE_PATH, *PAGE_ASSETS.values()))), "x"),
         "share_dir": str(share_root()),
         "is_keeper": is_keeper_host(),
         "continuo_review_url": continuo_review_base_url(),
@@ -12132,8 +12144,8 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
 
 def page_template() -> str:
     tpl = TEMPLATE_PATH.read_text()
-    for mark, script in PAGE_SCRIPTS.items():
-        tpl = tpl.replace(mark, script.read_text())
+    for mark, asset in PAGE_ASSETS.items():
+        tpl = tpl.replace(mark, asset.read_text())
     return tpl
 
 

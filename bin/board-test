@@ -2373,16 +2373,16 @@ with tempfile.TemporaryDirectory() as stmp:
 
     # Privacy check: OSS files must stay generic and never hardcode personal Wi-Fi / location heuristics
     repo_root = BOARD.parent.parent
-    oss_blobs = "\n".join(
+    oss_blobs = load_board_module().page_template() + "\n".join(
         (repo_root / rel).read_text(errors="ignore")
-        for rel in ("bin/board", "lib/board.html", "lib/publish.py", "front/front.py")
+        for rel in ("bin/board", "lib/publish.py", "front/front.py")
     )
     check("OSS board files contain zero personal Wi-Fi or hardcoded personal script logic",
           "getairportnetwork" not in oss_blobs and "home_ssid" not in oss_blobs.lower(),
           "personal location/Wi-Fi heuristic leaked into OSS files")
 
     # Two-font-size design invariant (#6208, #6266): lib/board.html defines strictly 2 tokens (--font-size + --font-size-sm) and zero extra literal font-size / font shorthand sizes
-    board_html_src = (repo_root / "lib/board.html").read_text(encoding="utf-8")
+    board_html_src = load_board_module().page_template()
     _allowed_fs_tokens = ("inherit", "var(--font-size)", "var(--font-size-sm)")
     def _find_rogue_font_sizes(src: str) -> list[str]:
         rogues = []
@@ -3685,7 +3685,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                     finally:
                         mci.SEED_PROJECTS[:] = orig_seeds
                     proj_after_reseed = mci.get_project(cr, "auto-prom")
-                board_html_src = (BOARD.parent.parent / "lib" / "board.html").read_text()
+                board_html_src = load_board_module().page_template()
                 check("board ci tick auto-promotes pending-remote -> active on GitHub push, rate-limits probes, and never demotes on re-seed",
                       runs_missing == [] and st_missing == "pending-remote"
                       and prom_empty == [] and st_empty == "pending-remote"
@@ -6157,7 +6157,7 @@ with tempfile.TemporaryDirectory() as qtmp:
         q_srv.wait(timeout=5)
 
     # board.html no longer contains 'Move to homebase on handoff' or act-migrate-row
-    board_html_txt = (repo_root / "lib" / "board.html").read_text()
+    board_html_txt = load_board_module().page_template()
     check("lib/board.html omits 'Move to homebase on handoff' and act-migrate-row",
           "Move to homebase on handoff" not in board_html_txt and "act-migrate-row" not in board_html_txt)
     check("lib/board.html uses compact single-line reply indicator, reply-while-reading controls, and never auto-targets older threads (#6738/#6746/#6748)",
