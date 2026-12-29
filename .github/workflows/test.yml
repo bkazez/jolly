@@ -20,6 +20,7 @@ jobs:
           ./bin/self-resume-test
           ./bin/trust-test
           ./bin/worker-rollover-test
+          ./bin/worker-launch-test
           ./bin/simq-test
           ./bin/mix-showcase-test
           ./bin/board-test
