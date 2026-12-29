@@ -1,4 +1,4 @@
-"""The board's page on a server that is always up. BuildHost, busy with builds, pushes it the posts and files and
+"""The board's page on a server that is always up. Homebase, busy with builds, pushes it the posts and files and
 carries out what Ben does here; the page itself never waits for homebase. Everything is behind a cookie that only
 homebase's own page, reachable on Ben's tailnet alone, can hand out."""
 from __future__ import annotations
@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -59,9 +60,14 @@ def send_bytes(h: BaseHTTPRequestHandler, code: int, ctype: str, data: bytes, he
 
 _VIDEO_LOCKS_GUARD = threading.Lock()
 _VIDEO_LOCKS: dict[str, threading.Lock] = {}
+_WEB_PLAYABLE_CACHE_GUARD = threading.Lock()
+_WEB_PLAYABLE_CACHE: dict[tuple[str, int, int], bool] = {}
+_FFMPEG_FILTERS_CACHE: set[str] | None = None
 
 
 def _find_tool(name: str) -> str | None:
+    if name in ("ffmpeg", "ffprobe") and os.environ.get("BOARD_NO_FFMPEG") == "1":
+        return None
     if found := shutil.which(name):
         return found
     for prefix in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
@@ -71,14 +77,290 @@ def _find_tool(name: str) -> str | None:
     return None
 
 
-def web_video_path(target: Path) -> Path:
-    """Return a cached browser-playable MP4 (H.264 yuv420p + AAC + faststart) for .mov/.mkv/.m4v masters,
-    stream-copying H.264 video when already browser-safe so remuxing PCM audio takes <1s. Falls back to
-    target unchanged if ffmpeg is unavailable (e.g. slim container)."""
-    if target.suffix.lower() not in (".mov", ".mkv", ".m4v"):
-        return target
+def _ffmpeg_has_filter(name: str) -> bool:
+    global _FFMPEG_FILTERS_CACHE
     ffmpeg = _find_tool("ffmpeg")
     if not ffmpeg:
+        return False
+    if _FFMPEG_FILTERS_CACHE is None:
+        found: set[str] = set()
+        try:
+            p = subprocess.run([ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=10, check=False)
+            if p.returncode == 0:
+                for line in p.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 2 and all(c in ".TSC" for c in parts[0]):
+                        found.add(parts[1])
+        except Exception:
+            pass
+        _FFMPEG_FILTERS_CACHE = found
+    return name in _FFMPEG_FILTERS_CACHE
+
+
+MEDIA_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".aif": "audio/aiff",
+    ".aiff": "audio/aiff",
+}
+
+
+def web_preview_rel(rel: str) -> str:
+    """Canonical relative path for a video's sibling browser-playable `.web.mp4` preview."""
+    clean = unquote(rel).lstrip("/")
+    if not clean or clean.lower().endswith(".web.mp4"):
+        return clean
+    p = Path(clean)
+    return p.with_name(f"{p.stem}.web.mp4").as_posix()
+
+
+def sibling_web_video(target: Path) -> Path | None:
+    """Return an existing verified-style sibling `<stem>.web.mp4` preview if present."""
+    if target.name.lower().endswith(".web.mp4"):
+        return target if target.is_file() and target.stat().st_size > 0 else None
+    cand = target.with_name(f"{target.stem}.web.mp4")
+    if cand.is_file() and cand.stat().st_size > 0:
+        return cand
+    return None
+
+
+def mp4_has_faststart(path: Path) -> bool:
+    """Return True iff the MP4/ISOBMFF file places its `moov` atom before `mdat`."""
+    try:
+        size_total = path.stat().st_size
+        if size_total < 16:
+            return False
+        with path.open("rb") as f:
+            pos = 0
+            while pos + 8 <= size_total:
+                f.seek(pos)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    return False
+                box_size = int.from_bytes(hdr[:4], "big")
+                box_type = hdr[4:8]
+                if box_type == b"moov":
+                    return True
+                if box_type == b"mdat":
+                    return False
+                if box_size == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        return False
+                    box_size = int.from_bytes(ext, "big")
+                elif box_size == 0:
+                    return False
+                if box_size < 8:
+                    return False
+                pos += box_size
+    except OSError:
+        return False
+    return False
+
+
+def probe_video_streams(path: Path) -> dict | None:
+    """Run ffprobe on a video file and return parsed format + streams JSON, or None."""
+    ffprobe = _find_tool("ffprobe")
+    if not ffprobe or not path.is_file():
+        return None
+    try:
+        p = subprocess.run(
+            [ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        if p.returncode != 0:
+            return None
+        data = json.loads(p.stdout or "{}")
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _primary_av_streams(info: dict | None) -> tuple[dict | None, dict | None]:
+    streams = (info or {}).get("streams") or []
+    v = next(
+        (s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")),
+        None,
+    )
+    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    return v, a
+
+
+def _is_hdr_video_stream(v: dict | None) -> bool:
+    if not v:
+        return False
+    trc = str(v.get("color_transfer") or "").strip().lower()
+    prim = str(v.get("color_primaries") or "").strip().lower()
+    return trc in ("arib-std-b67", "smpte2084", "smpte-st-2084") or prim == "bt2020"
+
+
+def _video_stream_web_safe(v: dict | None) -> bool:
+    if not v or v.get("codec_name") != "h264" or v.get("pix_fmt") != "yuv420p":
+        return False
+    bits = v.get("bits_per_raw_sample")
+    if bits not in (None, "", "8", 8):
+        return False
+    prof = str(v.get("profile") or "")
+    if any(tok in prof for tok in ("10", "4:2:2", "4:4:4")):
+        return False
+    if _is_hdr_video_stream(v):
+        return False
+    return True
+
+
+def _audio_stream_web_safe(a: dict | None) -> bool:
+    if a is None:
+        return True
+    if a.get("codec_name") not in ("aac", "mp3"):
+        return False
+    try:
+        ch = int(a.get("channels") or 2)
+    except (TypeError, ValueError):
+        ch = 2
+    if ch > 2:
+        return False
+    sr_raw = a.get("sample_rate")
+    if sr_raw not in (None, ""):
+        try:
+            if int(float(sr_raw)) > 48000:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def is_web_playable_mp4(path: Path) -> bool:
+    """Return True iff `path` is a verified universally browser-playable MP4
+    (MP4 container, H.264 8-bit SDR yuv420p video, optional stereo <=48kHz AAC/MP3 audio, +faststart)."""
+    if not path.is_file() or path.suffix.lower() != ".mp4":
+        return False
+    try:
+        st = path.stat()
+        if st.st_size <= 0:
+            return False
+        cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return False
+    with _WEB_PLAYABLE_CACHE_GUARD:
+        cached = _WEB_PLAYABLE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    ok = False
+    if mp4_has_faststart(path):
+        info = probe_video_streams(path)
+        if info:
+            fmt = info.get("format") or {}
+            fmt_names = {s.strip() for s in str(fmt.get("format_name") or "").split(",") if s.strip()}
+            major = str((fmt.get("tags") or {}).get("major_brand") or "").strip().lower()
+            v, a = _primary_av_streams(info)
+            ok = ("mp4" in fmt_names) and (not major.startswith("qt")) and _video_stream_web_safe(v) and _audio_stream_web_safe(a)
+    with _WEB_PLAYABLE_CACHE_GUARD:
+        if len(_WEB_PLAYABLE_CACHE) > 512:
+            _WEB_PLAYABLE_CACHE.clear()
+        _WEB_PLAYABLE_CACHE[cache_key] = ok
+    return ok
+
+
+def _transcode_web_mp4(target: Path, out: Path, *, force_reencode_video: bool = False) -> bool:
+    ffmpeg = _find_tool("ffmpeg")
+    if not ffmpeg:
+        return False
+    info = probe_video_streams(target)
+    v, a = _primary_av_streams(info)
+    v_copy = (not force_reencode_video) and _video_stream_web_safe(v)
+    a_copy = _audio_stream_web_safe(a) if a is not None else False
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.{threading.get_ident()}.tmp.mp4")
+    v_map = f"0:{v['index']}" if (v and v.get("index") is not None) else "0:v:0"
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(target), "-map", v_map]
+    if a is not None:
+        a_map = f"0:{a['index']}" if a.get("index") is not None else "0:a:0?"
+        cmd += ["-map", a_map]
+    if v_copy:
+        cmd += ["-c:v", "copy"]
+    else:
+        if _is_hdr_video_stream(v):
+            if _ffmpeg_has_filter("zscale"):
+                vf = "zscale=t=linear:npl=203,tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+            else:
+                vf = "format=gbrpf32le,tonemap=hable:desat=0,colorspace=all=bt709:iall=bt2020:fast=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        else:
+            vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        cmd += [
+            "-vf", vf,
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
+            "-crf", "18", "-preset", "veryfast",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+        ]
+    if a is not None:
+        cmd += ["-c:a", "copy"] if a_copy else ["-c:a", "aac", "-b:a", "320k", "-ac", "2", "-ar", "48000"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-movflags", "+faststart", "-f", "mp4", str(tmp)]
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=300, check=False)
+        if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+            if _find_tool("ffprobe") is None or is_web_playable_mp4(tmp):
+                os.replace(tmp, out)
+                return True
+            tmp.unlink(missing_ok=True)
+            if v_copy and not force_reencode_video:
+                return _transcode_web_mp4(target, out, force_reencode_video=True)
+        elif v_copy and not force_reencode_video:
+            tmp.unlink(missing_ok=True)
+            return _transcode_web_mp4(target, out, force_reencode_video=True)
+    except Exception:
+        pass
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return False
+
+
+def ensure_web_playable_mp4(target: Path, dest: Path | None = None) -> Path | None:
+    """Ensure a universally browser-playable `.web.mp4` exists for `target`.
+    Returns None when `target` is ALREADY a verified web-playable MP4 (no duplicate encode).
+    Returns the preview Path when a sibling preview is created or reused."""
+    if not target.is_file():
+        return None
+    if target.name.lower().endswith(".web.mp4"):
+        return target if is_web_playable_mp4(target) else None
+    if target.suffix.lower() == ".mp4" and is_web_playable_mp4(target):
+        return None
+    out = dest or target.with_name(f"{target.stem}.web.mp4")
+    try:
+        if out.is_file() and out.stat().st_size > 0 and out.stat().st_mtime_ns >= target.stat().st_mtime_ns and is_web_playable_mp4(out):
+            return out
+    except OSError:
+        pass
+    if _transcode_web_mp4(target, out):
+        return out
+    return None
+
+
+def web_video_path(target: Path) -> Path:
+    """Return a browser-playable MP4 (H.264 yuv420p + AAC + faststart) for non-web video masters.
+    Prefers an already-generated sibling `<stem>.web.mp4` (works with zero ffmpeg in slim containers),
+    else stream-copies/transcodes into cache when ffmpeg is available."""
+    if sib := sibling_web_video(target):
+        return sib
+    if target.suffix.lower() not in (".mov", ".mkv", ".m4v", ".mp4", ".webm"):
+        return target
+    if target.suffix.lower() == ".mp4" and is_web_playable_mp4(target):
+        return target
+    if not _find_tool("ffmpeg"):
         return target
     st = target.stat()
     key = hashlib.sha256(f"{target.resolve()}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:16]
@@ -91,39 +373,8 @@ def web_video_path(target: Path) -> Path:
     with lock:
         if cached.is_file() and cached.stat().st_size > 0:
             return cached
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        v_copy, a_copy = False, False
-        if ffprobe := _find_tool("ffprobe"):
-            try:
-                p = subprocess.run(
-                    [ffprobe, "-v", "error", "-show_entries", "stream=codec_type,codec_name,pix_fmt", "-of", "json", str(target)],
-                    capture_output=True, text=True, timeout=15, check=False,
-                )
-                if p.returncode == 0:
-                    streams = json.loads(p.stdout or "{}").get("streams", [])
-                    v = next((s for s in streams if s.get("codec_type") == "video"), None)
-                    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
-                    v_copy = bool(v and v.get("codec_name") == "h264" and v.get("pix_fmt") == "yuv420p")
-                    a_copy = bool(a and a.get("codec_name") in ("aac", "mp3"))
-            except Exception:
-                pass
-        tmp = cache_dir / f".{key}.{os.getpid()}.tmp.mp4"
-        cmd = [ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(target), "-map", "0:v:0", "-map", "0:a:0?"]
-        cmd += ["-c:v", "copy"] if v_copy else ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "veryfast"]
-        cmd += ["-c:a", "copy"] if a_copy else ["-c:a", "aac", "-b:a", "320k"]
-        cmd += ["-movflags", "+faststart", str(tmp)]
-        try:
-            res = subprocess.run(cmd, capture_output=True, timeout=300, check=False)
-            if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
-                os.replace(tmp, cached)
-                return cached
-        except Exception:
-            pass
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
+        if _transcode_web_mp4(target, cached):
+            return cached
     return target
 
 
@@ -132,28 +383,46 @@ def send_file(h: BaseHTTPRequestHandler, target: Path, headers: dict | None = No
     if parse_qs(urlsplit(getattr(h, "path", "")).query).get("web") == ["1"]:
         target = web_video_path(target)
     size = target.stat().st_size
-    start, end, partial = 0, size - 1, False
-    m = re.match(r"bytes=(\d*)-(\d*)", (h.headers.get("Range") or "").strip())
-    if m and any(m.groups()):
-        first, last = m.groups()
-        start = int(first) if first else max(0, size - int(last))
-        end = min(int(last) if first and last else size - 1, size - 1)
-        partial = start <= end
-    length = max(0, end - start + 1)
+    start, end, partial = 0, max(0, size - 1), False
+    raw_range = (h.headers.get("Range") or "").strip()
+    if raw_range:
+        m = re.match(r"bytes=(\d*)-(\d*)", raw_range)
+        if m and any(m.groups()):
+            first, last = m.groups()
+            if size == 0:
+                h.send_response(416)
+                h.send_header("Content-Range", "bytes */0")
+                h.send_header("Content-Length", "0")
+                h.end_headers()
+                return
+            start = int(first) if first else max(0, size - int(last))
+            end = min(int(last) if first and last else size - 1, size - 1)
+            if start >= size or start > end:
+                h.send_response(416)
+                h.send_header("Content-Range", f"bytes */{size}")
+                h.send_header("Content-Length", "0")
+                h.end_headers()
+                return
+            partial = True
+    length = 0 if size == 0 else max(0, end - start + 1)
+    ctype = MEDIA_MIME_TYPES.get(target.suffix.lower()) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
     h.send_response(206 if partial else 200)
-    for k, v in {"Content-Type": mimetypes.guess_type(str(target))[0] or "application/octet-stream", "Accept-Ranges": "bytes",
+    for k, v in {"Content-Type": ctype, "Accept-Ranges": "bytes",
                  "Content-Length": str(length), **(headers or {})}.items():
         h.send_header(k, v)
     if partial:
         h.send_header("Content-Range", f"bytes {start}-{end}/{size}")
     h.end_headers()
-    if head_only:
+    if head_only or length == 0:
         return
-    with target.open("rb") as f:
-        f.seek(start)
-        while length > 0 and (chunk := f.read(min(65536, length))):
-            h.wfile.write(chunk)
-            length -= len(chunk)
+    try:
+        with target.open("rb") as f:
+            f.seek(start)
+            while length > 0 and (chunk := f.read(min(65536, length))):
+                h.wfile.write(chunk)
+                length -= len(chunk)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
 
 
 def changes_wanted(query: str) -> tuple[int, str] | None:
@@ -183,6 +452,7 @@ class Board:
         self.changes = 0
         self.boot = secrets.token_hex(4)
         self.looked = ""
+        self.client_activity: dict = {}
         saved = folder / "board.json"
         if saved.exists():
             d = json.loads(saved.read_text())
@@ -193,6 +463,20 @@ class Board:
         tmp = self.folder / "board.json.new"
         tmp.write_text(json.dumps({"template": self.template, "state": self.state, "posts": list(self.posts.values()), "jobs": self.jobs}))
         tmp.replace(self.folder / "board.json")
+
+    def record_activity(self, *, client_ip: str = "", path: str = "", interactive: bool = False) -> None:
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self.lock:
+            cur = dict(self.client_activity)
+            cur["last_seen_at"] = ts
+            if interactive:
+                cur["last_interactive_at"] = ts
+            if client_ip:
+                cur["client_ip"] = client_ip
+            if path:
+                cur["path"] = path
+            cur["source"] = "front"
+            self.client_activity = cur
 
     def push(self, d: dict) -> dict:
         with self.lock:
@@ -214,18 +498,29 @@ class Board:
                 self.changes += 1
             self.state.update(state)
             self.save()
-            return {"after": max((p["arrived"] for p in self.posts.values()), default=0), "template": zlib_name(self.template),
-                    "missing": self.missing()}
+            out = {"after": max((p["arrived"] for p in self.posts.values()), default=0), "template": zlib_name(self.template),
+                   "missing": self.missing()}
+            if self.client_activity:
+                out["client_activity"] = dict(self.client_activity)
+            return out
 
     def missing(self) -> list[str]:
-        """Files of the last two days' posts that are not here yet, newest first."""
+        """Files of the last two days' posts that are not here yet, newest first (.web.mp4 previews before heavy masters)."""
         cut = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 86400))
-        found = []
+        previews, rest = [], []
         for p in sorted(self.posts.values(), key=lambda p: -p["arrived"]):
             if p["created_at"] < cut or p["status"] == "archived":
                 continue
-            found += [f["rel"] for a in p.get("attachments", []) for f in a.get("files", []) if not (self.files / f["rel"]).exists()]
-        return found[:20]
+            for a in p.get("attachments", []):
+                for f in a.get("files", []):
+                    rel = f.get("rel") or ""
+                    if not rel or (self.files / rel).exists():
+                        continue
+                    if rel.lower().endswith(".web.mp4"):
+                        previews.append(rel)
+                    else:
+                        rest.append(rel)
+        return (previews + rest)[:20]
 
     def version(self) -> str:
         return f"{self.boot}.{self.changes}"
@@ -278,8 +573,28 @@ class Board:
                 self.lock.notify_all()
 
     def inside(self, rel: str) -> Path | None:
-        target = (self.files / unquote(rel).lstrip("/")).resolve()
-        return target if target.is_relative_to(self.files.resolve()) and target != self.files.resolve() else None
+        root = self.files.resolve()
+        cleaned = unquote(rel).lstrip("/")
+        if not cleaned:
+            return None
+        nfc = unicodedata.normalize("NFC", cleaned)
+        cands = [cleaned]
+        for form in (nfc, unicodedata.normalize("NFD", cleaned)):
+            if form not in cands:
+                cands.append(form)
+        first_valid: Path | None = None
+        for cand in cands:
+            target = (self.files / cand).resolve()
+            if not target.is_relative_to(root) or target == root:
+                continue
+            if target.exists():
+                return target
+            if first_valid is None and cand == nfc:
+                first_valid = target
+        if first_valid is not None:
+            return first_valid
+        target = (self.files / cleaned).resolve()
+        return target if target.is_relative_to(root) and target != root else None
 
     def file_lock(self, target: Path) -> threading.Lock:
         key = str(target)
@@ -340,7 +655,7 @@ def zlib_name(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
-def handler(board: Board, key: str):
+def handler(board: Board, key: str, review_webhook_secret: str | None = None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -371,6 +686,16 @@ def handler(board: Board, key: str):
             m = re.search(r"(?:^|;\s*)__Host-board=([\w.]+)", self.headers.get("Cookie", ""))
             return bool(m) and valid(key, "cookie", m.group(1))
 
+        def client_ip(self) -> str:
+            for hdr in ("CF-Connecting-IP", "X-Real-IP"):
+                val = (self.headers.get(hdr) or "").strip()
+                if val:
+                    return val
+            xff = (self.headers.get("X-Forwarded-For") or "").strip()
+            if xff:
+                return xff.split(",", 1)[0].strip()
+            return str(self.client_address[0]) if self.client_address else ""
+
         def refuse(self) -> None:
             self.close_connection = True  # what it was sending is left unread
             self.reply(403, "<!doctype html><meta name=viewport content='width=device-width'><title>Board</title>"
@@ -382,13 +707,29 @@ def handler(board: Board, key: str):
                 return self.reply(200, b"", "text/plain")
             if not self.ben():
                 return self.reply(403, b"", "text/plain")
-            if u.path.startswith("/files/"):
-                target = board.inside(u.path[len("/files/"):])
+            if (m := re.fullmatch(r"/api/ci/audio/([A-Za-z0-9._-]+)", u.path)):
+                uid = m.group(1)
+                if ".." in uid:
+                    return self.reply(400, b"", "text/plain")
+                target = board.inside(f"_ci_audio/{uid}.wav")
                 if not target:
                     return self.reply(404, b"", "text/plain")
                 if target.is_file():
                     return send_file(self, target, {"Cache-Control": "private, max-age=86400"}, head_only=True)
                 got = board.fetch_file(u.path, target, wait=90)
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=86400"}, head_only=True)
+                return self.reply(got["code"] if got else 504, b"", "text/plain")
+            if u.path.startswith("/files/"):
+                raw_rel = u.path[len("/files/"):]
+                is_web = parse_qs(u.query).get("web") == ["1"]
+                target = board.inside(web_preview_rel(raw_rel)) if is_web else board.inside(raw_rel)
+                if not target:
+                    return self.reply(404, b"", "text/plain")
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=86400"}, head_only=True)
+                fetch_path = f"{u.path}?web=1" if is_web else u.path
+                got = board.fetch_file(fetch_path, target, wait=120 if is_web else 90)
                 if target.is_file():
                     return send_file(self, target, {"Cache-Control": "private, max-age=86400"}, head_only=True)
                 return self.reply(got["code"] if got else 504, b"", "text/plain")
@@ -409,6 +750,9 @@ def handler(board: Board, key: str):
                 return self.reply(200, board.offer(20)) if self.homebase() else self.refuse()
             if not self.ben():
                 return self.refuse()
+            q = parse_qs(u.query)
+            is_interactive = u.path in ("/", "/index.html") or q.get("active") == ["1"] or self.headers.get("X-Board-Active") == "1"
+            board.record_activity(client_ip=self.client_ip(), path=u.path, interactive=is_interactive)
             if u.path in ("/", "/index.html"):
                 if not board.template:
                     return self.reply(503, "The board has not reached this server yet.", "text/plain")
@@ -418,15 +762,31 @@ def handler(board: Board, key: str):
                 return self.reply(200, {"v": board.version()})
             if u.path == "/api/state":
                 return self.reply(200, board.view(changes_wanted(u.query)))
-            if u.path in ("/api/workers", "/api/orders", "/api/simq") or u.path.startswith("/api/workers/"):
+            if (m := re.fullmatch(r"/api/ci/audio/([A-Za-z0-9._-]+)", u.path)):
+                uid = m.group(1)
+                if ".." in uid:
+                    return self.reply(400, {"error": "bad run_uid"})
+                target = board.inside(f"_ci_audio/{uid}.wav")
+                if not target:
+                    return self.reply(404, {"error": "audio not found"})
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=86400"})
+                got = board.fetch_file(u.path, target, wait=90)
+                if target.is_file():
+                    return send_file(self, target, {"Cache-Control": "private, max-age=86400"})
+                return self.pass_on(got)
+            if u.path in ("/api/workers", "/api/orders", "/api/simq", "/api/ci") or u.path.startswith(("/api/workers/", "/api/ci/")):
                 return self.pass_on(board.ask("GET", self.path, wait=25))
             if u.path.startswith("/files/"):
-                target = board.inside(u.path[len("/files/"):])
+                raw_rel = u.path[len("/files/"):]
+                is_web = parse_qs(u.query).get("web") == ["1"]
+                target = board.inside(web_preview_rel(raw_rel)) if is_web else board.inside(raw_rel)
                 if not target:
                     return self.reply(404, "not found", "text/plain")
                 if target.is_file():
                     return send_file(self, target, {"Cache-Control": "private, max-age=86400"})
-                got = board.fetch_file(u.path, target, wait=90)
+                fetch_path = f"{u.path}?web=1" if is_web else u.path
+                got = board.fetch_file(fetch_path, target, wait=120 if is_web else 90)
                 if target.is_file():
                     return send_file(self, target, {"Cache-Control": "private, max-age=86400"})
                 return self.pass_on(got)
@@ -460,8 +820,64 @@ def handler(board: Board, key: str):
                     board.answer(u.path.rsplit("/", 1)[1], int(self.headers["X-Code"]), self.headers.get("Content-Type", ""), data, extra)
                     return self.reply(200, {"ok": True})
                 return self.reply(404, {"error": "not found"})
+            if u.path == "/api/review-reply":
+                secret = (review_webhook_secret if review_webhook_secret is not None else os.environ.get("REVIEW_WEBHOOK_SECRET", "")).strip()
+                if not secret:
+                    return self.reply(403, {"error": "review webhook not configured"})
+                data = self.body()
+                sig = (self.headers.get("X-Continuo-Signature") or "").strip()
+                expected = "sha256=" + hmac.new(secret.encode(), data, hashlib.sha256).hexdigest()
+                if not sig or not hmac.compare_digest(sig, expected):
+                    return self.reply(403, {"error": "invalid signature"})
+                try:
+                    payload = json.loads(data.decode("utf-8"))
+                except Exception:
+                    return self.reply(400, {"error": "invalid json"})
+                if not isinstance(payload, dict):
+                    return self.reply(400, {"error": "invalid payload"})
+                body_text = str(payload.get("body") or "").strip()
+                choice_text = str(payload.get("choice") or "").strip()
+                if choice_text and not body_text:
+                    body_text = choice_text
+                ctx = payload.get("reply_context")
+                ctx = ctx if isinstance(ctx, dict) else {}
+                raw_post_id = ctx.get("post_id")
+                try:
+                    post_id = int(raw_post_id) if not isinstance(raw_post_id, bool) and raw_post_id is not None else 0
+                except (TypeError, ValueError):
+                    post_id = 0
+                is_mix_ci = (ctx.get("kind") == "mix_ci" or str(payload.get("source_id") or "").startswith("mix-ci:")) and post_id <= 0
+                if not body_text or (post_id <= 0 and not is_mix_ci):
+                    return self.reply(400, {"error": "body and reply_context (post_id or mix_ci) are required"})
+                if post_id > 0:
+                    post_payload = {
+                        "reply": post_id,
+                        "body": body_text,
+                        "author": "ben",
+                        "source": "continuo",
+                    }
+                else:
+                    slug = str(ctx.get("project_slug") or str(payload.get("source_id") or "").removeprefix("mix-ci:"))
+                    run_uid = str(ctx.get("run_uid") or "")
+                    item_title = str(payload.get("item_title") or slug or "Mix CI")
+                    meta_suffix = f" ({slug}" + (f" · {run_uid}" if run_uid else "") + ")" if slug else ""
+                    post_payload = {
+                        "board": str(ctx.get("channel") or "continuo-mix"),
+                        "title": f"Mix CI feedback: {item_title}",
+                        "tags": "mix-ci,feedback",
+                        "body": f"{body_text}{meta_suffix}",
+                        "author": "ben",
+                        "source": "continuo",
+                    }
+                if payload.get("reply_id") is not None:
+                    post_payload["external_reply_id"] = f"continuo:reply:{payload['reply_id']}"
+                got = board.ask("POST", "/api/posts", "application/json", json.dumps(post_payload).encode("utf-8"), wait=25)
+                if not got:
+                    return self.reply(202, {"ok": True, "queued": True})
+                return self.pass_on(got)
             if not self.ben() or not from_own_page(self) or not self.headers.get("Origin"):
                 return self.refuse()
+            board.record_activity(client_ip=self.client_ip(), path=u.path, interactive=True)
             data = self.body()
             # Stay strictly under OFFER_AGAIN (60s) so a slow transcribe never double-dispatches.
             got = board.ask("POST", self.path, self.headers.get("Content-Type", ""), data, wait=55 if u.path == "/api/transcribe" else 25)

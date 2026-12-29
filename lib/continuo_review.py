@@ -1,0 +1,1488 @@
+"""Sync pending chat audio shares AND Mix CI renders into continuo.fm's unified
+evaluation playlist (`/:user/review`) with crisp structured listening questions
+(zero description slop), and drain answers back onto originating board threads
+or `#continuo-mix` for Mix CI feedback.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+AUDIO_EXTS = {
+    ".wav", ".flac", ".aif", ".aiff", ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus",
+}
+SINGLE_UPLOAD_LIMIT = 8 * 1024 * 1024  # 8 MB; larger files use chunked upload parts
+CHUNK_SIZE = 8 * 1024 * 1024
+DEFAULT_CONTINUO_URL = "https://continuo.fm"
+DEFAULT_WEBHOOK_URL = ""
+DEFAULT_BOARD_DB = Path("~/.local/state/board/board.db").expanduser()
+
+_webhook_cache: set[tuple[str, str, str]] = set()
+
+_METRIC_NOISE_RE = re.compile(
+    r"\b(?:-?\d+(?:\.\d+)?\s*(?:dBTP|dBFS|dB|LUFS|RMS|Hz|kHz|ms|phon|pct|%)|"
+    r"Q\s*\d+(?:\.\d+)?|cno\s+\d+|match_to=\w+|prep\.[a-z0-9_]+|"
+    r"Voc\d+|Pno\d+|match\d+|reverb\d+|compiled\s+declaratively|wet\s+share|"
+    r"predelay|highshelf|low\s*shelf|auto-excluded|zero\s+continuo\.fm|"
+    r"local\s+24-bit\s+WAV|bands\s+on\s+(?:Voc|AB|Org|Pno))\b",
+    re.I,
+)
+_HASH_PAREN_RE = re.compile(r"\(\s*(?:commit\s+)?(?:[0-9a-f]{7,40}|cno\s+\d+[^)]*)\s*\)", re.I)
+_TRAILING_HASH_RE = re.compile(r"(?:[\s._-]+(?:commit\s+)?[0-9a-f]{7,40})+$", re.I)
+_TS_RE = re.compile(r"\b(\d{1,2}):([0-5]\d(?:\.\d)?)\b")
+
+
+def _is_isolated_test_db() -> bool:
+    """True when BOARD_DB points to an isolated/temp DB outside the real board state."""
+    raw = (os.environ.get("BOARD_DB") or "").strip()
+    if not raw:
+        return False
+    try:
+        p = Path(raw).expanduser().resolve()
+        return p != DEFAULT_BOARD_DB.resolve()
+    except OSError:
+        return True
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        if not path.is_file():
+            return out
+        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            if k:
+                out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def load_config() -> dict[str, str]:
+    # Never inherit production credentials from local config files when running against
+    # a temp/test BOARD_DB unless the test explicitly sets BOARD_CONTINUO_URL.
+    use_env_local = not _is_isolated_test_db() or bool(os.environ.get("BOARD_CONTINUO_URL"))
+    env_local_path = Path(os.environ.get("BOARD_CONTINUO_ENV_FILE", "~/.config/jolly/continuo.env")).expanduser()
+    env_local = _parse_env_file(env_local_path) if use_env_local else {}
+    url = (
+        os.environ.get("BOARD_CONTINUO_URL")
+        or os.environ.get("CONTINUO_URL")
+        or env_local.get("CONTINUO_URL")
+        or DEFAULT_CONTINUO_URL
+    ).strip().rstrip("/")
+    token = (
+        os.environ.get("BOARD_CONTINUO_TOKEN")
+        or os.environ.get("CONTINUO_TOKEN")
+        or env_local.get("CONTINUO_TOKEN")
+        or ""
+    ).strip()
+
+    if "BOARD_REVIEW_WEBHOOK_URL" in os.environ:
+        webhook_url = os.environ.get("BOARD_REVIEW_WEBHOOK_URL", "").strip()
+    else:
+        webhook_url = DEFAULT_WEBHOOK_URL
+
+    webhook_secret = (
+        os.environ.get("BOARD_REVIEW_WEBHOOK_SECRET")
+        or os.environ.get("REVIEW_WEBHOOK_SECRET")
+        or ""
+    ).strip()
+    secret_path = Path(os.environ.get("BOARD_REVIEW_WEBHOOK_SECRET_FILE", "~/.config/jolly/review-webhook-secret.txt")).expanduser()
+    if not webhook_secret and use_env_local and secret_path.is_file():
+        try:
+            webhook_secret = secret_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            webhook_secret = ""
+
+    return {
+        "url": url,
+        "token": token,
+        "webhook_url": webhook_url,
+        "webhook_secret": webhook_secret,
+    }
+
+
+def is_enabled(cfg: dict[str, str] | None = None) -> bool:
+    if os.environ.get("BOARD_NO_CONTINUO") == "1":
+        return False
+    c = cfg if cfg is not None else load_config()
+    return bool(c.get("url") and c.get("token"))
+
+
+def should_sync_share(to_val: str | None, tags_raw: str | None) -> bool:
+    recipients = {x.strip().lower() for x in (to_val or "").split(",") if x.strip()}
+    if "ben" not in recipients:
+        return False
+    tags = {x.strip().lower() for x in (tags_raw or "").split(",") if x.strip()}
+    if tags & {"fyi", "no-reply", "withdrawn"}:
+        return False
+    return True
+
+
+def _humanize_slug(raw: str) -> str:
+    s = Path(raw).name
+    s = re.sub(r"^\d{4}-\d{2}-\d{2}[-_]+", "", s)
+    s = re.sub(r"\.[A-Za-z0-9]{1,5}$", "", s)
+    s = re.sub(r"^\d{1,3}[-_.\s]+", "", s)
+    s = _HASH_PAREN_RE.sub("", s)
+    s = _TRAILING_HASH_RE.sub("", s)
+    s = re.sub(r"[-_]+", " ", s).strip()
+    s = re.sub(r"\s{2,}", " ", s)
+    if not s:
+        return ""
+    if s == s.lower():
+        s = s[0].upper() + s[1:]
+    return s
+
+
+def clean_plain_title(raw_title: str) -> str:
+    """Clean technical/internal noise (extensions, commit SHAs, DSP flags) out of an item title."""
+    s = str(raw_title or "").strip()
+    if not s:
+        return ""
+    # Strip trailing audio extension
+    s = re.sub(r"\.(?:wav|flac|aif|aiff|mp3|m4a|aac|ogg|opus)$", "", s, flags=re.I).strip()
+    # Strip leading track numbers
+    s = re.sub(r"^\d{1,3}[-_.\s]+", "", s).strip()
+    # Strip parenthetical commit/telemetry dumps like (+2.84 phon, 3c027a1) or (10pct Hall, Voc 80ms pd)
+    def _clean_paren(m: re.Match) -> str:
+        inner = m.group(1).strip()
+        if re.fullmatch(r"(?:commit\s+)?[0-9a-f]{7,40}", inner, re.I):
+            return ""
+        if _METRIC_NOISE_RE.search(inner):
+            return ""
+        return f"({inner})"
+    s = re.sub(r"\(([^)]*)\)", _clean_paren, s)
+    # Strip trailing/inline shorthand parameter clumps like `- match60 Voc45-Pno35 8pct`
+    s = re.sub(r"\s*[-—–]\s*(?:match\d+|Voc\d+|Pno\d+|reverb\d+|cno\s+\d+).*$", "", s, flags=re.I)
+    s = re.sub(r"\b(?:reverb\d+|match\d+|Voc\d+|Pno\d+|\d+pct)\b", "", s, flags=re.I)
+    s = _TRAILING_HASH_RE.sub("", s)
+    if " " not in s and ("-" in s or "_" in s):
+        s = _humanize_slug(s)
+    else:
+        s = re.sub(r"[_]+", " ", s)
+        s = re.sub(r"\s+-\s*$", "", s)
+        s = re.sub(r"\s{2,}", " ", s).strip(" -—–·,:;")
+    if s and s == s.lower():
+        s = s[0].upper() + s[1:]
+    # Normalize take numbers like `t6` -> `T6` and common audio abbreviations like `hf` -> `HF`
+    s = re.sub(r"\bt(\d+)\b", lambda m: f"T{m.group(1)}", s)
+    s = re.sub(r"\bhf\b", "HF", s, flags=re.I)
+    return s
+
+
+def extract_cues(text: str) -> list[dict]:
+    """Extract structured {t, label} listening cue timestamps from plain text."""
+    if not text:
+        return []
+    cues: list[dict] = []
+    seen_tenths: set[int] = set()
+    # Skip bare clip-span prefixes like `0:00-0:30` / `0:00–0:30` that describe the whole clip.
+    cleaned_text = re.sub(r"\b0:00\s*[-–—]\s*\d{1,2}:[0-5]\d\b", "", str(text))
+    for raw_line in cleaned_text.splitlines():
+        line = raw_line.strip()
+        for m in _TS_RE.finditer(line):
+            mins = int(m.group(1))
+            secs = float(m.group(2))
+            t = round(mins * 60.0 + secs, 1)
+            key = int(round(t * 10))
+            if key in seen_tenths:
+                continue
+            seen_tenths.add(key)
+            # Optional short label if the line names a cue right after the timestamp
+            after = line[m.end():].strip(" -—–·:,;.()")
+            after = re.sub(r"[`*_]+", "", after).strip()
+            label = ""
+            if after and not _METRIC_NOISE_RE.search(after[:40]) and not _TS_RE.match(after):
+                words = after.split()[:5]
+                cand = " ".join(words).rstrip(".,;:?()")
+                if 3 <= len(cand) <= 44 and not cand.startswith(("http", "@", "#")):
+                    label = cand
+            cues.append({"t": t, "label": label})
+            if len(cues) >= 8:
+                break
+        if len(cues) >= 8:
+            break
+    cues.sort(key=lambda c: c["t"])
+    return cues
+
+
+def clean_client_note(body: str) -> str:
+    """Turn an internal board note into a short, plain-English listening question
+    (zero @mentions, commit SHAs, internal board refs, paths, or DSP telemetry dumps).
+    """
+    if not body:
+        return ""
+    cleaned_lines: list[str] = []
+    for raw_line in str(body).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(r"^(?:```|board\s+|cno\s+|simq\s+|git\s+|Order\s+#\d+)", line, re.I):
+            continue
+        # Drop markdown section headings like "**What fixed the timeout...**"
+        if re.match(r"^(?:#{1,4}\s+|\*\*(?:What\s+fixed|What\s+changed|Root\s+cause|How\s+it\s+works|Verification|Tests?)\b)", line, re.I):
+            continue
+        # Strip `By hand:` technical suffix lines
+        if re.match(r"^By hand:\s*(?:Compiled|Rendered|Generated|cno\b)", line, re.I):
+            continue
+        line = re.sub(r"^By hand:\s*", "", line, flags=re.I)
+        # Strip leading bullet / file-index / clip-span markers like `•`, `-`, `01/02 `, `0:00-0:30 `
+        line = re.sub(r"^(?:[•*\-]\s+|\d{2}(?:/\d{2})?\s+)+", "", line).strip()
+        line = re.sub(r"^0:00\s*[-–—]\s*\d{1,2}:[0-5]\d\s*[-–—:]?\s*", "", line).strip()
+        # Strip @mentions, URLs, paths, internal refs, commits, markdown formatting
+        line = re.sub(r"(?:^|\s)@[A-Za-z0-9._/-]+", " ", line)
+        line = re.sub(r"https?://\S+", "", line)
+        line = re.sub(r"(?:/Users/|~/|From Agents/)\S+", "", line)
+        line = re.sub(r"\(\s*(?:order\s+|post\s+|re\s+)?#\d+(?:\s*,\s*#\d+)*\s*\)", "", line, flags=re.I)
+        line = re.sub(r"\b(?:order|post|issue|thread)\s+#\d+\b", "", line, flags=re.I)
+        line = re.sub(r"(?<![A-Za-z0-9])#\d+\b", "", line)
+        line = re.sub(r"\bcommit\s+[0-9a-f]{7,40}\b", "", line, flags=re.I)
+        line = re.sub(r"`[^`]{1,80}`", lambda m: "" if (_METRIC_NOISE_RE.search(m.group(0)) or re.fullmatch(r"`[0-9a-f]{7,40}`", m.group(0), re.I)) else m.group(0).strip("`"), line)
+        line = line.replace("`", "").replace("**", "")
+        # Drop parenthetical telemetry dumps
+        line = re.sub(r"\(([^)]*)\)", lambda m: "" if (_METRIC_NOISE_RE.search(m.group(1)) or re.search(r"\b[0-9a-f]{7,40}\b", m.group(1), re.I)) else f"({m.group(1)})", line)
+        line = re.sub(r"\(\s*[,;/\s]*\)", "", line)
+        line = re.sub(r"\s+([.,;:?!])", r"\1", line)
+        line = re.sub(r"\s{2,}", " ", line).strip(" -—–·,;:")
+        if len(line) < 12:
+            continue
+        # Drop lines that are internal DSP/telemetry dumps rather than plain-English listening questions
+        if "?" not in line and _METRIC_NOISE_RE.search(line):
+            continue
+        cleaned_lines.append(line)
+
+    if not cleaned_lines:
+        return ""
+
+    # Prefer explicit questions or listening cues first.
+    all_sentences: list[str] = []
+    for ln in cleaned_lines:
+        for sent in re.split(r"(?<=[.!?])\s+", ln):
+            s = sent.strip()
+            if len(s) >= 12 and not re.match(r"^(?:What\s+fixed|What\s+changed|Root\s+cause)\b", s, re.I):
+                all_sentences.append(s)
+
+    questions = [s for s in all_sentences if "?" in s]
+    cues = [s for s in all_sentences if s not in questions and re.search(r"\b(listen|compare|check|hear|which|prefer|sound|feel|balance|room|voice)\b", s, re.I)]
+    picked = (questions[:2] if questions else (cues[:2] if cues else all_sentences[:1]))
+    joined = " ".join(picked).strip()
+    if len(joined) > 260:
+        cut = joined[:260].rsplit(" ", 1)[0].rstrip(".,;:")
+        joined = cut + "…"
+    return joined
+
+
+def extract_review_prompt(raw_title: str, raw_body: str, track_names: list[str]) -> dict:
+    """Turn a raw board share into a clean structured Review prompt (title, question,
+    cues, choices, details) with zero description slop."""
+    title = clean_plain_title(raw_title) or (clean_plain_title(track_names[0]) if track_names else "Audio review")
+    question = clean_client_note(raw_body)
+    norm_q = re.sub(r"[^a-z0-9]+", "", question.lower())
+    norm_t = re.sub(r"[^a-z0-9]+", "", title.lower())
+    # If cleaning left only a bare title echo (no actual listening prompt), use a clear fallback question.
+    if not question or (norm_q and (norm_q == norm_t or (norm_t in norm_q and len(norm_q) - len(norm_t) < 12))):
+        if len(track_names) >= 2:
+            question = "Compare these versions and let me know which one works best."
+        else:
+            question = "Listen to this mix and let me know how it sounds to you."
+    cues = extract_cues(raw_body)
+    choices: list[str] = []
+    if len(track_names) == 2:
+        t1 = clean_plain_title(track_names[0]) or "Version 1"
+        t2 = clean_plain_title(track_names[1]) or "Version 2"
+        if t1.lower() != t2.lower() and len(t1) <= 36 and len(t2) <= 36:
+            choices = [t1, t2, "Neither"]
+        else:
+            choices = ["Version 1", "Version 2", "Neither"]
+    elif len(track_names) == 1:
+        choices = ["Sounds good", "Needs work"]
+    return {
+        "title": title,
+        "question": question,
+        "cues": cues,
+        "choices": choices,
+    }
+
+
+def _track_display_and_order(filename: str, fallback_order: int) -> tuple[str, int]:
+    stem = Path(filename).stem
+    order = fallback_order
+    m = re.match(r"^(\d{1,3})[-_.\s]+(.+)$", stem)
+    if m:
+        order = int(m.group(1))
+        stem = m.group(2).strip()
+    clean = clean_plain_title(stem) or stem.strip()
+    return (clean or Path(filename).stem), order
+
+
+def _derive_item_title(conn: sqlite3.Connection, post: sqlite3.Row, attachments: list[dict]) -> str:
+    raw_title = (post["title"] or "").strip()
+    if raw_title:
+        cleaned = clean_plain_title(raw_title)
+        if cleaned:
+            return cleaned
+    tid = post["thread_id"]
+    if tid and tid != post["id"]:
+        root = conn.execute("SELECT title FROM posts WHERE id = ?", (tid,)).fetchone()
+        if root and (root["title"] or "").strip():
+            cleaned = clean_plain_title(root["title"])
+            if cleaned:
+                return cleaned
+    for att in attachments:
+        lbl = (att.get("label") or att.get("rel_path") or "").strip()
+        if lbl:
+            h = _humanize_slug(lbl)
+            if h:
+                return h
+    note = clean_client_note(post["body"] or "")
+    if note:
+        first = note.splitlines()[0].strip()
+        return first[:80] + ("…" if len(first) > 80 else "")
+    return f"Audio share #{post['id']}"
+
+
+def _http_json(
+    method: str,
+    url: str,
+    *,
+    token: str,
+    payload: dict | bytes | None = None,
+    content_type: str | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, dict | str]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "board-continuo-review/2",
+    }
+    data: bytes | None = None
+    if isinstance(payload, bytes):
+        data = payload
+        headers["Content-Type"] = content_type or "application/octet-stream"
+    elif payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = content_type or "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                return resp.status, raw
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {"error": f"HTTP {e.code}"}
+        except json.JSONDecodeError:
+            parsed = {"error": raw or f"HTTP {e.code}"}
+        return e.code, parsed
+
+
+def ensure_webhook(cfg: dict[str, str], *, timeout: float = 15.0) -> dict:
+    webhook_url = (cfg.get("webhook_url") or "").strip()
+    if not webhook_url:
+        return {"ok": True, "skipped": "no_webhook_url"}
+    secret = (cfg.get("webhook_secret") or "").strip()
+    cache_key = (
+        cfg["url"],
+        webhook_url,
+        hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12] if secret else "",
+    )
+    if cache_key in _webhook_cache:
+        return {"ok": True, "cached": True}
+    body: dict[str, str] = {"url": webhook_url}
+    if secret:
+        body["secret"] = secret
+    status, resp = _http_json(
+        "PUT",
+        f"{cfg['url']}/api/v1/review/webhook",
+        token=cfg["token"],
+        payload=body,
+        timeout=timeout,
+    )
+    if 200 <= status < 300:
+        _webhook_cache.add(cache_key)
+        return {"ok": True, "status": status, "response": resp}
+    return {"ok": False, "status": status, "error": resp}
+
+
+def _collect_audio_files(attachments: list[dict], share_root_dir: Path) -> tuple[list[tuple[str, Path]], list[str]]:
+    found: list[tuple[str, Path]] = []
+    missing: list[str] = []
+    seen_names: set[str] = set()
+    for att in attachments:
+        files = att.get("files") or []
+        abs_p = Path(att["abs_path"]) if att.get("abs_path") else None
+        if files:
+            for entry in files:
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    continue
+                ext = Path(name).suffix.lower()
+                if entry.get("kind") != "audio" and ext not in AUDIO_EXTS:
+                    continue
+                rel = str(entry.get("rel") or "").strip()
+                candidates = []
+                if rel:
+                    candidates.append(share_root_dir / rel)
+                if abs_p:
+                    if att.get("kind") == "dir":
+                        sub = str(entry.get("sub") or "").strip()
+                        candidates.append((abs_p / sub / name) if sub else (abs_p / name))
+                    else:
+                        candidates.append(abs_p)
+                resolved = next((p for p in candidates if p.is_file()), None)
+                if not resolved:
+                    missing.append(rel or name)
+                    continue
+                if name in seen_names:
+                    continue
+                seen_names.add(name)
+                found.append((name, resolved))
+        elif abs_p and abs_p.is_file() and abs_p.suffix.lower() in AUDIO_EXTS:
+            if abs_p.name not in seen_names:
+                seen_names.add(abs_p.name)
+                found.append((abs_p.name, abs_p))
+    return found, missing
+
+
+def _upload_track(
+    cfg: dict[str, str],
+    item_id: int,
+    filename: str,
+    file_path: Path,
+    *,
+    display_name: str,
+    sort_order: int,
+    timeout: float = 120.0,
+) -> tuple[bool, dict | str]:
+    encoded = urllib.parse.quote(filename, safe="")
+    size = file_path.stat().st_size
+    if size <= SINGLE_UPLOAD_LIMIT:
+        qs = urllib.parse.urlencode({"display_name": display_name, "sort_order": str(sort_order)})
+        url = f"{cfg['url']}/api/v1/review/items/{item_id}/files/{encoded}?{qs}"
+        status, resp = _http_json(
+            "PUT",
+            url,
+            token=cfg["token"],
+            payload=file_path.read_bytes(),
+            content_type="application/octet-stream",
+            timeout=timeout,
+        )
+        return (200 <= status < 300), resp
+
+    part_idx = 0
+    with file_path.open("rb") as f:
+        while True:
+            chunk = f.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            part_url = f"{cfg['url']}/api/v1/review/items/{item_id}/files/{encoded}/parts/{part_idx}"
+            st, resp = _http_json(
+                "PUT",
+                part_url,
+                token=cfg["token"],
+                payload=chunk,
+                content_type="application/octet-stream",
+                timeout=timeout,
+            )
+            if not (200 <= st < 300):
+                return False, resp
+            part_idx += 1
+
+    complete_url = f"{cfg['url']}/api/v1/review/items/{item_id}/files/{encoded}/complete"
+    st, resp = _http_json(
+        "POST",
+        complete_url,
+        token=cfg["token"],
+        payload={
+            "parts": part_idx,
+            "size": size,
+            "display_name": display_name,
+            "sort_order": sort_order,
+        },
+        timeout=timeout,
+    )
+    return (200 <= st < 300), resp
+
+
+def _delete_remote_track(cfg: dict[str, str], item_id: int, filename: str, *, timeout: float = 20.0) -> bool:
+    encoded = urllib.parse.quote(filename, safe="")
+    st, _ = _http_json(
+        "DELETE",
+        f"{cfg['url']}/api/v1/review/items/{item_id}/files/{encoded}",
+        token=cfg["token"],
+        timeout=timeout,
+    )
+    return 200 <= st < 300
+
+
+def sync_share_post(
+    conn: sqlite3.Connection,
+    post_id: int,
+    *,
+    cfg: dict[str, str] | None = None,
+    share_root_dir: Path | None = None,
+    timeout: float = 60.0,
+    force_upload: bool = False,
+) -> dict:
+    c = cfg if cfg is not None else load_config()
+    if not is_enabled(c):
+        return {"ok": False, "skipped": "disabled"}
+    post = conn.execute("SELECT * FROM posts WHERE id = ?", (int(post_id),)).fetchone()
+    if not post:
+        return {"ok": False, "error": f"post #{post_id} not found"}
+
+    att_rows = conn.execute("SELECT * FROM attachments WHERE post_id = ? ORDER BY id ASC", (int(post_id),)).fetchall()
+    attachments = []
+    for r in att_rows:
+        d = dict(r)
+        try:
+            d["files"] = json.loads(d.get("files_json") or "[]")
+        except Exception:
+            d["files"] = []
+        attachments.append(d)
+
+    root_dir = share_root_dir or Path(os.environ.get("BOARD_SHARE_DIR") or "~/.local/state/board/shared").expanduser()
+    audio_files, missing_files = _collect_audio_files(attachments, root_dir)
+    if not audio_files:
+        return {"ok": True, "skipped": "no_audio", "post_id": int(post_id), "missing_files": missing_files}
+
+    ensure_webhook(c, timeout=min(timeout, 15.0))
+
+    raw_title = _derive_item_title(conn, post, attachments)
+    raw_body = (post["body"] or "").strip()
+    track_names = [_track_display_and_order(fname, idx)[0] for idx, (fname, _) in enumerate(audio_files, start=1)]
+    prompt = extract_review_prompt(raw_title, raw_body, track_names)
+
+    upsert_body = {
+        "source_id": f"board:post:{post['id']}",
+        "source_kind": "chat",
+        "title": prompt["title"],
+        "question": prompt["question"],
+        "cues": prompt["cues"],
+        "choices": prompt["choices"],
+        "note": prompt["question"],
+        "client_note": prompt["question"],
+        "source_label": f"#{post['channel']} · #{post['id']}",
+        "reply_context": {
+            "kind": "chat",
+            "post_id": int(post["id"]),
+            "thread_id": int(post["thread_id"] or post["id"]),
+            "channel": post["channel"],
+            "author": post["author"],
+            "session_id": post["session_id"] or "",
+        },
+        "status": "pending",
+    }
+    status, resp = _http_json(
+        "POST",
+        f"{c['url']}/api/v1/review/items",
+        token=c["token"],
+        payload=upsert_body,
+        timeout=timeout,
+    )
+    if not (200 <= status < 300) or not isinstance(resp, dict) or "item" not in resp:
+        return {"ok": False, "post_id": int(post_id), "status": status, "error": resp}
+
+    item = resp["item"]
+    item_id = int(item["id"])
+    existing_stems = {
+        Path(str(t.get("filename") or "")).stem.lower()
+        for t in (item.get("tracks") or [])
+        if t.get("filename") and (t.get("size") or 0) > 0
+    }
+
+    uploaded: list[str] = []
+    skipped_tracks: list[str] = []
+    errors: list[dict] = []
+    tracks_out = list(item.get("tracks") or [])
+
+    for idx, (fname, fpath) in enumerate(audio_files, start=1):
+        stem_key = Path(fname).stem.lower()
+        if not force_upload and stem_key in existing_stems:
+            skipped_tracks.append(fname)
+            continue
+        disp, sort_order = _track_display_and_order(fname, idx)
+        ok, up_resp = _upload_track(
+            c, item_id, fname, fpath,
+            display_name=disp, sort_order=sort_order, timeout=max(timeout, 120.0),
+        )
+        if ok and isinstance(up_resp, dict) and "track" in up_resp:
+            uploaded.append(fname)
+            tracks_out.append(up_resp["track"])
+        else:
+            errors.append({"file": fname, "error": up_resp})
+
+    return {
+        "ok": len(errors) == 0,
+        "post_id": int(post_id),
+        "item_id": item_id,
+        "title": prompt["title"],
+        "question": prompt["question"],
+        "review_url": resp.get("review_url") or "",
+        "uploaded": uploaded,
+        "skipped_tracks": skipped_tracks,
+        "missing_files": missing_files,
+        "errors": errors,
+        "tracks": tracks_out,
+    }
+
+
+def _fmt_mmss(sec: float) -> str:
+    total = max(0, int(round(sec)))
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def _clean_region_name(region: str) -> str:
+    s = str(region or "").strip()
+    s = re.sub(r"\*+$", "", s).strip()
+    s = re.sub(r"\s{2,}", " ", s)
+    return s
+
+
+def _plain_ci_issue(assertions: list[dict], summary: str) -> str:
+    failed = [a for a in assertions if not a.get("ok")]
+    names = []
+    mapping = {
+        "verify_balance_miss": "voice/instrument balance",
+        "phase_inversion": "phase alignment",
+        "true_peak": "peak headroom",
+        "lufs": "loudness level",
+        "mono_fold": "mono compatibility",
+        "stereo_image": "stereo image",
+        "room_resonance": "room resonance",
+        "joins": "edit joins",
+    }
+    for a in failed[:2]:
+        aid = str(a.get("assertion_id") or a.get("id") or "").lower()
+        names.append(mapping.get(aid, aid.replace("_", " ")))
+    if names:
+        return " and ".join(names)
+    if summary and "fail" in summary.lower():
+        return "an automated mix check"
+    return "a mix check"
+
+
+def _build_mix_ci_prompt(
+    proj: dict,
+    run: dict,
+    assertions: list[dict],
+    *,
+    has_ab_pair: bool,
+) -> dict:
+    name = str(proj.get("name") or proj.get("slug") or "Mix").strip()
+    stage = str(run.get("stage") or proj.get("stage") or "a").lower()
+    region = _clean_region_name(proj.get("stage_a_region") or proj.get("stage_b_region") or "")
+    from_s = proj.get("stage_a_from_s")
+    to_s = proj.get("stage_a_to_s")
+    span = ""
+    if stage == "a" and from_s is not None and to_s is not None:
+        span = f"{_fmt_mmss(float(from_s))}–{_fmt_mmss(float(to_s))}"
+    excerpt = region if region else name
+    if span:
+        excerpt_desc = f"{excerpt} ({span})"
+    else:
+        excerpt_desc = excerpt
+
+    run_status = str(run.get("status") or "").lower()
+    if has_ab_pair:
+        question = f"Compare the previous and latest {excerpt_desc} mixes — does the new mix sound better?"
+        choices = ["Latest mix", "Previous mix", "Needs work"]
+    elif run_status == "pass":
+        question = f"Automated checks passed on {excerpt_desc}. Does the balance, tone, and room sound right to you?"
+        choices = ["Sounds good", "Needs work"]
+    else:
+        issue = _plain_ci_issue(assertions, str(run.get("summary") or ""))
+        question = f"Listen to {excerpt_desc} — automated checks flagged {issue}. How does it sound to your ears?"
+        choices = ["Sounds fine", "Needs work"]
+
+    cues: list[dict] = []
+    seen: set[int] = set()
+    base_from = float(from_s) if (stage == "a" and from_s is not None) else 0.0
+    max_clip_dur = (
+        max(1.0, float(to_s) - float(from_s))
+        if (stage == "a" and from_s is not None and to_s is not None)
+        else 600.0
+    )
+    for a in assertions:
+        if a.get("ok") or a.get("at_s") is None:
+            continue
+        try:
+            raw_at = float(a["at_s"])
+        except (TypeError, ValueError):
+            continue
+        rel_t = raw_at - base_from
+        # Only surface cue timestamps that actually land inside the rendered clip
+        # (ignoring absolute multi-hour session timeline offsets).
+        if rel_t < 0.0 or rel_t > max_clip_dur:
+            continue
+        k = int(round(rel_t * 10))
+        if k in seen:
+            continue
+        seen.add(k)
+        lbl = str(a.get("assertion_id") or "").replace("_", " ").strip()[:40]
+        cues.append({"t": round(rel_t, 1), "label": lbl})
+        if len(cues) >= 4:
+            break
+
+    return {
+        "title": name,
+        "question": question,
+        "cues": cues,
+        "choices": choices,
+        "source_label": f"Mix CI · Stage {stage.upper()}",
+        "region": region,
+    }
+
+
+def _select_ci_project_audio(
+    conn: sqlite3.Connection,
+    proj: dict,
+    *,
+    resolve_audio_fn,
+) -> tuple[dict | None, Path | None, dict | None, Path | None]:
+    """Return (primary_run, primary_wav, previous_run, previous_wav) for a Mix CI project."""
+    slug = proj["slug"]
+    last_uid = (proj.get("last_run_uid") or "").strip()
+    base_uid = (proj.get("baseline_run_uid") or "").strip()
+
+    runs = conn.execute(
+        "SELECT * FROM ci_runs WHERE project_slug = ? ORDER BY COALESCE(NULLIF(finished_at,''), started_at) DESC LIMIT 20",
+        (slug,),
+    ).fetchall()
+    runs_by_uid = {r["uid"]: dict(r) for r in runs}
+    for extra in (last_uid, base_uid):
+        if extra and extra not in runs_by_uid:
+            row = conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (extra,)).fetchone()
+            if row:
+                runs_by_uid[extra] = dict(row)
+
+    primary_run = None
+    primary_wav = None
+    candidates = []
+    for uid in (last_uid, base_uid):
+        if uid and uid not in candidates:
+            candidates.append(uid)
+    for r in runs:
+        if r["uid"] not in candidates:
+            candidates.append(r["uid"])
+
+    for uid in candidates:
+        r_obj = runs_by_uid.get(uid)
+        if not r_obj or r_obj.get("status") not in ("pass", "fail"):
+            continue
+        wav = resolve_audio_fn(conn, uid)
+        if wav and wav.is_file() and wav.stat().st_size > 0:
+            primary_run = r_obj
+            primary_wav = wav
+            break
+
+    if not primary_run or not primary_wav:
+        return None, None, None, None
+
+    # Optional before/after comparison pair when a distinct prior baseline exists
+    prev_run = None
+    prev_wav = None
+    if base_uid and base_uid != primary_run["uid"] and primary_run.get("diff_notable"):
+        cand_wav = resolve_audio_fn(conn, base_uid)
+        if cand_wav and cand_wav.is_file() and cand_wav.stat().st_size > 0:
+            prev_run = runs_by_uid.get(base_uid)
+            prev_wav = cand_wav
+
+    return primary_run, primary_wav, prev_run, prev_wav
+
+
+def sync_mix_ci_project(
+    conn: sqlite3.Connection,
+    slug: str,
+    *,
+    cfg: dict[str, str] | None = None,
+    resolve_audio_fn=None,
+    existing_remote: dict | None = None,
+    timeout: float = 90.0,
+    force_upload: bool = False,
+) -> dict:
+    """Upsert ONE clean, deduped review item for a Mix CI project (`mix-ci:<slug>`)."""
+    c = cfg if cfg is not None else load_config()
+    if not is_enabled(c):
+        return {"ok": False, "skipped": "disabled", "slug": slug}
+
+    row = conn.execute("SELECT * FROM ci_projects WHERE slug = ?", (slug,)).fetchone()
+    if not row:
+        return {"ok": False, "error": f"unknown CI project {slug}", "slug": slug}
+    proj = dict(row)
+    if proj.get("status") != "active":
+        return {"ok": True, "skipped": f"status:{proj.get('status')}", "slug": slug}
+
+    if resolve_audio_fn is None:
+        def _local_resolve(_conn, uid: str) -> Path | None:
+            cand = Path("~/.cache/board-mix-ci/renders").expanduser() / f"{uid}.wav"
+            return cand if cand.is_file() else None
+        resolve_audio_fn = _local_resolve
+
+    primary_run, primary_wav, prev_run, prev_wav = _select_ci_project_audio(
+        conn, proj, resolve_audio_fn=resolve_audio_fn,
+    )
+    if not primary_run or not primary_wav:
+        return {"ok": True, "skipped": "no_audio", "slug": slug}
+
+    ensure_webhook(c, timeout=min(timeout, 15.0))
+
+    assertions = [
+        dict(r) for r in conn.execute(
+            "SELECT * FROM ci_stage_results WHERE run_uid = ? ORDER BY ok ASC, assertion_id ASC",
+            (primary_run["uid"],),
+        ).fetchall()
+    ]
+    has_ab = bool(prev_run and prev_wav)
+    prompt = _build_mix_ci_prompt(proj, primary_run, assertions, has_ab_pair=has_ab)
+    source_id = f"mix-ci:{slug}"
+
+    prev_remote_run = ""
+    if existing_remote and isinstance(existing_remote.get("reply_context"), dict):
+        prev_remote_run = str(existing_remote["reply_context"].get("run_uid") or "")
+    run_changed = prev_remote_run != primary_run["uid"]
+
+    upsert_body: dict = {
+        "source_id": source_id,
+        "source_kind": "mix_ci",
+        "title": prompt["title"],
+        "question": prompt["question"],
+        "cues": prompt["cues"],
+        "choices": prompt["choices"],
+        "note": prompt["question"],
+        "client_note": prompt["question"],
+        "source_label": prompt["source_label"],
+        "reply_context": {
+            "kind": "mix_ci",
+            "project_slug": slug,
+            "run_uid": primary_run["uid"],
+            "stage": str(primary_run.get("stage") or proj.get("stage") or "a"),
+            "channel": "continuo-mix",
+            "cno_sha": str(primary_run.get("cno_sha") or ""),
+        },
+    }
+    # Reopen to pending only when a genuinely new CI run lands (or item is brand new);
+    # keep existing status (e.g. done) when re-syncing the exact same run.
+    if existing_remote is None or run_changed:
+        upsert_body["status"] = "pending"
+
+    status, resp = _http_json(
+        "POST",
+        f"{c['url']}/api/v1/review/items",
+        token=c["token"],
+        payload=upsert_body,
+        timeout=timeout,
+    )
+    if not (200 <= status < 300) or not isinstance(resp, dict) or "item" not in resp:
+        return {"ok": False, "slug": slug, "status": status, "error": resp}
+
+    item = resp["item"]
+    item_id = int(item["id"])
+    existing_tracks = {
+        Path(str(t.get("filename") or "")).stem.lower(): t
+        for t in (item.get("tracks") or [])
+        if t.get("filename")
+    }
+
+    stage_lbl = str(primary_run.get("stage") or proj.get("stage") or "a").upper()
+    if has_ab and prev_wav is not None:
+        desired = [
+            ("01-previous-mix.wav", prev_wav, "Previous mix", 1),
+            ("02-latest-mix.wav", primary_wav, "Latest mix", 2),
+        ]
+    else:
+        clip_title = prompt["region"] or f"Stage {stage_lbl} mix"
+        desired = [
+            ("01-current-mix.wav", primary_wav, clip_title, 1),
+        ]
+
+    uploaded: list[str] = []
+    skipped_tracks: list[str] = []
+    errors: list[dict] = []
+    desired_stems = {Path(fn).stem.lower() for fn, _, _, _ in desired}
+
+    for fname, fpath, disp, sort_order in desired:
+        stem = Path(fname).stem.lower()
+        already = existing_tracks.get(stem)
+        if not force_upload and not run_changed and already and (already.get("size") or 0) > 0:
+            skipped_tracks.append(fname)
+            continue
+        ok, up_resp = _upload_track(
+            c, item_id, fname, fpath,
+            display_name=disp, sort_order=sort_order, timeout=max(timeout, 120.0),
+        )
+        if ok:
+            uploaded.append(fname)
+        else:
+            errors.append({"file": fname, "error": up_resp})
+
+    # Clean up obsolete track filenames when switching between single-clip and A/B pair
+    for stem, track_obj in existing_tracks.items():
+        if stem not in desired_stems and track_obj.get("filename"):
+            _delete_remote_track(c, item_id, str(track_obj["filename"]))
+
+    return {
+        "ok": len(errors) == 0,
+        "slug": slug,
+        "run_uid": primary_run["uid"],
+        "item_id": item_id,
+        "title": prompt["title"],
+        "uploaded": uploaded,
+        "skipped_tracks": skipped_tracks,
+        "errors": errors,
+    }
+
+
+def sync_mix_ci_projects(
+    conn: sqlite3.Connection,
+    *,
+    slugs: list[str] | None = None,
+    cfg: dict[str, str] | None = None,
+    resolve_audio_fn=None,
+    timeout: float = 90.0,
+    force_upload: bool = False,
+) -> dict:
+    """Sync all active Mix CI projects (or a subset of slugs) into the unified review playlist."""
+    c = cfg if cfg is not None else load_config()
+    if not is_enabled(c):
+        return {"ok": False, "skipped": "disabled", "synced": [], "skipped_projects": [], "errors": []}
+
+    try:
+        rows = conn.execute(
+            "SELECT slug, status FROM ci_projects ORDER BY name ASC"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {"ok": True, "synced": [], "skipped_projects": [], "errors": []}
+
+    # Fetch current remote items once so we can compare run_uids and skip unchanged uploads.
+    remote_by_source: dict[str, dict] = {}
+    st, remote = _http_json(
+        "GET",
+        f"{c['url']}/api/v1/review/items?status=all",
+        token=c["token"],
+        timeout=min(timeout, 20.0),
+    )
+    if 200 <= st < 300 and isinstance(remote, dict):
+        for it in remote.get("items") or []:
+            sid = str(it.get("source_id") or "")
+            if sid:
+                remote_by_source[sid] = it
+
+    want = set(slugs) if slugs else None
+    synced: list[dict] = []
+    skipped_projects: list[dict] = []
+    errors: list[dict] = []
+
+    for r in rows:
+        slug = r["slug"]
+        if want is not None and slug not in want:
+            continue
+        if r["status"] != "active":
+            # Mark paused/inactive Mix CI items done if still pending remotely.
+            rem = remote_by_source.get(f"mix-ci:{slug}")
+            if rem and rem.get("status") == "pending":
+                _http_json(
+                    "PATCH",
+                    f"{c['url']}/api/v1/review/items/{rem['id']}",
+                    token=c["token"],
+                    payload={"status": "done"},
+                    timeout=min(timeout, 20.0),
+                )
+            skipped_projects.append({"slug": slug, "reason": r["status"]})
+            continue
+        res = sync_mix_ci_project(
+            conn,
+            slug,
+            cfg=c,
+            resolve_audio_fn=resolve_audio_fn,
+            existing_remote=remote_by_source.get(f"mix-ci:{slug}"),
+            timeout=timeout,
+            force_upload=force_upload,
+        )
+        if res.get("skipped"):
+            skipped_projects.append({"slug": slug, "reason": res["skipped"]})
+        elif res.get("ok"):
+            synced.append(res)
+        else:
+            errors.append(res)
+
+    # Also sync per-mix sentinels directly to continuo.fm > Projects (/api/v1/projects/:slug/sentinels).
+    sentinel_res = sync_project_sentinels(
+        conn,
+        slugs=slugs,
+        cfg=c,
+        resolve_audio_fn=resolve_audio_fn,
+        timeout=timeout,
+        force_upload=force_upload,
+    )
+    if sentinel_res.get("errors"):
+        errors.extend(sentinel_res["errors"])
+
+    return {
+        "ok": len(errors) == 0,
+        "synced": synced,
+        "project_sentinels": sentinel_res.get("synced") or [],
+        "skipped_projects": skipped_projects,
+        "errors": errors,
+    }
+
+
+def _upload_project_sentinel_audio(
+    cfg: dict[str, str],
+    project_slug: str,
+    mix_key: str,
+    wav_path: Path,
+    *,
+    mix_name: str,
+    excerpt_title: str = "",
+    stage: str = "a",
+    ci_status: str = "",
+    run_uid: str = "",
+    commit_sha: str = "",
+    sort_order: int = 0,
+    timeout: float = 120.0,
+) -> tuple[bool, dict | str]:
+    params: dict[str, str] = {
+        "filename": wav_path.name,
+        "mix_name": mix_name,
+        "sort_order": str(int(sort_order)),
+    }
+    if excerpt_title:
+        params["excerpt_title"] = excerpt_title
+    if stage:
+        params["stage"] = stage
+    if ci_status:
+        params["ci_status"] = ci_status
+    if run_uid:
+        params["run_uid"] = run_uid
+    if commit_sha:
+        params["commit_sha"] = commit_sha
+    qs = urllib.parse.urlencode(params)
+    enc_slug = urllib.parse.quote(project_slug, safe="")
+    enc_key = urllib.parse.quote(mix_key, safe="")
+    url = f"{cfg['url']}/api/v1/projects/{enc_slug}/sentinels/{enc_key}/audio?{qs}"
+    st, resp = _http_json(
+        "PUT",
+        url,
+        token=cfg["token"],
+        payload=wav_path.read_bytes(),
+        content_type="application/octet-stream",
+        timeout=timeout,
+    )
+    return (200 <= st < 300), resp
+
+
+def sync_project_sentinels(
+    conn: sqlite3.Connection,
+    *,
+    slugs: list[str] | None = None,
+    cfg: dict[str, str] | None = None,
+    resolve_audio_fn=None,
+    cache_root: Path | None = None,
+    timeout: float = 90.0,
+    force_upload: bool = False,
+) -> dict:
+    """Sync every active Mix CI project and all of its per-mix sentinels to
+    continuo.fm > Projects (`/api/v1/projects/:slug/sentinels/:mixKey`)."""
+    import mix_ci as _mix_ci
+
+    c = cfg if cfg is not None else load_config()
+    if not is_enabled(c):
+        return {"ok": False, "skipped": "disabled", "synced": [], "errors": []}
+
+    try:
+        rows = conn.execute("SELECT * FROM ci_projects WHERE status = 'active' ORDER BY name ASC").fetchall()
+    except sqlite3.OperationalError:
+        return {"ok": True, "synced": [], "errors": []}
+
+    want = set(slugs) if slugs else None
+    croot = cache_root or _mix_ci.default_cache_root()
+
+    # Read existing continuo.fm projects once.
+    remote_projects: set[str] = set()
+    st_p, resp_p = _http_json("GET", f"{c['url']}/api/v1/projects", token=c["token"], timeout=min(timeout, 20.0))
+    if st_p == 404:
+        return {"ok": True, "skipped": "projects_api_unavailable", "synced": [], "errors": []}
+    if 200 <= st_p < 300 and isinstance(resp_p, list):
+        for rp in resp_p:
+            if rp.get("slug"):
+                remote_projects.add(str(rp["slug"]).lower())
+
+    synced: list[dict] = []
+    errors: list[dict] = []
+
+    for r in rows:
+        proj = dict(r)
+        slug = str(proj["slug"]).lower()
+        if want is not None and slug not in want:
+            continue
+
+        # Ensure project exists on continuo.fm (non-destructive).
+        if slug not in remote_projects:
+            create_payload: dict = {"slug": slug, "title": str(proj.get("name") or slug)}
+            if proj.get("project_file"):
+                create_payload["project_file"] = str(proj["project_file"])
+            if proj.get("repo"):
+                create_payload["repo"] = str(proj["repo"])
+            if proj.get("deliver_share"):
+                create_payload["share_slug"] = str(proj["deliver_share"])
+            cst, cresp = _http_json(
+                "POST", f"{c['url']}/api/v1/projects", token=c["token"], payload=create_payload, timeout=min(timeout, 20.0),
+            )
+            if 200 <= cst < 300 or cst == 409:
+                remote_projects.add(slug)
+            else:
+                errors.append({"slug": slug, "error": cresp})
+                continue
+
+        # Discover all mixes on this project (1 for single-mix, N for multi-mix).
+        proj_path = _mix_ci._locate_existing_isolated_project(proj, croot)
+        if proj_path is None and proj.get("local_dir") and proj.get("project_file"):
+            cand = Path(str(proj["local_dir"])).expanduser() / str(proj["project_file"])
+            if cand.is_file():
+                proj_path = cand
+        mixes = _mix_ci.discover_project_mixes(proj_path, proj)
+
+        # Read recorded per-mix sentinels from board.db and union with discovered mixes so
+        # multi-mix sentinels sync reliably even on hosts without a local repo clone.
+        stored_rows = _mix_ci.list_mix_sentinels(conn, slug)
+        stored_by_key = {s["mix_key"]: s for s in stored_rows}
+        seen_keys = {m["mix_key"] for m in mixes}
+        for sr in stored_rows:
+            mk = str(sr.get("mix_key") or "")
+            if mk and mk not in seen_keys:
+                seen_keys.add(mk)
+                mixes.append({
+                    "mix_key": mk,
+                    "mix_name": str(sr.get("mix_name") or sr.get("sequence_name") or mk),
+                    "sequence": str(sr.get("sequence_name") or ""),
+                    "region": str(sr.get("excerpt_title") or ""),
+                    "from_s": sr.get("from_s"),
+                    "to_s": sr.get("to_s"),
+                    "is_primary": False,
+                    "sort_order": int(sr.get("sort_order") or len(mixes)),
+                })
+        mixes.sort(key=lambda m: (int(m.get("sort_order") or 0), str(m.get("mix_key") or "")))
+        primary_run, primary_wav, _, _ = _select_ci_project_audio(
+            conn,
+            proj,
+            resolve_audio_fn=resolve_audio_fn or (lambda _c, uid: (croot / "renders" / f"{uid}.wav") if (croot / "renders" / f"{uid}.wav").is_file() else None),
+        )
+
+        # Read existing remote sentinels for this project so unchanged audio isn't re-uploaded.
+        remote_sentinels: dict[str, dict] = {}
+        sst, sresp = _http_json(
+            "GET", f"{c['url']}/api/v1/projects/{urllib.parse.quote(slug, safe='')}/sentinels",
+            token=c["token"], timeout=min(timeout, 20.0),
+        )
+        if 200 <= sst < 300 and isinstance(sresp, dict):
+            for rs in sresp.get("sentinels") or []:
+                if rs.get("mix_key"):
+                    remote_sentinels[str(rs["mix_key"])] = rs
+
+        for m in mixes:
+            mix_key = m["mix_key"]
+            mix_name = m["mix_name"]
+            excerpt = _clean_region_name(m.get("region") or "")
+            sort_order = int(m.get("sort_order") or 0)
+            rec = stored_by_key.get(mix_key)
+            wav: Path | None = None
+            run_uid = ""
+            ci_status = str(proj.get("last_status") or "")
+            commit_sha = str(proj.get("last_project_sha") or "")
+            if rec and rec.get("wav_path"):
+                cand_w = Path(str(rec["wav_path"]))
+                if cand_w.is_file() and cand_w.stat().st_size > 0:
+                    wav = cand_w
+                    run_uid = str(rec.get("run_uid") or "")
+                    ci_status = str(rec.get("status") or ci_status)
+                    commit_sha = str(rec.get("project_sha") or commit_sha)
+            if wav is None and m.get("is_primary") and primary_wav and primary_wav.is_file():
+                wav = primary_wav
+                run_uid = str((primary_run or {}).get("uid") or "")
+                ci_status = str((primary_run or {}).get("status") or ci_status)
+                commit_sha = str((primary_run or {}).get("project_sha") or commit_sha)
+
+            rem = remote_sentinels.get(mix_key)
+            same_run = bool(
+                not force_upload
+                and rem
+                and rem.get("has_audio")
+                and run_uid
+                and str(rem.get("run_uid") or "") == run_uid
+            )
+            if wav is not None and not same_run:
+                ok, uresp = _upload_project_sentinel_audio(
+                    c, slug, mix_key, wav,
+                    mix_name=mix_name,
+                    excerpt_title=excerpt,
+                    stage=str(proj.get("stage") or "a"),
+                    ci_status=ci_status if ci_status in ("pass", "fail", "running", "queued") else "",
+                    run_uid=run_uid,
+                    commit_sha=commit_sha,
+                    sort_order=sort_order,
+                    timeout=max(timeout, 120.0),
+                )
+                if ok:
+                    synced.append({"slug": slug, "mix_key": mix_key, "uploaded": True})
+                else:
+                    errors.append({"slug": slug, "mix_key": mix_key, "error": uresp})
+            else:
+                meta_payload = {
+                    "mix_name": mix_name,
+                    "excerpt_title": excerpt or None,
+                    "stage": str(proj.get("stage") or "a"),
+                    "ci_status": ci_status if ci_status in ("pass", "fail", "running", "queued") else None,
+                    "run_uid": run_uid or None,
+                    "commit_sha": commit_sha or None,
+                    "sort_order": sort_order,
+                }
+                mst, mresp = _http_json(
+                    "PUT",
+                    f"{c['url']}/api/v1/projects/{urllib.parse.quote(slug, safe='')}/sentinels/{urllib.parse.quote(mix_key, safe='')}",
+                    token=c["token"],
+                    payload=meta_payload,
+                    timeout=min(timeout, 20.0),
+                )
+                if 200 <= mst < 300:
+                    synced.append({"slug": slug, "mix_key": mix_key, "uploaded": False})
+                else:
+                    errors.append({"slug": slug, "mix_key": mix_key, "error": mresp})
+
+    return {"ok": len(errors) == 0, "synced": synced, "errors": errors}
+
+
+def is_post_still_pending(conn: sqlite3.Connection, post_id: int) -> bool:
+    row = conn.execute("SELECT id, thread_id, status, tags FROM posts WHERE id = ?", (int(post_id),)).fetchone()
+    if not row or row["status"] != "open":
+        return False
+    tags = {t.strip().lower() for t in (row["tags"] or "").split(",") if t.strip()}
+    if tags & {"fyi", "no-reply", "withdrawn"}:
+        return False
+    replied = conn.execute(
+        """SELECT 1 FROM posts
+           WHERE (parent_id = ? AND (LOWER(author) = 'ben' OR ',' || tags || ',' LIKE '%,withdrawn,%'))
+              OR (thread_id = ? AND id > ? AND LOWER(author) = 'ben')
+           LIMIT 1""",
+        (int(post_id), int(row["thread_id"] or row["id"]), int(post_id)),
+    ).fetchone()
+    return replied is None
+
+
+def reconcile_done(
+    conn: sqlite3.Connection,
+    *,
+    cfg: dict[str, str] | None = None,
+    timeout: float = 20.0,
+) -> dict:
+    """Mark pending continuo.fm evaluation items as done if their board thread
+    has already been answered by Ben or resolved/archived."""
+    c = cfg if cfg is not None else load_config()
+    if not is_enabled(c):
+        return {"ok": False, "skipped": "disabled", "reconciled_done": [], "errors": []}
+    reconciled_done: list[dict] = []
+    errors: list[dict] = []
+    st, remote = _http_json(
+        "GET",
+        f"{c['url']}/api/v1/review/items?status=pending",
+        token=c["token"],
+        timeout=timeout,
+    )
+    if not (200 <= st < 300) or not isinstance(remote, dict):
+        return {"ok": False, "status": st, "reconciled_done": [], "errors": [{"error": remote}]}
+    for item in remote.get("items") or []:
+        sid = str(item.get("source_id") or "")
+        if not sid.startswith("board:post:"):
+            continue
+        try:
+            pid = int(sid.split(":")[-1])
+        except ValueError:
+            continue
+        if not is_post_still_pending(conn, pid):
+            pst, presp = _http_json(
+                "PATCH",
+                f"{c['url']}/api/v1/review/items/{item['id']}",
+                token=c["token"],
+                payload={"status": "done"},
+                timeout=timeout,
+            )
+            if 200 <= pst < 300:
+                reconciled_done.append({"item_id": item["id"], "post_id": pid})
+            else:
+                errors.append({"item_id": item["id"], "post_id": pid, "error": presp})
+    return {"ok": len(errors) == 0, "reconciled_done": reconciled_done, "errors": errors}
+
+
+def backfill_pending(
+    conn: sqlite3.Connection,
+    *,
+    waiting_rows: list[sqlite3.Row],
+    cfg: dict[str, str] | None = None,
+    share_root_dir: Path | None = None,
+    resolve_audio_fn=None,
+    include_mix_ci: bool = True,
+    timeout: float = 60.0,
+) -> dict:
+    c = cfg if cfg is not None else load_config()
+    if not is_enabled(c):
+        return {"ok": False, "skipped": "disabled", "synced": [], "mix_ci_synced": [], "reconciled_done": [], "errors": []}
+
+    ensure_webhook(c, timeout=min(timeout, 15.0))
+    synced: list[dict] = []
+    errors: list[dict] = []
+    seen_post_ids: set[int] = set()
+
+    # 1. Sync pending chat audio shares awaiting Ben's feedback.
+    for row in waiting_rows:
+        pid = int(row["id"])
+        if pid in seen_post_ids:
+            continue
+        seen_post_ids.add(pid)
+        has_att = conn.execute("SELECT 1 FROM attachments WHERE post_id = ? LIMIT 1", (pid,)).fetchone()
+        if not has_att:
+            continue
+        res = sync_share_post(conn, pid, cfg=c, share_root_dir=share_root_dir, timeout=timeout)
+        if res.get("skipped") == "no_audio":
+            continue
+        if res.get("ok"):
+            synced.append(res)
+        else:
+            errors.append(res)
+
+    # 2. Sync active Mix CI renders into the exact same playlist.
+    mix_ci_synced: list[dict] = []
+    if include_mix_ci:
+        ci_res = sync_mix_ci_projects(
+            conn, cfg=c, resolve_audio_fn=resolve_audio_fn, timeout=max(timeout, 90.0),
+        )
+        mix_ci_synced = ci_res.get("synced") or []
+        errors.extend(ci_res.get("errors") or [])
+
+    rec = reconcile_done(conn, cfg=c, timeout=min(timeout, 20.0))
+    reconciled_done = rec.get("reconciled_done") or []
+    errors.extend(rec.get("errors") or [])
+
+    return {
+        "ok": len(errors) == 0,
+        "synced": synced,
+        "mix_ci_synced": mix_ci_synced,
+        "reconciled_done": reconciled_done,
+        "errors": errors,
+    }
+
+
+def _format_answer_for_board(reply_obj: dict) -> str:
+    body = str(reply_obj.get("body") or "").strip()
+    choice = str(reply_obj.get("choice") or "").strip()
+    ts = reply_obj.get("timestamp_seconds")
+    parts: list[str] = []
+    if choice and not body.lower().startswith(f"[{choice.lower()}]"):
+        parts.append(f"[{choice}]")
+    if ts is not None:
+        try:
+            t_f = float(ts)
+            if t_f > 0:
+                ts_tag = f"[{_fmt_mmss(t_f)}]"
+                if ts_tag not in body:
+                    parts.append(ts_tag)
+        except (TypeError, ValueError):
+            pass
+    if body and (not choice or body.lower() != choice.lower()):
+        parts.append(body)
+    return " ".join(parts).strip() or body or choice
+
+
+def pull_replies(
+    conn: sqlite3.Connection,
+    *,
+    create_reply_fn,
+    create_mix_ci_feedback_fn=None,
+    cfg: dict[str, str] | None = None,
+    timeout: float = 20.0,
+) -> dict:
+    c = cfg if cfg is not None else load_config()
+    if not is_enabled(c):
+        return {"ok": False, "skipped": "disabled", "delivered": [], "errors": []}
+
+    st, resp = _http_json(
+        "GET",
+        f"{c['url']}/api/v1/review/replies?undelivered=1",
+        token=c["token"],
+        timeout=timeout,
+    )
+    if not (200 <= st < 300) or not isinstance(resp, dict):
+        return {"ok": False, "status": st, "error": resp, "delivered": [], "errors": [{"error": resp}]}
+
+    delivered: list[dict] = []
+    errors: list[dict] = []
+    for r in resp.get("replies") or []:
+        rid = r.get("id")
+        formatted = _format_answer_for_board(r)
+        ctx = r.get("reply_context") or {}
+        if not isinstance(ctx, dict):
+            ctx = {}
+        raw_pid = ctx.get("post_id")
+        try:
+            pid = int(raw_pid) if raw_pid is not None and not isinstance(raw_pid, bool) else 0
+        except (TypeError, ValueError):
+            pid = 0
+        is_mix_ci = (ctx.get("kind") == "mix_ci" or str(r.get("source_id") or "").startswith("mix-ci:")) and pid <= 0
+        if not rid or not formatted:
+            continue
+        ext_key = f"continuo:reply:{rid}"
+        try:
+            if pid > 0:
+                created = create_reply_fn(conn, post_id=pid, body=formatted, external_reply_id=ext_key)
+            elif is_mix_ci and create_mix_ci_feedback_fn is not None:
+                slug = str(ctx.get("project_slug") or str(r.get("source_id") or "").removeprefix("mix-ci:"))
+                run_uid = str(ctx.get("run_uid") or "")
+                title = str(r.get("item_title") or slug or "Mix CI")
+                created = create_mix_ci_feedback_fn(
+                    conn,
+                    project_slug=slug,
+                    run_uid=run_uid,
+                    item_title=title,
+                    body=formatted,
+                    external_reply_id=ext_key,
+                )
+            else:
+                continue
+        except Exception as exc:
+            errors.append({"reply_id": rid, "post_id": pid, "error": str(exc)})
+            continue
+        created_id = int(created["id"])
+        ast, aresp = _http_json(
+            "POST",
+            f"{c['url']}/api/v1/review/replies/{rid}/ack",
+            token=c["token"],
+            payload={"external_id": f"board:post:{created_id}"},
+            timeout=timeout,
+        )
+        if 200 <= ast < 300:
+            delivered.append({"reply_id": rid, "post_id": pid, "board_post_id": created_id})
+        else:
+            errors.append({"reply_id": rid, "board_post_id": created_id, "ack_error": aresp})
+
+    return {
+        "ok": len(errors) == 0,
+        "delivered": delivered,
+        "errors": errors,
+    }

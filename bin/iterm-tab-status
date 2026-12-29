@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
@@ -167,6 +168,56 @@ def sync_title(payload, env):
         tab_title.write_state(path, state)
 
 
+def drain_pending_close(payload, env):
+    """Execute any pending handoff close marker from the unsandboxed hook context."""
+    event = payload.get("hook_event_name") or ""
+    if event not in ("PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "SessionEnd"):
+        return False
+    if tab_title.in_tmux(env):
+        return False
+    uuid = tab_title.session_uuid(env)
+    if not uuid:
+        return False
+    marker = tab_title.read_close_marker(uuid, env)
+    if not marker:
+        return False
+    now = time.time()
+    req_at = float(marker.get("requested_at") or 0.0)
+    if req_at and now - req_at > 600.0:
+        tab_title.clear_close_marker(uuid, env)
+        return False
+    dispatched_at = float(marker.get("dispatched_at") or 0.0)
+    if dispatched_at and now - dispatched_at < 10.0:
+        return False
+    delay = max(0.0, float(marker.get("delay") or 0.0))
+    elapsed = max(0.0, now - req_at) if req_at else 0.0
+    rem = max(0.0, delay - elapsed)
+    if event in ("PostToolUse", "PostToolUseFailure"):
+        rem = max(1.0, rem)
+    elif event in ("Stop", "StopFailure", "SessionEnd"):
+        rem = min(rem, 1.0)
+    close_bin = env.get("ITERM_TAB_STATUS_CLOSE_TAB") or str(Path(__file__).resolve().parent / "close-tab")
+    if not (os.path.isfile(close_bin) and os.access(close_bin, os.X_OK)):
+        return False
+    marker["dispatched_at"] = now
+    try:
+        tab_title.write_state(tab_title.close_marker_path(uuid, env), marker)
+    except OSError:
+        pass
+    try:
+        subprocess.run(
+            [close_bin, "--session", uuid, "--delay", f"{rem:.2f}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=dict(env),
+            timeout=5,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def main():
     try:
         payload = json.loads(sys.stdin.read() or "{}")
@@ -187,6 +238,7 @@ def main():
         except (OSError, subprocess.SubprocessError):
             pass
     sync_title(payload, os.environ)
+    drain_pending_close(payload, os.environ)
     return 0
 
 

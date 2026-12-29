@@ -1,0 +1,30 @@
+#!/bin/bash
+# The board in Safari on the iPhone plugged into homebase, with the real keyboard: run it before shipping any
+# change to how the page scrolls, sizes or takes focus on a phone. It uses a throwaway board.
+# Not a simulator: on homebase Safari in one stopped answering in run after run.
+#
+#   simq run --heavy -- bin/board-phone-test [TEST]     one test, by its name in test/phone, or all of them
+set -euo pipefail
+[[ -n "${IPHONE_HELD:-}" ]] || exec iphone run "$0" "$@"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d)"; server=
+cleanup() {
+  [ -z "$server" ] || kill "$server" 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+export BOARD_DB="$work/board.db" BOARD_WAKE=off BOARD_NO_OS_SCAN=1
+"$root/bin/board" post -b beside --from ben "the other room" >/dev/null
+"$root/bin/board" post -b team --from ben "the first room" >/dev/null
+for i in $(seq 1 30); do "$root/bin/board" post -b team --from ann "Message $i, long enough to give the chat something to scroll." >/dev/null; done
+port="$(python3 -c 'import socket; s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+"$root/bin/board" serve --host 0.0.0.0 --port "$port" --no-open >"$work/server.log" 2>&1 & server=$!
+
+cp -R "$root/test/phone" "$work/phone"; cd "$work/phone"; xcodegen -q
+echo "$(date +%T) build it and run it on the phone"
+# Unbuffered, so a run that hangs still shows how far it got.
+NSUnbufferedIO=YES TEST_RUNNER_BOARD_URL="http://$(scutil --get LocalHostName).local:$port/" timeout 420 \
+  iphone xcodebuild test -project Phone.xcodeproj -scheme Phone -derivedDataPath "$work/dd" -destination "id=$DEVICE" ${1:+-only-testing:PhoneTests/KeyboardTests/$1} 2>&1 \
+  | tee "$work/test.log" | grep --line-buffered -E "PHONE|error:|Test Case" && passed=1 || passed=0
+[ "$passed" = 1 ] && echo "ok   the board works with the iPhone keyboard" || { tail -25 "$work/test.log"; echo "FAIL"; exit 1; }

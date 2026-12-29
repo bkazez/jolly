@@ -26,7 +26,7 @@
                                            up to MIN minutes (60); exit 76 if it never is
 
   simq run -- bin/test
-  simq run --label "app duo" -- xcodebuild test -scheme MyApp -destination "id=$SIM"
+  simq run --label "ancora duo" -- xcodebuild test -scheme Ancora -destination "id=$SIM"
   ssh homebase '~/bin/simq run -- bash -c "cd ~/Projects/app && bin/test"'
 
 Why: on 2026-11-14 eight sessions each booted their own iPhone Duo simulator
@@ -48,7 +48,7 @@ slot: on 2026-11-16 one hung for 6 hours and another for 17, and every other
 session's tests waited behind them. A soak test that really needs longer says
 so with --timeout.
 
-Each job is recorded by session-profile (~/.local/bin) under the
+Each job is recorded by session-profile (~/Projects/dotfiles/bin) under the
 Claude session that queued it, from CLAUDE_CODE_SESSION_ID here or
 LC_CLAUDE_SESSION_ID across ssh. A job that waits or runs past its limit from
 that history says so on stderr while it is still waiting or running, and every
@@ -67,17 +67,18 @@ running, and at least half the CPU idle over a minute (top; the 1-minute load
 under half the cores where top cannot be read). While it runs
 nothing else starts and nothing steps it aside, --priority high included; jobs
 behind it in line wait too. A recording made at load 400 holds frames for 40 to
-200 ms (a screen-recording pass), and no cutting afterwards takes the
+200 ms (the Sunsets film, 2026-11-24), and no cutting afterwards takes the
 stutter out. A calm job that waits CALM_MINUTES (60, or --calm-minutes MIN)
 without the Mac quietening is refused with exit 76 rather than recorded jerky.
 
-A job's own build loads the Mac too: a recording job's xcodebuild left the
+A job's own build loads the Mac too: the Sunsets film's xcodebuild left the
 load at 170 when its recording began. So a recorder also runs `simq calm`
 right before it starts recording, after everything heavy in its own job.
 
 CMD runs with SIMQ_JOB set, so a script that queues itself does not wait
 behind itself. The queue lives in ~/.cache/simq; `SIMQ=off` runs CMD at once.
 """
+import ctypes
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -85,6 +86,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -114,7 +116,9 @@ LOAD_PER_EFF_CORE = 2.0       # sustainable 1m load per effective core (P + 0.5*
 FALLBACK_LOAD_PER_CORE = 1.75 # fallback when perflevel sysctls are unavailable
 USER_ACTIVE_HOLD_SECONDS = 180.0
 USER_ACTIVE_IDLE_SECONDS = 300.0
-USER_ACTIVE_SCALE = 0.50      # ~50% of unattended AC budget while user is active on a laptop
+USER_ACTIVE_SCALE = 0.50      # 50% of AC budget while user is active on a laptop on power (smoothly ramping to 100% by 5m)
+USER_ACTIVE_CPU_CAP_PCT = 50.0  # 50% real CPU busy cap on AC power while Ben is active
+HOMEBASE_USER_ACTIVE_SCALE = 0.90  # homebase stays at ~90% even when touched via Screen Sharing / keyboard (#5634)
 BATTERY_SCALE = 0.25          # ~25% of unattended AC budget (~0.4x cores) on laptop battery
 LOW_BATTERY_PCT = 20          # <=20% on a laptop (even on AC / weak charger): hard brake (load_cap=0, pause non-urgent)
 NOT_CHARGING_WARN_PCT = 75    # below 75% and not charging/discharging on AC: weak charger throttle
@@ -124,6 +128,12 @@ MEM_WARN_SCALE = 0.50
 MEM_CRIT_SCALE = 0.25
 THERM_THROTTLE_THRESHOLD = 95
 MIN_COMBINED_SCALE = 0.20
+BASE_CPU_CAP_PCT = 90.0       # sustainable efficient-max real CPU busy % on unattended AC (10% headroom, #5634)
+MIN_CPU_CAP_PCT = 20.0        # floor for non-paused CPU busy cap
+LOAD_HARD_MULTIPLIER = 3.0    # extreme load_1m safety ceiling (blocks even if CPU appears idle)
+CPU_TICKS_CACHE_MIN_AGE = 0.5
+CPU_TICKS_CACHE_MAX_AGE = 60.0
+CPU_SAMPLE_FALLBACK_SEC = 0.2
 IDLE_MINUTES = 10
 POLL = 2.0
 REMOVED = 75
@@ -136,7 +146,7 @@ STAGGER_SECONDS = 15.0        # pause between starting two jobs so load_1m catch
 RESERVE_WINDOW = 90.0         # seconds a newly started job carries a synthetic core reserve
 RESERVE_CORES = 3.5           # synthetic cores reserved per newly started job
 AGING_FACTOR = 2.0            # each second waited reduces effective job size by 2s (prevents starvation)
-PROFILE = Path(os.environ.get("SIMQ_SESSION_PROFILE", str(HOME / ".local/lib/session_profile.py")))
+PROFILE = HOME / "Projects/dotfiles/lib/session_profile.py"
 HOST = os.uname().nodename.split(".")[0]
 _SCRIPT_PATH = Path(__file__).resolve()
 try:
@@ -368,10 +378,87 @@ def _run_probe(argv, timeout=1.5):
         return ""
 
 
+def _read_mach_cpu_ticks():
+    """Return (user, system, idle, nice) cumulative CPU ticks via Mach host_statistics, or None."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+
+        class _HostCpuLoadInfo(ctypes.Structure):
+            _fields_ = [("cpu_ticks", ctypes.c_uint * 4)]
+
+        host = libc.mach_host_self()
+        info = _HostCpuLoadInfo()
+        count = ctypes.c_uint(4)
+        # HOST_CPU_LOAD_INFO = 3
+        if libc.host_statistics(host, 3, ctypes.byref(info), ctypes.byref(count)) != 0:
+            return None
+        return [int(x) for x in info.cpu_ticks]
+    except Exception:
+        return None
+
+
+def _cpu_idle_from_tick_delta(prev_ticks, cur_ticks):
+    """Compute idle CPU % from two 4-element Mach cpu_ticks tuples (handles uint32 wrap)."""
+    if not prev_ticks or not cur_ticks or len(prev_ticks) != 4 or len(cur_ticks) != 4:
+        return None
+    deltas = [(int(b) - int(a)) & 0xFFFFFFFF for a, b in zip(prev_ticks, cur_ticks)]
+    total = sum(deltas)
+    if total <= 0:
+        return None
+    return round(max(0.0, min(100.0, 100.0 * deltas[2] / total)), 1)
+
+
+def current_cpu_idle_pct(*, sample_sec=CPU_SAMPLE_FALLBACK_SEC):
+    """Return real interval CPU idle % (0..100), or None if unavailable.
+    Uses cached Mach ticks (~0.1ms) when a recent sample exists, else a short delta sample."""
+    env_val = _env_float("SIMQ_TEST_CPU_IDLE_PCT")
+    if env_val is not None:
+        return round(max(0.0, min(100.0, env_val)), 1)
+    # Keep pure-load test fixtures isolated unless SIMQ_TEST_CPU_IDLE_PCT is explicitly provided.
+    if os.environ.get("SIMQ_TEST_LOAD_1M", "").strip():
+        return None
+    now = time.time()
+    cur = _read_mach_cpu_ticks()
+    if cur is None:
+        return None
+    cache_path = DIR / "cpu_ticks.json"
+    prev = read_json(cache_path, None)
+    if isinstance(prev, dict) and isinstance(prev.get("ticks"), list) and isinstance(prev.get("at"), (int, float)):
+        dt = now - float(prev["at"])
+        if CPU_TICKS_CACHE_MIN_AGE <= dt <= CPU_TICKS_CACHE_MAX_AGE:
+            idle = _cpu_idle_from_tick_delta(prev["ticks"], cur)
+            if idle is not None:
+                try:
+                    DIR.mkdir(parents=True, exist_ok=True)
+                    tmp = cache_path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps({"at": now, "ticks": cur}))
+                    tmp.replace(cache_path)
+                except OSError:
+                    pass
+                return idle
+    if sample_sec and sample_sec > 0:
+        time.sleep(sample_sec)
+        cur2 = _read_mach_cpu_ticks()
+        if cur2 is not None:
+            idle = _cpu_idle_from_tick_delta(cur, cur2)
+            try:
+                DIR.mkdir(parents=True, exist_ok=True)
+                tmp = cache_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"at": time.time(), "ticks": cur2}))
+                tmp.replace(cache_path)
+            except OSError:
+                pass
+            if idle is not None:
+                return idle
+    return None
+
+
 def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=None,
                    thermal_speed_limit=None, has_battery=None, on_battery=None,
                    battery_pct=None, not_charging=None, instant_amperage_ma=None,
-                   hid_idle_sec=None, display_awake=None):
+                   hid_idle_sec=None, display_awake=None, cpu_idle_pct=None, is_homebase=None):
     """Probe live Mac hardware state (cores, memory pressure, thermal throttle, battery, HID idle).
     Every field accepts an explicit kwarg or SIMQ_TEST_* env override for deterministic testing."""
     env_cpus = _env_int("SIMQ_TEST_CPUS")
@@ -440,6 +527,14 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
         if disp_val is None:
             disp_val = True
 
+    cpu_idle_val = cpu_idle_pct if cpu_idle_pct is not None else current_cpu_idle_pct()
+    if cpu_idle_val is not None:
+        cpu_idle_val = round(max(0.0, min(100.0, float(cpu_idle_val))), 1)
+    hb_host = is_homebase if is_homebase is not None else _env_bool("SIMQ_TEST_IS_HOMEBASE")
+    if hb_host is None:
+        # In mocked SIMQ_TEST_* runs without explicit SIMQ_TEST_IS_HOMEBASE, default to generic laptop/host rules.
+        hb_host = False if (os.environ.get("SIMQ_TEST_CPUS") or os.environ.get("SIMQ_TEST_HID_IDLE_SEC")) else HOST.lower().startswith("homebase")
+
     return {
         "cpus": cpus_val,
         "p_cores": p_val if (p_val is not None and p_val > 0) else None,
@@ -453,20 +548,25 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
         "instant_amperage_ma": amp_val,
         "hid_idle_sec": None if idle_val is None else round(float(idle_val), 1),
         "display_awake": bool(disp_val),
+        "cpu_idle_pct": cpu_idle_val,
+        "is_homebase": bool(hb_host),
     }
 
 
-def _user_active_factor(has_battery, display_awake, hid_idle_sec):
-    """Smooth laptop user-presence scale: 0.50 when active (<3m), ramping smoothly to 1.0 by 5m idle."""
+def _user_active_factor(has_battery, display_awake, hid_idle_sec, *, is_homebase=False):
+    """Smooth user-presence scale:
+    - On homebase: 0.90 when touched (<3m), ramping to 1.0 by 5m.
+    - On laptop (AC): 0.50 when active (<3m), ramping smoothly to 1.0 by 5m idle."""
     if not has_battery or not display_awake or hid_idle_sec is None:
         return False, 1.0
     idle = max(0.0, float(hid_idle_sec))
     if idle >= USER_ACTIVE_IDLE_SECONDS:
         return False, 1.0
+    active_floor = HOMEBASE_USER_ACTIVE_SCALE if is_homebase else USER_ACTIVE_SCALE
     if idle <= USER_ACTIVE_HOLD_SECONDS:
-        return True, USER_ACTIVE_SCALE
+        return True, active_floor
     frac = (idle - USER_ACTIVE_HOLD_SECONDS) / (USER_ACTIVE_IDLE_SECONDS - USER_ACTIVE_HOLD_SECONDS)
-    return True, round(USER_ACTIVE_SCALE + (1.0 - USER_ACTIVE_SCALE) * frac, 3)
+    return True, round(active_floor + (1.0 - active_floor) * frac, 3)
 
 
 def format_load_status(policy, waiting_count=0):
@@ -485,29 +585,36 @@ def format_load_status(policy, waiting_count=0):
     if mode == "quiet":
         return "Quiet (user active)"
     pct = int(policy.get("utilization_pct") or 0)
-    if float(policy.get("load_1m") or 0.0) >= float(policy.get("load_cap") or 1.0):
+    at_cap = policy.get("at_cap")
+    if at_cap is None:
+        at_cap = float(policy.get("load_1m") or 0.0) >= float(policy.get("load_cap") or 1.0)
+    if at_cap:
         return "Busy · queued" if waiting_count > 0 else f"Busy · {pct}%"
     return f"Full · {pct}%"
 
 
-def hardware_load_policy(hw=None, *, load_1m=None, waiting_count=0):
-    """Compute automatic hardware-appropriate 1-minute load ceiling and plain-English status.
+def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_count=0):
+    """Compute automatic hardware-appropriate CPU + load ceilings and plain-English status.
 
-    Base unattended AC ceiling:
-      - Apple Silicon (P + E cores known): 2.0 * (P + 0.5 * E), e.g. 18 on 10-core M1 Max (8P+2E),
-        28 on 16-core M3/M4 Max (12P+4E), 40 on 24-core Ultra (16P+8E).
+    Base unattended AC ceilings:
+      - Apple Silicon (P + E cores known): 2.0 * (P + 0.5 * E) load_cap, e.g. 18 on 10-core M1 Max (8P+2E),
+        28 on 16-core M3/M4 Max (12P+4E), 40 on 24-core Ultra (16P+8E); real CPU busy cap 85% (15% idle safety margin).
       - Fallback: 1.75 * logical cores.
+    CPU-headroom awareness:
+      - On macOS, I/O wait inflates 1-minute load average even when cores are largely idle.
+      - When real CPU utilization is measured and RAM/thermal/battery/extreme-load rails are clear,
+        real CPU headroom (< cpu_cap_pct) governs admission instead of load average alone;
+        conversely, saturated CPU (>= cpu_cap_pct) throttles even if load average lags.
     Adaptive scaling:
-      - Laptop critically low battery (<20%, even plugged into a weak charger): pauses all non-urgent jobs.
-      - Laptop on battery (>=20%) or AC discharging/not charging (<75%): 25% of AC budget (~0.4x cores),
-        and pauses low-priority background work.
-      - Laptop with user active (HIDIdleTime < 5m and display awake): 50% while active (<3m),
-        smoothly ramping back to 100% by 5m idle.
-      - macOS memory pressure: 50% on warn (2), 25% on critical (4).
-      - Thermal throttling (pmset CPU_Speed_Limit < 95): scaled by CPU_Speed_Limit / 100.
+      - Laptop critically low battery (<=20%, even plugged into a weak charger): pauses all non-urgent jobs.
+      - Laptop on battery (>20%) or AC discharging/not charging (<75%): 25% of AC budget, pauses low-priority work.
+      - Laptop with user active (HIDIdleTime < 5m and display awake): 50% while active (<3m) leaving >55% real CPU
+        idle for interactive use, smoothly ramping back to 100% by 5m idle.
+      - macOS memory pressure: 50% on warn (2), 25% on critical (4) (never bypassed by idle CPU).
+      - Thermal throttling (pmset CPU_Speed_Limit < 95): scaled by CPU_Speed_Limit / 100 (never bypassed by idle CPU).
     """
     if hw is None:
-        info = probe_hardware()
+        info = probe_hardware(cpu_idle_pct=cpu_idle_pct)
     else:
         raw_bp = hw.get("battery_pct")
         bp_clean = max(0, min(100, int(raw_bp))) if raw_bp is not None else None
@@ -516,6 +623,10 @@ def hardware_load_policy(hw=None, *, load_1m=None, waiting_count=0):
         not_chg = bool(hw.get("not_charging", False))
         on_batt = bool(hw.get("on_battery", False))
         has_batt = bool(hw.get("has_battery", False) or on_batt or not_chg or bp_clean is not None or amp_clean is not None)
+        raw_cpu_idle = cpu_idle_pct if cpu_idle_pct is not None else hw.get("cpu_idle_pct")
+        if raw_cpu_idle is None and hw.get("cpu_busy_pct") is not None:
+            raw_cpu_idle = 100.0 - float(hw["cpu_busy_pct"])
+        cpu_idle_clean = round(max(0.0, min(100.0, float(raw_cpu_idle))), 1) if raw_cpu_idle is not None else None
         info = {
             "cpus": max(1, int(hw.get("cpus") or os.cpu_count() or 4)),
             "p_cores": hw.get("p_cores"),
@@ -529,6 +640,8 @@ def hardware_load_policy(hw=None, *, load_1m=None, waiting_count=0):
             "instant_amperage_ma": amp_clean if has_batt else None,
             "hid_idle_sec": hw.get("hid_idle_sec"),
             "display_awake": bool(hw.get("display_awake", True)),
+            "cpu_idle_pct": cpu_idle_clean,
+            "is_homebase": bool(hw.get("is_homebase", False)),
         }
     cpus = info["cpus"]
     p_cores = info["p_cores"]
@@ -537,6 +650,7 @@ def hardware_load_policy(hw=None, *, load_1m=None, waiting_count=0):
         eff_cores = p_cores * P_CORE_WEIGHT + (e_cores or 0) * E_CORE_WEIGHT
         base_cap = round(max(MIN_AUTO_CAP, eff_cores * LOAD_PER_EFF_CORE), 1)
     else:
+        eff_cores = float(cpus)
         base_cap = round(max(MIN_AUTO_CAP, cpus * FALLBACK_LOAD_PER_CORE), 1)
 
     mem_p = info["memory_pressure"]
@@ -555,19 +669,33 @@ def hardware_load_policy(hw=None, *, load_1m=None, waiting_count=0):
     info["not_charging"] = not_charging_eff
     low_battery = bool(info["has_battery"] and bp is not None and bp <= LOW_BATTERY_PCT)
     battery_throttled = bool(info["on_battery"] or not_charging_eff)
-    user_active, user_factor = _user_active_factor(info["has_battery"], info["display_awake"], info["hid_idle_sec"])
+    is_hb = bool(info.get("is_homebase"))
+    raw_user_active, user_factor = _user_active_factor(
+        info["has_battery"], info["display_awake"], info["hid_idle_sec"], is_homebase=is_hb,
+    )
+    # Homebase stays at ~90% capacity even if touched briefly; never shows "Quiet (user active)" throttle (#5634).
+    user_active = bool(raw_user_active and not is_hb)
     if low_battery:
         scale = 0.0
         effective_cap = 0.0
+        cpu_cap_pct = 0.0
     else:
         if battery_throttled:
             power_factor = BATTERY_SCALE
+            cpu_base = BASE_CPU_CAP_PCT * power_factor
         elif user_active:
             power_factor = user_factor
+            ramp = max(0.0, min(1.0, (user_factor - USER_ACTIVE_SCALE) / max(1e-6, 1.0 - USER_ACTIVE_SCALE)))
+            cpu_base = USER_ACTIVE_CPU_CAP_PCT + (BASE_CPU_CAP_PCT - USER_ACTIVE_CPU_CAP_PCT) * ramp
+        elif raw_user_active:
+            power_factor = user_factor
+            cpu_base = BASE_CPU_CAP_PCT * power_factor
         else:
             power_factor = 1.0
+            cpu_base = BASE_CPU_CAP_PCT
         scale = max(MIN_COMBINED_SCALE, min(1.0, power_factor * mem_factor * therm_factor))
         effective_cap = round(max(MIN_AUTO_CAP, base_cap * scale), 1)
+        cpu_cap_pct = round(max(MIN_CPU_CAP_PCT, cpu_base * mem_factor * therm_factor), 1)
 
     paused = False
     if low_battery:
@@ -588,14 +716,51 @@ def hardware_load_policy(hw=None, *, load_1m=None, waiting_count=0):
         mode, reason = "full", ""
 
     cur_load = current_load_1m() if load_1m is None else max(0.0, float(load_1m))
-    util_pct = int(round((cur_load / effective_cap) * 100.0)) if effective_cap > 0 else 100
+    cpu_idle = info["cpu_idle_pct"]
+    cpu_busy = round(max(0.0, min(100.0, 100.0 - float(cpu_idle))), 1) if cpu_idle is not None else None
+    load_hard_cap = round(base_cap * LOAD_HARD_MULTIPLIER, 1) if effective_cap > 0 else 0.0
+    # Real CPU headroom governs on AC power (including active laptop at its 50% CPU cap)
+    # whenever RAM, thermal, battery, and physical extreme-load safety rails are clear.
+    cpu_override_safe = bool(
+        cpu_busy is not None
+        and not low_battery
+        and not battery_throttled
+        and mem_p < 2
+        and therm_lim >= THERM_THROTTLE_THRESHOLD
+        and cur_load < load_hard_cap
+    )
+    if effective_cap <= 0 or low_battery:
+        at_cap = True
+        util_pct = 100
+        headroom_pct = 0.0
+    elif cpu_busy is not None:
+        cpu_util = int(round((cpu_busy / cpu_cap_pct) * 100.0)) if cpu_cap_pct > 0 else 100
+        load_util = int(round((cur_load / effective_cap) * 100.0))
+        if cpu_override_safe:
+            at_cap = cpu_busy >= cpu_cap_pct
+            util_pct = cpu_util
+        else:
+            at_cap = (cpu_busy >= cpu_cap_pct) or (cur_load >= effective_cap)
+            util_pct = max(cpu_util, load_util)
+        headroom_pct = round(max(0.0, cpu_cap_pct - cpu_busy), 1)
+    else:
+        at_cap = cur_load >= effective_cap
+        util_pct = int(round((cur_load / effective_cap) * 100.0))
+        headroom_pct = round(max(0.0, (1.0 - cur_load / effective_cap) * 100.0), 1)
+
     policy = {
         **info,
+        "eff_cores": round(eff_cores, 1),
         "user_active": user_active,
         "paused": paused,
         "load_1m": round(cur_load, 2),
         "base_cap": base_cap,
         "load_cap": effective_cap,
+        "load_hard_cap": load_hard_cap,
+        "cpu_busy_pct": cpu_busy,
+        "cpu_cap_pct": cpu_cap_pct,
+        "headroom_pct": headroom_pct,
+        "at_cap": at_cap,
         "scale": round(scale, 3),
         "mode": mode,
         "reason": reason,
@@ -634,6 +799,231 @@ def inside_held_slot(everyone, above):
     """Whether one of the ABOVE processes holds a running slot."""
     held = {j["pid"] for j in everyone if j.get("held") and j["state"] == "running"}
     return bool(held) and any(p in held for p in above)
+
+
+def worker_name():
+    """Return the owning board tmux worker name (e.g. 'w-demo') if running under one."""
+    env_w = (os.environ.get("BOARD_WORKER") or "").strip()
+    if env_w:
+        return env_w if env_w.startswith("w-") else f"w-{env_w}"
+    if os.environ.get("TMUX"):
+        try:
+            sess = subprocess.run(["tmux", "display-message", "-p", "#S"], capture_output=True, text=True, timeout=1.5).stdout.strip()
+            if sess.startswith("w-"):
+                return sess
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ""
+
+
+def _audio_route_bin():
+    override = os.environ.get("SIMQ_AUDIO_ROUTE_BIN", "").strip()
+    if override and Path(override).is_file():
+        return override
+    sibling = Path(__file__).resolve().with_name("audio-route")
+    if sibling.is_file():
+        return str(sibling)
+    found = shutil.which("audio-route") or str(HOME / "bin/audio-route")
+    return found if Path(found).is_file() else None
+
+
+def extract_cno_commands(argv):
+    """Return parsed cno command list(s) if ARGV directly invokes cno (or via bash -c / sh -c)."""
+    if not argv:
+        return []
+    exe = Path(argv[0]).name
+    if exe in ("cno", "arc"):
+        return [list(argv)]
+    if exe in ("bash", "sh", "zsh"):
+        for i, tok in enumerate(argv[1:], start=1):
+            if tok in ("-c", "-lc", "-ec", "-eoc") and i + 1 < len(argv):
+                body = argv[i + 1]
+                segs = re.split(r"(?:&&|\|\||;|\n)", body)
+                cmds = []
+                for seg in segs:
+                    s = seg.strip()
+                    if not s or s.startswith("#") or s.startswith(("set ", "cd ", "export ")):
+                        continue
+                    try:
+                        toks = shlex.split(s)
+                    except ValueError:
+                        return []
+                    while toks and "=" in toks[0] and not toks[0].startswith(("/", ".", "~")):
+                        toks = toks[1:]
+                    if not toks:
+                        continue
+                    if Path(toks[0]).name not in ("cno", "arc"):
+                        return []
+                    cmds.append(toks)
+                return cmds
+    return []
+
+
+def _normalize_repo_id(url):
+    s = str(url or "").strip().lower()
+    if s.startswith("git@github.com:"):
+        s = s[len("git@github.com:"):]
+    elif "github.com/" in s:
+        s = s.split("github.com/", 1)[1]
+    if s.endswith(".git"):
+        s = s[:-4]
+    return s.strip("/")
+
+
+def _is_readonly_cno_script(cno_cmds):
+    """True when every cno command is read-only/stdout (safe to auto-offload without writing local files)."""
+    if not cno_cmds:
+        return False
+    readonly_subs = {"brief", "heard", "check", "query", "show", "diff", "version", "list"}
+    file_out_flags = {"--out", "-o", "--dump-stems", "--save", "--write"}
+    for toks in cno_cmds:
+        if len(toks) < 2:
+            return False
+        sub = toks[1].lower()
+        for t in toks[2:]:
+            if t in file_out_flags or any(t.startswith(f + "=") for f in file_out_flags):
+                return False
+        if sub in readonly_subs:
+            continue
+        if sub == "mix" and "--dry-run" in toks[2:]:
+            continue
+        return False
+    return True
+
+
+def _infer_ops_slug_for_cwd(cwd, cno_cmds):
+    """Auto-infer a continuo.fm cloud slug from cwd's git origin when the command is read-only and .cno is clean."""
+    if not _is_readonly_cno_script(cno_cmds):
+        return "", ""
+    try:
+        r_url = subprocess.run(
+            ["git", "-C", str(cwd), "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if r_url.returncode != 0 or not r_url.stdout.strip():
+            return "", ""
+        repo_id = _normalize_repo_id(r_url.stdout)
+        if not repo_id:
+            return "", ""
+        r_st = subprocess.run(
+            ["git", "-C", str(cwd), "status", "--porcelain", "--", "*.cno", "*.arc"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if r_st.returncode != 0 or r_st.stdout.strip():
+            return "", ""
+        r_head = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=3,
+        )
+        head_sha = r_head.stdout.strip() if r_head.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+
+    cache_path = Path(os.environ.get("AUDIO_ROUTE_OPS_STATUS_FILE", str(HOME / ".cache/audio-route/ops-status.json"))).expanduser()
+    projects = []
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text())
+            if isinstance(cached, dict) and isinstance(cached.get("cloud_projects"), list):
+                projects = cached["cloud_projects"]
+        except (OSError, ValueError):
+            pass
+    for p in projects:
+        if not isinstance(p, dict):
+            continue
+        p_repo = _normalize_repo_id(p.get("repo") or "")
+        p_slug = str(p.get("slug") or "").strip()
+        if p_slug and p_repo and p_repo == repo_id:
+            return p_slug, head_sha
+    return "", ""
+
+
+def _preflight_cno_and_offload(argv, *, kind, cwd, ops_slug="", no_auto_offload=False):
+    """For cno jobs: verify latest cno on homebase and auto-offload eligible heavy jobs to ops-cno-worker.
+
+    Returns an exit code (int) if handled (offloaded or refused due to stale cno), or None to run locally.
+    """
+    if os.environ.get("SIMQ_SKIP_CNO_CHECK") == "1":
+        return None
+    if not os.environ.get("SIMQ_FORCE_CNO_CHECK") and any(k.startswith("SIMQ_TEST_") for k in os.environ):
+        return None
+    cno_cmds = extract_cno_commands(argv)
+    if not cno_cmds:
+        return None
+    ar_bin = _audio_route_bin()
+    if not ar_bin:
+        return None
+
+    # 1. Eligible heavy headless cno job -> try ops-cno-worker auto-offload when ops matches latest cno
+    slug = (ops_slug or os.environ.get("SIMQ_OPS_SLUG") or os.environ.get("CONTINUO_PROJECT_SLUG") or "").strip()
+    inferred_commit = ""
+    if not slug:
+        for fname in (".continuo-slug", ".cno-slug"):
+            p = Path(cwd) / fname
+            if p.is_file():
+                try:
+                    slug = p.read_text().strip().splitlines()[0].strip()
+                    if slug:
+                        break
+                except (OSError, IndexError):
+                    pass
+    if not slug:
+        slug, inferred_commit = _infer_ops_slug_for_cwd(cwd, cno_cmds)
+
+    if kind == "heavy" and not no_auto_offload and os.environ.get("SIMQ_AUTO_OFFLOAD", "1") != "0" and slug:
+        script = "\n".join(" ".join(shlex.quote(t) for t in c) for c in cno_cmds)
+        try:
+            chk = subprocess.run([sys.executable, ar_bin, "check", "--script", script, "--json"], capture_output=True, text=True, timeout=5)
+            fits_ops = chk.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            fits_ops = False
+        if fits_ops:
+            try:
+                st = subprocess.run([sys.executable, ar_bin, "status", "--probe-ops", "--json"], capture_output=True, text=True, timeout=22)
+                st_data = json.loads(st.stdout) if st.returncode == 0 and st.stdout.strip() else {}
+            except (OSError, ValueError, subprocess.SubprocessError):
+                st_data = {}
+            ops_info = st_data.get("ops") if isinstance(st_data, dict) else {}
+            if isinstance(ops_info, dict) and ops_info.get("ready"):
+                print(f"simq: auto-offloading eligible cno job to ops-cno-worker (slug={slug})", file=sys.stderr)
+                run_cmd = [
+                    sys.executable, ar_bin, "run",
+                    "--slug", slug,
+                    "--script", script, "--fallback-homebase",
+                ]
+                if inferred_commit:
+                    run_cmd += ["--commit", inferred_commit]
+                else:
+                    run_cmd += ["--dir", cwd, "--media-only"]
+                rc = subprocess.run(run_cmd).returncode
+                return rc
+            if isinstance(ops_info, dict) and ops_info.get("reachable") and not ops_info.get("current"):
+                try:
+                    subprocess.Popen(
+                        [sys.executable, ar_bin, "ensure-cno", "--target", "ops", "--json"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                except OSError:
+                    pass
+
+    # 2. Always verify homebase runs the latest cno before starting a local audio job (#5758)
+    try:
+        res = subprocess.run([sys.executable, ar_bin, "ensure-cno", "--target", "homebase", "--json"], capture_output=True, text=True, timeout=920)
+        if res.returncode != 0:
+            detail = ""
+            try:
+                info = json.loads(res.stdout or "{}")
+                hb = info.get("homebase") or {}
+                orig = info.get("origin") or {}
+                detail = f" (installed {hb.get('short_sha') or 'missing'} != origin/main {orig.get('short_sha') or 'unknown'})"
+            except ValueError:
+                pass
+            print(f"simq: refusing to start cno on stale build{detail}; run ~/Projects/arc-build/bin/install-app or set SIMQ_SKIP_CNO_CHECK=1", file=sys.stderr)
+            return res.returncode or 3
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"simq: warning: cno pre-flight check failed ({exc}); continuing", file=sys.stderr)
+    return None
 
 
 def session_name():
@@ -684,7 +1074,7 @@ CALM_AGES = 30            # minutes a calm job waits before it goes ahead of lat
 
 def is_focus_cwd(cwd):
     """Whether CWD belongs to Ben's #1 ranked venture (`manage --of`), so focus work outranks background repos automatically."""
-    exe = os.environ.get("SIMQ_MANAGE") or (None if os.environ.get("SIMQ_DIR") else "")
+    exe = os.environ.get("SIMQ_MANAGE") or (None if os.environ.get("SIMQ_DIR") else str(HOME / "Projects/manager/bin/manage"))
     if not exe or not Path(exe).is_file():
         return False
     try:
@@ -694,26 +1084,28 @@ def is_focus_cwd(cwd):
         return False
 
 
-def load_room(running, now=None, *, load_1m=None, disk_free_gb=None, cpus=None, cap=None, hw=None):
+def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_gb=None, cpus=None, cap=None, hw=None):
     """Whether this Mac has headroom to admit another job (simulator or heavy) right now.
 
     Unified hardware-adaptive staggered admission (no manual load cap or fixed slot count):
     - Always admits the first job when zero jobs are running (no starvation).
-    - Enforces a short stagger window between starts so the 1-minute load average
-      can register the previous launch (no thundering herd).
-    - Adds a decaying synthetic core reserve for jobs started <RESERVE_WINDOW ago,
-      then checks real load_1m + reserve < hardware-adaptive load_cap and free disk >= floor.
+    - Enforces a short stagger window between starts so CPU/load metrics register the launch.
+    - Adds a decaying synthetic core reserve for jobs started <RESERVE_WINDOW ago.
+    - Incorporates real CPU headroom (cpu_busy_pct + reserve_pct < cpu_cap_pct) so I/O-inflated
+      macOS load averages do not throttle healthy cores, while strictly preserving disk, RAM,
+      thermal, battery, and extreme-load safety rails.
     Returns (allowed: bool, reason: str).
     """
     now = time.time() if now is None else now
     if not running:
         return True, ""
+    policy = None
     if cap is not None:
         effective_cap = float(cap)
         policy_reason = ""
     else:
         policy_hw = hw if hw is not None else ({"cpus": cpus} if cpus is not None else None)
-        policy = hardware_load_policy(policy_hw, load_1m=load_1m)
+        policy = hardware_load_policy(policy_hw, load_1m=load_1m, cpu_idle_pct=cpu_idle_pct)
         effective_cap = float(policy["load_cap"])
         policy_reason = policy["reason"]
     stagger = float(os.environ.get("SIMQ_STAGGER_SEC", str(STAGGER_SECONDS)))
@@ -727,7 +1119,7 @@ def load_room(running, now=None, *, load_1m=None, disk_free_gb=None, cpus=None, 
     if now - newest < stagger:
         return False, f"staggering {int(stagger - (now - newest))}s after last start"
     if load_1m is None:
-        load_1m = current_load_1m()
+        load_1m = policy["load_1m"] if policy is not None else current_load_1m()
     if disk_free_gb is None:
         disk_path = Path("/System/Volumes/Data") if Path("/System/Volumes/Data").exists() else Path("/")
         try:
@@ -741,8 +1133,32 @@ def load_room(running, now=None, *, load_1m=None, disk_free_gb=None, cpus=None, 
         for j in running
         if 0 <= now - float(j.get("started") or 0) < RESERVE_WINDOW
     )
+    why = f" ({policy_reason})" if policy_reason else ""
+    if policy is not None and policy.get("cpu_busy_pct") is not None:
+        cpu_busy = float(policy["cpu_busy_pct"])
+        cpu_cap = float(policy["cpu_cap_pct"])
+        eff_cores = max(1.0, float(policy.get("eff_cores") or policy.get("cpus") or 4))
+        reserve_pct = (reserve / eff_cores) * 100.0
+        if cpu_busy + reserve_pct >= cpu_cap:
+            res_txt = f" + {reserve_pct:.0f}% starting" if reserve_pct >= 5.0 else ""
+            return False, f"cpu {cpu_busy:.0f}%{res_txt} >= {cpu_cap:g}% cap{why}"
+        load_hard_cap = float(policy.get("load_hard_cap") or (effective_cap * LOAD_HARD_MULTIPLIER))
+        if load_1m >= load_hard_cap:
+            return False, f"load {load_1m:.1f} >= hard ceiling {load_hard_cap:g}{why}"
+        # RAM, thermal, and battery modes strictly enforce load_cap alongside CPU cap.
+        # Active AC laptop is governed by its 50% real CPU cap (plus physical load_hard_cap)
+        # so macOS I/O-inflated load averages do not stall an idle CPU.
+        strict_rail = (
+            policy.get("memory_pressure", 1) >= 2
+            or policy.get("thermal_speed_limit", 100) < THERM_THROTTLE_THRESHOLD
+            or policy.get("on_battery")
+            or policy.get("not_charging")
+            or policy.get("paused")
+        )
+        if strict_rail and load_1m + reserve >= effective_cap:
+            return False, f"load {load_1m:.1f}{f' + {reserve:.1f} starting' if reserve >= 0.5 else ''} >= auto {effective_cap:g}{why}"
+        return True, ""
     if load_1m + reserve >= effective_cap:
-        why = f" ({policy_reason})" if policy_reason else ""
         return False, f"load {load_1m:.1f}{f' + {reserve:.1f} starting' if reserve >= 0.5 else ''} >= auto {effective_cap:g}{why}"
     return True, ""
 
@@ -750,23 +1166,23 @@ def load_room(running, now=None, *, load_1m=None, disk_free_gb=None, cpus=None, 
 heavy_room = load_room
 
 
-def slot_available(job, running, place, now=None, *, load_1m=None, disk_free_gb=None, cpus=None, cap=None, hw=None):
+def slot_available(job, running, place, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_gb=None, cpus=None, cap=None, hw=None):
     """Whether JOB at position PLACE in line may start now alongside RUNNING.
     Both simulator and heavy jobs share the unified hardware-adaptive admission pool.
-    On critically low laptop battery (<20%, even on a weak charger), non-urgent jobs are paused
+    On critically low laptop battery (<=20%, even on a weak charger), non-urgent jobs are paused
     even when idle so the laptop never drains to 0%; while on battery / not charging, low-priority
     background jobs pause as well."""
     if place != 0:
         return False, ""
     if cap is None:
         policy_hw = hw if hw is not None else ({"cpus": cpus} if cpus is not None else None)
-        policy = hardware_load_policy(policy_hw, load_1m=load_1m)
+        policy = hardware_load_policy(policy_hw, load_1m=load_1m, cpu_idle_pct=cpu_idle_pct)
         eff_prio = rank(job, now=now)[0] if isinstance(job, dict) else 0
         if policy["mode"] == "low_battery" and eff_prio < PRIORITIES["urgent"]:
             return False, f"{policy['reason']} (non-urgent jobs paused)"
         if policy["mode"] == "battery" and eff_prio < PRIORITIES["normal"]:
             return False, f"{policy['reason']} (low-priority jobs paused)"
-    return load_room(running, now=now, load_1m=load_1m, disk_free_gb=disk_free_gb, cpus=cpus, cap=cap, hw=hw)
+    return load_room(running, now=now, load_1m=load_1m, cpu_idle_pct=cpu_idle_pct, disk_free_gb=disk_free_gb, cpus=cpus, cap=cap, hw=hw)
 
 
 def _deadline_info(job, now=None):
@@ -780,7 +1196,7 @@ def rank(job, now=None):
     """Priority tuple (effective_priority_level, focus_boost).
     Approaching/critical deadlines automatically elevate effective priority above open-ended
     work (overdue/critical -> urgent, soon -> high). A calm job that has waited CALM_AGES
-    minutes also ranks with high priority (screen-recording pass)."""
+    minutes also ranks with high priority (Sunsets film, 2026-11-24)."""
     now_ts = time.time() if now is None else now
     focus = 1 if job.get("focus") else 0
     base = PRIORITIES.get(job.get("priority", "normal"), 0)
@@ -916,7 +1332,9 @@ def run(argv):
     kind = "sim"
     calm = False
     calm_minutes = CALM_MINUTES
-    while argv[:1] in (["--label"], ["--timeout"], ["--priority"], ["--due"], ["--heavy"], ["--kind"], ["--calm"], ["--calm-minutes"]):
+    ops_slug = ""
+    no_auto_offload = False
+    while argv[:1] in (["--label"], ["--timeout"], ["--priority"], ["--due"], ["--heavy"], ["--kind"], ["--calm"], ["--calm-minutes"], ["--ops-slug"], ["--no-auto-offload"]):
         if argv[0] == "--calm":
             calm = True
             argv = argv[1:]
@@ -924,6 +1342,14 @@ def run(argv):
         if argv[0] == "--heavy":
             kind = "heavy"
             argv = argv[1:]
+            continue
+        if argv[0] == "--no-auto-offload":
+            no_auto_offload = True
+            argv = argv[1:]
+            continue
+        if argv[0] == "--ops-slug":
+            ops_slug = argv[1]
+            argv = argv[2:]
             continue
         if argv[0] == "--calm-minutes":
             calm, calm_minutes = True, float(argv[1])
@@ -961,6 +1387,9 @@ def run(argv):
                  "Push your branch and run it on homebase: ssh homebase '~/bin/simq run -- bash -c \"cd DIR && CMD\"'")
 
     cwd = os.getcwd()
+    preflight_rc = _preflight_cno_and_offload(argv, kind=kind, cwd=cwd, ops_slug=ops_slug, no_auto_offload=no_auto_offload)
+    if preflight_rc is not None:
+        sys.exit(preflight_rc)
     job_label = label or " ".join(argv)[:160]
     profile = profiler()
     try:
@@ -992,7 +1421,7 @@ def run(argv):
                    "focus": focus, "est_sec": round(est_sec, 1),
                    "label": job_label, "cwd": cwd, "calm": calm,
                    "calm_minutes": calm_minutes,
-                   "session": session_name(), "enqueued": time.time(),
+                   "session": session_name(), "worker": worker_name(), "enqueued": time.time(),
                    "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("LC_CLAUDE_SESSION_ID"),
                    "caller": (os.environ.get("SSH_CLIENT") or "").split(" ")[0] or None}
             if due_at:
@@ -1010,7 +1439,8 @@ def run(argv):
         except Exception:
             pass
 
-    cmd = ["nice", "-n", "10", *argv] if kind == "heavy" and argv[0] != "nice" else argv
+    nice_level = "15" if (kind == "heavy" and hardware_load_policy().get("user_active")) else "10"
+    cmd = ["nice", "-n", nice_level, *argv] if kind == "heavy" and argv[0] != "nice" else argv
     while True:
         wait_for_slot(job, path, finish, wait_limit)
         if kind == "sim":
@@ -1195,7 +1625,10 @@ def _format_cli_policy(policy):
     cores = f"{policy['cpus']} cores"
     if policy.get("p_cores"):
         cores += f": {policy['p_cores']}P+{policy.get('e_cores') or 0}E"
-    return f"{policy['status']} (load {policy['load_1m']:.1f} / auto {policy['load_cap']:g}, {cores})"
+    cpu_part = ""
+    if policy.get("cpu_busy_pct") is not None:
+        cpu_part = f"cpu {policy['cpu_busy_pct']:.0f}% / {policy['cpu_cap_pct']:g}%, "
+    return f"{policy['status']} ({cpu_part}load {policy['load_1m']:.1f} / auto {policy['load_cap']:g}, {cores})"
 
 
 def ls(args):
@@ -1319,7 +1752,7 @@ def finished_with(sims, named, running, over, idle_since, now):
     one that booted while a RUNNING job ran, which may be that job's. Of the rest, one that
     booted while a job now OVER ran goes at once; any other after IDLE_MINUTES, and not while
     a simulator job runs: a job that launches an app and then only watches its files names
-    no simulator for minutes at a time, and a screen recording was interrupted mid-capture
+    no simulator for minutes at a time, and the Wavelength film was shut down at frame 72
     that way. A heavy job uses no simulator it did not boot."""
     out = []
     for u, boot in sims.items():

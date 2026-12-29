@@ -14,9 +14,13 @@ jobs:
       - name: Run test suites
         run: |
           ./bin/tab-title-test
+          ./bin/iterm-tab-status-test
           ./bin/close-tab-test
           ./bin/to-homebase-test
           ./bin/self-resume-test
+          ./bin/trust-test
+          ./bin/worker-rollover-test
           ./bin/simq-test
+          ./bin/mix-showcase-test
           ./bin/board-test
           ./bin/board-front-test

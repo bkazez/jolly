@@ -162,10 +162,10 @@ def main():
         )
 
         # 7. Explicit `<repo> <word>` is not overwritten by cwd.
-        done, calls = run_title(["infra", "hooks"], cwd=repo)
+        done, calls = run_title(["dotfiles", "hooks"], cwd=repo)
         check(
             "tab-title <repo> <word> sets explicit repo and task",
-            done.returncode == 0 and calls == [{"uuid": "SESS-1", "desired": "infra hooks", "preserve": False, "clear": False}],
+            done.returncode == 0 and calls == [{"uuid": "SESS-1", "desired": "dotfiles hooks", "preserve": False, "clear": False}],
             calls,
         )
         done, calls = run_hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(repo)})

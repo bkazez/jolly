@@ -1,0 +1,641 @@
+const puppeteer = require('puppeteer');
+let failed = 0;
+const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${ok ? '' : ` (${JSON.stringify(detail)})`}`); if (!ok) failed = 1; };
+(async () => {
+  const browser = await puppeteer.launch({ headless: 'shell' });
+  try {
+    const page = await browser.newPage();
+    page.on('pageerror', (e) => check('no script error', false, e.message));
+    await page.setViewport({ width: 390, height: 844, hasTouch: true, isMobile: true });
+    await page.goto(process.argv[2]);
+    const look = () => page.evaluate(() => {
+      const visibleTabs = [...document.querySelectorAll('.topbar .nav-tab')]
+        .filter((b) => !b.hidden && getComputedStyle(b).display !== 'none')
+        .map((b) => ({ id: b.id, left: Math.round(b.getBoundingClientRect().left), height: Math.round(b.getBoundingClientRect().height) }))
+        .sort((a, b) => a.left - b.left);
+      return {
+        topTabs: visibleTabs.map((t) => t.id),
+        topTabGeom: visibleTabs,
+        benTabHidden: !document.querySelector('#ben-tab') || document.querySelector('#ben-tab').hidden || getComputedStyle(document.querySelector('#ben-tab')).display === 'none',
+        menuFirstRoom: document.querySelector('#rooms-list .room-btn[data-room]')?.dataset.room || '',
+        rooms: [...document.querySelectorAll('.room-btn[data-room]')].map((b) => ({
+          room: b.dataset.room,
+          label: b.querySelector('.room-name')?.textContent.trim() || b.textContent.trim(),
+          unread: b.querySelector('.unread')?.textContent.trim() || '',
+        })),
+        trigger: document.querySelector('#rooms-label').textContent.trim(),
+        open: document.querySelector('.room-btn.active')?.dataset.room || '',
+        text: document.querySelector('#msgs').innerText,
+        banner: document.querySelector('#reply-bar').innerText,
+        said: document.querySelector('#said').innerText,
+        saidGo: document.querySelector('#said a[data-go]')?.dataset.go || '',
+      };
+    });
+    const open = async (room) => {
+      await page.click('#rooms-trigger');
+      await page.waitForFunction(() => document.querySelector('#rooms-menu').matches(':popover-open'));
+      await page.click(`#rooms-menu .room-btn[data-room="${room}"]`);
+    };
+    let at = await look();
+    check('mobile top bar consolidates @ben under Rooms at left beside Active and CI (no separate @ben pill)',
+      at.benTabHidden && JSON.stringify(at.topTabs) === JSON.stringify(['rooms-trigger', 'active-tab', 'ci-tab'])
+      && at.topTabGeom[0].height >= 44 && at.topTabGeom[0].left < at.topTabGeom[1].left && at.topTabGeom[1].left < at.topTabGeom[2].left
+      && at.trigger === '@ben' && at.menuFirstRoom === 'For you', at);
+    check('@ben is the first room and the one a new visit opens', at.rooms[0].label === '@ben' && at.open === 'For you', at);
+    // Unread dot (same size as toolbar #active-dot) appears left of timestamp on unread messages on initial visit
+    const initDots = await page.evaluate(() => {
+      const tb = document.querySelector('#active-dot').getBoundingClientRect();
+      const rows = [...document.querySelectorAll('#msgs .msg')].map((li) => {
+        const d = li.querySelector('.unread-dot');
+        const t = li.querySelector('.msg-time');
+        const dr = d ? d.getBoundingClientRect() : null;
+        const tr = t ? t.getBoundingClientRect() : null;
+        return {
+          id: li.dataset.id,
+          hasDot: !!d,
+          sameSize: !!dr && Math.abs(dr.width - tb.width) < 0.5 && Math.abs(dr.height - tb.height) < 0.5 && dr.width >= 6,
+          leftOfTime: !!dr && !!tr && dr.right <= tr.left && Math.abs((dr.top + dr.bottom) / 2 - (tr.top + tr.bottom) / 2) <= 4,
+        };
+      });
+      return { tbW: tb.width, tbH: tb.height, rows };
+    });
+    check('unread messages show an unread dot matching toolbar dot size to the left of the timestamp',
+      initDots.rows.length >= 2 && initDots.rows.every((r) => r.hasDot && r.sameSize && r.leftOfTime),
+      initDots);
+    check('it holds what tags Ben in every room, says which room, and nothing between agents',
+      /two pairs/.test(at.text) && /which hall/.test(at.text) && /#hall/.test(at.text) && !/bridge is yours|ours to settle/.test(at.text), at.text);
+    check('what was read there is read in its room', at.rooms.every((r) => !r.unread), at.rooms);
+    await open('team'); at = await look();
+    check('opening a room via Rooms picker shows everything said in it and updates the trigger label',
+      at.trigger === '#team' && /two pairs/.test(at.text) && /bridge is yours/.test(at.text) && !/which hall/.test(at.text), at);
+    await open('For you');
+    await page.type('#msg-input', 'T'); at = await look();
+    check('the first letter typed there shows whom he is answering', /cy/.test(at.banner) && /#hall/.test(at.banner), at.banner);
+    await page.type('#msg-input', 'he big one');
+    const [sent] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
+    const post = await sent.json(); at = await look();
+    check('answering in @ben routes to that room, keeps the replied-to post visible in @ben (#5930), shows his reply like a normal message with #room link, and never flashes #said',
+      post.channel === 'hall' && post.parent_id && at.open === 'For you' && /The big one/.test(at.text) && /which hall/.test(at.text)
+      && !at.said && !!await page.$(`#msgs [data-id="${post.id}"] [data-go="${post.id}"]`), { post, at });
+
+    // Explicit @room mention from @ben routes to that room as a root post instead of hijacking an unrelated unanswered thread (#4998).
+    await page.type('#msg-input', '@hall check the room acoustics');
+    at = await look();
+    check('explicit @room mention in @ben switches banner from unrelated reply to Posting to #room',
+      /Posting to #hall/.test(at.banner) && !/ann/.test(at.banner), at.banner);
+    const [sentMention] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
+    const mentionPost = await sentMention.json(); at = await look();
+    check('explicit @room mention from @ben posts as a root in #hall, keeps it visible in @ben like a normal message without flashing #said',
+      mentionPost.channel === 'hall' && !mentionPost.parent_id && /two pairs/.test(at.text) && /check the room acoustics/.test(at.text) && !at.said
+      && !!await page.$(`#msgs [data-id="${mentionPost.id}"] [data-go="${mentionPost.id}"]`),
+      { mentionPost, at });
+    await page.click(`#msgs [data-id="${mentionPost.id}"] [data-go="${mentionPost.id}"]`);
+    at = await look();
+    check('clicking the #room button on a sent message in @ben jumps straight to his post in that room',
+      at.open === 'hall' && at.trigger === '#hall' && /check the room acoustics/.test(at.text) && !at.said, at);
+
+    // Posting directly inside a normal room appears immediately and persists through save + refresh.
+    await page.type('#msg-input', 'normal room direct post stays put');
+    const [sentNormal] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
+    const normalPost = await sentNormal.json();
+    await page.evaluate(() => refresh(false));
+    at = await look();
+    check('posting inside a normal room stays visible after save and refresh',
+      normalPost.channel === 'hall' && at.open === 'hall' && /normal room direct post stays put/.test(at.text) && !at.said, { normalPost, at });
+
+    // Empty @ben: answering the last ask and posting twice keeps messages visible as normal messages without flashing #said (#5180, #5232).
+    await open('For you');
+    await page.type('#msg-input', 'Closing the last ask');
+    const [sentLast] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
+    const lastPost = await sentLast.json(); at = await look();
+    check('answering the last ask in @ben keeps it visible (#5930) and shows his message like a normal message with its room button',
+      lastPost.channel === 'team' && !/No messages here yet\./.test(at.text) && /two pairs/.test(at.text)
+      && /Closing the last ask/.test(at.text) && /#team/.test(at.text) && !at.said && !!await page.$(`#msgs [data-id="${lastPost.id}"] [data-go="${lastPost.id}"]`),
+      { lastPost, at });
+
+    await page.type('#msg-input', 'First standalone post from empty @ben');
+    at = await look();
+    const homeRoom = await page.evaluate(() => DATA.home);
+    check('typing in empty @ben previews Posting to home room without flashing #said',
+      at.banner.includes(`Posting to #${homeRoom}`) && !at.said, { homeRoom, at });
+    const [sentEmpty1] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
+    const emptyPost1 = await sentEmpty1.json();
+
+    await page.type('#msg-input', '@hall Second post from empty @ben');
+    const [sentEmpty2] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
+    const emptyPost2 = await sentEmpty2.json();
+    await page.evaluate(() => refresh(false));
+    at = await look();
+    check('posting twice from empty @ben keeps both messages visible through refresh as normal messages with clickable room links and no #said flash',
+      emptyPost1.channel === homeRoom && emptyPost2.channel === 'hall'
+      && !/No messages here yet\./.test(at.text)
+      && /First standalone post from empty @ben/.test(at.text)
+      && /Second post from empty @ben/.test(at.text)
+      && !at.said
+      && !!await page.$(`#msgs [data-id="${emptyPost1.id}"] [data-go="${emptyPost1.id}"]`)
+      && !!await page.$(`#msgs [data-id="${emptyPost2.id}"] [data-go="${emptyPost2.id}"]`),
+      { emptyPost1, emptyPost2, at });
+    await page.click(`#msgs [data-id="${emptyPost1.id}"] [data-go="${emptyPost1.id}"]`);
+    at = await look();
+    check('clicking a sent message room link in empty @ben jumps straight to that post in its room',
+      at.open === homeRoom && at.trigger === `#${homeRoom}` && /First standalone post from empty @ben/.test(at.text) && !at.said,
+      { homeRoom, at });
+
+    await page.goto(`${process.argv[2]}#hall`); at = await look();
+    check('room deep link #hall opens that room directly with his reply visible',
+      at.open === 'hall' && at.trigger === '#hall' && /The big one/.test(at.text), at);
+    await page.click('#rooms-trigger');
+    await page.waitForFunction(() => document.querySelector('#rooms-menu').matches(':popover-open'));
+    const mobileMenuGeometry = await page.evaluate(() => {
+      const menu = document.querySelector('#rooms-menu');
+      const scroll = menu.querySelector('.rooms-scroll');
+      const btns = [...menu.querySelectorAll('.room-btn[data-room]')];
+      const sr = scroll.getBoundingClientRect();
+      const mr = menu.getBoundingClientRect();
+      const visible = btns.filter((b) => {
+        const r = b.getBoundingClientRect();
+        return r.height >= 40 && r.bottom > sr.top && r.top < sr.bottom;
+      }).length;
+      return { scrollHeight: sr.height, menuHeight: mr.height, menuTop: mr.top, menuBottom: mr.bottom, total: btns.length, visible };
+    });
+    check('mobile Rooms sheet gives .rooms-scroll real height and shows room buttons inside viewport',
+      mobileMenuGeometry.total > 0 && mobileMenuGeometry.scrollHeight >= 44 && mobileMenuGeometry.visible > 0
+      && mobileMenuGeometry.menuTop >= 0 && mobileMenuGeometry.menuBottom <= 845,
+      mobileMenuGeometry);
+
+    // Zero flashing during background polls/renders while Rooms popup is open:
+    // DOM nodes stay identical (no innerHTML wipe), zero childList mutations, popover stays open, and midAction() blocks reload.
+    const pollStability = await page.evaluate(async () => {
+      const menu = document.querySelector('#rooms-menu');
+      const list = document.querySelector('#rooms-list');
+      const head = menu.querySelector('.rooms-sheet-head');
+      const beforeLis = [...list.children];
+      const beforeBtns = [...list.querySelectorAll('.room-btn[data-room]')];
+      let childMutations = 0;
+      let toggleEvents = 0;
+      const obs = new MutationObserver((recs) => {
+        for (const r of recs) {
+          if (r.type === 'childList' && (r.addedNodes.length || r.removedNodes.length)) childMutations++;
+        }
+      });
+      obs.observe(list, { childList: true });
+      obs.observe(head, { childList: true });
+      const onToggle = () => { toggleEvents++; };
+      menu.addEventListener('beforetoggle', onToggle);
+      try {
+        render(false);
+        await refresh(false);
+        // Simulate a timestamp tick on an existing room so fmtAgo changes without replacing DOM nodes
+        const teamPost = (DATA.posts || []).find((p) => p.channel === 'team');
+        if (teamPost) teamPost.created_at = new Date(Date.now() - 120000).toISOString();
+        render(false);
+      } finally {
+        obs.disconnect();
+        menu.removeEventListener('beforetoggle', onToggle);
+      }
+      const afterLis = [...list.children];
+      const afterBtns = [...list.querySelectorAll('.room-btn[data-room]')];
+      return {
+        stillOpen: menu.matches(':popover-open'),
+        midActionBlocksReload: midAction(),
+        toggleEvents,
+        childMutations,
+        sameLiCount: beforeLis.length === afterLis.length && beforeLis.length > 0,
+        sameLiNodes: beforeLis.length === afterLis.length && beforeLis.every((n, i) => n === afterLis[i]),
+        sameBtnNodes: beforeBtns.length === afterBtns.length && beforeBtns.every((n, i) => n === afterBtns[i]),
+      };
+    });
+    check('open Rooms popup never flashes, closes, or replaces DOM nodes across background refresh/render ticks (and blocks auto-reload)',
+      pollStability.stillOpen && pollStability.midActionBlocksReload && pollStability.toggleEvents === 0
+      && pollStability.childMutations === 0 && pollStability.sameLiCount && pollStability.sameLiNodes && pollStability.sameBtnNodes,
+      pollStability);
+
+    // Mobile Rooms top row: NO "Rooms" title — single row with search bar + Done, >=44px targets, >=16px gaps, 16px no-zoom font.
+    await page.evaluate(() => {
+      const has = (n) => (DATA.boards || []).some((b) => b.name === n);
+      if (!has('continuo')) DATA.boards.push({ name: 'continuo', title: '', description: 'Mastering and room reverb engine' });
+      if (!has('legato')) DATA.boards.push({ name: 'legato', title: '', description: 'Transit trip planner' });
+      render(false);
+    });
+    const searchInit = await page.evaluate(() => {
+      const head = document.querySelector('#rooms-menu .rooms-sheet-head');
+      const box = document.querySelector('#rooms-search-box');
+      const inp = document.querySelector('#rooms-search');
+      const clr = document.querySelector('#rooms-search-clear');
+      const closeBtn = document.querySelector('#rooms-close');
+      const firstRow = document.querySelector('#rooms-list .room-btn[data-room]');
+      const hr = head.getBoundingClientRect();
+      const br = box.getBoundingClientRect();
+      const ir = inp.getBoundingClientRect();
+      const cr = closeBtn.getBoundingClientRect();
+      const rr = firstRow.getBoundingClientRect();
+      const cs = getComputedStyle(inp);
+      const headText = head.textContent.trim();
+      const headingEls = [...document.querySelectorAll('#rooms-menu h1, #rooms-menu h2, #rooms-menu h3')].length;
+      return {
+        headText,
+        headingEls,
+        hasTitleRooms: /\bRooms\b/i.test(headText),
+        sameRow: Math.abs(ir.top - cr.top) <= 2 && Math.abs(ir.bottom - cr.bottom) <= 2 && hr.height <= 68,
+        visible: ir.width >= 150 && ir.height >= 44,
+        fontSize: parseFloat(cs.fontSize),
+        clearHidden: clr.hidden,
+        closeH: cr.height,
+        closeW: cr.width,
+        searchToDoneGap: Math.round(cr.left - ir.right),
+        boxToDoneGap: Math.round(cr.left - br.right),
+        rowGapFromInput: Math.round(rr.top - ir.bottom),
+        rowGapFromDone: Math.round(rr.top - cr.bottom),
+        rooms: [...document.querySelectorAll('#rooms-list .room-btn[data-room]')].map((b) => b.dataset.room),
+      };
+    });
+    check('mobile Rooms popup has NO title — single top row with search bar + Done aligned, >=44px targets, >=16px gaps, >=16px font',
+      !searchInit.hasTitleRooms && searchInit.headText === 'Done' && searchInit.headingEls === 0
+      && searchInit.sameRow && searchInit.visible && searchInit.fontSize >= 16 && searchInit.clearHidden
+      && searchInit.closeH >= 44 && searchInit.closeW >= 44
+      && searchInit.searchToDoneGap >= 16 && searchInit.boxToDoneGap >= 16
+      && searchInit.rowGapFromInput >= 16 && searchInit.rowGapFromDone >= 16
+      && searchInit.rooms.includes('continuo') && searchInit.rooms.includes('legato'),
+      searchInit);
+
+    // Filter by name (case-insensitive + whitespace-trimmed), preserving surviving room DOM node identity
+    const legatoBtnBeforeFilter = await page.evaluateHandle(() => document.querySelector('#rooms-list .room-btn[data-room="legato"]'));
+    await page.click('#rooms-search');
+    await page.keyboard.type('  LEG  ');
+    const byName = await page.evaluate((prevBtn) => {
+      const inp = document.querySelector('#rooms-search');
+      const clr = document.querySelector('#rooms-search-clear');
+      const closeBtn = document.querySelector('#rooms-close');
+      const ir = inp.getBoundingClientRect();
+      const cr = clr.getBoundingClientRect();
+      const dr = closeBtn.getBoundingClientRect();
+      const curBtn = document.querySelector('#rooms-list .room-btn[data-room="legato"]');
+      return {
+        clearHidden: clr.hidden,
+        clearW: cr.width,
+        clearH: cr.height,
+        clearGap: Math.round(cr.left - ir.right),
+        clearToDoneGap: Math.round(dr.left - cr.right),
+        keptNode: curBtn === prevBtn,
+        rooms: [...document.querySelectorAll('#rooms-list .room-btn[data-room]')].map((b) => b.dataset.room),
+        empty: document.querySelector('#rooms-list .rooms-empty')?.textContent || '',
+      };
+    }, legatoBtnBeforeFilter);
+    await legatoBtnBeforeFilter.dispose();
+    check('typing in mobile Rooms search filters live without recreating surviving room buttons, shows >=44px clear button with >=16px gaps to input and Done',
+      !byName.clearHidden && byName.clearW >= 44 && byName.clearH >= 44 && byName.clearGap >= 16 && byName.clearToDoneGap >= 16
+      && byName.keptNode && JSON.stringify(byName.rooms) === JSON.stringify(['legato']) && !byName.empty,
+      byName);
+
+    // Clear button restores full list and hides itself
+    await page.click('#rooms-search-clear');
+    const afterClear = await page.evaluate(() => ({
+      val: document.querySelector('#rooms-search').value,
+      clearHidden: document.querySelector('#rooms-search-clear').hidden,
+      focused: document.activeElement?.id || '',
+      rooms: [...document.querySelectorAll('#rooms-list .room-btn[data-room]')].map((b) => b.dataset.room),
+    }));
+    check('clear button resets search, hides itself, keeps input focused, and restores all rooms',
+      afterClear.val === '' && afterClear.clearHidden && afterClear.focused === 'rooms-search' && afterClear.rooms.length === searchInit.rooms.length,
+      afterClear);
+
+    // Escape clears active search without closing the popup
+    await page.keyboard.type('leg');
+    await page.keyboard.press('Escape');
+    const afterEsc = await page.evaluate(() => ({
+      open: document.querySelector('#rooms-menu').matches(':popover-open'),
+      val: document.querySelector('#rooms-search').value,
+      rooms: [...document.querySelectorAll('#rooms-list .room-btn[data-room]')].map((b) => b.dataset.room),
+    }));
+    check('Escape clears non-empty search while keeping mobile Rooms sheet open',
+      afterEsc.open && afterEsc.val === '' && afterEsc.rooms.length === searchInit.rooms.length,
+      afterEsc);
+
+    // Filter by purpose/description
+    await page.keyboard.type('Reverb');
+    const byPurpose = await page.evaluate(() => ({
+      rooms: [...document.querySelectorAll('#rooms-list .room-btn[data-room]')].map((b) => b.dataset.room),
+    }));
+    check('mobile Rooms search matches room purpose/description case-insensitively',
+      JSON.stringify(byPurpose.rooms) === JSON.stringify(['continuo']),
+      byPurpose);
+
+    // Empty state when no room matches
+    await page.keyboard.type('zzzz-no-such-room');
+    const emptyState = await page.evaluate(() => ({
+      rooms: [...document.querySelectorAll('#rooms-list .room-btn[data-room]')].length,
+      empty: document.querySelector('#rooms-list .rooms-empty')?.textContent.trim() || '',
+    }));
+    check('mobile Rooms search renders calm empty state when nothing matches',
+      emptyState.rooms === 0 && /No matching rooms/.test(emptyState.empty),
+      emptyState);
+
+    // Keyboard-safe layout: simulated virtual keyboard shrinking --screen-height keeps .rooms-scroll usable
+    await page.click('#rooms-search-clear');
+    const kbLayout = await page.evaluate(() => {
+      document.documentElement.style.setProperty('--screen-height', '340px');
+      document.documentElement.style.setProperty('--foot', '0px');
+      const menu = document.querySelector('#rooms-menu');
+      const scroll = menu.querySelector('.rooms-scroll');
+      const sr = scroll.getBoundingClientRect();
+      const mr = menu.getBoundingClientRect();
+      document.documentElement.style.removeProperty('--screen-height');
+      document.documentElement.style.removeProperty('--foot');
+      return { scrollHeight: Math.round(sr.height), menuHeight: Math.round(mr.height), overflowY: getComputedStyle(scroll).overflowY };
+    });
+    check('mobile Rooms sheet keeps .rooms-scroll scrollable and reachable when iPhone virtual keyboard shrinks viewport',
+      kbLayout.scrollHeight >= 44 && kbLayout.menuHeight <= 340 && kbLayout.overflowY === 'auto',
+      kbLayout);
+
+    // Closing via Done does NOT flash-expand filtered list during beforetoggle, and resets search cleanly after close
+    await page.keyboard.type('transit');
+    await page.evaluate(() => {
+      window.__roomsCountDuringBeforeClose = null;
+      document.querySelector('#rooms-menu').addEventListener('beforetoggle', (e) => {
+        if (e.newState === 'closed') {
+          window.__roomsCountDuringBeforeClose = document.querySelectorAll('#rooms-list .room-btn[data-room]').length;
+        }
+      }, { once: true });
+    });
+    await page.click('#rooms-close');
+    await page.waitForFunction(() => !document.querySelector('#rooms-menu').matches(':popover-open') && state.roomQuery === '');
+    const closeNoFlash = await page.evaluate(() => ({
+      countDuringBeforeClose: window.__roomsCountDuringBeforeClose,
+      queryAfterClose: state.roomQuery,
+      valAfterClose: document.querySelector('#rooms-search').value,
+    }));
+    check('closing filtered Rooms sheet does not flash-expand the list during beforetoggle and clears search after close',
+      closeNoFlash.countDuringBeforeClose === 1 && closeNoFlash.queryAfterClose === '' && closeNoFlash.valAfterClose === '',
+      closeNoFlash);
+    await page.click('#rooms-trigger');
+    await page.waitForFunction(() => document.querySelector('#rooms-menu').matches(':popover-open'));
+    const afterReopen = await page.evaluate(() => ({
+      val: document.querySelector('#rooms-search').value,
+      clearHidden: document.querySelector('#rooms-search-clear').hidden,
+      rooms: [...document.querySelectorAll('#rooms-list .room-btn[data-room]')].map((b) => b.dataset.room),
+    }));
+    check('closing and reopening mobile Rooms sheet resets the search box and restores all rooms',
+      afterReopen.val === '' && afterReopen.clearHidden && afterReopen.rooms.length === searchInit.rooms.length,
+      afterReopen);
+
+    // Pressing Enter when a single room matches jumps straight to that room and closes the popup
+    await page.click('#rooms-search');
+    await page.keyboard.type('transit');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => !document.querySelector('#rooms-menu').matches(':popover-open'));
+    at = await look();
+    check('pressing Enter with a single filtered room switches to that room and closes the popup',
+      at.open === 'legato' && at.trigger === '#legato',
+      at);
+
+    // Tapping a filtered room switches to that room and closes the popup
+    await page.click('#rooms-trigger');
+    await page.waitForFunction(() => document.querySelector('#rooms-menu').matches(':popover-open'));
+    await page.click('#rooms-search');
+    await page.keyboard.type('team');
+    await page.click('#rooms-list .room-btn[data-room="team"]');
+    await page.waitForFunction(() => !document.querySelector('#rooms-menu').matches(':popover-open'));
+    at = await look();
+    check('tapping a filtered room switches to that room and closes the popup',
+      at.open === 'team' && at.trigger === '#team',
+      at);
+
+    // Reopen for smooth-corners fallback check and desktop hidden check
+    await page.click('#rooms-trigger');
+    await page.waitForFunction(() => document.querySelector('#rooms-menu').matches(':popover-open'));
+    const fallbackBorders = await page.evaluate(() => {
+      window.smoothCorners(false);
+      const menu = document.querySelector('#rooms-menu');
+      const btns = [...document.querySelectorAll('#rooms-menu .room-btn')];
+      return {
+        menuImg: getComputedStyle(menu).borderImageSource,
+        menuBg: getComputedStyle(menu).backgroundColor,
+        btnImgs: btns.map((b) => getComputedStyle(b).borderImageSource),
+      };
+    });
+    check('Firefox/Safari smooth-corners fallback never paints border-image onto borderless room buttons or mobile top-only sheet',
+      fallbackBorders.btnImgs.length > 0 && fallbackBorders.btnImgs.every((v) => v === 'none') && fallbackBorders.menuImg === 'none' && fallbackBorders.menuBg !== 'rgba(0, 0, 0, 0)',
+      fallbackBorders);
+    await page.setViewport({ width: 1280, height: 800 });
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('#rooms-menu .rooms-sheet-head')).display === 'none');
+    const desktopBorders = await page.evaluate(() => {
+      window.smoothCorners(false);
+      const btns = [...document.querySelectorAll('#rooms-menu .room-btn')];
+      const sheetHead = document.querySelector('#rooms-menu .rooms-sheet-head');
+      const leftTabs = [...document.querySelectorAll('.topbar-left .nav-tab')]
+        .filter((b) => !b.hidden && getComputedStyle(b).display !== 'none')
+        .map((b) => b.id);
+      const rightTabs = [...document.querySelectorAll('.topbar-right .nav-tab')]
+        .filter((b) => !b.hidden && getComputedStyle(b).display !== 'none')
+        .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)
+        .map((b) => b.id);
+      const topLeftR = document.querySelector('.topbar-left').getBoundingClientRect();
+      const topRightR = document.querySelector('.topbar-right').getBoundingClientRect();
+      const menuRooms = [...document.querySelectorAll('#rooms-list .room-btn[data-room]')].map((b) => b.dataset.room);
+      return {
+        btnImgs: btns.map((b) => getComputedStyle(b).borderImageSource),
+        searchHiddenOnDesktop: getComputedStyle(sheetHead).display === 'none',
+        hasBenTab: !!document.querySelector('#ben-tab'),
+        leftTabs,
+        rightTabs,
+        split5050: Math.abs(topLeftR.width - topRightR.width) <= 2 && Math.abs(topLeftR.right - topRightR.left) <= 1,
+        menuFirstRoom: menuRooms[0] || '',
+        menuHasForYou: menuRooms.includes('For you'),
+      };
+    });
+    check('desktop puts Rooms popup alone on left 50% header (no Active/CI in chat header), Active/ETA/CI on right 50% header, hides mobile search, and keeps room buttons borderless',
+      desktopBorders.btnImgs.length > 0 && desktopBorders.btnImgs.every((v) => v === 'none') && desktopBorders.searchHiddenOnDesktop
+      && !desktopBorders.hasBenTab && desktopBorders.split5050
+      && JSON.stringify(desktopBorders.leftTabs) === JSON.stringify(['rooms-trigger'])
+      && JSON.stringify(desktopBorders.rightTabs) === JSON.stringify(['active-tab', 'ci-tab'])
+      && desktopBorders.menuFirstRoom === 'For you' && desktopBorders.menuHasForYou,
+      desktopBorders);
+
+    // Clicking @ben inside desktop Rooms popup opens @ben cleanly
+    if (!await page.evaluate(() => document.querySelector('#rooms-menu').matches(':popover-open'))) {
+      await page.click('#rooms-trigger');
+      await page.waitForFunction(() => document.querySelector('#rooms-menu').matches(':popover-open'));
+    }
+    await page.click('#rooms-menu .room-btn[data-room="For you"]');
+    await page.waitForFunction(() => !document.querySelector('#rooms-menu').matches(':popover-open'));
+
+    // Zero width/position shift when toggling Active/CI on desktop: Active width, Rooms trigger left, and Rooms popup left stay locked
+    const measureDesktop = async () => {
+      const base = await page.evaluate(() => {
+        const trig = document.querySelector('#rooms-trigger').getBoundingClientRect();
+        const act = document.querySelector('#active-tab').getBoundingClientRect();
+        return {
+          activeOn: document.querySelector('#active-tab').classList.contains('active'),
+          ciOn: document.querySelector('#ci-tab').classList.contains('active'),
+          activeW: act.width,
+          trigLeft: trig.left,
+          trigLabel: document.querySelector('#rooms-label').textContent.trim(),
+        };
+      });
+      await page.click('#rooms-trigger');
+      await page.waitForFunction(() => document.querySelector('#rooms-menu').matches(':popover-open'));
+      const menuLeft = await page.evaluate(() => document.querySelector('#rooms-menu').getBoundingClientRect().left);
+      await page.click('#rooms-trigger');
+      await page.waitForFunction(() => !document.querySelector('#rooms-menu').matches(':popover-open'));
+      return { ...base, menuLeft };
+    };
+    const beforeAct = await measureDesktop();
+    await page.click('#active-tab');
+    await page.waitForFunction(() => document.querySelector('#active-tab').classList.contains('active'));
+    const onAct = await measureDesktop();
+    // Switch right pane back to CI and verify reverse direction too
+    await page.click('#ci-tab');
+    await page.waitForFunction(() => !document.querySelector('#active-tab').classList.contains('active') && document.querySelector('#ci-tab').classList.contains('active'));
+    const backCi = await measureDesktop();
+    check('toggling Active/CI on desktop right pane never changes Active width or slides Rooms trigger/popup (bidirectional)',
+      !beforeAct.activeOn && beforeAct.ciOn && beforeAct.trigLabel === '@ben'
+      && onAct.activeOn && !onAct.ciOn && onAct.trigLabel === '@ben'
+      && !backCi.activeOn && backCi.ciOn && backCi.trigLabel === '@ben'
+      && Math.abs(onAct.activeW - beforeAct.activeW) < 0.5
+      && Math.abs(backCi.activeW - beforeAct.activeW) < 0.5
+      && Math.abs(onAct.trigLeft - beforeAct.trigLeft) < 0.5
+      && Math.abs(onAct.menuLeft - beforeAct.menuLeft) < 0.5
+      && Math.abs(backCi.menuLeft - beforeAct.menuLeft) < 0.5,
+      { beforeAct, onAct, backCi });
+
+    // Bidirectional unread dot lifecycle in a room: new incoming agent post gets dot left of time; old & Ben posts do not; revisiting clears it
+    await open('team');
+    await open('For you');
+    await page.evaluate(async () => {
+      await fetch('/api/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ board: 'team', author: 'ann', body: 'Fresh unread update for team' }),
+      });
+      await fetch('/api/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ board: 'team', author: 'ben', body: 'Ben own message never unread' }),
+      });
+      await refresh(false);
+    });
+    await open('team');
+    const unreadInTeam = await page.evaluate(() => {
+      const tb = document.querySelector('#active-dot').getBoundingClientRect();
+      return [...document.querySelectorAll('#msgs .msg')].map((li) => {
+        const d = li.querySelector('.unread-dot');
+        const t = li.querySelector('.msg-time');
+        const dr = d ? d.getBoundingClientRect() : null;
+        const tr = t ? t.getBoundingClientRect() : null;
+        return {
+          body: li.querySelector('.msg-body')?.textContent.trim() || '',
+          hasDot: !!d,
+          sameSize: !!dr && Math.abs(dr.width - tb.width) < 0.5 && Math.abs(dr.height - tb.height) < 0.5,
+          leftOfTime: !!dr && !!tr && dr.right <= tr.left,
+        };
+      });
+    });
+    const freshRow = unreadInTeam.find((r) => r.body.includes('Fresh unread update for team'));
+    const benRow = unreadInTeam.find((r) => r.body.includes('Ben own message never unread'));
+    const oldRow = unreadInTeam.find((r) => r.body.includes('bridge is yours'));
+    // Leave team and come back -> freshRow is now read and has NO unread dot
+    await open('For you');
+    await open('team');
+    const afterRevisit = await page.evaluate(() => [...document.querySelectorAll('#msgs .msg .unread-dot')].length);
+    check('unread dot shows left of time on newly arrived agent messages, never on old or Ben messages, and clears after reading (bidirectional)',
+      !!freshRow && freshRow.hasDot && freshRow.sameSize && freshRow.leftOfTime
+      && !!benRow && !benRow.hasDot
+      && !!oldRow && !oldRow.hasDot
+      && afterRevisit === 0,
+      { freshRow, benRow, oldRow, afterRevisit });
+
+    // #5936: All vs Needs reply filter in @ben (desktop + mobile >=44px touch targets & >=16px gap, lining figures, FYI excluded, replied-to kept in All)
+    const filterHiddenInRoom = await page.evaluate(() => document.getElementById('ben-filter').hidden);
+    await open('For you');
+    await page.evaluate(async () => {
+      await fetch('/api/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ board: 'team', author: 'ann', to: 'ben', tags: 'fyi', body: '@ben Nightly backup finished (FYI)' }),
+      });
+      await fetch('/api/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ board: 'team', author: 'cy', to: 'ben', tags: 'needs-reply', body: '@ben Should we ship option A or B?' }),
+      });
+      await refresh(false);
+    });
+    const allView = await page.evaluate(() => ({
+      filterHidden: document.getElementById('ben-filter').hidden,
+      allPressed: document.getElementById('ben-filter-all').getAttribute('aria-pressed'),
+      replyPressed: document.getElementById('ben-filter-reply').getAttribute('aria-pressed'),
+      replyHasPending: document.getElementById('ben-filter-reply').classList.contains('has-pending'),
+      stripHiddenInBen: document.getElementById('ben-waiting-strip').hidden,
+      count: document.getElementById('ben-filter-count').textContent.trim(),
+      countFvn: getComputedStyle(document.getElementById('ben-filter-count')).fontVariantNumeric,
+      text: document.getElementById('msgs').innerText,
+      fyiMarks: document.querySelectorAll('#msgs .msg-fyi').length,
+    }));
+    // From another room (#team), Waiting-on-you strip surfaces unanswered decision and jumps straight into @ben > Needs reply (#6562)
+    await open('team');
+    const stripInRoom = await page.evaluate(() => {
+      const s = document.getElementById('ben-waiting-strip');
+      const r = s.getBoundingClientRect();
+      return {
+        hidden: s.hidden,
+        lbl: document.getElementById('ben-waiting-lbl').textContent.trim(),
+        preview: document.getElementById('ben-waiting-preview').textContent.trim(),
+        leftBorder: getComputedStyle(s).borderLeftWidth,
+        h: Math.round(r.height),
+      };
+    });
+    await page.click('#ben-waiting-strip');
+    const replyOnly = await page.evaluate(() => ({
+      allPressed: document.getElementById('ben-filter-all').getAttribute('aria-pressed'),
+      replyPressed: document.getElementById('ben-filter-reply').getAttribute('aria-pressed'),
+      stripHiddenAfterJump: document.getElementById('ben-waiting-strip').hidden,
+      count: document.getElementById('ben-filter-count').textContent.trim(),
+      text: document.getElementById('msgs').innerText,
+    }));
+    // Answer the --needs-reply post -> Needs reply count drops to 0 and shows calm empty state; switching back to All still keeps it visible (#5930)
+    await page.type('#msg-input', 'Ship option A');
+    const aimBanner = await page.evaluate(() => document.getElementById('reply-bar').innerText);
+    const [ansNr] = await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/posts')),
+      page.click('#compose-bar [type=submit]'),
+    ]);
+    await ansNr.json();
+    const afterReplyInFilter = await page.evaluate(() => ({
+      countHidden: document.getElementById('ben-filter-count').hidden,
+      text: document.getElementById('msgs').innerText,
+    }));
+    await page.click('#ben-filter-all');
+    const backToAll = await page.evaluate(() => ({
+      allPressed: document.getElementById('ben-filter-all').getAttribute('aria-pressed'),
+      text: document.getElementById('msgs').innerText,
+    }));
+    // Mobile 390x844 touch targets & spacing on #ben-filter
+    await page.setViewport({ width: 390, height: 844, hasTouch: true, isMobile: true });
+    const mobFilter = await page.evaluate(() => {
+      const a = document.getElementById('ben-filter-all').getBoundingClientRect();
+      const r = document.getElementById('ben-filter-reply').getBoundingClientRect();
+      const bar = document.getElementById('ben-filter');
+      return { aW: a.width, aH: a.height, rW: r.width, rH: r.height, gap: r.left - a.right, overflow: bar.scrollWidth > bar.clientWidth + 1 };
+    });
+    check('@ben All vs Needs reply filter + Waiting-on-you strip exclude FYI and answered posts, jump straight to Needs reply from any room (#5930/#5936/#6562), and pass 44px/16px mobile touch targets',
+      filterHiddenInRoom
+      && !allView.filterHidden && allView.allPressed === 'true' && allView.replyPressed === 'false'
+      && allView.replyHasPending && allView.stripHiddenInBen
+      && !stripInRoom.hidden && stripInRoom.lbl === 'Waiting on you (1)'
+      && /Should we ship option A/.test(stripInRoom.preview) && stripInRoom.leftBorder === '0px'
+      && allView.count === '1' && /lining-nums/.test(allView.countFvn)
+      && allView.fyiMarks >= 1 && allView.text.includes('Nightly backup finished') && allView.text.includes('Should we ship option A or B?')
+      && replyOnly.allPressed === 'false' && replyOnly.replyPressed === 'true' && replyOnly.stripHiddenAfterJump
+      && replyOnly.text.includes('Should we ship option A or B?')
+      && !replyOnly.text.includes('Nightly backup finished')
+      && !replyOnly.text.includes('which hall')
+      && /cy/.test(aimBanner)
+      && afterReplyInFilter.countHidden && /Nothing waiting for your reply/.test(afterReplyInFilter.text)
+      && backToAll.allPressed === 'true'
+      && backToAll.text.includes('Should we ship option A or B?')
+      && backToAll.text.includes('Nightly backup finished')
+      && mobFilter.aW >= 44 && mobFilter.aH >= 44 && mobFilter.rW >= 44 && mobFilter.rH >= 44 && mobFilter.gap >= 15.5 && !mobFilter.overflow,
+      { filterHiddenInRoom, allView, stripInRoom, replyOnly, aimBanner, afterReplyInFilter, backToAll, mobFilter });
+  } finally { await browser.close(); }
+  process.exit(failed);
+})();

@@ -1,0 +1,6 @@
+name: Phone
+options: {bundleIdPrefix: com.jolly.boardphone}
+targets:
+  Host: {type: application, platform: iOS, deploymentTarget: "17.0", sources: [Host], settings: {GENERATE_INFOPLIST_FILE: YES}}
+  PhoneTests: {type: bundle.ui-testing, platform: iOS, deploymentTarget: "17.0", sources: [Tests], dependencies: [{target: Host}], settings: {GENERATE_INFOPLIST_FILE: YES}}
+schemes: {Phone: {build: {targets: {Host: all, PhoneTests: [test]}}, test: {targets: [PhoneTests]}}}

@@ -9,10 +9,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "front"))
+from front import is_web_playable_mp4, web_preview_rel, web_video_path
 
 CHUNK = 8 << 20  # Cloudflare takes no request over 100 MB
-MAY = re.compile(r"POST /api/(posts|boards|status|settings|transcribe|self-update|workers/spawn|workers/[A-Za-z0-9._-]+/(send|migrate|kill)|orders/[0-9]+/migrate|tabs/(close|prune)|simq/(priority|due|rm|slots|cap))$|GET /files/|GET /api/(orders|workers|simq|workers/[A-Za-z0-9._-]+/tail)(\?.*)?$")
+MAY = re.compile(r"POST /api/(posts|boards|status|settings|transcribe|self-update|workers/spawn|workers/[A-Za-z0-9._-]+/(send|migrate|kill)|orders/[0-9]+/migrate|tabs/(close|prune)|simq/(priority|due|rm|slots|cap)|ci/(seed|promote|deliver|fix|sweep|run|tick))$|GET /files/|GET /api/(orders|workers|simq|workers/[A-Za-z0-9._-]+/tail|ci(/runs/[A-Za-z0-9._-]+|/audio/[A-Za-z0-9._-]+)?)(\?.*)?$")
 FULL_SECONDS = 20  # who is online takes a scan of every program running here
 
 
@@ -35,9 +38,11 @@ def fetch(url, data=None, headers=None, timeout=60):
 class Publisher:
     FILE_WAIT_SECONDS = 5.0
 
-    def __init__(self, front, key, here, state, posts_mark, template, find_file):
+    def __init__(self, front, key, here, state, posts_mark, template, find_file, on_activity=None, find_ci_audio=None):
         self.front, self.key, self.here = front, key, here
         self.state, self.posts_mark, self.template, self.find_file = state, posts_mark, template, find_file
+        self.on_activity = on_activity
+        self.find_ci_audio = find_ci_audio
         self.ok_at = 0.0       # when the front last took a push
         self.done = {}         # answers it may not have heard
         self._missing_lock = threading.Lock()
@@ -74,7 +79,7 @@ class Publisher:
         if added:
             self._files_wake.set()
 
-    def send_file(self, rel):
+    def _upload_path(self, rel, path):
         with self._send_guard:
             inflight = self._sending.get(rel)
             if inflight is None:
@@ -87,7 +92,6 @@ class Publisher:
             inflight[0].wait()
             return inflight[1]
         try:
-            path = self.find_file(rel)
             if not path or not path.is_file():
                 return False
             size, at = path.stat().st_size, 0
@@ -104,6 +108,9 @@ class Publisher:
             with self._send_guard:
                 if self._sending.get(rel) is inflight:
                     self._sending.pop(rel, None)
+
+    def send_file(self, rel):
+        return self._upload_path(rel, self.find_file(rel))
 
     def keep_current(self):
         """New posts within a second or two, everything else every FULL_SECONDS."""
@@ -126,6 +133,11 @@ class Publisher:
                         full_at = time.time()
                     if got.get("missing"):
                         self.queue_missing(got["missing"])
+                    if got.get("client_activity") and self.on_activity:
+                        try:
+                            self.on_activity(got["client_activity"])
+                        except Exception:
+                            pass
             except (OSError, ValueError, KeyError) as e:
                 print(f"board front: {e}", file=sys.stderr, flush=True)
                 since = template = None
@@ -151,21 +163,40 @@ class Publisher:
             extra_headers = {}
             if not MAY.match(f"{job['method']} {job['path']}"):
                 answer = 403, "application/json", b'{"error":"not from there"}', {}
+            elif job["method"] == "GET" and (m_ci := re.fullmatch(r"/api/ci/audio/([A-Za-z0-9._-]+)", job["path"].split("?", 1)[0])):
+                uid = m_ci.group(1)
+                wav_path = self.find_ci_audio(uid) if (self.find_ci_audio and ".." not in uid) else None
+                if wav_path and wav_path.is_file() and self._upload_path(f"_ci_audio/{uid}.wav", wav_path):
+                    answer = 200, "text/plain", b"sent", {}
+                else:
+                    answer = 404, "application/json", b'{"error":"audio not found"}', {}
             elif job["method"] == "GET" and job["path"].startswith("/files/"):
-                rel = urllib.request.unquote(job["path"].split("?", 1)[0][len("/files/"):])
+                u_job = urlsplit(job["path"])
+                rel = urllib.request.unquote(u_job.path[len("/files/"):]).lstrip("/")
+                is_web = parse_qs(u_job.query).get("web") == ["1"]
                 deadline = time.time() + self.FILE_WAIT_SECONDS
                 path = self.find_file(rel)
                 while path is None and time.time() < deadline:
                     time.sleep(0.25)
                     path = self.find_file(rel)
-                if path and path.is_file() and self.send_file(rel):
+                if is_web and path and path.is_file():
+                    web_path = web_video_path(path)
+                    upload_rel = web_preview_rel(rel)
+                    if web_path and web_path.is_file() and is_web_playable_mp4(web_path) and self._upload_path(upload_rel, web_path):
+                        answer = 200, "text/plain", b"sent", {}
+                    else:
+                        answer = 500, "text/plain", b"failed to prepare browser-playable video", {}
+                elif path and path.is_file() and self.send_file(rel):
                     answer = 200, "text/plain", b"sent", {}
                 else:
-                    code, ctype, body = fetch(self.here + job["path"], None, {}, 90)
+                    code, ctype, body = fetch(self.here + job["path"], None, {"X-Board-Proxied": "1"}, 90)
                     answer = code, ctype, body, {}
             else:
                 data = base64.b64decode(job["body"]) if job["method"] == "POST" else None
-                code, ctype, body, hdrs = _fetch_full(self.here + job["path"], data, {"Content-Type": job["type"]} if data else {}, 90)
+                hdrs_in = {"X-Board-Proxied": "1"}
+                if data:
+                    hdrs_in["Content-Type"] = job["type"]
+                code, ctype, body, hdrs = _fetch_full(self.here + job["path"], data, hdrs_in, 90)
                 for k, v in hdrs.items():
                     if k.lower() == "x-dictation-status":
                         extra_headers["X-Dictation-Status"] = v

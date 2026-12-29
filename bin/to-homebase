@@ -27,16 +27,24 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import shutil
 import time
 from pathlib import Path
 
 HOME = Path.home()
 HOST = os.environ.get("HOMEBASE_HOST", "homebase")
 GEMINI_DIR = Path(os.environ.get("TO_HOMEBASE_GEMINI", HOME / ".gemini" / "antigravity-cli"))
-OPEN_TAB = Path(os.environ.get("JOLLY_OPEN_TAB", str(HOME / "bin" / "open-tab")))
 BIN_DIR = Path(__file__).resolve().parent
+LIB_DIR = BIN_DIR.parent / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import jolly_config  # noqa: E402
+jolly_config.load_local_env()
+import iterm_tab_title  # noqa: E402
+OPEN_TAB = Path(os.environ.get("JOLLY_OPEN_TAB", str(HOME / "bin" / "open-tab"))).expanduser()
 GUARDED_REPOS_FILE = BIN_DIR.parent / "lib" / "guarded-repos"
-HOMEBASE_UP = BIN_DIR / "homebase-up"
+HOMEBASE_UP = BIN_DIR / "homebase-up" if (BIN_DIR / "homebase-up").is_file() else Path(shutil.which("homebase-up") or str(HOME / "bin" / "homebase-up"))
 CLOSE_TAB = BIN_DIR / "close-tab"
 DEFAULT_GUARDED_REPOS = ("secrets", "infra", "billing")
 REMOTE_PATH = "$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -50,14 +58,21 @@ SSH_OPTS = [
 
 
 def guarded_repos():
-    if GUARDED_REPOS_FILE.is_file():
-        names = [
-            line.strip()
-            for line in GUARDED_REPOS_FILE.read_text().splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
-        if names:
-            return tuple(names)
+    candidates = []
+    override = (os.environ.get("JOLLY_GUARDED_REPOS_FILE") or "").strip()
+    if override:
+        candidates.append(Path(override).expanduser())
+    candidates.append(jolly_config.config_dir() / "guarded-repos")
+    candidates.append(GUARDED_REPOS_FILE)
+    for path in candidates:
+        if path.is_file():
+            names = [
+                line.strip()
+                for line in path.read_text().splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            ]
+            if names:
+                return tuple(names)
     return DEFAULT_GUARDED_REPOS
 
 
@@ -79,6 +94,15 @@ def agy_launch_flags(repo_or_path):
     return flags
 
 
+def shell_quote_remote_path(path):
+    """Shell-quote a remote path while allowing a leading $HOME/ prefix to expand."""
+    if path == "$HOME":
+        return '"$HOME"'
+    if path.startswith("$HOME/"):
+        return '"$HOME"/' + shlex.quote(path[len("$HOME/"):])
+    return shlex.quote(path)
+
+
 def ensure_remote_trusted(rdir):
     """Pre-trust `rdir` in homebase's agy settings so detached transfers never stall on a first-time trust prompt."""
     script = (
@@ -90,7 +114,7 @@ def ensure_remote_trusted(rdir):
         "tw = d.setdefault('trustedWorkspaces', []); "
         "target not in tw and (tw.append(target), p.write_text(json.dumps(d, indent=2) + '\\n'))"
     )
-    ssh(f'HB_TRUST_DIR="{rdir}" python3 -c {shlex.quote(script)}')
+    ssh(f"HB_TRUST_DIR={shell_quote_remote_path(rdir)} python3 -c {shlex.quote(script)}")
 
 
 def on_homebase():
@@ -285,7 +309,10 @@ def resolve_remote_dir(local_cwd):
         for i in range(len(parts) - 1, 0, -1):
             candidates.append(f"$HOME/Projects/{'-'.join(parts[:i])}")
     candidates.append("$HOME/Projects")
-    check = " || ".join(f'[ -d "{c}" ] && echo "{c}"' for c in candidates)
+    check = " || ".join(
+        f"[ -d {shell_quote_remote_path(c)} ] && printf '%s\\n' {shell_quote_remote_path(c)}"
+        for c in candidates
+    )
     res = ssh(f"({check}) | head -1")
     if res.returncode == 0 and res.stdout.strip():
         return res.stdout.strip()
@@ -466,7 +493,8 @@ def transfer_agy(sid, transcript_path, cwd, note="", worker=None):
     flags = " ".join(agy_launch_flags(rdir if is_guarded_repo(rdir) else cwd))
     worker_env = f"export BOARD_CAPTURE_CHAT=0 BOARD_WORKER={shlex.quote(worker_sess)}; " if worker_sess else ""
     inner = (
-        f'{worker_env}cd {rdir} && '
+        f'unset SSH_CLIENT SSH_CONNECTION SSH_TTY; '
+        f'{worker_env}cd {shell_quote_remote_path(rdir)} && '
         f'PROMPT="$(cat {remote_prompt_file})" && '
         f'agy {flags} -i "$PROMPT"; '
         f'_hb_rc=$?; if [ "$_hb_rc" -ne 0 ]; then exec $SHELL -l; fi'
@@ -702,19 +730,66 @@ def close_tab_bin():
     return shutil_which("close-tab")
 
 
-def close_current_tab(delay=3.0):
-    sid = (os.environ.get("ITERM_SESSION_ID") or "").strip()
-    if not sid or on_homebase():
+def schedule_local_tmux_pane_close(pane_id, delay=3.0):
+    """Double-fork a PID-1-reparented closer for a local tmux pane after transfer succeeds."""
+    code = (
+        "import os, subprocess, sys, time\n"
+        "if os.fork() > 0:\n"
+        "    os._exit(0)\n"
+        "os.setsid()\n"
+        "if os.fork() > 0:\n"
+        "    os._exit(0)\n"
+        "devnull = os.open(os.devnull, os.O_RDWR)\n"
+        "for fd in (0, 1, 2):\n"
+        "    os.dup2(devnull, fd)\n"
+        "if devnull > 2:\n"
+        "    os.close(devnull)\n"
+        "time.sleep(float(sys.argv[2]))\n"
+        "subprocess.run(['tmux', 'kill-pane', '-t', sys.argv[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code, pane_id, str(max(0.0, float(delay)))],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def close_current_tab(delay=3.0, env=None):
+    env = os.environ if env is None else env
+    if on_homebase() or iterm_tab_title.in_tmux(env):
         return False
     ct = close_tab_bin()
     if not ct:
         return False
-    uuid = sid.split(":", 1)[1].strip() if ":" in sid else sid
-    res = subprocess.run(
-        [ct, "--session", uuid, "--delay", str(delay)],
-        capture_output=True, text=True,
-    )
+    sid = (env.get("ITERM_SESSION_ID") or "").strip()
+    if sid:
+        uuid = sid.split(":", 1)[1].strip() if ":" in sid else sid
+        try:
+            iterm_tab_title.write_close_marker(uuid, delay=delay, reason="to-homebase", env=env)
+        except OSError:
+            pass
+        cmd = [ct, "--session", uuid, "--delay", str(delay)]
+    else:
+        cmd = [ct, "--delay", str(delay)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
     return res.returncode == 0
+
+
+def close_origin_after_transfer(delay=3.0, worker_sess=None, env=None):
+    """Close the originating iTerm2 tab or local tmux pane after verified handoff."""
+    env = os.environ if env is None else env
+    if on_homebase():
+        return ""
+    if iterm_tab_title.in_tmux(env):
+        if worker_sess:
+            return ""
+        schedule_local_tmux_pane_close(env["TMUX_PANE"], delay=delay)
+        return "tmux"
+    if close_current_tab(delay=delay, env=env):
+        return "iterm2"
+    return ""
 
 
 def close_worker_tabs(session_name):
@@ -739,7 +814,7 @@ def cmd_attach(query=None, no_close=False):
         res = ssh(f"tmux attach-session -t {tmux_target(name)}", capture=False, tty=True)
         if res.returncode == 0 or res.returncode != 255:
             # Close this iTerm2 tab cleanly if the remote tmux session ended/was killed (not a manual Ctrl-b d detach).
-            if not no_close and os.environ.get("ITERM_SESSION_ID"):
+            if not no_close and not on_homebase():
                 alive = ssh(f"tmux has-session -t {tmux_target(name)} 2>/dev/null")
                 if alive.returncode != 0:
                     close_current_tab(delay=0.0)
@@ -764,7 +839,10 @@ def cmd_stop(name):
 def open_attached_tab(session_name):
     me = str(Path(__file__).resolve())
     if OPEN_TAB.exists():
-        res = subprocess.run([str(OPEN_TAB), str(HOME), me, "attach", session_name], capture_output=True, text=True)
+        res = subprocess.run(
+            [str(OPEN_TAB), "--expect", f"Attaching to {session_name}", str(HOME), me, "attach", session_name],
+            capture_output=True, text=True,
+        )
         if res.returncode == 0:
             return res.stdout.strip()
     return None
@@ -863,13 +941,21 @@ def main(argv=None):
         where = open_attached_tab(session_name)
         if where:
             print(where)
-            if not opts["no_close"] and close_current_tab(delay=3.0):
-                print("Closing old iTerm2 tab in 3s without confirmation.")
+            if not opts["no_close"]:
+                closed_kind = close_origin_after_transfer(delay=3.0, worker_sess=worker_sess)
+                if closed_kind == "iterm2":
+                    print("Closing old iTerm2 tab in 3s without confirmation.")
+                elif closed_kind == "tmux":
+                    print("Closing old local tmux pane in 3s.")
     elif mode == "attach":
         return cmd_attach(session_name, no_close=opts["no_close"])
     elif mode == "detach":
-        if not opts["no_close"] and close_current_tab(delay=3.0):
-            print("Closing old iTerm2 tab in 3s without confirmation.")
+        if not opts["no_close"]:
+            closed_kind = close_origin_after_transfer(delay=3.0, worker_sess=worker_sess)
+            if closed_kind == "iterm2":
+                print("Closing old iTerm2 tab in 3s without confirmation.")
+            elif closed_kind == "tmux":
+                print("Closing old local tmux pane in 3s.")
     return 0
 
 

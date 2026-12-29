@@ -2,8 +2,12 @@
 answer Claude's or Antigravity's "Trust this folder?", and it waits there for good. Anyone else's code still asks."""
 import json, os, re, subprocess, tempfile, time
 from pathlib import Path
+import jolly_config
 
-OWNER = re.compile(os.environ.get("JOLLY_TRUST_OWNER_RE", r"(?:https://|git@|ssh://git@)github\.com[:/][^/]+/"))
+jolly_config.load_local_env()
+
+DEFAULT_OWNER_RE = r"(?:https://|git@|ssh://git@)github\.com[:/][^/]+/"
+OWNER = re.compile(os.environ.get("JOLLY_TRUST_OWNER_RE", DEFAULT_OWNER_RE))
 GUARDED = Path(__file__).resolve().parent / "guarded-repos"
 
 
@@ -65,20 +69,55 @@ def _git(directory, *args):
     return subprocess.run(["git", "-C", str(directory), *args], capture_output=True, text=True).stdout.strip()
 
 
+def _guarded_names():
+    candidates = []
+    override = (os.environ.get("JOLLY_GUARDED_REPOS_FILE") or "").strip()
+    if override:
+        candidates.append(Path(override).expanduser())
+    candidates.append(jolly_config.config_dir() / "guarded-repos")
+    candidates.append(GUARDED)
+    for path in candidates:
+        try:
+            if path.is_file():
+                return [l.strip() for l in path.read_text().splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        except OSError:
+            continue
+    return []
+
+
+def _is_guarded(paths):
+    guarded = _guarded_names()
+    return any(part == g or part.startswith(g + "-") for r in paths for part in Path(r).parts for g in guarded)
+
+
+def _owner_re():
+    raw = os.environ.get("JOLLY_TRUST_OWNER_RE")
+    if raw is not None and raw.strip():
+        return re.compile(raw.strip())
+    return OWNER
+
+
 def own_repo(directory):
-    """The folders to trust for `directory`: its checkout and the repository behind it. Empty unless it is Ben's and not guarded."""
+    """The folders to trust for `directory`: its checkout and the repository behind it. Empty unless owned and not guarded."""
     top = _git(directory, "rev-parse", "--show-toplevel")
-    if not top or not OWNER.match(_git(directory, "remote", "get-url", "origin")):
+    if not top or not _owner_re().match(_git(directory, "remote", "get-url", "origin")):
         return []
     roots = list(dict.fromkeys([top, str(Path(_git(directory, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent)]))
-    guarded = [l.strip() for l in GUARDED.read_text().splitlines() if l.strip() and not l.lstrip().startswith("#")]
-    if any(part == g or part.startswith(g + "-") for r in roots for part in Path(r).parts for g in guarded):
+    if _is_guarded(roots):
         return []
     return roots
 
 
-def _change(path, edit):
+def _change(path, edit, *, create=False):
     """Rewrite a settings file under the lock Claude itself takes, so a session writing it at the same moment loses nothing."""
+    path = Path(path)
+    if create:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
+    elif not path.parent.exists():
+        return False
     lock = Path(f"{path}.lock")
     for _ in range(50):
         try:
@@ -89,17 +128,51 @@ def _change(path, edit):
     else:
         return False
     try:
-        data = json.loads(path.read_text())
-        if edit(data):
+        existed = path.exists()
+        if existed:
+            data = json.loads(path.read_text())
+            mode = path.stat().st_mode & 0o777
+        elif create:
+            data = {}
+            mode = 0o600
+        else:
+            return False
+        if edit(data) or not existed:
             with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=path.name, delete=False) as f:
                 json.dump(data, f, indent=2)
-            os.chmod(f.name, path.stat().st_mode & 0o777)
+                f.write("\n")
+            os.chmod(f.name, mode)
             os.replace(f.name, path)
         return True
     except (OSError, ValueError):
         return False
     finally:
-        lock.rmdir()
+        try:
+            lock.rmdir()
+        except OSError:
+            pass
+
+
+def _trust_paths(paths, tool="claude", config=None, *, create=False):
+    targets = list(dict.fromkeys(str(p) for p in paths if p))
+    if not targets:
+        return False
+    if tool == "agy":
+        def edit(d):
+            known = d.setdefault("trustedWorkspaces", [])
+            new = [r for r in targets if r not in known]
+            known.extend(new)
+            return new
+        return _change(Path.home() / ".gemini/antigravity-cli/settings.json", edit, create=create)
+
+    def edit(d):
+        projects = d.setdefault("projects", {})
+        new = [r for r in targets if not projects.get(r, {}).get("hasTrustDialogAccepted")]
+        for r in new:
+            projects.setdefault(r, {})["hasTrustDialogAccepted"] = True
+        return new
+    # The default login keeps its file beside ~/.claude, not in it.
+    return _change((Path.home() if not config or Path(config) == Path.home() / ".claude" else Path(config)) / ".claude.json", edit, create=False)
 
 
 def trust(directory, tool="claude", config=None):
@@ -108,18 +181,34 @@ def trust(directory, tool="claude", config=None):
     if not roots:
         return False
     if tool == "agy":
-        def edit(d):
-            known = d.setdefault("trustedWorkspaces", [])
-            new = [r for r in roots if r not in known]
-            known.extend(new)
-            return new
-        return _change(Path.home() / ".gemini/antigravity-cli/settings.json", edit)
+        # Antigravity matches trustedWorkspaces by exact cwd, not parent prefix.
+        resolved = str(Path(directory).expanduser().resolve())
+        targets = list(dict.fromkeys([*roots, resolved]))
+        return _trust_paths(targets, tool="agy", config=config, create=True)
+    return _trust_paths(roots, tool=tool, config=config, create=False)
 
-    def edit(d):
-        projects = d.setdefault("projects", {})
-        new = [r for r in roots if not projects.get(r, {}).get("hasTrustDialogAccepted")]
-        for r in new:
-            projects.setdefault(r, {})["hasTrustDialogAccepted"] = True
-        return new
-    # The default login keeps its file beside ~/.claude, not in it.
-    return _change((Path.home() if not config or Path(config) == Path.home() / ".claude" else Path(config)) / ".claude.json", edit)
+
+def trust_workspace(directory, tool="agy", config=None):
+    """Pre-trust an explicit worker/self-resume workspace directory unless it is guarded or a third-party git repo."""
+    p = Path(directory).expanduser()
+    if not p.is_dir():
+        return False
+    resolved = str(p.resolve())
+    abs_path = str(p.absolute())
+    if _is_guarded([resolved, abs_path]):
+        return False
+    top = _git(resolved, "rev-parse", "--show-toplevel")
+    if top:
+        origin = _git(resolved, "remote", "get-url", "origin")
+        if origin and not _owner_re().match(origin):
+            return False
+        common_dir = _git(resolved, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        roots = [top]
+        if common_dir:
+            roots.append(str(Path(common_dir).parent))
+        targets = list(dict.fromkeys([*roots, resolved, abs_path])) if tool == "agy" else list(dict.fromkeys(roots))
+        if _is_guarded(targets):
+            return False
+    else:
+        targets = list(dict.fromkeys([resolved, abs_path]))
+    return _trust_paths(targets, tool=tool, config=config, create=(tool == "agy"))

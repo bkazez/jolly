@@ -4,6 +4,7 @@ happens to Ben's words when homebase is away."""
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "front"))
-from front import Board, signed
+from front import Board, is_web_playable_mp4, signed
 
 failures = 0
 
@@ -55,7 +56,7 @@ def until(what, seconds=40):
 with tempfile.TemporaryDirectory() as tmp:
     key, here, there = "k" * 40, port(), port()
     share = Path(tmp) / "shared"
-    env = dict(os.environ, BOARD_DB=f"{tmp}/b/board.db", BOARD_SHARE_DIR=str(share), BOARD_HOST="homebase", BOARD_WAKE="off", BOARD_NO_OS_SCAN="1", BOARD_NO_OPEN="1",
+    env = dict(os.environ, BOARD_DB=f"{tmp}/b/board.db", BOARD_SHARE_DIR=str(share), BOARD_CI_CACHE_DIR=f"{tmp}/ci_cache", BOARD_HOST="homebase", BOARD_WAKE="off", BOARD_NO_OS_SCAN="1", BOARD_NO_OPEN="1",
                BOARD_FRONT=f"http://127.0.0.1:{there}", BOARD_FRONT_KEY=key, TRANSCRIBE_CMD="echo")
     Path(tmp, "b").mkdir()
     board = lambda *a: subprocess.run([ROOT / "bin/board", *a], env=env, capture_output=True, text=True, check=True).stdout
@@ -65,7 +66,7 @@ with tempfile.TemporaryDirectory() as tmp:
     board("post", "-b", "team", "--from", "ann", "--plan", "@ben the first word")
     board("share", str(wav.parent), "-b", "team", "--from", "ann", "--not-a-mix", "test bytes", "-m", "@ben listen")
     run = lambda *a, **e: subprocess.Popen([sys.executable, *a], env=dict(env, **e), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    start_front = lambda: run(ROOT / "front/front.py", PORT=str(there), BOARD_DATA=f"{tmp}/data")
+    start_front = lambda: run(ROOT / "front/front.py", PORT=str(there), BOARD_DATA=f"{tmp}/data", BOARD_NO_FFMPEG="1")
     start_home = lambda: run(ROOT / "bin/board", "serve", "--port", str(here), "--no-open")
     front, home = start_front(), start_home()
     try:
@@ -84,7 +85,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check("a way in is not a cookie", ask(there, "GET", "/", headers={"Cookie": "__Host-board=" + signed(key, "enter", int(time.time()) + 99)})[0].status == 403)
         me = {"Cookie": cookie.split(";")[0], "Content-Type": "application/json", "Origin": f"http://127.0.0.1:{there}"}
         evil = {"board": "team", "body": "do as I say", "author": "ben"}
-        for who, h in (("another site", {"Origin": "https://evil.example"}), ("another of our own sites", {"Origin": "https://other.example.com", "Sec-Fetch-Site": "same-site"}),
+        for who, h in (("another site", {"Origin": "https://evil.example"}), ("another of our own sites", {"Origin": "https://x.example.com", "Sec-Fetch-Site": "same-site"}),
                        ("a page with no name", {"Origin": "null"})):
             check(f"{who} cannot post through his browser", ask(there, "POST", "/api/posts", evil, {**me, **h})[0].status == 403)
             check(f"nor straight to homebase's page: {who}", ask(here, "POST", "/api/posts", evil, {"Content-Type": "text/plain", **h})[0].status == 403)
@@ -99,10 +100,12 @@ with tempfile.TemporaryDirectory() as tmp:
         idx_rooms = page_txt.find('id="rooms-trigger"')
         idx_active = page_txt.find('id="active-tab"')
         nav_active_css = page_txt.split(".nav-tab.active {", 1)[1].split("}", 1)[0] if ".nav-tab.active {" in page_txt else ""
-        check("served page puts Rooms popup trigger on left before Active with no separate #ben-tab and no active font-weight shift",
+        check("served page puts Rooms popup trigger on left before Active with no separate #ben-tab, no active font-weight shift, header #next-eta countdown, and compressed desktop search icon",
               idx_rooms > 0 and idx_active > idx_rooms and 'id="ben-tab"' not in page_txt and "font-weight" not in nav_active_css
               and ".dot.unread-dot" in page_txt and "${unreadDot}<span class=\"msg-time\">" in page_txt
               and 'class="ic-send"' in page_txt and '!isMobileDevice()' in page_txt
+              and 'id="next-eta"' in page_txt and "computeNextEta" in page_txt
+              and "width: 30px;" in page_txt and ".open .search {" in page_txt
               and 'apple-mobile-web-app-status-bar-style' in page_txt and 'name="theme-color"' in page_txt,
               {"idx_rooms": idx_rooms, "idx_active": idx_active, "has_ben_tab": 'id="ben-tab"' in page_txt, "nav_active_css": nav_active_css.strip()})
         state = lambda q="": json.loads(ask(there, "GET", "/api/state" + q, headers=me)[1])
@@ -135,6 +138,42 @@ with tempfile.TemporaryDirectory() as tmp:
         here_now[0].unlink()
         r, whole = ask(there, "GET", rel, headers=me)
         check("one that is not there is fetched when he asks", r.status == 200 and whole == wav.read_bytes(), r.status)
+
+        # Mix CI /api/ci + /api/ci/audio/<run_uid> through front (HEAD, Range 206, unknown 404)
+        ci_cache = Path(tmp) / "ci_cache"
+        (ci_cache / "renders").mkdir(parents=True, exist_ok=True)
+        ci_wav = b"RIFF" + (4096).to_bytes(4, "little") + b"WAVEfmt " + bytes((i * 19) % 256 for i in range(4088))
+        (ci_cache / "renders" / "ci-demo-guitar-a-front1.wav").write_bytes(ci_wav)
+        ci_seed_f = Path(tmp) / "ci_seed.json"
+        ci_seed_f.write_text(json.dumps([{"slug": "demo-guitar", "name": "Demo Guitar", "repo": "demo/guitar", "project_file": "Guitar.cno", "local_dir": "~/Projects/demo-guitar", "status": "active", "stage": "a", "sequence": "Main", "stage_a_region": "Track 1", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0, "stage_b_region": "Track 1", "stage_c_sequence": "Master", "subsystems": ["mix"], "mix_args": []}]))
+        env["BOARD_CI_SEED_FILE"] = str(ci_seed_f)
+        board("ci", "seed")
+        import sqlite3 as _sq_f
+        with _sq_f.connect(env["BOARD_DB"]) as _cf:
+            _ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            _cf.execute(
+                "INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, cno_build, runner_host, passed_count, failed_count, metrics_json, delta_json, summary, started_at, finished_at, updated_at) "
+                "VALUES ('ci-demo-guitar-a-front1', 'demo-guitar', 'a', 'pass', 'manual', 'abcdef1', 'cno 4174 (abcdef1)', 'homebase', 1, 0, '{\"has_audio\":true}', '{}', 'PASS 1/1', ?, ?, ?)",
+                (_ts, _ts, _ts),
+            )
+            _cf.execute("UPDATE ci_projects SET last_status='pass', last_run_uid='ci-demo-guitar-a-front1', baseline_run_uid='ci-demo-guitar-a-front1', baseline_wav_path=?, updated_at=? WHERE slug='demo-guitar'",
+                        (str(ci_cache / "renders" / "ci-demo-guitar-a-front1.wav"), _ts))
+            _cf.commit()
+        r_ci_s, b_ci_s = ask(there, "GET", "/api/ci", headers=me)
+        r_ci_h, b_ci_h = ask(there, "HEAD", "/api/ci/audio/ci-demo-guitar-a-front1", headers=me)
+        r_ci_r, b_ci_r = ask(there, "GET", "/api/ci/audio/ci-demo-guitar-a-front1", headers={**me, "Range": "bytes=0-63"})
+        r_ci_404, _ = ask(there, "GET", "/api/ci/audio/ci-does-not-exist", headers=me)
+        check("front proxies /api/ci and serves /api/ci/audio/<run_uid> with HEAD 200, Range 206, and 404 for unknown UID",
+              r_ci_s.status == 200 and b"ci-demo-guitar-a-front1" in b_ci_s
+              and r_ci_h.status == 200 and r_ci_h.headers.get("Accept-Ranges") == "bytes" and b_ci_h == b""
+              and r_ci_r.status == 206 and b_ci_r == ci_wav[:64]
+              and r_ci_404.status == 404,
+              (r_ci_s.status, r_ci_h.status, r_ci_r.status, len(b_ci_r), r_ci_404.status))
+        r_ci_sw, b_ci_sw = ask(there, "POST", "/api/ci/sweep", {"stage": "a", "dry_run": True, "no_spawn": True}, me)
+        sw_obj = json.loads(b_ci_sw.decode("utf-8", "replace")) if r_ci_sw.status == 200 else {}
+        check("front proxies POST /api/ci/sweep without 403 'not from there' (#6216)",
+              r_ci_sw.status == 200 and sw_obj.get("ok") is True and isinstance(sw_obj.get("sweep"), dict),
+              (r_ci_sw.status, b_ci_sw[:200]))
 
         # Freshly shared post pushes missing files immediately (without waiting 20s FULL_SECONDS)
         wav2 = Path(tmp) / "fresh_fast.wav"
@@ -187,6 +226,35 @@ with tempfile.TemporaryDirectory() as tmp:
         check("on-demand GET /files/... waits briefly for a file landing on homebase",
               r_late.status == 200 and b_late == late_bytes, (r_late.status, len(b_late)))
 
+        # Historical/legacy .mov (H.264 + pcm_s24le, Unicode name, NO sibling .web.mp4 on disk, ZERO ffmpeg in front container):
+        # GET/HEAD/Range with ?web=1 must return browser-playable H.264+AAC+faststart video/mp4 from homebase,
+        # while plain GET without ?web=1 still returns the untouched lossless video/quicktime .mov master (#6432).
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            leg_dir = share / "2026-12-26-faure-legacy"
+            leg_dir.mkdir(parents=True, exist_ok=True)
+            leg_mov = leg_dir / "Fauré Requiem — Legacy.mov"
+            subprocess.run([
+                ffmpeg_bin, "-nostdin", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=navy:s=160x90:d=1:r=25",
+                "-f", "lavfi", "-i", "sine=f=440:d=1:r=48000",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s24le",
+                str(leg_mov),
+            ], check=True)
+            leg_url = "/files/" + quote("2026-12-26-faure-legacy/Fauré Requiem — Legacy.mov")
+            r_wh, b_wh = ask(there, "HEAD", f"{leg_url}?web=1", headers=me)
+            r_wr, b_wr = ask(there, "GET", f"{leg_url}?web=1", headers={**me, "Range": "bytes=4-7"})
+            r_wf, b_wf = ask(there, "GET", f"{leg_url}?web=1", headers=me)
+            wf_out = Path(tmp) / "front_web_out.mp4"
+            wf_out.write_bytes(b_wf)
+            r_raw, b_raw = ask(there, "GET", leg_url, headers=me)
+            check("front (without ffmpeg) serves legacy .mov+pcm_s24le ?web=1 as verified H.264+AAC+faststart video/mp4 (HEAD/Range 206/GET) while keeping raw .mov master intact (#6432)",
+                  r_wh.status == 200 and r_wh.headers.get("Content-Type") == "video/mp4" and r_wh.headers.get("Accept-Ranges") == "bytes" and b_wh == b""
+                  and r_wr.status == 206 and r_wr.headers.get("Content-Type") == "video/mp4" and b_wr == b"ftyp"
+                  and r_wf.status == 200 and r_wf.headers.get("Content-Type") == "video/mp4" and is_web_playable_mp4(wf_out)
+                  and r_raw.status == 200 and r_raw.headers.get("Content-Type") == "video/quicktime" and b_raw == leg_mov.read_bytes(),
+                  (r_wh.status, r_wh.headers.get("Content-Type"), r_wr.status, r_wf.status, is_web_playable_mp4(wf_out), r_raw.status, r_raw.headers.get("Content-Type")))
+
         # Unit check on Board: fetch_file deduplicates concurrent asks and write_file_chunk handles concurrent multi-chunk uploads without corruption
         unit_b = Board(Path(tmp) / "unit_front")
         unit_target = unit_b.inside("dedup/clip.wav")
@@ -225,17 +293,17 @@ with tempfile.TemporaryDirectory() as tmp:
         # Multi-host synced state flows through front (/api/workers, /api/simq, /api/orders, remote /tail, /send, /api/simq/priority)
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         remote_dump = "\n".join([
-            json.dumps({"kind": "host", "host": "dev-laptop", "at": now_iso}),
+            json.dumps({"kind": "host", "host": "peer-laptop", "at": now_iso}),
             json.dumps({
-                "kind": "order", "id": 77, "uid": "dev-laptop-77", "title": "Remote Laptop Order",
+                "kind": "order", "id": 77, "uid": "peer-laptop-77", "title": "Remote Laptop Order",
                 "deliverable": "Synced deliverable", "status": "running", "worker": "w-lap-front",
-                "host": "dev-laptop", "room": "team", "created_at": now_iso, "updated_at": now_iso,
+                "host": "peer-laptop", "room": "team", "created_at": now_iso, "updated_at": now_iso,
             }),
             json.dumps({
-                "kind": "host_state", "host": "dev-laptop", "updated_at": now_iso,
-                "workers": [{"name": "lap-front", "session": "w-lap-front", "cwd": "/tmp/agent-ops", "host": "dev-laptop", "last_line": "FRONT_TAIL_OK", "tail": "line1\nFRONT_TAIL_OK"}],
-                "active_work": [{"id": "sub-front-1", "short_id": "sub-fron", "kind": "subagent", "role": "Laptop Front Subagent", "status_line": "Working remotely", "state": "running", "project": "agent-ops", "host": "dev-laptop", "updated_at": now_iso}],
-                "simq": [{"id": 505, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Remote Front Job", "cwd": "/tmp/agent-ops", "enqueued_at": now_iso, "host": "dev-laptop"}],
+                "kind": "host_state", "host": "peer-laptop", "updated_at": now_iso,
+                "workers": [{"name": "lap-front", "session": "w-lap-front", "cwd": "/tmp/agent-ops", "host": "peer-laptop", "last_line": "FRONT_TAIL_OK", "tail": "line1\nFRONT_TAIL_OK"}],
+                "active_work": [{"id": "sub-front-1", "short_id": "sub-fron", "kind": "subagent", "role": "Laptop Front Subagent", "status_line": "Working remotely", "state": "running", "project": "agent-ops", "host": "peer-laptop", "updated_at": now_iso}],
+                "simq": [{"id": 505, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Remote Front Job", "cwd": "/tmp/agent-ops", "enqueued_at": now_iso, "host": "peer-laptop"}],
                 "simq_slots": 4, "load_cap": 14.0, "load_1m": 5.6, "load": [5.6, 4.2, 3.0], "cpus": 16,
                 "host_load": {"cpus": 16, "p_cores": 12, "e_cores": 4, "load_1m": 5.6, "load_cap": 14.0, "base_cap": 28.0, "has_battery": True, "on_battery": False, "user_active": True, "mode": "quiet", "reason": "user active", "utilization_pct": 40, "status": "Quiet (user active)"},
             }),
@@ -245,57 +313,70 @@ with tempfile.TemporaryDirectory() as tmp:
         mw = json.loads(b_mw)
         r_mt, b_mt = ask(there, "GET", "/api/workers/lap-front/tail?n=40", headers=me)
         mt = json.loads(b_mt)
-        r_ms, b_ms = ask(there, "POST", "/api/workers/lap-front/send", {"text": "ping via front", "host": "dev-laptop"}, me)
+        r_ms, b_ms = ask(there, "POST", "/api/workers/lap-front/send", {"text": "ping via front", "host": "peer-laptop"}, me)
         ms = json.loads(b_ms)
-        r_mq, b_mq = ask(there, "POST", "/api/simq/priority", {"id": 505, "priority": "urgent", "host": "dev-laptop"}, me)
+        r_mq, b_mq = ask(there, "POST", "/api/simq/priority", {"id": 505, "priority": "urgent", "host": "peer-laptop"}, me)
         mq = json.loads(b_mq)
-        r_wm_on, b_wm_on = ask(there, "POST", "/api/workers/lap-front/migrate", {"to": "homebase", "host": "dev-laptop"}, me)
+        r_wm_on, b_wm_on = ask(there, "POST", "/api/workers/lap-front/migrate", {"to": "homebase", "host": "peer-laptop"}, me)
         wm_on = json.loads(b_wm_on)
         r_om_off, b_om_off = ask(there, "POST", "/api/orders/77/migrate", {"to": "none"}, me)
         om_off = json.loads(b_om_off)
         r_om_bad, _ = ask(there, "POST", "/api/orders/77/migrate", {"to": "invalid"}, me)
-        r_tc, b_tc = ask(there, "POST", "/api/tabs/close", {"worker": "w-lap-front", "host": "dev-laptop"}, me)
+        r_tc, b_tc = ask(there, "POST", "/api/tabs/close", {"worker": "w-lap-front", "host": "peer-laptop"}, me)
         tc = json.loads(b_tc)
-        r_tp, b_tp = ask(there, "POST", "/api/tabs/prune", {"host": "dev-laptop", "dry_run": True}, me)
+        r_tp, b_tp = ask(there, "POST", "/api/tabs/prune", {"host": "peer-laptop", "dry_run": True}, me)
         tp = json.loads(b_tp)
-        r_tc_bad, _ = ask(there, "POST", "/api/tabs/close", {"host": "dev-laptop"}, me)
-        r_wk, b_wk = ask(there, "POST", "/api/workers/lap-front/kill", {"host": "dev-laptop"}, me)
+        r_tc_bad, _ = ask(there, "POST", "/api/tabs/close", {"host": "peer-laptop"}, me)
+        r_wk, b_wk = ask(there, "POST", "/api/workers/lap-front/kill", {"host": "peer-laptop"}, me)
         wk = json.loads(b_wk)
         r_wk_miss, _ = ask(there, "POST", "/api/workers/nonexistent-front/kill", {}, me)
-        r_ws, b_ws = ask(there, "POST", "/api/workers/spawn", {"name": "lap-spawned", "dir": "/tmp", "host": "dev-laptop"}, me)
+        r_ws, b_ws = ask(there, "POST", "/api/workers/spawn", {"name": "lap-spawned", "dir": "/tmp", "host": "peer-laptop"}, me)
         ws = json.loads(b_ws)
         r_ws_bad, _ = ask(there, "POST", "/api/workers/spawn", {"name": "lap-spawned", "dir": "/tmp", "host": "bad;host"}, me)
-        r_su, b_su = ask(there, "POST", "/api/self-update", {"host": "dev-laptop", "restart_web": True}, me)
+        r_su, b_su = ask(there, "POST", "/api/self-update", {"host": "peer-laptop", "restart_web": True}, me)
         su = json.loads(b_su)
         r_su_bad, _ = ask(there, "POST", "/api/self-update", {"host": "bad;host"}, me)
         check("front serves merged multi-host workers/orders/simq/host_load and queues remote actions + migrate + spawn + kill + self-update + tab close/prune endpoints",
               r_mw.status == 200
-              and any(w["name"] == "lap-front" and w["host"] == "dev-laptop" for w in mw.get("workers", []))
+              and any(w["name"] == "lap-front" and w["host"] == "peer-laptop" for w in mw.get("workers", []))
               and any(o["title"] == "Remote Laptop Order" and o["status"] == "running" for o in mw.get("orders", []))
-              and any(j["id"] == 505 and j["host"] == "dev-laptop" for j in mw.get("active_work", {}).get("simq", []))
-              and mw.get("active_work", {}).get("hosts_load", {}).get("dev-laptop", {}).get("mode") == "quiet"
-              and mw.get("active_work", {}).get("hosts_load", {}).get("dev-laptop", {}).get("status") == "Quiet (user active)"
+              and any(j["id"] == 505 and j["host"] == "peer-laptop" for j in mw.get("active_work", {}).get("simq", []))
+              and mw.get("active_work", {}).get("hosts_load", {}).get("peer-laptop", {}).get("mode") == "quiet"
+              and mw.get("active_work", {}).get("hosts_load", {}).get("peer-laptop", {}).get("status") == "Quiet (user active)"
               and r_mt.status == 200 and "FRONT_TAIL_OK" in mt.get("tail", "")
-              and r_ms.status == 200 and ms.get("queued") is True and ms.get("host") == "dev-laptop"
-              and r_mq.status == 200 and mq.get("queued") is True and mq.get("host") == "dev-laptop"
+              and r_ms.status == 200 and ms.get("queued") is True and ms.get("host") == "peer-laptop"
+              and r_mq.status == 200 and mq.get("queued") is True and mq.get("host") == "peer-laptop"
               and r_wm_on.status == 200 and wm_on.get("ok") is True and wm_on.get("migrate_to") == "homebase"
               and any(w["name"] == "lap-front" and w.get("migrate_to") == "homebase" for w in wm_on.get("workers", []))
               and r_om_off.status == 200 and om_off.get("ok") is True and om_off.get("order", {}).get("migrate_to") == ""
               and r_om_bad.status == 400
-              and r_tc.status == 200 and tc.get("ok") is True and tc.get("queued") is True and tc.get("host") == "dev-laptop"
-              and r_tp.status == 200 and tp.get("ok") is True and tp.get("queued") is True and tp.get("host") == "dev-laptop"
+              and r_tc.status == 200 and tc.get("ok") is True and tc.get("queued") is True and tc.get("host") == "peer-laptop"
+              and r_tp.status == 200 and tp.get("ok") is True and tp.get("queued") is True and tp.get("host") == "peer-laptop"
               and r_tc_bad.status == 400
-              and r_wk.status == 200 and wk.get("ok") is True and wk.get("queued") is True and wk.get("host") == "dev-laptop"
+              and r_wk.status == 200 and wk.get("ok") is True and wk.get("queued") is True and wk.get("host") == "peer-laptop"
               and not any(w["name"] == "lap-front" for w in wk.get("workers", []))
               and r_wk_miss.status == 404
-              and r_ws.status == 200 and ws.get("ok") is True and ws.get("queued") is True and ws.get("host") == "dev-laptop"
+              and r_ws.status == 200 and ws.get("ok") is True and ws.get("queued") is True and ws.get("host") == "peer-laptop"
               and r_ws_bad.status == 400
-              and r_su.status == 200 and su.get("ok") is True and su.get("queued") is True and su.get("host") == "dev-laptop"
+              and r_su.status == 200 and su.get("ok") is True and su.get("queued") is True and su.get("host") == "peer-laptop"
               and r_su_bad.status == 400,
               {"mw": mw, "mt": mt, "ms": ms, "mq": mq, "wm_on": wm_on, "om_off": om_off, "bad": r_om_bad.status, "tc": tc, "tp": tp, "tc_bad": r_tc_bad.status, "wk": wk, "wk_miss": r_wk_miss.status, "ws": ws, "ws_bad": r_ws_bad.status, "su": su, "su_bad": r_su_bad.status})
 
         check("nothing outside the shared folder", ask(there, "GET", "/files/..%2f..%2fdata/board.json", headers=me)[0].status in (403, 404), "")
         check("nothing a stranger tried was posted", "do as I say" not in board("-b", "team"))
+
+        # Front client activity propagates back to homebase web-activity.json via /sync/state
+        wa_path = Path(env["BOARD_DB"]).parent / "web-activity.json"
+        r_act, _ = ask(there, "GET", "/api/version", headers={**me, "X-Board-Active": "1", "CF-Connecting-IP": "198.51.100.42"})
+        board("post", "-b", "team", "--from", "ann", "activity sync ping")
+        wa_got = until(lambda: (
+            (d := json.loads(wa_path.read_text())) if wa_path.is_file() else {}
+        ).get("interactive_client_ip") == "198.51.100.42" and json.loads(wa_path.read_text()), seconds=25)
+        check("front propagates interactive client_activity (CF-Connecting-IP) back to homebase",
+              r_act.status == 200 and isinstance(wa_got, dict)
+              and wa_got.get("interactive_client_ip") == "198.51.100.42"
+              and wa_got.get("interactive_source") == "front",
+              wa_got)
 
         # Dictation through front: returns transcribed words + X-Dictation-Status header (ok & too-short)
         r_tr, b_tr = ask(there, "POST", "/api/transcribe", b"RIFF0000WAVEfake", {**me, "Content-Type": "audio/mp4"})

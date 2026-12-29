@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import ctypes.util
 import json
 import os
 import re
@@ -24,6 +26,7 @@ import shlex
 import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,6 +42,7 @@ if str(LIB_DIR) not in sys.path:
 
 import agy_tokens  # noqa: E402
 import iterm_tab_title  # noqa: E402
+import trust  # noqa: E402
 
 RESUME_MARKER = "<!-- resume-prompt -->"
 DEFAULT_TIMEOUT = 60
@@ -46,8 +50,8 @@ RECENT_CHILD_MAX_SEC = 3600
 LOW_BATTERY_PCT = 20
 OPS_HANDOFF_NOTE = (
     "[MIGRATE_TARGET=ops] This order/worker is targeted for ops: route all eligible headless `cno` "
-    "eligible headless batch jobs to your `ops` worker first "
-    "(the ops VM does not host interactive agents directly, so this session is running on the build host)."
+    "audio builds and mixes to `ops-cno-worker` first via `audio-route check` / `audio-route run` "
+    "(the ops VM does not host interactive agy/claude directly, so this session is running on homebase)."
 )
 
 SCRUB_ENV_PREFIXES = ("CLAUDE_CODE_", "AGY_", "ANTIGRAVITY_")
@@ -63,6 +67,10 @@ SCRUB_ENV_EXACT = (
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN",
+    # antigravity-cli skips macOS keychain auth whenever SSH_* vars leak into tmux.
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
 )
 
 # Flags to copy from the parent agent's invocation when launching the fresh replacement.
@@ -70,6 +78,7 @@ AGY_VALUE_FLAGS = ("--mode", "--model", "--effort", "--add-dir", "--project", "-
 AGY_BOOL_FLAGS = ("--dangerously-skip-permissions", "--sandbox")
 CLAUDE_VALUE_FLAGS = ("--permission-mode", "--model", "--add-dir", "--settings")
 CLAUDE_BOOL_FLAGS = ("--dangerously-skip-permissions",)
+PATH_VALUE_FLAGS = ("--add-dir", "--project", "--settings")
 
 ITERM_OPEN_SAME_WINDOW = """on run argv
   set ownerId to item 1 of argv
@@ -133,6 +142,24 @@ ITERM_SESSION_NAME = """on run argv
   end tell
   return ""
 end run"""
+
+ITERM_SESSIONS_TTY_MAP = """if application "iTerm2" is not running then
+  return ""
+end if
+tell application "iTerm2"
+  set outLines to {}
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        try
+          set end of outLines to (unique id of s) & tab & (tty of s)
+        end try
+      end repeat
+    end repeat
+  end repeat
+  set AppleScript's text item delimiters to linefeed
+  return outLines as text
+end tell"""
 
 
 def detect_tool(explicit: str = "", env: dict[str, str] | None = None) -> str:
@@ -264,26 +291,96 @@ def find_enclosing_agent_pid(
     return None, "", lineage
 
 
-def extract_inherited_flags(tool: str, parent_cmdline: str) -> list[str]:
-    """Extract safe launch flags from the parent agent's command line (never session/prompt flags)."""
-    # `ps` prints arguments without their shell quotes, so settings given as JSON are read whole first.
-    inline: list[str] = []
-    before, given, after = parent_cmdline.partition("--settings {")
-    if given:
+def read_process_argv(pid: int) -> list[str] | None:
+    """Read exact NUL-separated argv for `pid` so paths with spaces are never split by `ps`."""
+    if not pid or pid <= 0:
+        return None
+    if sys.platform == "darwin":
         try:
-            _, end = json.JSONDecoder().raw_decode("{" + after)
-            inline = ["--settings", ("{" + after)[:end]]
-            after = ("{" + after)[end:]
-        except ValueError:
-            after = ""      # cut short by `ps`: starting without them beats not starting
-        parent_cmdline = before + after
-    try:
-        tokens = shlex.split(parent_cmdline)
-    except ValueError:
-        tokens = parent_cmdline.split()
-    tokens = tokens[1:] if tokens else []
+            lib_name = ctypes.util.find_library("c")
+            if not lib_name:
+                return None
+            libc = ctypes.CDLL(lib_name)
+            # CTL_KERN=1, KERN_PROCARGS2=49
+            mib = (ctypes.c_int * 3)(1, 49, int(pid))
+            size = ctypes.c_size_t(0)
+            if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+                return None
+            buf = ctypes.create_string_buffer(size.value)
+            if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+                return None
+            raw = buf.raw[: size.value]
+            argc = struct.unpack("i", raw[:4])[0]
+            if argc <= 0:
+                return None
+            pos = raw.find(b"\x00", 4)
+            if pos == -1:
+                return None
+            while pos < len(raw) and raw[pos] == 0:
+                pos += 1
+            argv: list[str] = []
+            for _ in range(argc):
+                end = raw.find(b"\x00", pos)
+                if end == -1:
+                    break
+                argv.append(raw[pos:end].decode("utf-8", errors="surrogateescape"))
+                pos = end + 1
+            return argv if argv else None
+        except (OSError, ValueError, struct.error):
+            return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return None
+        parts = [p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\x00") if p]
+        return parts or None
+    return None
+
+
+def _rejoin_ps_path_value(tool: str, first: str, tokens: list[str], next_idx: int) -> tuple[str, int]:
+    """Reassemble a space-containing path/project value split when `ps` stripped shell quotes."""
+    end = next_idx
+    while end < len(tokens) and not tokens[end].startswith("-"):
+        end += 1
+    if end == next_idx:
+        return first, next_idx
+    extras = tokens[next_idx:end]
+    # Prefer the longest multi-token prefix that actually exists on disk.
+    for k in range(len(extras), 0, -1):
+        cand = " ".join([first, *extras[:k]])
+        if os.path.exists(os.path.expanduser(cand)):
+            return cand, next_idx + k
+    # When bounded by a subsequent flag, or when it is a path / agy flag, keep the full span.
+    if end < len(tokens) or tool == "agy" or first.startswith(("/", "~")):
+        return " ".join([first, *extras]), end
+    return first, next_idx
+
+
+def extract_inherited_flags(tool: str, parent_cmdline: str | list[str]) -> list[str]:
+    """Extract safe launch flags from the parent agent's command line (never session/prompt flags)."""
     val_flags = AGY_VALUE_FLAGS if tool == "agy" else CLAUDE_VALUE_FLAGS
     bool_flags = AGY_BOOL_FLAGS if tool == "agy" else CLAUDE_BOOL_FLAGS
+    inline: list[str] = []
+    exact_argv = isinstance(parent_cmdline, (list, tuple))
+    if exact_argv:
+        tokens = [str(t) for t in parent_cmdline[1:]]
+    else:
+        # `ps` prints arguments without their shell quotes, so settings given as JSON are read whole first.
+        before, given, after = parent_cmdline.partition("--settings {")
+        if given:
+            try:
+                _, end = json.JSONDecoder().raw_decode("{" + after)
+                inline = ["--settings", ("{" + after)[:end]]
+                after = ("{" + after)[end:]
+            except ValueError:
+                after = ""      # cut short by `ps`: starting without them beats not starting
+            parent_cmdline = before + after
+        try:
+            tokens = shlex.split(parent_cmdline)
+        except ValueError:
+            tokens = parent_cmdline.split()
+        tokens = tokens[1:] if tokens else []
     flags: list[str] = []
     i = 0
     while i < len(tokens):
@@ -296,13 +393,21 @@ def extract_inherited_flags(tool: str, parent_cmdline: str) -> list[str]:
         matched_val = False
         for vf in val_flags:
             if tok == vf and i + 1 < len(tokens):
-                flags.extend([vf, tokens[i + 1]])
-                i += 2
+                val = tokens[i + 1]
+                nxt = i + 2
+                if not exact_argv and vf in PATH_VALUE_FLAGS:
+                    val, nxt = _rejoin_ps_path_value(tool, val, tokens, nxt)
+                flags.extend([vf, val])
+                i = nxt
                 matched_val = True
                 break
             if tok.startswith(vf + "="):
-                flags.extend([vf, tok.split("=", 1)[1]])
-                i += 1
+                val = tok.split("=", 1)[1]
+                nxt = i + 1
+                if not exact_argv and vf in PATH_VALUE_FLAGS:
+                    val, nxt = _rejoin_ps_path_value(tool, val, tokens, nxt)
+                flags.extend([vf, val])
+                i = nxt
                 matched_val = True
                 break
         if not matched_val:
@@ -458,7 +563,7 @@ def build_shell_command(
         launch.append("-i")
 
     prefix_parts = [f"cd {shlex.quote(cwd_abs)}"]
-    if title:
+    if title.strip():
         title_args = shlex.join(title.split()[:2])
         prefix_parts.append(
             f'{{ [ -x "$HOME/bin/tab-title" ] && "$HOME/bin/tab-title" {title_args} || true; }}'
@@ -471,15 +576,76 @@ def build_shell_command(
     return (
         " && ".join(prefix_parts)
         + f' && {shlex.join(launch)} "$_sr_prompt"; _sr_rc=$?; '
-        + f'if [ "$_sr_rc" -eq 0 ]; then [ -n "${{ITERM_SESSION_ID:-}}" ] && [ -x {close_bin} ] && {close_bin} --delay 0 >/dev/null 2>&1 || true; exit 0; fi; '
+        + f'if [ "$_sr_rc" -eq 0 ]; then [ -x {close_bin} ] && {close_bin} --delay 0 >/dev/null 2>&1 || true; exit 0; fi; '
         + f'exec {shlex.quote(shell_bin)} -l'
     )
 
 
-def current_iterm_session_id(env: dict[str, str] | None = None) -> str:
+def write_launcher_script(shell_line: str, launcher_dir: str = "/tmp") -> str:
+    """Write a self-deleting script in a space-free dir so iTerm2 never parses nested quotes."""
+    fd, path = tempfile.mkstemp(prefix="self-resume-run-", suffix=".sh", dir=launcher_dir)
+    try:
+        os.fchmod(fd, 0o700)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"rm -f {shlex.quote(path)}\n{shell_line}\n")
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return path
+
+
+def build_tab_command(shell_bin: str, launcher_path: str) -> str:
+    """Flat, quote-free command line for iTerm2's AppleScript command parser."""
+    return shlex.join([shell_bin, "-li", launcher_path])
+
+
+def _list_iterm_session_ttys() -> list[dict[str, str]]:
+    """Lightweight iTerm2 session_id + tty lookup (zero scrollback scraping)."""
+    try:
+        if subprocess.run(["pgrep", "-x", "iTerm2"], capture_output=True, timeout=2).returncode != 0:
+            return []
+        res = subprocess.run(["osascript", "-e", ITERM_SESSIONS_TTY_MAP], capture_output=True, text=True, timeout=4)
+        if res.returncode != 0:
+            return []
+        out: list[dict[str, str]] = []
+        for line in res.stdout.splitlines():
+            if "\t" not in line:
+                continue
+            sid, tty = line.split("\t", 1)
+            sid = sid.split(":", 1)[1].strip() if ":" in sid else sid.strip()
+            if sid:
+                out.append({"session_id": sid, "tty": tty.strip()})
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def current_iterm_session_id(
+    env: dict[str, str] | None = None,
+    *,
+    sessions: list[dict] | None = None,
+    ps_table: dict[int, tuple] | None = None,
+    start_pid: int | None = None,
+) -> str:
     env = os.environ if env is None else env
-    raw = (env.get("ITERM_SESSION_ID") or "").strip()
-    return raw.split(":", 1)[1] if ":" in raw else raw
+    if iterm_tab_title.in_tmux(env):
+        return ""
+    raw = iterm_tab_title.session_uuid(env)
+    sess_list = sessions if sessions is not None else (_list_iterm_session_ttys() if not raw else [])
+    if sess_list:
+        tty_table = None
+        if ps_table is not None:
+            tty_table = {pid: (entry[0], entry[1]) for pid, entry in ps_table.items()}
+        resolved = iterm_tab_title.resolve_iterm_session_id(
+            sess_list,
+            env,
+            start_pid=start_pid,
+            ps_table=tty_table,
+        )
+        if resolved:
+            return resolved
+    return raw
 
 
 def read_iterm_title(session_id: str, env: dict[str, str] | None = None) -> str:
@@ -748,18 +914,29 @@ def clear_migration_state(
                     )
 
 
-def schedule_tmux_pane_close(pane_id: str) -> None:
+def schedule_tmux_pane_close(pane_id: str, delay: float = 3.0) -> None:
+    """Double-fork a PID-1-reparented closer for `pane_id` so tool runners cannot kill the timer."""
     code = (
-        "import subprocess, sys, time\n"
-        "time.sleep(3)\n"
+        "import os, subprocess, sys, time\n"
+        "if os.fork() > 0:\n"
+        "    os._exit(0)\n"
+        "os.setsid()\n"
+        "if os.fork() > 0:\n"
+        "    os._exit(0)\n"
+        "devnull = os.open(os.devnull, os.O_RDWR)\n"
+        "for fd in (0, 1, 2):\n"
+        "    os.dup2(devnull, fd)\n"
+        "if devnull > 2:\n"
+        "    os.close(devnull)\n"
+        "time.sleep(float(sys.argv[2]))\n"
         "subprocess.run(['tmux', 'kill-pane', '-t', sys.argv[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
     )
-    subprocess.Popen(
-        [sys.executable, "-c", code, pane_id],
+    subprocess.run(
+        [sys.executable, "-c", code, pane_id, str(max(0.0, float(delay)))],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        start_new_session=True,
+        check=False,
     )
 
 
@@ -807,9 +984,11 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(lines), file=sys.stderr)
             return 2
 
-    _agent_pid, parent_cmd, _lineage = find_enclosing_agent_pid(tool, ps_table=ps_table)
-    flags = extract_inherited_flags(tool, parent_cmd)
-    owner_iterm_id = current_iterm_session_id()
+    agent_pid, parent_cmd, _lineage = find_enclosing_agent_pid(tool, ps_table=ps_table)
+    parent_argv = read_process_argv(agent_pid) if agent_pid is not None else None
+    flags = extract_inherited_flags(tool, parent_argv if parent_argv is not None else parent_cmd)
+    in_tmux = iterm_tab_title.in_tmux()
+    owner_iterm_id = "" if in_tmux else current_iterm_session_id()
     title = args.title.strip() or (read_iterm_title(owner_iterm_id) if owner_iterm_id else "")
     board_agent, board_room, board_task = read_board_identity()
     migration = decide_migration(local_only=args.local)
@@ -829,7 +1008,7 @@ def main(argv: list[str] | None = None) -> int:
             "board_room": board_room,
             "expect": expect,
             "flags": flags,
-            "backend": "to-homebase" if will_handoff else ("iterm2" if owner_iterm_id else ("tmux" if os.environ.get("TMUX") else "none")),
+            "backend": "to-homebase" if will_handoff else ("tmux" if in_tmux else ("iterm2" if owner_iterm_id else "none")),
             "will_close_old": not args.no_close,
             "migration": migration,
             "shell_line": shell_line,
@@ -873,16 +1052,26 @@ def main(argv: list[str] | None = None) -> int:
             clear_migration_state(migration)
             print(f"self-resume: handed off {tool} session to homebase ({migration['reason']}).")
             if not args.no_close:
-                if owner_iterm_id:
+                if in_tmux:
+                    schedule_tmux_pane_close(os.environ["TMUX_PANE"])
+                    print("self-resume: closing old tmux pane in 3s.")
+                elif owner_iterm_id:
+                    with contextlib.suppress(OSError):
+                        iterm_tab_title.write_close_marker(owner_iterm_id, delay=3.0, reason="self-resume-homebase")
                     close_bin = Path(os.environ.get("SELF_RESUME_CLOSE_TAB") or (BIN_DIR / "close-tab"))
                     close_res = subprocess.run([str(close_bin), "--session", owner_iterm_id], capture_output=True, text=True)
                     if close_res.returncode != 0:
                         sys.exit(f"self-resume: handed off to homebase, but close-tab failed: {close_res.stderr.strip()}")
                     print("self-resume: closing old iTerm2 tab in 3s without confirmation.")
-                elif os.environ.get("TMUX") and os.environ.get("TMUX_PANE"):
-                    schedule_tmux_pane_close(os.environ["TMUX_PANE"])
-                    print("self-resume: closing old tmux pane in 3s.")
             return 0
+
+    if not os.path.isdir(cwd):
+        sys.exit(f"self-resume: working directory does not exist: {cwd}")
+
+    # Pre-trust the target workspace (including freshly created git worktrees) so the new
+    # agy/claude tab never stalls on an interactive folder-trust prompt.
+    with contextlib.suppress(Exception):
+        trust.trust_workspace(cwd, tool=tool)
 
     fd, tmp_path = tempfile.mkstemp(prefix="self-resume-", suffix=".txt")
     try:
@@ -899,37 +1088,26 @@ def main(argv: list[str] | None = None) -> int:
         title=title, board_agent=board_agent, board_room=board_room, board_task=board_task,
     )
     shell_bin = os.environ.get("SHELL", "/bin/zsh")
-    tab_cmd = shlex.join([shell_bin, "-lic", shell_line])
+    try:
+        launcher_path = write_launcher_script(shell_line)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+    tab_cmd = build_tab_command(shell_bin, launcher_path)
 
-    if owner_iterm_id:
-        res = subprocess.run(["osascript", "-e", ITERM_OPEN_SAME_WINDOW, owner_iterm_id, tab_cmd], capture_output=True, text=True)
-        if res.returncode != 0 or not res.stdout.strip():
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-            sys.exit(f"self-resume: failed to open new iTerm2 tab: {(res.stderr or res.stdout).strip()}")
-        new_sid = res.stdout.strip()
-        read_fn = lambda: subprocess.run(["osascript", "-e", ITERM_SESSION_TEXT, new_sid], capture_output=True, text=True).stdout
-        if not wait_for_text(read_fn, expect, args.timeout):
-            sys.exit(f"self-resume: new iTerm2 tab ({new_sid}) never showed {expect!r} within {args.timeout}s; keeping old tab open")
-        print(f"self-resume: new {tool} tab ({new_sid}) started and took the prompt.")
-        if not args.no_close:
-            close_bin = Path(os.environ.get("SELF_RESUME_CLOSE_TAB") or (BIN_DIR / "close-tab"))
-            close_res = subprocess.run([str(close_bin), "--session", owner_iterm_id], capture_output=True, text=True)
-            if close_res.returncode != 0:
-                sys.exit(f"self-resume: new tab is running, but close-tab failed: {close_res.stderr.strip()}")
-            print("self-resume: closing old iTerm2 tab in 3s without confirmation.")
-        return 0
-
-    if os.environ.get("TMUX") and os.environ.get("TMUX_PANE"):
+    if in_tmux:
         old_pane = os.environ["TMUX_PANE"]
         res = subprocess.run(
-            ["tmux", "new-window", "-P", "-F", "#{pane_id}", "-c", cwd, tab_cmd],
+            ["tmux", "new-window", "-P", "-F", "#{pane_id}", "-c", cwd, shell_bin, "-li", launcher_path],
             capture_output=True,
             text=True,
         )
         if res.returncode != 0 or not res.stdout.strip():
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
+            with contextlib.suppress(OSError):
+                os.unlink(launcher_path)
             sys.exit(f"self-resume: failed to open new tmux window: {(res.stderr or res.stdout).strip()}")
         new_pane = res.stdout.strip()
         read_fn = lambda: subprocess.run(
@@ -945,8 +1123,33 @@ def main(argv: list[str] | None = None) -> int:
             print("self-resume: closing old tmux pane in 3s.")
         return 0
 
+    if owner_iterm_id:
+        res = subprocess.run(["osascript", "-e", ITERM_OPEN_SAME_WINDOW, owner_iterm_id, tab_cmd], capture_output=True, text=True)
+        if res.returncode != 0 or not res.stdout.strip():
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            with contextlib.suppress(OSError):
+                os.unlink(launcher_path)
+            sys.exit(f"self-resume: failed to open new iTerm2 tab: {(res.stderr or res.stdout).strip()}")
+        new_sid = res.stdout.strip()
+        read_fn = lambda: subprocess.run(["osascript", "-e", ITERM_SESSION_TEXT, new_sid], capture_output=True, text=True).stdout
+        if not wait_for_text(read_fn, expect, args.timeout):
+            sys.exit(f"self-resume: new iTerm2 tab ({new_sid}) never showed {expect!r} within {args.timeout}s; keeping old tab open")
+        print(f"self-resume: new {tool} tab ({new_sid}) started and took the prompt.")
+        if not args.no_close:
+            with contextlib.suppress(OSError):
+                iterm_tab_title.write_close_marker(owner_iterm_id, delay=3.0, reason="self-resume")
+            close_bin = Path(os.environ.get("SELF_RESUME_CLOSE_TAB") or (BIN_DIR / "close-tab"))
+            close_res = subprocess.run([str(close_bin), "--session", owner_iterm_id], capture_output=True, text=True)
+            if close_res.returncode != 0:
+                sys.exit(f"self-resume: new tab is running, but close-tab failed: {close_res.stderr.strip()}")
+            print("self-resume: closing old iTerm2 tab in 3s without confirmation.")
+        return 0
+
     with contextlib.suppress(OSError):
         os.unlink(tmp_path)
+    with contextlib.suppress(OSError):
+        os.unlink(launcher_path)
     sys.exit("self-resume: neither iTerm2 (ITERM_SESSION_ID) nor tmux (TMUX/TMUX_PANE) detected")
 
 

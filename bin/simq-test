@@ -139,17 +139,42 @@ with tempfile.TemporaryDirectory(prefix="simq-cap-unit-") as cap_tmp:
                                       now=now_t, load_1m=16.0, disk_free_gb=100.0, hw=hw_homebase)[0])
         check("job held back when disk is below floor",
               not simq.load_room(run_old, now=now_t, load_1m=2.0, disk_free_gb=10.0, hw=hw_homebase)[0])
-        # Laptop AC + user active vs idle vs display asleep (bidirectional)
+        # Laptop AC + user active vs idle vs display asleep (bidirectional: 50% active AC cap, smooth 3-5m ramp)
         p_act = simq.hardware_load_policy(hw_laptop_active, load_1m=10.0)
         p_ramp = simq.hardware_load_policy(hw_laptop_ramping, load_1m=10.0)
         p_slp = simq.hardware_load_policy(hw_laptop_asleep, load_1m=10.0)
-        check("laptop user active halves budget (28 -> 14), ramps smoothly 3-5m (21 at 4m), and returns to full when idle or display asleep",
-              p_act["mode"] == "quiet" and p_act["load_cap"] == 14.0 and p_act["status"] == "Quiet (user active)"
-              and p_ramp["mode"] == "quiet" and p_ramp["load_cap"] == 21.0
-              and p_slp["mode"] == "full" and p_slp["load_cap"] == 28.0
-              and simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=20.0, disk_free_gb=100.0, hw=hw_laptop_idle)[0]
-              and not simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=20.0, disk_free_gb=100.0, hw=hw_laptop_active)[0]
+        check("laptop user active on AC scales to 50% (28 -> 14, cpu_cap 50%), ramps smoothly 3-5m (21/70% at 4m), and returns to full when idle or display asleep",
+              p_act["mode"] == "quiet" and p_act["load_cap"] == 14.0 and p_act["cpu_cap_pct"] == 50.0 and p_act["status"] == "Quiet (user active)"
+              and p_ramp["mode"] == "quiet" and p_ramp["load_cap"] == 21.0 and p_ramp["cpu_cap_pct"] == 70.0
+              and p_slp["mode"] == "full" and p_slp["load_cap"] == 28.0 and p_slp["cpu_cap_pct"] == 90.0
+              and simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=24.0, disk_free_gb=100.0, hw=hw_laptop_idle)[0]
+              and not simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=24.0, disk_free_gb=100.0, hw=hw_laptop_active)[0]
               and simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=10.0, disk_free_gb=100.0, hw=hw_laptop_active)[0])
+        # Homebase stays at ~90% capacity even when touched briefly (#5634)
+        hw_hb_touched = {**hw_homebase, "is_homebase": True, "hid_idle_sec": 10.0}
+        p_hb_t = simq.hardware_load_policy(hw_hb_touched, load_1m=10.0, cpu_idle_pct=50.0)
+        check("homebase stays in full mode at 90% capacity even with recent HID activity (#5634)",
+              p_hb_t["mode"] == "full" and p_hb_t["user_active"] is False
+              and p_hb_t["load_cap"] == 16.2 and p_hb_t["cpu_cap_pct"] == 81.0)
+        # CPU-headroom-aware admission (bidirectional: I/O-inflated load avg admitted on AC even while user active up to 50% CPU cap; saturated CPU blocked; RAM/thermal/battery/extreme-load rails preserved)
+        p_io = simq.hardware_load_policy(hw_homebase, load_1m=24.0, cpu_idle_pct=52.0)
+        p_sat = simq.hardware_load_policy(hw_homebase, load_1m=6.0, cpu_idle_pct=5.0)
+        p_lap_io = simq.hardware_load_policy(hw_laptop_active, load_1m=48.0, cpu_idle_pct=74.5)
+        ok_io, why_io = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=24.0, cpu_idle_pct=52.0, disk_free_gb=100.0, hw=hw_homebase)
+        ok_sat, why_sat = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=6.0, cpu_idle_pct=5.0, disk_free_gb=100.0, hw=hw_homebase)
+        ok_mem_rail, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=24.0, cpu_idle_pct=65.0, disk_free_gb=100.0, hw=hw_mem_warn)
+        ok_therm_rail, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=24.0, cpu_idle_pct=65.0, disk_free_gb=100.0, hw=hw_therm)
+        ok_extreme, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=60.0, cpu_idle_pct=65.0, disk_free_gb=100.0, hw=hw_homebase)
+        ok_lap_ok, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=48.0, cpu_idle_pct=74.5, disk_free_gb=100.0, hw=hw_laptop_active)
+        ok_lap_hi, why_lap_hi = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=10.0, cpu_idle_pct=45.0, disk_free_gb=100.0, hw=hw_laptop_active)
+        check("CPU-headroom gating admits I/O-inflated load on AC (homebase & active laptop <50% CPU), blocks >=50% active laptop / saturated CPU, and keeps RAM/thermal/extreme-load rails",
+              p_io["at_cap"] is False and p_io["cpu_busy_pct"] == 48.0 and p_io["cpu_cap_pct"] == 90.0 and p_io["status"].startswith("Full ·")
+              and p_sat["at_cap"] is True and p_sat["status"].startswith("Busy ·")
+              and p_lap_io["at_cap"] is False and p_lap_io["cpu_cap_pct"] == 50.0 and p_lap_io["headroom_pct"] == 24.5
+              and ok_io and not ok_sat and "cpu 95%" in why_sat
+              and not ok_mem_rail and not ok_therm_rail and not ok_extreme
+              and ok_lap_ok and not ok_lap_hi and "user active" in why_lap_hi
+              and simq._cpu_idle_from_tick_delta([0xFFFFFFF0, 0, 0xFFFFFFF0, 0], [0x00000000, 0, 0x00000010, 0]) == 66.7)
         # Laptop on battery (bidirectional: normal/high throttled to 25%, low-priority paused even when idle)
         low_heavy = {"id": 12, "kind": "heavy", "priority": "low"}
         urg_heavy = {"id": 13, "kind": "heavy", "priority": "urgent"}
@@ -314,7 +339,7 @@ with tempfile.TemporaryDirectory(prefix="simq-heavy-") as td:
           and ls_data.get("load_cap") == 18.0 and ls_data.get("mode") == "full" and ls_data.get("status") == "Full · 52%"
           and ls_data.get("utilization_pct") == 52 and ls_data.get("cpus") == 10 and ls_data.get("jobs") == []
           and "Full · 52%" in r_ls_t.stdout and "auto 18" in r_ls_t.stdout
-          and st_quiet.get("mode") == "quiet" and st_quiet.get("load_cap") == 9.0 and st_quiet.get("status") == "Quiet (user active)"
+          and st_quiet.get("mode") == "quiet" and st_quiet.get("load_cap") == 9.0 and st_quiet.get("cpu_cap_pct") == 50.0 and st_quiet.get("status") == "Quiet (user active)"
           and st_batt.get("mode") == "battery" and st_batt.get("load_cap") == 4.5 and st_batt.get("status") == "Low power (battery)"
           and st_lowb.get("mode") == "low_battery" and st_lowb.get("paused") is True and st_lowb.get("status") == "Low battery 7% · paused")
 

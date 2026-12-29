@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Checks for iterm-tab-status: green when done, red when needing approval, otherwise nothing.
+
+    iterm-tab-status-test     # a line per case; exit 1 on any miss
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent / "iterm-tab-status"
+ALLOWED_COLORS = {"", "#00d75f", "#ff3b30"}
+failures = []
+
+
+def check(label, ok, detail=""):
+    print(f"{'ok  ' if ok else 'FAIL'}  {label}{'' if ok else '  -- ' + str(detail)[:300]}")
+    if not ok:
+        failures.append(label)
+
+
+def parse_args(argv):
+    opts = {}
+    i = 0
+    while i < len(argv):
+        if argv[i].startswith("--"):
+            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                opts[argv[i]] = argv[i + 1]
+                i += 2
+            else:
+                opts[argv[i]] = True
+                i += 1
+        else:
+            i += 1
+    return opts
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        log = root / "calls.jsonl"
+        fake_it2 = root / "it2"
+        fake_it2.write_text("#!/usr/bin/env python3\n" + textwrap.dedent(f"""\
+            import json, sys
+            with open({str(log)!r}, "a") as f:
+                f.write(json.dumps(sys.argv[1:]) + "\\n")
+        """))
+        fake_it2.chmod(0o755)
+
+        base_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "ITERM_TAB_STATUS_IT2": str(fake_it2),
+            "ITERM_SESSION_ID": "w1t0p0:ABC-123",
+        }
+
+        def send(payload, env_override=None):
+            log.unlink(missing_ok=True)
+            env = {**base_env, **(env_override or {})}
+            for k in list(env):
+                if env[k] is None:
+                    del env[k]
+            done = subprocess.run(
+                [sys.executable, str(SCRIPT)],
+                input=json.dumps(payload),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            return done, calls
+
+        # Working events: nothing (no dot, no text color, no progress animation).
+        for ev in [
+            {"hook_event_name": "UserPromptSubmit"},
+            {"hook_event_name": "PreToolUse", "tool_name": "Bash"},
+            {"hook_event_name": "PostToolUse", "tool_name": "Bash"},
+            {"hook_event_name": "PostToolUseFailure", "tool_name": "Bash"},
+        ]:
+            done, calls = send(ev)
+            opts = parse_args(calls[0]) if calls else {}
+            check(
+                f"{ev['hook_event_name']} shows nothing (no dot, no progress animation)",
+                done.returncode == 0 and len(calls) == 1
+                and opts.get("--session") == "ABC-123"
+                and opts.get("--progress") == "stopped"
+                and opts.get("--dot-color") == ""
+                and opts.get("--text-color") == ""
+                and opts.get("--status") == "",
+                calls,
+            )
+
+        # Done event: green dot, progress stopped.
+        done, calls = send({"hook_event_name": "Stop"})
+        opts = parse_args(calls[0]) if calls else {}
+        check(
+            "Stop shows green dot (#00d75f) and stops progress",
+            done.returncode == 0 and len(calls) == 1
+            and opts.get("--progress") == "stopped"
+            and opts.get("--dot-color") == "#00d75f"
+            and opts.get("--text-color") == "#00d75f"
+            and opts.get("--status") == "done",
+            calls,
+        )
+
+        # Waiting for approval events: red dot, progress stopped.
+        for label, ev in [
+            ("PermissionRequest", {"hook_event_name": "PermissionRequest", "tool_name": "Bash"}),
+            ("PermissionRequest from subagent", {"hook_event_name": "PermissionRequest", "agent_id": "sub1"}),
+            ("Notification permission_prompt", {"hook_event_name": "Notification", "notification_type": "permission_prompt"}),
+            ("Notification elicitation_dialog", {"hook_event_name": "Notification", "notification_type": "elicitation_dialog"}),
+            ("PreToolUse AskUserQuestion", {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}),
+            ("PreToolUse ExitPlanMode", {"hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode"}),
+            ("PreToolUse ask_question (agy)", {"hook_event_name": "PreToolUse", "tool_name": "ask_question"}),
+        ]:
+            done, calls = send(ev)
+            opts = parse_args(calls[0]) if calls else {}
+            check(
+                f"{label} shows red dot (#ff3b30) and stops progress",
+                done.returncode == 0 and len(calls) == 1
+                and opts.get("--progress") == "stopped"
+                and opts.get("--dot-color") == "#ff3b30"
+                and opts.get("--text-color") == "#ff3b30"
+                and opts.get("--status") == "waiting",
+                calls,
+            )
+
+        # StopFailure: red dot, progress stopped.
+        done, calls = send({"hook_event_name": "StopFailure"})
+        opts = parse_args(calls[0]) if calls else {}
+        check(
+            "StopFailure shows red dot (#ff3b30) and stops progress",
+            done.returncode == 0 and len(calls) == 1
+            and opts.get("--progress") == "stopped"
+            and opts.get("--dot-color") == "#ff3b30"
+            and opts.get("--text-color") == "#ff3b30"
+            and opts.get("--status") == "error",
+            calls,
+        )
+
+        # SessionStart / SessionEnd clear the tab; compact does not.
+        for label, ev in [
+            ("SessionStart startup", {"hook_event_name": "SessionStart", "source": "startup"}),
+            ("SessionEnd", {"hook_event_name": "SessionEnd"}),
+        ]:
+            done, calls = send(ev)
+            opts = parse_args(calls[0]) if calls else {}
+            check(
+                f"{label} clears dot and stops progress",
+                done.returncode == 0 and len(calls) == 1
+                and opts.get("--progress") == "stopped"
+                and opts.get("--dot-color") == ""
+                and opts.get("--text-color") == ""
+                and opts.get("--status") == "",
+                calls,
+            )
+
+        # No-op events: compact, idle_prompt, subagent tool calls, SubagentStop.
+        for label, ev in [
+            ("SessionStart compact", {"hook_event_name": "SessionStart", "source": "compact"}),
+            ("Notification idle_prompt", {"hook_event_name": "Notification", "notification_type": "idle_prompt"}),
+            ("SubagentStop", {"hook_event_name": "SubagentStop"}),
+            ("subagent PreToolUse", {"hook_event_name": "PreToolUse", "tool_name": "Bash", "agent_id": "sub1"}),
+            ("subagent PostToolUse", {"hook_event_name": "PostToolUse", "tool_name": "Bash", "agent_id": "sub1"}),
+        ]:
+            done, calls = send(ev)
+            check(f"{label} is a no-op (never clobbers or paints purple/gray)",
+                  done.returncode == 0 and calls == [], calls)
+
+        # tmux takes precedence over ITERM_SESSION_ID.
+        done, calls = send(
+            {"hook_event_name": "Stop"},
+            {"TMUX": "/tmp/tmux-501/default,123,0", "TMUX_PANE": "%7"},
+        )
+        opts = parse_args(calls[0]) if calls else {}
+        check(
+            "tmux targets --tmux and --tmux-pane instead of --session",
+            done.returncode == 0 and len(calls) == 1
+            and opts.get("--tmux") == "/tmp/tmux-501/default,123,0"
+            and opts.get("--tmux-pane") == "%7"
+            and "--quiet-if-unresolved" in calls[0]
+            and "--session" not in opts,
+            calls,
+        )
+
+        # Headless / non-iTerm2 or missing it2: silent exit 0.
+        done, calls = send({"hook_event_name": "Stop"}, {"ITERM_SESSION_ID": None})
+        check("CONTROL: without ITERM_SESSION_ID or TMUX, it2 is not called",
+              done.returncode == 0 and calls == [], calls)
+
+        done, calls = send({"hook_event_name": "Stop"}, {"ITERM_TAB_STATUS_IT2": str(root / "missing")})
+        check("CONTROL: missing it2 exits 0 silently",
+              done.returncode == 0 and calls == [], calls)
+
+        # Color invariant: no color outside green, red, or empty can ever be emitted.
+        all_events = [
+            {"hook_event_name": "SessionStart", "source": "startup"},
+            {"hook_event_name": "SessionStart", "source": "compact"},
+            {"hook_event_name": "UserPromptSubmit"},
+            {"hook_event_name": "PreToolUse", "tool_name": "Bash"},
+            {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"},
+            {"hook_event_name": "PostToolUse", "tool_name": "Bash"},
+            {"hook_event_name": "PostToolUseFailure", "tool_name": "Bash"},
+            {"hook_event_name": "PermissionRequest"},
+            {"hook_event_name": "Notification", "notification_type": "permission_prompt"},
+            {"hook_event_name": "Notification", "notification_type": "idle_prompt"},
+            {"hook_event_name": "Stop"},
+            {"hook_event_name": "StopFailure"},
+            {"hook_event_name": "SubagentStop"},
+            {"hook_event_name": "SessionEnd"},
+        ]
+        bad_colors = []
+        bad_progress = []
+        for ev in all_events:
+            _, calls = send(ev)
+            for c in calls:
+                opts = parse_args(c)
+                for flag in ("--dot-color", "--text-color"):
+                    if opts.get(flag, "") not in ALLOWED_COLORS:
+                        bad_colors.append((ev, flag, opts.get(flag)))
+                if opts.get("--progress") != "stopped":
+                    bad_progress.append((ev, opts.get("--progress")))
+        check("no event ever emits a color other than green (#00d75f), red (#ff3b30), or empty",
+              bad_colors == [], bad_colors)
+        check("no event ever starts a progress animation",
+              bad_progress == [], bad_progress)
+
+        # Bidirectional SessionEnd retired marker: written on SessionEnd, cleared on SessionStart
+        title_dir = root / "tab-titles"
+        title_dir.mkdir()
+        done_end, _ = send({"hook_event_name": "SessionEnd", "cwd": str(root)}, {"ITERM_TAB_TITLE_DIR": str(title_dir)})
+        retired_file = title_dir / "ABC-123.retired.json"
+        existed_after_end = retired_file.is_file()
+        done_start, _ = send({"hook_event_name": "SessionStart", "source": "startup", "cwd": str(root)}, {"ITERM_TAB_TITLE_DIR": str(title_dir)})
+        check("SessionEnd writes .retired.json marker and SessionStart clears it",
+              done_end.returncode == 0 and existed_after_end
+              and done_start.returncode == 0 and not retired_file.exists(),
+              {"end": existed_after_end, "after_start": retired_file.exists()})
+
+        # Bidirectional unsandboxed pending-close drain: PostToolUse/Stop dispatches close-tab when .close.json exists (and skips PreToolUse/TMUX/no-marker)
+        close_log = root / "close-calls.jsonl"
+        fake_ct = root / "fake-close-tab"
+        fake_ct.write_text("#!/usr/bin/env python3\n" + textwrap.dedent(f"""\
+            import json, sys
+            with open({str(close_log)!r}, "a") as f:
+                f.write(json.dumps(sys.argv[1:]) + "\\n")
+        """))
+        fake_ct.chmod(0o755)
+        hook_env = {
+            "ITERM_TAB_TITLE_DIR": str(title_dir),
+            "ITERM_TAB_STATUS_CLOSE_TAB": str(fake_ct),
+            "TMUX": None,
+            "TMUX_PANE": None,
+        }
+        # Control: without marker -> never calls close-tab
+        send({"hook_event_name": "PostToolUse", "tool_name": "Bash"}, hook_env)
+        no_marker_called = close_log.exists()
+
+        # Write pending close marker -> PreToolUse ignores it, TMUX ignores it, PostToolUse dispatches once (deduplicated on immediate Stop)
+        close_marker = title_dir / "ABC-123.close.json"
+        import time as _t
+        close_marker.write_text(json.dumps({"session_id": "ABC-123", "delay": 3.0, "requested_at": _t.time()}))
+        send({"hook_event_name": "PreToolUse", "tool_name": "Bash"}, hook_env)
+        pre_called = close_log.exists()
+        send({"hook_event_name": "PostToolUse", "tool_name": "Bash"}, {**hook_env, "TMUX": "/tmp/t,1,0", "TMUX_PANE": "%1"})
+        tmux_called = close_log.exists()
+        send({"hook_event_name": "PostToolUse", "tool_name": "Bash"}, hook_env)
+        send({"hook_event_name": "Stop"}, hook_env)
+        ct_calls = [json.loads(ln) for ln in close_log.read_text().splitlines()] if close_log.exists() else []
+        check("unsandboxed PostToolUse drains pending .close.json once (deduplicated) while skipping PreToolUse, TMUX, and absent markers",
+              not no_marker_called and not pre_called and not tmux_called
+              and len(ct_calls) == 1 and ct_calls[0][:2] == ["--session", "ABC-123"] and ct_calls[0][2] == "--delay",
+              {"no_marker": no_marker_called, "pre": pre_called, "tmux": tmux_called, "calls": ct_calls})
+
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,594 @@
+// Front-and-center Active view (live tmux workers, live agy subagents, orders, excluding retired) and 1:1 tmux worker chat.
+const puppeteer = require('puppeteer');
+const assert = require('assert');
+(async () => {
+  const browser = await puppeteer.launch({ headless: 'shell' });
+  try {
+    const page = await browser.newPage();
+    page.on('pageerror', (e) => { throw e; });
+    await page.setViewport({ width: 1280, height: 800 });
+    await page.goto(process.argv[2], { waitUntil: 'load' });
+    await page.waitForFunction(() => Number(document.getElementById('active-count').textContent) >= 2, { timeout: 5000 });
+
+    await page.click('#active-tab');
+    await page.waitForSelector('.worker-btn[data-worker="demo"]', { timeout: 5000 });
+    const dash = await page.evaluate(() => ({
+      activeHidden: document.getElementById('active-view').hidden,
+      streamHidden: document.getElementById('stream').hidden,
+      badge: document.getElementById('active-count').textContent.trim(),
+      text: document.getElementById('active-view').innerText,
+      workersText: document.getElementById('active-workers')?.innerText || '',
+      ordersIds: [...document.querySelectorAll('#active-orders [data-order]')].map((el) => el.dataset.order),
+      subagents: [...document.querySelectorAll('#active-subagents .act-title')].map((el) => el.textContent.trim()),
+    }));
+    assert(!dash.activeHidden && !dash.streamHidden, JSON.stringify(dash));
+    // Active running orders appear inline on their live Workers and do NOT duplicate in #active-orders (#5750)
+    assert(dash.workersText.includes('w-demo') && dash.workersText.includes('Demo deliverable'), JSON.stringify(dash));
+    assert(dash.workersText.includes('w-lap-demo') && dash.workersText.includes('Laptop Remote Order') && dash.workersText.includes('laptop'), JSON.stringify(dash));
+    assert(dash.ordersIds.includes('90') && !dash.ordersIds.includes('88') && !dash.ordersIds.includes('1'),
+      `running orders owned by live workers must not duplicate in #active-orders: ${JSON.stringify(dash.ordersIds)}`);
+    assert(dash.subagents.includes('Chamber Mix Engineer') && dash.subagents.includes('Laptop Subagent') && dash.text.includes('Mixing Chamber T4 at 25% room.'), JSON.stringify(dash));
+    assert(!dash.text.includes('Old Retired Agent') && !dash.text.includes('retired at 6:18'), JSON.stringify(dash));
+    // Deduplication & delivered-zombie exclusion in Active
+    const dedupCheck = await page.evaluate(() => ({
+      demoCount: document.querySelectorAll('.worker-btn[data-worker="demo"]').length,
+      demoHost: document.querySelector('.worker-btn[data-worker="demo"]')?.dataset.host || '',
+      hasFinished: !!document.querySelector('.worker-btn[data-worker="lap-finished"]'),
+      text: document.getElementById('active-view').innerText,
+    }));
+    assert(dedupCheck.demoCount === 1 && dedupCheck.demoHost === 'homebase'
+      && !dedupCheck.hasFinished && !dedupCheck.text.includes('w-lap-finished') && !dedupCheck.text.includes('STALE_DUP_LAPTOP'),
+      JSON.stringify(dedupCheck));
+    // Consolidated unique count: 2 live workers + 2 unowned subagents + 1 unstarted open order = 5 (owned orders #1 & #88 are NOT double-counted)
+    assert(Number(dash.badge) === 5, `expected consolidated active badge === 5, got ${dash.badge}`);
+
+    // Compact tabular Workers with sortable Running/ETA columns (never 'overdue'); Orders omit ETA completely (#5736)
+    const tableCheck = await page.evaluate(() => {
+      const wRow = document.querySelector('#active-workers .worker-btn.worker-summary');
+      const wH = wRow ? wRow.getBoundingClientRect().height : 999;
+      const wHeaders = [...document.querySelectorAll('#active-workers [data-worker-sort]')].map((b) => b.dataset.workerSort);
+      const oHeaders = [...document.querySelectorAll('#active-orders [data-order-sort]')].map((b) => b.dataset.orderSort);
+      const oEtaCells = document.querySelectorAll('#active-orders .simq-col-eta').length;
+      const singleOpenAge = document.querySelector('#active-orders [data-order="90"] .simq-col-elapsed')?.textContent.trim();
+      const singleOpenH = Math.round(document.querySelector('#active-orders [data-order="90"]')?.getBoundingClientRect().height || 999);
+      const futureIso = new Date(Date.now() + 900 * 1000).toISOString();
+      const pastIso = new Date(Date.now() - 300 * 1000).toISOString();
+      // Bidirectional: future ETA on a worker shows countdown; past ETA shows '—' (never 'overdue'); Orders show no ETA at all
+      const demoW = DATA.workers.find((w) => w.name === 'demo');
+      const prevEta = demoW ? demoW.eta_at : '';
+      if (demoW) demoW.eta_at = futureIso;
+      DATA.orders.push({ id: 999, title: 'Unstarted queued order', status: 'open', eta_at: pastIso, created_at: new Date().toISOString(), host: 'homebase', room: 'team' });
+      renderWorkers();
+      const futureWorkerEta = document.querySelector('#active-workers .worker-btn[data-worker="demo"] .simq-col-eta')?.textContent.trim();
+      if (demoW) demoW.eta_at = pastIso;
+      renderWorkers();
+      const pastWorkerEtaEl = document.querySelector('#active-workers .worker-btn[data-worker="demo"] .simq-col-eta');
+      const pastWorkerEta = pastWorkerEtaEl?.textContent.trim();
+      const pastWorkerOverdueCls = !!pastWorkerEtaEl?.classList.contains('overdue');
+      const ordersText = document.getElementById('active-orders')?.innerText || '';
+      const twoOpenH = Math.round(document.querySelector('#active-orders [data-order="999"]')?.getBoundingClientRect().height || 999);
+      const hasReorderBtns = document.querySelectorAll('#active-orders [data-order="999"] [data-order-move]').length;
+      if (demoW) demoW.eta_at = prevEta;
+      DATA.orders = DATA.orders.filter((o) => o.id !== 999);
+      renderWorkers();
+      return { wH, wHeaders, oHeaders, oEtaCells, singleOpenAge, singleOpenH, twoOpenH, hasReorderBtns, futureWorkerEta, pastWorkerEta, pastWorkerOverdueCls, ordersHasOverdue: /overdue/i.test(ordersText) };
+    });
+    assert(tableCheck.wH <= 64
+      && tableCheck.wHeaders.join(',') === 'name,elapsed,eta'
+      && tableCheck.oHeaders.join(',') === 'title,elapsed'
+      && tableCheck.oEtaCells === 0
+      && tableCheck.singleOpenAge === '—'
+      && tableCheck.singleOpenH === 44
+      && tableCheck.twoOpenH === 44
+      && tableCheck.hasReorderBtns === 2
+      && /^\d+m$/.test(tableCheck.futureWorkerEta || '')
+      && tableCheck.pastWorkerEta === '—'
+      && !tableCheck.pastWorkerOverdueCls
+      && !tableCheck.ordersHasOverdue,
+      JSON.stringify(tableCheck));
+    await page.click('#active-workers [data-worker-sort="eta"]');
+    await page.waitForSelector('#active-workers [data-worker-sort="eta"].is-sorted', { timeout: 2000 });
+    await page.click('#active-orders [data-order-sort="elapsed"]');
+    await page.waitForSelector('#active-orders [data-order-sort="elapsed"].is-sorted', { timeout: 2000 });
+    await page.evaluate(() => { simqUi.orderSortCol = ''; renderWorkers(); });
+
+    // "Move to homebase on handoff" UI button/row is completely removed from worker and order cards (#6518, #6548)
+    const noMigUi = await page.evaluate(() => {
+      const avText = document.getElementById('active-view')?.innerText || '';
+      const lapWorkerItem = document.querySelector('.worker-btn[data-worker="lap-demo"]')?.closest('.act-item');
+      const lapWorkerBtn = document.querySelector('.worker-btn[data-worker="lap-demo"]');
+      const lapOrderItem = document.querySelector('#active-orders [data-order="90"]')?.closest('.act-item');
+      const lapOrderSummary = document.querySelector('#active-orders [data-order="90"] .order-summary');
+      return {
+        hasText: /Move to homebase/i.test(avText),
+        migRows: document.querySelectorAll('.act-migrate-row, [data-worker-migrate], [data-order-migrate]').length,
+        lapWorkerDeltaH: lapWorkerItem && lapWorkerBtn ? Math.round(lapWorkerItem.getBoundingClientRect().height - lapWorkerBtn.getBoundingClientRect().height) : 999,
+        lapOrderH: lapOrderItem ? Math.round(lapOrderItem.getBoundingClientRect().height) : 999,
+        lapOrderSummaryH: lapOrderSummary ? Math.round(lapOrderSummary.getBoundingClientRect().height) : 999,
+      };
+    });
+    assert(!noMigUi.hasText && noMigUi.migRows === 0
+      && noMigUi.lapWorkerDeltaH <= 2 && noMigUi.lapOrderH <= 46 && noMigUi.lapOrderSummaryH === 44,
+      `Move to homebase row must be removed with zero added cell height: ${JSON.stringify(noMigUi)}`);
+
+    // Compact zero-added-cell-height inline queue reordering (up/down buttons + drag-and-drop) persisted to SQLite (#6518)
+    const { execFileSync } = require('child_process');
+    const path = require('path');
+    const boardBin = path.resolve(__dirname, '../../bin/board');
+    const q1 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued alpha task', '--deliverable', 'Alpha', '--room', 'team', '--note', 'Scheduled: surplus budget only', '--json'], { encoding: 'utf8' })).id;
+    const q2 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued beta task', '--deliverable', 'Beta', '--room', 'team', '--json'], { encoding: 'utf8' })).id;
+    try {
+      await page.evaluate(() => refreshActive());
+      await page.waitForSelector(`#active-orders [data-order="${q2}"] [data-order-move="${q2}"][data-dir="up"]`, { timeout: 5000 });
+      const beforeReorder = await page.evaluate((ids) => {
+        const rows = [...document.querySelectorAll('#active-orders .order-row[data-status="open"]')];
+        const noteEl = document.querySelector(`#active-orders [data-order-note="${ids[0]}"]`);
+        return {
+          order: rows.map((r) => Number(r.dataset.order)),
+          heights: rows.map((r) => Math.round(r.getBoundingClientRect().height)),
+          draggables: rows.map((r) => r.getAttribute('draggable')),
+          firstUpDisabled: !!rows[0]?.querySelector('[data-order-move][data-dir="up"]')?.disabled,
+          lastDownDisabled: !!rows[rows.length - 1]?.querySelector('[data-order-move][data-dir="down"]')?.disabled,
+          noteText: noteEl?.textContent.trim() || '',
+          targetIds: ids,
+        };
+      }, [q1, q2]);
+      assert(beforeReorder.order.length >= 3
+        && beforeReorder.heights.every((h) => h === 44)
+        && beforeReorder.draggables.every((d) => d === 'true')
+        && beforeReorder.firstUpDisabled && beforeReorder.lastDownDisabled
+        && /Scheduled: surplus budget/.test(beforeReorder.noteText),
+        `open queue rows must be exact 44px height with drag, up/down controls, and inline scheduled note: ${JSON.stringify(beforeReorder)}`);
+
+      // Click 'up' on the bottom open order -> moves up 1 slot via POST /api/orders/reorder without expanding row
+      const bottomId = beforeReorder.order[beforeReorder.order.length - 1];
+      const expectedAfterUp = [...beforeReorder.order];
+      expectedAfterUp.splice(expectedAfterUp.length - 2, 0, expectedAfterUp.pop());
+      await Promise.all([
+        page.waitForResponse((r) => r.url().endsWith('/api/orders/reorder') && r.status() === 200),
+        page.click(`#active-orders [data-order="${bottomId}"] [data-order-move="${bottomId}"][data-dir="up"]`),
+      ]);
+      const afterUp = await page.evaluate((bid) => ({
+        order: [...document.querySelectorAll('#active-orders .order-row[data-status="open"]')].map((r) => Number(r.dataset.order)),
+        expanded: document.querySelector(`#active-orders [data-order="${bid}"] [data-order-toggle]`)?.getAttribute('aria-expanded'),
+        rowH: Math.round(document.querySelector(`#active-orders [data-order="${bid}"]`)?.getBoundingClientRect().height || 999),
+      }), bottomId);
+      assert.deepStrictEqual(afterUp.order, expectedAfterUp);
+      assert(afterUp.expanded === 'false' && afterUp.rowH === 44, JSON.stringify(afterUp));
+
+      // Drag-and-drop bottomId to top via reorderOrderByDrop -> persists across full reload
+      const firstId = afterUp.order[0];
+      await Promise.all([
+        page.waitForResponse((r) => r.url().endsWith('/api/orders/reorder') && r.status() === 200),
+        page.evaluate((dId, tId) => reorderOrderByDrop(dId, tId, 'before'), bottomId, firstId),
+      ]);
+      await page.waitForFunction((bid) => {
+        const first = document.querySelector('#active-orders .order-row[data-status="open"]');
+        return first && Number(first.dataset.order) === bid;
+      }, { timeout: 3000 }, bottomId);
+
+      // Mobile 390x844 touch-target & zero-added-height verification for inline queue reorder controls
+      await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const mobQueue = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll('#active-orders .order-row[data-status="open"]')];
+        const first = rows[0];
+        const mainR = first.querySelector('.order-summary-main').getBoundingClientRect();
+        const upR = first.querySelector('[data-order-move][data-dir="up"]').getBoundingClientRect();
+        const downR = first.querySelector('[data-order-move][data-dir="down"]').getBoundingClientRect();
+        return {
+          heights: rows.map((r) => Math.round(r.getBoundingClientRect().height)),
+          upW: Math.round(upR.width),
+          upH: Math.round(upR.height),
+          downW: Math.round(downR.width),
+          downH: Math.round(downR.height),
+          gapMainUp: Math.round(upR.left - mainR.right),
+          gapUpDown: Math.round(downR.left - upR.right),
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        };
+      });
+      assert(mobQueue.heights.every((h) => h === 44)
+        && mobQueue.upW >= 44 && mobQueue.upH >= 44 && mobQueue.downW >= 44 && mobQueue.downH >= 44
+        && mobQueue.gapMainUp >= 16 && mobQueue.gapUpDown >= 16 && !mobQueue.overflow,
+        `mobile queue reorder geometry failed: ${JSON.stringify(mobQueue)}`);
+      await page.setViewport({ width: 1280, height: 800 });
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+      // Full page reload confirms persisted order in SQLite
+      await page.reload({ waitUntil: 'load' });
+      await page.click('#active-tab');
+      await page.waitForSelector(`#active-orders [data-order="${bottomId}"]`, { timeout: 5000 });
+      const reloadedFirst = await page.evaluate(() => Number(document.querySelector('#active-orders .order-row[data-status="open"]')?.dataset.order));
+      assert.strictEqual(reloadedFirst, bottomId, `expected persisted top order #${bottomId} after reload, got #${reloadedFirst}`);
+    } finally {
+      execFileSync(boardBin, ['order', 'cancel', String(q1), 'test cleanup']);
+      execFileSync(boardBin, ['order', 'cancel', String(q2), 'test cleanup']);
+      await page.evaluate(() => refreshActive());
+      await page.waitForFunction((id1, id2) => !document.querySelector(`#active-orders [data-order="${id1}"]`) && !document.querySelector(`#active-orders [data-order="${id2}"]`), { timeout: 5000 }, q1, q2);
+    }
+
+    // Consolidation + live ops-cno-worker status & jobs + empty-section collapse + 390px mobile geometry (#5750, #5758)
+    const opsAndConsolidation = await page.evaluate(() => {
+      const savedWorkers = structuredClone(DATA.workers);
+      const savedOrders = structuredClone(DATA.orders);
+      const savedAw = structuredClone(DATA.active_work);
+      try {
+        const nowIso = new Date().toISOString();
+        const demoW = DATA.workers.find((w) => w.name === 'demo');
+        if (demoW) demoW.session_id = 'sid-demo-1';
+
+        // 1. Owned simq job + owned subagent attach inline onto w-demo; unowned ones stay in Queue/Live agents; blocked order stays in Open orders
+        DATA.orders = [
+          ...savedOrders.filter((o) => o.id !== 90),
+          { id: 901, title: 'Blocked mix review', status: 'blocked', note: 'Needs Ben pick', host: 'homebase', room: 'team', created_at: nowIso },
+        ];
+        DATA.active_work = {
+          ...savedAw,
+          simq: [
+            { id: 701, state: 'running', label: 'cno render owned by demo', worker: 'w-demo', host: 'homebase', started_at: nowIso },
+            { id: 702, state: 'waiting', label: 'cno standalone queued job', worker: '', cwd: '/tmp/unowned', host: 'homebase', enqueued_at: nowIso },
+          ],
+          subagents: [
+            { id: 'sub-child-1', short_id: 'sub-chil', kind: 'subagent', role: 'Child Researcher', status_line: 'Reading logs', state: 'running', parent_id: 'sid-demo-1', host: 'homebase', updated_at: nowIso },
+            { id: 'sub-orphan-1', short_id: 'sub-orph', kind: 'subagent', role: 'Standalone Agent', status_line: 'Working', state: 'running', parent_id: 'other', cwd: '/tmp/elsewhere', host: 'homebase', updated_at: nowIso },
+          ],
+          ops_worker: {
+            updated_at: nowIso,
+            origin: { sha: 'b43bc1b92f', short_sha: 'b43bc1b', build: 4147 },
+            homebase: { sha: '464e5a4655', short_sha: '464e5a4', build: 4145, current: false, stale: true },
+            ops: {
+              runner_id: 'ops-cno-worker', machine_type: 'c4a-standard-2', arch: 'linux/arm64', vcpus: 2, ram_gib: 7.7,
+              reachable: true, status: 'Up 8 hours', cno_build: 4013, cno_sha: '1c0eff6',
+              current: false, ready: false, load_1m: 0.42, mem_avail_mb: 6400, srv_avail_gb: 20,
+            },
+            jobs: {
+              ok: true,
+              active: [{ id: 'cloud-1', project: 'demo-album', state: 'running', label: 'cno render take4.cno', started_at: nowIso }],
+              running: [{ id: 'cloud-1' }],
+              queued: [],
+            },
+          },
+        };
+        renderWorkers();
+        const stateA = {
+          sectionIds: [...document.querySelectorAll('#active-view section.act-sec')].map((s) => s.id),
+          hasSummaryClutter: !!document.querySelector('#active-view .act-summary'),
+          hasWorkersHeading: !!document.querySelector('#active-workers .act-sec-head'),
+          hasOrdersHeading: !!document.querySelector('#active-orders .act-sec-head'),
+          talkInActive: document.getElementById('active-view').contains(document.getElementById('talk'))
+            && !document.getElementById('ci-pane').contains(document.getElementById('talk')),
+          ownedSimqOnWorker: !!document.querySelector('#active-workers [data-worker="demo"] [data-worker-simq="701"]'),
+          ownedSubBadge: document.querySelector('#active-workers [data-worker="demo"] [data-worker-subs]')?.textContent.trim() || '',
+          queueIds: [...document.querySelectorAll('#active-simq [data-simq]')].map((e) => e.dataset.simq),
+          subTitles: [...document.querySelectorAll('#active-subagents .act-title')].map((e) => e.textContent.trim()),
+          openOrderIds: [...document.querySelectorAll('#active-orders [data-order]')].map((e) => e.dataset.order),
+          hostsText: document.getElementById('active-hosts')?.innerText || '',
+          opsCnoState: document.querySelector('#active-hosts [data-host-row="ops-cno-worker"] [data-cno-state]')?.dataset.cnoState || '',
+          opsCnoWarn: !!document.querySelector('#active-hosts [data-host-row="ops-cno-worker"] .host-cno.warn'),
+          hbCnoState: document.querySelector('#active-hosts [data-host-row="homebase"] [data-cno-state]')?.dataset.cnoState || '',
+          opsJobPresent: !!document.querySelector('#active-hosts [data-ops-job="cloud-1"]'),
+          badgeA: Number(document.getElementById('active-count').textContent.trim()),
+          // Zero colored vertical left accent bars on new/active components
+          leftBorders: [...document.querySelectorAll('#active-hosts .host-item, #active-hosts .ops-jobs-list, #active-workers .worker-summary, #active-orders .order-summary')]
+            .map((el) => getComputedStyle(el).borderLeftWidth),
+        };
+
+        // 2. Empty secondary sections collapse completely + ops-cno-worker current/idle state
+        DATA.orders = savedOrders.filter((o) => o.id !== 90);
+        DATA.active_work = {
+          ...DATA.active_work,
+          simq: [DATA.active_work.simq[0]],
+          subagents: [DATA.active_work.subagents[0]],
+          ops_worker: {
+            ...DATA.active_work.ops_worker,
+            homebase: { sha: 'b43bc1b92f', short_sha: 'b43bc1b', build: 4147, current: true, stale: false },
+            ops: { ...DATA.active_work.ops_worker.ops, cno_build: 4147, cno_sha: 'b43bc1b', current: true, ready: true },
+            jobs: { ok: true, active: [], running: [], queued: [] },
+          },
+        };
+        renderWorkers();
+        const stateB = {
+          hasOrdersSec: !!document.getElementById('active-orders'),
+          hasSimqSec: !!document.getElementById('active-simq'),
+          hasSubSec: !!document.getElementById('active-subagents'),
+          opsCnoState: document.querySelector('#active-hosts [data-host-row="ops-cno-worker"] [data-cno-state]')?.dataset.cnoState || '',
+          opsCnoWarn: !!document.querySelector('#active-hosts [data-host-row="ops-cno-worker"] .host-cno.warn'),
+          opsJobsCount: document.querySelectorAll('#active-hosts [data-ops-job]').length,
+          hostsText: document.getElementById('active-hosts')?.innerText || '',
+          badgeB: Number(document.getElementById('active-count').textContent.trim()),
+        };
+
+        // 3. Unreachable ops-cno-worker degrades gracefully
+        DATA.active_work.ops_worker = {
+          ...DATA.active_work.ops_worker,
+          ops: { ...DATA.active_work.ops_worker.ops, reachable: false, status: 'unreachable', error: 'ssh timeout', current: false, ready: false },
+        };
+        renderWorkers();
+        const stateC = {
+          reachableAttr: document.querySelector('#active-hosts [data-host-row="ops-cno-worker"]')?.dataset.opsReachable || '',
+          unreachEl: document.querySelector('#active-hosts [data-ops-unreachable="1"]')?.textContent.trim() || '',
+        };
+        return { stateA, stateB, stateC };
+      } finally {
+        DATA.workers = savedWorkers;
+        DATA.orders = savedOrders;
+        DATA.active_work = savedAw;
+        renderWorkers();
+      }
+    });
+    assert(opsAndConsolidation.stateA.ownedSimqOnWorker
+      && opsAndConsolidation.stateA.sectionIds[0] === 'active-workers'
+      && opsAndConsolidation.stateA.sectionIds[opsAndConsolidation.stateA.sectionIds.length - 1] === 'active-hosts'
+      && !opsAndConsolidation.stateA.hasSummaryClutter
+      && !opsAndConsolidation.stateA.hasWorkersHeading
+      && !opsAndConsolidation.stateA.hasOrdersHeading
+      && opsAndConsolidation.stateA.talkInActive
+      && opsAndConsolidation.stateA.ownedSubBadge === '+1 agent'
+      && opsAndConsolidation.stateA.queueIds.join(',') === '702'
+      && opsAndConsolidation.stateA.subTitles.join(',') === 'Standalone Agent'
+      && opsAndConsolidation.stateA.openOrderIds.join(',') === '901'
+      && opsAndConsolidation.stateA.hostsText.includes('ops-cno-worker')
+      && opsAndConsolidation.stateA.hostsText.includes('cno 4013 · behind 4147')
+      && opsAndConsolidation.stateA.opsCnoState === 'behind' && opsAndConsolidation.stateA.opsCnoWarn
+      && opsAndConsolidation.stateA.hbCnoState === 'behind'
+      && opsAndConsolidation.stateA.opsJobPresent
+      && opsAndConsolidation.stateA.badgeA === 6
+      && opsAndConsolidation.stateA.leftBorders.every((w) => w === '0px'),
+      `stateA failed: ${JSON.stringify(opsAndConsolidation.stateA)}`);
+    assert(!opsAndConsolidation.stateB.hasOrdersSec && !opsAndConsolidation.stateB.hasSimqSec && !opsAndConsolidation.stateB.hasSubSec
+      && opsAndConsolidation.stateB.opsCnoState === 'current' && !opsAndConsolidation.stateB.opsCnoWarn
+      && opsAndConsolidation.stateB.opsJobsCount === 0 && opsAndConsolidation.stateB.hostsText.includes('cno 4147 · current')
+      && opsAndConsolidation.stateB.badgeB === 2,
+      `stateB failed: ${JSON.stringify(opsAndConsolidation.stateB)}`);
+    assert(opsAndConsolidation.stateC.reachableAttr === '0' && opsAndConsolidation.stateC.unreachEl === 'unreachable',
+      `stateC failed: ${JSON.stringify(opsAndConsolidation.stateC)}`);
+
+    // Mobile 390x844 overflow check with populated #active-hosts and #active-workers
+    await page.setViewport({ width: 390, height: 844 });
+    const mobHosts = await page.evaluate(() => {
+      const savedAw = structuredClone(DATA.active_work);
+      try {
+        const nowIso = new Date().toISOString();
+        DATA.active_work = {
+          ...savedAw,
+          ops_worker: {
+            updated_at: nowIso,
+            origin: { sha: 'b43bc1b', short_sha: 'b43bc1b', build: 4147 },
+            homebase: { sha: '464e5a4', short_sha: '464e5a4', build: 4145, current: false, stale: true },
+            ops: { runner_id: 'ops-cno-worker', machine_type: 'c4a-standard-2', arch: 'linux/arm64', vcpus: 2, reachable: true, cno_build: 4013, cno_sha: '1c0eff6', current: false, load_1m: 0.18, mem_avail_mb: 6866, srv_avail_gb: 20 },
+            jobs: { ok: true, active: [{ id: 'cloud-m1', project: 'demo-album-mix', state: 'running', label: 'cno render /Users/demo/Music/long_take_file_name_v4.cno', started_at: nowIso }] },
+          },
+        };
+        renderWorkers();
+        const hostsEl = document.getElementById('active-hosts');
+        const avEl = document.getElementById('active-view');
+        return {
+          hostsOverflow: hostsEl.scrollWidth > hostsEl.clientWidth + 1,
+          viewOverflow: avEl.scrollWidth > avEl.clientWidth + 1,
+          docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+        };
+      } finally {
+        DATA.active_work = savedAw;
+        renderWorkers();
+      }
+    });
+    assert(!mobHosts.hostsOverflow && !mobHosts.viewOverflow && !mobHosts.docOverflow, `mobile 390px overflow in Active hosts: ${JSON.stringify(mobHosts)}`);
+    await page.setViewport({ width: 1280, height: 800 });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    // Clicking remote synced worker opens its synced tail and queues sends cleanly
+    await page.waitForSelector('.worker-btn[data-worker="lap-demo"]', { timeout: 5000 });
+    await page.click('.worker-btn[data-worker="lap-demo"]');
+    await page.waitForFunction(() => !document.getElementById('worker-view').hidden && document.getElementById('worker-tail').textContent.includes('REMOTE_TAIL_READY'), { timeout: 5000 });
+    await page.type('#msg-input', 'queued ping for laptop');
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/workers/lap-demo/send') && r.status() === 200),
+      page.click('#compose-bar [type=submit]'),
+    ]);
+    await page.waitForFunction(() => document.getElementById('said').textContent.includes('Queued for laptop'), { timeout: 5000 });
+    await page.click('#worker-back');
+    await page.waitForSelector('.worker-btn[data-worker="demo"]', { timeout: 5000 });
+
+    await page.click('.worker-btn[data-worker="demo"]');
+    await page.waitForFunction(() => !document.getElementById('worker-view').hidden && document.getElementById('worker-tail').textContent.includes('READY'), { timeout: 5000 });
+
+    // Integrated breadcrumb nav hierarchy on worker/order view: compact borderless Active back link + separator + Active tab stays selected
+    const navHierarchy = await page.evaluate(() => {
+      const back = document.getElementById('worker-back');
+      const sep = document.getElementById('worker-sep');
+      const head = document.getElementById('room-heading');
+      const tab = document.getElementById('active-tab');
+      const bcs = getComputedStyle(back);
+      const br = back.getBoundingClientRect();
+      const sr = sep.getBoundingClientRect();
+      const hr = head.getBoundingClientRect();
+      return {
+        backHidden: back.hidden,
+        sepHidden: sep.hidden,
+        tabActive: tab.classList.contains('active'),
+        borderWidth: bcs.borderTopWidth,
+        backHeight: br.height,
+        inOrder: br.right <= sr.left + 1 && sr.right <= hr.left + 1,
+        heading: head.textContent.trim(),
+      };
+    });
+    assert(!navHierarchy.backHidden && !navHierarchy.sepHidden && navHierarchy.tabActive
+      && navHierarchy.borderWidth === '0px' && navHierarchy.backHeight <= 36
+      && navHierarchy.inOrder && navHierarchy.heading === 'w-demo',
+      JSON.stringify(navHierarchy));
+
+    // Unmistakable worker-vs-room composer UI (desktop + mobile touch targets + suppressed room @-mentions)
+    const wComp = await page.evaluate(() => {
+      const bar = document.getElementById('compose-bar');
+      const tgt = document.getElementById('compose-target');
+      const inp = document.getElementById('msg-input');
+      const sw = document.getElementById('compose-to-room');
+      return {
+        isWorker: bar.classList.contains('is-worker'),
+        targetHidden: tgt.hidden,
+        targetText: tgt.innerText.replace(/\s+/g, ' ').trim(),
+        tagText: tgt.querySelector('.compose-target-tag')?.textContent.trim() || '',
+        placeholder: inp.placeholder,
+        ariaLabel: inp.getAttribute('aria-label') || '',
+        switchRoom: sw?.dataset.switchRoom || '',
+      };
+    });
+    assert(wComp.isWorker && !wComp.targetHidden
+      && wComp.targetText.includes('Direct to') && wComp.tagText === 'w-demo' && wComp.targetText.includes('terminal')
+      && wComp.placeholder === 'Send directly to w-demo…'
+      && wComp.ariaLabel.includes('w-demo')
+      && wComp.switchRoom === 'team',
+      JSON.stringify(wComp));
+
+    // Typing @team inside worker terminal composer must NOT open board @-mention room autocomplete or #reply-bar
+    await page.type('#msg-input', '@team');
+    const mentionInWorker = await page.evaluate(() => ({
+      mentionHidden: document.getElementById('mention-menu').hidden,
+      replyBarHidden: document.getElementById('reply-bar').hidden,
+    }));
+    assert(mentionInWorker.mentionHidden === true && mentionInWorker.replyBarHidden === true,
+      `mention-menu and reply-bar must stay hidden in worker terminal composer: ${JSON.stringify(mentionInWorker)}`);
+    await page.evaluate(() => {
+      const inp = document.getElementById('msg-input');
+      inp.value = '';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Mobile 390x844 geometry check: >=44px touch target, >=16px gap to textarea/mic, zero horizontal overflow
+    await page.setViewport({ width: 390, height: 844 });
+    const mobComp = await page.evaluate(() => {
+      const tgt = document.getElementById('compose-target');
+      const sw = document.getElementById('compose-to-room').getBoundingClientRect();
+      const ta = document.getElementById('msg-input').getBoundingClientRect();
+      const mic = document.getElementById('mic').getBoundingClientRect();
+      return {
+        overflow: tgt.scrollWidth > tgt.clientWidth + 1,
+        swW: sw.width,
+        swH: sw.height,
+        gapToTa: ta.top - sw.bottom,
+        gapToMic: mic.top - sw.bottom,
+      };
+    });
+    assert(!mobComp.overflow && mobComp.swW >= 44 && mobComp.swH >= 44
+      && mobComp.gapToTa >= 15.5 && mobComp.gapToMic >= 15.5,
+      JSON.stringify(mobComp));
+    await page.setViewport({ width: 1280, height: 800 });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    await page.type('#msg-input', 'ping direct from browser');
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/workers/demo/send') && r.status() === 200),
+      page.click('#compose-bar [type=submit]'),
+    ]);
+    await page.waitForFunction(() => document.getElementById('worker-tail').textContent.includes('ECHO:ping direct from browser'), { timeout: 5000 });
+
+    // Clicking "Post in #team" switches cleanly to #team, preserves unsent draft, and clears worker composer styling
+    await page.type('#msg-input', 'draft meant for room');
+    await page.click('#compose-to-room');
+    const switched = await page.evaluate(() => ({
+      workerHidden: document.getElementById('worker-view').hidden,
+      streamHidden: document.getElementById('stream').hidden,
+      isWorker: document.getElementById('compose-bar').classList.contains('is-worker'),
+      targetHidden: document.getElementById('compose-target').hidden,
+      draft: document.getElementById('msg-input').value,
+      placeholder: document.getElementById('msg-input').placeholder,
+    }));
+    assert(switched.workerHidden && !switched.streamHidden && !switched.isWorker && switched.targetHidden
+      && switched.draft === 'draft meant for room' && switched.placeholder.includes('#team'),
+      JSON.stringify(switched));
+    await page.evaluate(() => {
+      const inp = document.getElementById('msg-input');
+      inp.value = '';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Re-open demo and verify Back to Active works cleanly
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/workers') && r.status() === 200),
+      page.click('#active-tab'),
+    ]);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await page.waitForSelector('.worker-btn[data-worker="demo"]', { timeout: 5000 });
+    await page.click('.worker-btn[data-worker="demo"]');
+    await page.waitForSelector('#worker-back:not([hidden])', { timeout: 5000 });
+    await page.click('#worker-back');
+    const backActive = await page.evaluate(() => ({
+      workerHidden: document.getElementById('worker-view').hidden,
+      activeHidden: document.getElementById('active-view').hidden,
+      isWorker: document.getElementById('compose-bar').classList.contains('is-worker'),
+      targetHidden: document.getElementById('compose-target').hidden,
+    }));
+    assert(backActive.workerHidden && !backActive.activeHidden && !backActive.isWorker && backActive.targetHidden, JSON.stringify(backActive));
+
+    // Switching back to a room via Rooms picker keeps the open right pane (Active) while updating chat on left; clicking CI switches right pane to CI.
+    await page.click('#rooms-trigger');
+    await page.waitForFunction(() => document.getElementById('rooms-menu').matches(':popover-open'));
+    await page.click('#rooms-menu .room-btn[data-room="team"]');
+    const back = await page.evaluate(() => ({
+      workerHidden: document.getElementById('worker-view').hidden,
+      activeHidden: document.getElementById('active-view').hidden,
+      streamHidden: document.getElementById('stream').hidden,
+      ciHidden: document.getElementById('ci-view').hidden,
+    }));
+    assert(back.workerHidden && !back.activeHidden && !back.streamHidden && back.ciHidden, JSON.stringify(back));
+    await page.click('#ci-tab');
+    await page.waitForFunction(() => !document.getElementById('ci-view').hidden);
+    await page.click('#rooms-trigger');
+    await page.waitForFunction(() => document.getElementById('rooms-menu').matches(':popover-open'));
+    await page.click('#rooms-menu .room-btn[data-room="team"]');
+
+    // Browser Back/Forward history works normally across Rooms, Active, Worker, and CI (#5894)
+    const snapView = () => page.evaluate(() => ({
+      hash: location.hash,
+      view: state.view,
+      room: state.room,
+      worker: state.worker,
+      streamHidden: document.getElementById('stream').hidden,
+      activeHidden: document.getElementById('active-view').hidden,
+      workerHidden: document.getElementById('worker-view').hidden,
+      ciHidden: document.getElementById('ci-view').hidden,
+    }));
+    // Currently on #team; navigate: #team -> #active -> #w-demo -> #ci -> Back x3 -> Forward x3
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/workers') && r.status() === 200),
+      page.click('#active-tab'),
+    ]);
+    await page.waitForFunction(() => location.hash === '#active' && !document.getElementById('active-view').hidden);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await page.waitForSelector('.worker-btn[data-worker="demo"]', { timeout: 5000 });
+    await page.click('.worker-btn[data-worker="demo"]');
+    await page.waitForFunction(() => location.hash === '#w-demo' && !document.getElementById('worker-view').hidden);
+    await page.click('#ci-tab');
+    await page.waitForFunction(() => location.hash === '#ci' && !document.getElementById('ci-view').hidden);
+
+    await page.goBack();
+    await page.waitForFunction(() => location.hash === '#w-demo' && !document.getElementById('worker-view').hidden, { timeout: 3000 });
+    const hBack1 = await snapView();
+    await page.goBack();
+    await page.waitForFunction(() => location.hash === '#active' && !document.getElementById('active-view').hidden, { timeout: 3000 });
+    const hBack2 = await snapView();
+    await page.goBack();
+    await page.waitForFunction(() => location.hash === '#team' && !document.getElementById('stream').hidden, { timeout: 3000 });
+    const hBack3 = await snapView();
+
+    await page.goForward();
+    await page.waitForFunction(() => location.hash === '#active' && !document.getElementById('active-view').hidden, { timeout: 3000 });
+    const hFwd1 = await snapView();
+    await page.goForward();
+    await page.waitForFunction(() => location.hash === '#w-demo' && !document.getElementById('worker-view').hidden, { timeout: 3000 });
+    const hFwd2 = await snapView();
+    await page.goForward();
+    await page.waitForFunction(() => location.hash === '#ci' && !document.getElementById('ci-view').hidden, { timeout: 3000 });
+    const hFwd3 = await snapView();
+
+    assert(hBack1.worker === 'demo' && !hBack1.workerHidden
+      && hBack2.view === 'active' && !hBack2.activeHidden && hBack2.worker === ''
+      && hBack3.view === 'room' && hBack3.room === 'team' && !hBack3.streamHidden
+      && hFwd1.view === 'active' && !hFwd1.activeHidden
+      && hFwd2.worker === 'demo' && !hFwd2.workerHidden
+      && hFwd3.view === 'ci' && !hFwd3.ciHidden,
+      `browser Back/Forward history failed: ${JSON.stringify({ hBack1, hBack2, hBack3, hFwd1, hFwd2, hFwd3 })}`);
+
+    console.log('ok   Active view shows live workers, live agy subagents (zero retired), and orders; clicking a worker opens 1:1 live tail & chat; browser Back/Forward works across all views');
+  } finally { await browser.close(); }
+})().catch((e) => { console.error('FAIL', e.stack || e.message); process.exit(1); });

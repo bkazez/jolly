@@ -55,11 +55,11 @@ fake_ps = {
     1: (0, 86400, "/sbin/launchd"),
     100: (1, 86400, "/usr/bin/login"),
     200: (100, 86400, "-zsh"),
-    300: (200, 7200, "/opt/homebrew/bin/antigravity --dangerously-skip-permissions --model gemini-4-neon-high --add-dir /Users/dev/Projects --conversation old-cid --remote-control -i 'old prompt'"),
+    300: (200, 7200, "/opt/homebrew/bin/antigravity --dangerously-skip-permissions --model gemini-4-neon-high --add-dir /Users/demo/Projects --conversation old-cid --remote-control -i 'old prompt'"),
     400: (300, 5, "zsh -c self-resume"),
     500: (400, 2, "python3 self-resume"),
     600: (300, 120, "zsh -c simq run --heavy -- bin/test"),
-    601: (300, 10, "python3 /Users/dev/Projects/agent-ops/bin/agy-bridge async-hook"),
+    601: (300, 10, "python3 /Users/demo/Projects/agent-ops/bin/agy-bridge async-hook"),
     602: (300, 28800, "node --test test/stale-orphan.test.js"),
 }
 apid, acmd, lineage = sr.find_enclosing_agent_pid("agy", ps_table=fake_ps, start_pid=500)
@@ -70,7 +70,7 @@ flags = sr.extract_inherited_flags("agy", acmd)
 check("extract_inherited_flags keeps safe flags and drops --conversation/--remote-control/-i",
       "--dangerously-skip-permissions" in flags
       and "--model" in flags and "gemini-4-neon-high" in flags
-      and "--add-dir" in flags and "/Users/dev/Projects" in flags
+      and "--add-dir" in flags and "/Users/demo/Projects" in flags
       and "--conversation" not in flags and "--remote-control" not in flags and "-i" not in flags,
       flags)
 
@@ -132,10 +132,19 @@ with tempfile.TemporaryDirectory() as tmp:
             os.environ["AGY_BRAIN_DIR"] = old_brain
 
 # 5. Env scrubbing, board identity carry-over & shell command construction
-scrub = sr.scrub_env_args({"ANTIGRAVITY_CONVERSATION_ID": "x", "CLAUDE_CODE_SESSION_ID": "y", "PATH": "/usr/bin"})
-check("scrub_env_args unsets ANTIGRAVITY_* and CLAUDE_CODE_* and BOARD_AGENT/BOARD_ROOM",
+scrub = sr.scrub_env_args({
+    "ANTIGRAVITY_CONVERSATION_ID": "x",
+    "CLAUDE_CODE_SESSION_ID": "y",
+    "SSH_CLIENT": "100.64.0.1 55555 22",
+    "SSH_CONNECTION": "100.64.0.1 55555 100.64.0.10 22",
+    "SSH_TTY": "/dev/ttys001",
+    "PATH": "/usr/bin",
+})
+check("scrub_env_args unsets ANTIGRAVITY_*, CLAUDE_CODE_*, BOARD_AGENT/BOARD_ROOM, and SSH_*",
       "-u" in scrub and "ANTIGRAVITY_CONVERSATION_ID" in scrub and "CLAUDE_CODE_SESSION_ID" in scrub
-      and "BOARD_AGENT" in scrub and "BOARD_ROOM" in scrub,
+      and "BOARD_AGENT" in scrub and "BOARD_ROOM" in scrub
+      and "SSH_CLIENT" in scrub and "SSH_CONNECTION" in scrub and "SSH_TTY" in scrub
+      and "PATH" not in scrub,
       scrub)
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -240,7 +249,7 @@ with tempfile.TemporaryDirectory(prefix="sr-mig-") as mtmp:
     )
     c.execute(
         "INSERT INTO orders VALUES (42, 'lap-42', NULL, 'Migrate test', '', 'deliv', '', 'running', 'w-mig', '', "
-        "'dev-laptop', 'agent-ops', '', 'homebase', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z', '')"
+        "'peer-laptop', 'agent-ops', '', 'homebase', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z', '')"
     )
     c.commit()
     c.close()
@@ -252,7 +261,7 @@ with tempfile.TemporaryDirectory(prefix="sr-mig-") as mtmp:
     }
     base_mig_env.update({
         "BOARD_DB": str(db_file),
-        "BOARD_HOST": "dev-laptop",
+        "BOARD_HOST": "peer-laptop",
         "BOARD_NO_SYNC": "1",
         "BOARD_WORKER": "w-mig",
         "ANTIGRAVITY_CONVERSATION_ID": "deadbeef-1234-5678-90ab-cdef12345678",
@@ -279,7 +288,7 @@ with tempfile.TemporaryDirectory(prefix="sr-mig-") as mtmp:
           and not (mig_dir / "w-mig").exists(),
           {"rc": r_hb.returncode, "out": r_hb.stdout, "err": r_hb.stderr, "args": called_args, "after": after_mig})
 
-    # 8b. Order marked migrate_to=ops -> hands off to homebase with [MIGRATE_TARGET=ops] batch directive and clears migrate_to
+    # 8b. Order marked migrate_to=ops -> hands off to homebase with [MIGRATE_TARGET=ops] audio-route directive and clears migrate_to
     to_hb_log.unlink(missing_ok=True)
     c = _sq.connect(db_file)
     c.execute("UPDATE orders SET migrate_to = 'ops' WHERE id = 42")
@@ -292,11 +301,11 @@ with tempfile.TemporaryDirectory(prefix="sr-mig-") as mtmp:
     c = _sq.connect(db_file)
     after_ops = c.execute("SELECT migrate_to FROM orders WHERE id = 42").fetchone()[0]
     c.close()
-    check("self-resume routes migrate_to=ops through homebase with ops directive and clears migrate_to",
+    check("self-resume routes migrate_to=ops through homebase with audio-route directive and clears migrate_to",
           r_ops.returncode == 0
           and len(ops_args) == 7
           and ops_args[4:6] == ["--worker", "w-mig"]
-          and "[MIGRATE_TARGET=ops]" in ops_args[6] and "ops" in ops_args[6]
+          and "[MIGRATE_TARGET=ops]" in ops_args[6] and "audio-route" in ops_args[6]
           and "Finish cno render" in ops_args[6]
           and after_ops == "",
           {"rc": r_ops.returncode, "args": ops_args, "after": after_ops, "err": r_ops.stderr})
@@ -400,5 +409,226 @@ with tempfile.TemporaryDirectory(prefix="sr-mig-") as mtmp:
           r_close_yes.returncode == 0 and close_args == ["--session", "ITERM-OLD-999"]
           and r_close_no.returncode == 0 and not close_log.exists(),
           {"yes": r_close_yes.returncode, "args": close_args, "no": r_close_no.returncode, "no_exists": close_log.exists()})
+
+# 9. Space-in-path & special-character quoting (end-to-end + exact argv + ps fallback)
+with tempfile.TemporaryDirectory(prefix="sr-space-") as stmp:
+    spaced_dir = Path(stmp) / "2026-12-19 Demo Concert"
+    spaced_dir.mkdir(parents=True)
+    apostrophe_dir = Path(stmp) / "2026-12-19 O'Brien & Emma"
+    apostrophe_dir.mkdir(parents=True)
+    add_dir = Path(stmp) / "Extra Recording Folder"
+    add_dir.mkdir(parents=True)
+
+    # 9a. read_process_argv reads exact argv with spaces from a live subprocess
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)", "--project", str(spaced_dir), "--add-dir", str(apostrophe_dir)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        live_argv = sr.read_process_argv(child.pid)
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+    check("read_process_argv reads exact argv with spaces and apostrophes without splitting",
+          live_argv is not None and str(spaced_dir) in live_argv and str(apostrophe_dir) in live_argv,
+          live_argv)
+
+    # 9b. extract_inherited_flags preserves spaces from BOTH exact argv and quote-stripped ps string
+    exact_flags = sr.extract_inherited_flags(
+        "agy",
+        ["/opt/homebrew/bin/antigravity", "--dangerously-skip-permissions", "--project", str(spaced_dir),
+         "--add-dir", str(apostrophe_dir), "--conversation", "old-cid", "-i", "old prompt"],
+    )
+    check("extract_inherited_flags preserves exact argv paths with spaces and apostrophes",
+          exact_flags == ["--dangerously-skip-permissions", "--project", str(spaced_dir), "--add-dir", str(apostrophe_dir)],
+          exact_flags)
+
+    ps_spaced = (
+        f"/opt/homebrew/bin/antigravity --mode auto --project {spaced_dir} "
+        f"--add-dir {add_dir} --conversation old-cid -i old prompt"
+    )
+    ps_flags = sr.extract_inherited_flags("agy", ps_spaced)
+    check("extract_inherited_flags reassembles space-containing paths from quote-stripped ps cmdline",
+          ps_flags == ["--mode", "auto", "--project", str(spaced_dir), "--add-dir", str(add_dir)],
+          ps_flags)
+
+    ps_eol = "/opt/homebrew/bin/antigravity --mode auto --project /Users/demo/Documents/Music/Recordings/2026-12-19 Demo Concert"
+    ps_eol_flags = sr.extract_inherited_flags("agy", ps_eol)
+    check("extract_inherited_flags reassembles synthetic space-containing path at end of ps cmdline",
+          ps_eol_flags == ["--mode", "auto", "--project", "/Users/demo/Documents/Music/Recordings/2026-12-19 Demo Concert"],
+          ps_eol_flags)
+
+    # 9c. End-to-end execution of build_shell_command + write_launcher_script + build_tab_command
+    fake_bin = Path(stmp) / "bin"
+    fake_bin.mkdir()
+    capture_json = Path(stmp) / "captured.json"
+    fake_agy = fake_bin / "agy"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"open({str(capture_json)!r}, 'w').write(json.dumps({{'cwd': os.getcwd(), 'argv': sys.argv[1:]}}))\n"
+    )
+    fake_agy.chmod(0o755)
+
+    for label, target_dir in (("spaces", spaced_dir), ("spaces + apostrophe", apostrophe_dir)):
+        capture_json.unlink(missing_ok=True)
+        pf = Path(stmp) / f"prompt-{label.replace(' ', '_')}.txt"
+        pf.write_text("<!-- resume-prompt -->\nRebuild Fauré Requiem v23")
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{fake_bin}:{old_path}"
+        try:
+            shell_line = sr.build_shell_command(
+                tool="agy",
+                cwd=str(target_dir),
+                flags=["--mode", "auto", "--project", str(target_dir), "--add-dir", str(add_dir)],
+                prompt_file=str(pf),
+                env={"SHELL": "/bin/sh", "PATH": f"{fake_bin}:{old_path}"},
+            )
+        finally:
+            os.environ["PATH"] = old_path
+        launcher = sr.write_launcher_script(shell_line)
+        tab_cmd = sr.build_tab_command("/bin/sh", launcher)
+        # Key invariant for iTerm2's AppleScript command parser: flat command with ZERO quotes/nested escapes!
+        check(f"build_tab_command ({label}) is flat with zero nested quotes for iTerm2 parser",
+              "'" not in tab_cmd and '"' not in tab_cmd and tab_cmd.split()[:2] == ["/bin/sh", "-li"],
+              tab_cmd)
+        # Execute via plain whitespace split (simulating iTerm2's tokenizer) -> must land in exact directory!
+        run_res = subprocess.run(
+            tab_cmd.split(),
+            env={**os.environ, "PATH": f"{fake_bin}:{old_path}"},
+            capture_output=True, text=True,
+        )
+        got = json.loads(capture_json.read_text()) if capture_json.is_file() else {}
+        check(f"end-to-end launcher ({label}) starts agy in exact cwd with intact spaced flags and cleans up temp files",
+              run_res.returncode == 0
+              and os.path.realpath(got.get("cwd", "")) == os.path.realpath(str(target_dir))
+              and got.get("argv", []) == ["--mode", "auto", "--project", str(target_dir), "--add-dir", str(add_dir), "-i", "<!-- resume-prompt -->\nRebuild Fauré Requiem v23"]
+              and not Path(launcher).exists()
+              and not pf.exists(),
+              {"rc": run_res.returncode, "got": got, "err": run_res.stderr, "launcher_exists": Path(launcher).exists()})
+
+    # 9d. Bidirectional control: nonexistent --cwd refuses cleanly instead of launching a bricked tab
+    missing_dir = str(Path(stmp) / "2026-12-19")
+    bad_cwd = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--no-close", "--tool", "agy", "--cwd", missing_dir, "Resume"],
+        env={k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE", "ITERM_SESSION_ID")} | {"BOARD_HOST": "homebase"},
+        capture_output=True, text=True,
+    )
+    check("CONTROL: self-resume refuses to launch when --cwd does not exist",
+          bad_cwd.returncode != 0 and "does not exist" in bad_cwd.stderr,
+          {"rc": bad_cwd.returncode, "err": bad_cwd.stderr})
+
+    # 9e. Pre-trusting cwd (fresh git worktree) in agy settings before opening new tab; guarded repo NOT trusted
+    fake_home = Path(stmp) / "trust-home"
+    fake_home.mkdir()
+    wt_dir = fake_home / "continuo-mic-sep-69d"
+    wt_dir.mkdir()
+    subprocess.run(["git", "init", "-q", str(wt_dir)], check=True)
+    subprocess.run(["git", "-C", str(wt_dir), "remote", "add", "origin", "https://github.com/demo/continuo.git"], check=True)
+    guarded_dir = fake_home / "money-audit"
+    guarded_dir.mkdir()
+    subprocess.run(["git", "init", "-q", str(guarded_dir)], check=True)
+    subprocess.run(["git", "-C", str(guarded_dir), "remote", "add", "origin", "https://github.com/demo/money.git"], check=True)
+    guarded_list = fake_home / "guarded-repos"
+    guarded_list.write_text("money\nsecrets\n")
+    base_no_term = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE", "ITERM_SESSION_ID")}
+    base_no_term["JOLLY_GUARDED_REPOS_FILE"] = str(guarded_list)
+    base_no_term["JOLLY_TRUST_OWNER_RE"] = r"(?:https://|git@|ssh://git@)github\.com[:/]demo/"
+    # Even when neither iTerm2 nor tmux is detected (exits after trust_workspace), settings.json must pre-trust wt_dir
+    subprocess.run(
+        [sys.executable, str(BIN), "--force", "--no-close", "--tool", "agy", "--cwd", str(wt_dir), "Resume worktree"],
+        env={**base_no_term, "HOME": str(fake_home), "BOARD_HOST": "homebase"},
+        capture_output=True, text=True,
+    )
+    subprocess.run(
+        [sys.executable, str(BIN), "--force", "--no-close", "--tool", "agy", "--cwd", str(guarded_dir), "Resume guarded"],
+        env={**base_no_term, "HOME": str(fake_home), "BOARD_HOST": "homebase"},
+        capture_output=True, text=True,
+    )
+    agy_cfg = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+    tw_list = json.loads(agy_cfg.read_text()).get("trustedWorkspaces", []) if agy_cfg.is_file() else []
+    check("self-resume pre-trusts fresh git worktree in agy settings.json and skips guarded repos",
+          str(wt_dir.resolve()) in tw_list and str(guarded_dir.resolve()) not in tw_list,
+          tw_list)
+
+# 10. Tmux precedence over stale ITERM_SESSION_ID, TTY fallback when ITERM_SESSION_ID is stripped, and bidirectional iTerm2 handoff close
+check("current_iterm_session_id ignores stale ITERM_SESSION_ID inside tmux and resolves via ancestor TTY when stripped",
+      sr.current_iterm_session_id({"TMUX": "/tmp/tmux,1,0", "TMUX_PANE": "%9", "ITERM_SESSION_ID": "w0t0p0:STALE-TAB"}) == ""
+      and sr.current_iterm_session_id(
+          {},
+          sessions=[{"session_id": "TAB-TTY-77", "tty": "/dev/ttys077"}],
+          ps_table={500: (400, "ttys077"), 400: (1, "??")},
+          start_pid=500,
+      ) == "TAB-TTY-77")
+
+dry_tmux = subprocess.run(
+    [sys.executable, str(BIN), "--dry-run", "--force", "--tool", "agy", "Resume inside tmux"],
+    env={**os.environ, "BOARD_HOST": "homebase", "TMUX": "/tmp/t,1,0", "TMUX_PANE": "%4", "ITERM_SESSION_ID": "w0t0p0:STALE-99"},
+    capture_output=True, text=True,
+)
+check("self-resume --dry-run picks tmux backend when both TMUX and stale ITERM_SESSION_ID are present",
+      dry_tmux.returncode == 0 and json.loads(dry_tmux.stdout).get("backend") == "tmux",
+      dry_tmux.stdout + dry_tmux.stderr)
+
+# Bidirectional end-to-end iTerm2 handoff: closes origin tab + writes .close.json when destination takes prompt,
+# and NEVER closes origin tab when destination never shows expected prompt.
+with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
+    ep = Path(etmp)
+    fake_bin = ep / "bin"
+    fake_bin.mkdir()
+    title_dir = ep / "titles"
+    title_dir.mkdir()
+    close_log = ep / "close.json"
+    fake_close = ep / "fake-close"
+    fake_close.write_text(
+        "#!/usr/bin/env python3\nimport json, sys\n"
+        f"open({str(close_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+    )
+    fake_close.chmod(0o755)
+
+    def write_fake_osascript(screen_text: str) -> None:
+        osa = fake_bin / "osascript"
+        osa.write_text(
+            "#!/usr/bin/env python3\nimport sys\nscript = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+            "if 'create tab' in script:\n    print('NEW-TAB-888')\n"
+            f"elif 'contents of s' in script:\n    print({screen_text!r})\n"
+        )
+        osa.chmod(0o755)
+
+    base_e2e_env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("TMUX", "TMUX_PANE", "CLAUDE_CODE_SESSION_ID")
+    }
+    base_e2e_env.update({
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "BOARD_HOST": "homebase",
+        "ITERM_SESSION_ID": "w0t0p0:ORIG-TAB-777",
+        "ITERM_TAB_TITLE_DIR": str(title_dir),
+        "SELF_RESUME_CLOSE_TAB": str(fake_close),
+    })
+
+    # Positive direction: new tab shows expected prompt -> closes origin tab and writes .close.json marker
+    write_fake_osascript("<!-- resume-prompt -->\nVerify bidirectional handoff closes origin")
+    r_ok = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--timeout", "2", "--tool", "agy", "Verify bidirectional handoff closes origin"],
+        env=base_e2e_env, capture_output=True, text=True,
+    )
+    ok_args = json.loads(close_log.read_text()) if close_log.is_file() else []
+    ok_marker = (title_dir / "ORIG-TAB-777.close.json").is_file()
+
+    # Negative direction (control): new tab never shows expected prompt -> exits non-zero, does NOT close origin tab or write marker
+    close_log.unlink(missing_ok=True)
+    (title_dir / "ORIG-TAB-777.close.json").unlink(missing_ok=True)
+    write_fake_osascript("still booting...")
+    r_fail = subprocess.run(
+        [sys.executable, str(BIN), "--force", "--timeout", "1", "--tool", "agy", "Verify bidirectional handoff closes origin"],
+        env=base_e2e_env, capture_output=True, text=True,
+    )
+    fail_called = close_log.exists()
+    fail_marker = (title_dir / "ORIG-TAB-777.close.json").exists()
+    check("BIDIRECTIONAL iTerm2 self-resume closes origin tab when destination starts and keeps it open when destination fails",
+          r_ok.returncode == 0 and ok_args == ["--session", "ORIG-TAB-777"] and ok_marker
+          and r_fail.returncode != 0 and not fail_called and not fail_marker,
+          {"ok": (r_ok.returncode, ok_args, ok_marker, r_ok.stderr), "fail": (r_fail.returncode, fail_called, fail_marker, r_fail.stderr)})
 
 sys.exit(1 if failures else 0)

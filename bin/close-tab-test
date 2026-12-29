@@ -53,7 +53,7 @@ retired_cases = [
     ),
     (
         "bare shell with dead remote hb-* session in title",
-        {"session_id": "S-hb-dead", "tty": "/dev/ttys002", "name": "homebase hb-planner-784932", "title": "homebase hb-planner-784932", "path": "/tmp", "screen_tail": ""},
+        {"session_id": "S-hb-dead", "tty": "/dev/ttys002", "name": "homebase hb-tournee-784932", "title": "homebase hb-tournee-784932", "path": "/tmp", "screen_tail": ""},
         [{"pid": 11, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
         {"live_local_tmux": set(), "live_remote_tmux": {"hb-other-111111"}},
     ),
@@ -89,7 +89,7 @@ retired_cases = [
         {"session_id": "S-att-dead", "tty": "/dev/ttys007", "name": "homebase hb-dead-123456", "title": "homebase hb-dead-123456", "path": "/tmp", "screen_tail": ""},
         [
             {"pid": 16, "ppid": 1, "stat": "Ss", "cmd": "-zsh"},
-            {"pid": 17, "ppid": 16, "stat": "S+", "cmd": "python3 /Users/dev/bin/to-homebase attach hb-dead-123456"},
+            {"pid": 17, "ppid": 16, "stat": "S+", "cmd": "python3 /Users/demo/bin/to-homebase attach hb-dead-123456"},
         ],
         {"live_local_tmux": set(), "live_remote_tmux": {"hb-alive-999999"}},
     ),
@@ -104,6 +104,15 @@ retired_cases = [
         {"session_id": "S-agy-sr", "tty": "/dev/ttys009", "name": "agy", "title": "agent-ops", "path": "/tmp",
          "screen_tail": "self-resume: handed off agy session to homebase (on battery).\nself-resume: closing old iTerm2 tab in 3s without confirmation."},
         [{"pid": 19, "ppid": 1, "stat": "S+", "cmd": "/opt/homebrew/bin/antigravity --mode auto"}],
+        {},
+    ),
+    (
+        "live agy with self-resume banner 14 lines above prompt footer",
+        {"session_id": "S-agy-sr-deep", "tty": "/dev/ttys011", "name": "agy", "title": "agent-ops", "path": "/tmp",
+         "screen_tail": "self-resume: new agy tab (NEW-UUID) started and took the prompt.\n"
+                        + "\n".join(f"footer line {i}" for i in range(13))
+                        + "\n>\n? for shortcuts"},
+        [{"pid": 21, "ppid": 1, "stat": "S+", "cmd": "/opt/homebrew/bin/antigravity --mode auto"}],
         {},
     ),
     (
@@ -134,21 +143,21 @@ keep_cases = [
         {},
     ),
     (
-        "protected release-build tab (by path) even when retired marker exists",
-        {"session_id": "S-cmac", "tty": "/dev/ttys020", "name": "zsh", "title": "build", "path": "/Users/dev/Projects/release-build", "screen_tail": ""},
+        "protected continuo-macos tab (by path) even when retired marker exists",
+        {"session_id": "S-cmac", "tty": "/dev/ttys020", "name": "zsh", "title": "build", "path": "/Users/demo/Projects/continuo-macos", "screen_tail": ""},
         [{"pid": 30, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
         {"retired_marker_ids": {"S-cmac"}},
     ),
     (
         "plain manual bare shell tab (Cmd-T)",
-        {"session_id": "S-manual", "tty": "/dev/ttys021", "name": "zsh", "title": "agent-ops", "path": "/Users/dev/Projects/agent-ops",
-         "screen_tail": "dev@mac % git status\nnothing to commit\ndev@mac % "},
+        {"session_id": "S-manual", "tty": "/dev/ttys021", "name": "zsh", "title": "agent-ops", "path": "/Users/demo/Projects/agent-ops",
+         "screen_tail": "demo@mac % git status\nnothing to commit\ndemo@mac % "},
         [{"pid": 31, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}],
         {"live_local_tmux": set(), "live_remote_tmux": set()},
     ),
     (
         "live agy agent doing active work",
-        {"session_id": "S-live-agy", "tty": "/dev/ttys022", "name": "agy", "title": "coreapp mix", "path": "/Users/dev/Projects/coreapp",
+        {"session_id": "S-live-agy", "tty": "/dev/ttys022", "name": "agy", "title": "continuo mix", "path": "/Users/demo/Projects/continuo",
          "screen_tail": "Running tests..."},
         [
             {"pid": 32, "ppid": 1, "stat": "Ss", "cmd": "zsh -lic agy --mode auto"},
@@ -175,13 +184,13 @@ keep_cases = [
     (
         "live to-homebase attach targeting LIVE remote session",
         {"session_id": "S-att-live", "tty": "/dev/ttys025", "name": "homebase hb-alive-999999", "title": "homebase hb-alive-999999", "path": "/tmp", "screen_tail": ""},
-        [{"pid": 37, "ppid": 1, "stat": "S+", "cmd": "python3 /Users/dev/bin/to-homebase attach hb-alive-999999"}],
+        [{"pid": 37, "ppid": 1, "stat": "S+", "cmd": "python3 /Users/demo/bin/to-homebase attach hb-alive-999999"}],
         {"live_remote_tmux": {"hb-alive-999999"}},
     ),
     (
         "live to-homebase attach when homebase is unreachable (fail-safe)",
         {"session_id": "S-att-off", "tty": "/dev/ttys026", "name": "homebase hb-off-111111", "title": "homebase hb-off-111111", "path": "/tmp", "screen_tail": ""},
-        [{"pid": 38, "ppid": 1, "stat": "S+", "cmd": "python3 /Users/dev/bin/to-homebase attach hb-off-111111"}],
+        [{"pid": 38, "ppid": 1, "stat": "S+", "cmd": "python3 /Users/demo/bin/to-homebase attach hb-off-111111"}],
         {"live_remote_tmux": None},
     ),
     (
@@ -205,7 +214,7 @@ for label, sess, procs, kw in keep_cases:
 # 3. match_worker_session precision (exact token match, no prefix collision, respects protection)
 s_foo = {"session_id": "W1", "tty": "/dev/ttys030", "name": "worker w-foo", "title": "worker w-foo", "path": "/tmp", "screen_tail": ""}
 s_foobar = {"session_id": "W2", "tty": "/dev/ttys031", "name": "worker w-foobar", "title": "worker w-foobar", "path": "/tmp", "screen_tail": ""}
-s_prot = {"session_id": "W3", "tty": "/dev/ttys032", "name": "release-build w-foo", "title": "release-build w-foo", "path": "/tmp", "screen_tail": ""}
+s_prot = {"session_id": "W3", "tty": "/dev/ttys032", "name": "continuo-macos w-foo", "title": "continuo-macos w-foo", "path": "/tmp", "screen_tail": ""}
 s_live_other = {"session_id": "W4", "tty": "/dev/ttys033", "name": "worker w-foo", "title": "worker w-foo", "path": "/tmp", "screen_tail": ""}
 
 check("match_worker_session matches exact worker by title and attach cmdline without colliding on prefix",
@@ -215,6 +224,38 @@ check("match_worker_session matches exact worker by title and attach cmdline wit
       and ct.match_worker_session(s_foobar, [{"pid": 1, "ppid": 0, "stat": "S+", "cmd": "ssh homebase tmux attach -t =w-foobar"}], "w-foo") is False
       and ct.match_worker_session(s_prot, [{"pid": 1, "ppid": 0, "stat": "Ss", "cmd": "-zsh"}], "w-foo") is False
       and ct.match_worker_session(s_live_other, [{"pid": 1, "ppid": 0, "stat": "S+", "cmd": "vim notes.txt"}], "w-foo") is False)
+
+# 3b. _is_protected ignores long agent prompt bodies mentioning 'color'/'continuo-macos', while protecting real color/continuo-macos tabs
+s_faure_prompt = {"session_id": "P1", "tty": "/dev/ttys034", "name": "antigravity", "title": "agent-ops faure", "path": "/Users/demo/Projects/agent-ops", "screen_tail": ""}
+p_faure_prompt = [{"pid": 50, "ppid": 1, "stat": "S+", "cmd": '/opt/homebrew/bin/antigravity --mode auto "Keep color_black_drift and continuo-macos untouched while fixing faure"'}]
+s_real_cmac = {"session_id": "P2", "tty": "/dev/ttys035", "name": "antigravity", "title": "build", "path": "/tmp", "screen_tail": ""}
+p_real_cmac = [{"pid": 51, "ppid": 1, "stat": "S+", "cmd": "/opt/homebrew/bin/antigravity --workspace /Users/demo/Projects/continuo-macos"}]
+check("_is_protected does not false-positive on agent prompt bodies while still protecting real workspace/title/path",
+      ct._is_protected(s_faure_prompt, p_faure_prompt) == ""
+      and ct._is_protected(s_real_cmac, p_real_cmac) == "continuo-macos",
+      (ct._is_protected(s_faure_prompt, p_faure_prompt), ct._is_protected(s_real_cmac, p_real_cmac)))
+
+# 3c. _is_session_idle bidirectional checks
+s_idle_agy = {"session_id": "I1", "tty": "/dev/ttys036", "name": "antigravity", "title": "done", "path": "/tmp",
+              "screen_tail": "All done.\n──────────────────\n>\n──────────────────\n? for shortcuts   auto · Gemini"}
+s_busy_agy = {"session_id": "I2", "tty": "/dev/ttys037", "name": "antigravity", "title": "working", "path": "/tmp",
+              "screen_tail": "Running tests...\n⣽ Running command... 12s\nesc to cancel · 1 task(s)"}
+p_agy = [{"pid": 60, "ppid": 1, "stat": "S+", "cmd": "/opt/homebrew/bin/antigravity --mode auto"}]
+check("_is_session_idle separates idle-at-prompt agent from busy agent and live user commands",
+      ct._is_session_idle(s_idle_agy, p_agy)[0] is True
+      and ct._is_session_idle(s_busy_agy, p_agy)[0] is False
+      and ct._is_session_idle(s_idle_agy, [{"pid": 61, "ppid": 1, "stat": "S+", "cmd": "vim foo.py"}])[0] is False
+      and ct._is_session_idle(s_idle_agy, [{"pid": 62, "ppid": 1, "stat": "Ss", "cmd": "-zsh"}])[0] is True,
+      (ct._is_session_idle(s_idle_agy, p_agy), ct._is_session_idle(s_busy_agy, p_agy)))
+
+# 3d. match_session_filters respects protection & current session
+check("match_session_filters matches --title/--cwd/--match and blocks protected/current tabs",
+      ct.match_session_filters(s_idle_agy, p_agy, titles=["done"])[0] is True
+      and ct.match_session_filters(s_idle_agy, p_agy, cwds=["/tmp"])[0] is True
+      and ct.match_session_filters(s_idle_agy, p_agy, matches=["All done"])[0] is True
+      and ct.match_session_filters(s_idle_agy, p_agy, titles=["done"], current_session_id="I1")[0] is False
+      and ct.match_session_filters(s_prot, [], titles=["w-foo"])[0] is False,
+      "match_session_filters check failed")
 
 # 4. End-to-end CLI with mocked iTerm2 Python API helper (verifies zero-confirmation close, dry-run, --worker, --prune-retired, marker cleanup)
 with tempfile.TemporaryDirectory(prefix="close-tab-test-") as tmp:
@@ -232,7 +273,7 @@ with tempfile.TemporaryDirectory(prefix="close-tab-test-") as tmp:
         {"session_id": "S-RET-DEAD", "tty": "", "name": "dead-pane", "title": "old", "path": "/tmp", "screen_tail": ""},
         {"session_id": "S-RET-MARKER", "tty": "", "name": "exited-agent", "title": "agent-ops", "path": "/tmp", "screen_tail": ""},
         {"session_id": "S-COLOR", "tty": "", "name": "color", "title": "color", "path": "/tmp", "screen_tail": ""},
-        {"session_id": "S-CMAC", "tty": "", "name": "release-build", "title": "release-build", "path": "/Users/dev/Projects/release-build", "screen_tail": ""},
+        {"session_id": "S-CMAC", "tty": "", "name": "continuo-macos", "title": "continuo-macos", "path": "/Users/demo/Projects/continuo-macos", "screen_tail": ""},
         {"session_id": "S-WORKER-FOO", "tty": "", "name": "worker w-foo", "title": "worker w-foo", "path": "/tmp", "screen_tail": ""},
         {"session_id": "S-WORKER-FOOBAR", "tty": "", "name": "worker w-foobar", "title": "worker w-foobar", "path": "/tmp", "screen_tail": ""},
     ]
@@ -292,7 +333,7 @@ with tempfile.TemporaryDirectory(prefix="close-tab-test-") as tmp:
     pdry_j = json.loads(r_pdry.stdout) if r_pdry.stdout.strip() else {}
     would_ids = {x["session_id"] for x in pdry_j.get("would_close", [])}
     kept_ids = {x["session_id"] for x in pdry_j.get("kept", [])}
-    check("CLI --prune-retired --dry-run identifies dead/retired tabs while keeping current/color/release-build and closing nothing",
+    check("CLI --prune-retired --dry-run identifies dead/retired tabs while keeping current/color/continuo-macos and closing nothing",
           r_pdry.returncode == 0
           and {"S-RET-DEAD", "S-RET-MARKER"}.issubset(would_ids)
           and {"S-CURRENT", "S-COLOR", "S-CMAC"} == kept_ids
@@ -305,13 +346,38 @@ with tempfile.TemporaryDirectory(prefix="close-tab-test-") as tmp:
     closed_ids = {x["session_id"] for x in pr_j.get("closed", [])}
     kept_after = {x["session_id"] for x in pr_j.get("kept", [])}
     remaining_ids = {s["session_id"] for s in json.loads(sessions_file.read_text())}
-    check("CLI --prune-retired closes ONLY retired tabs, preserves current/color/release-build, and removes retired marker",
+    check("CLI --prune-retired closes ONLY retired tabs, preserves current/color/continuo-macos, and removes retired marker",
           r_pr.returncode == 0
           and {"S-RET-DEAD", "S-RET-MARKER"}.issubset(closed_ids)
           and kept_after == {"S-CURRENT", "S-COLOR", "S-CMAC"}
           and remaining_ids == {"S-CURRENT", "S-COLOR", "S-CMAC"}
           and not (state_dir / "S-RET-MARKER.retired.json").exists(),
           {"pr": pr_j, "remaining": sorted(remaining_ids)})
+
+    # 4f. --list reports all tabs with verdict, idle state, path, and never closes anything
+    r_ls = subprocess.run([sys.executable, str(BIN), "--list", "--json"], env=base_env, capture_output=True, text=True)
+    ls_j = json.loads(r_ls.stdout) if r_ls.stdout.strip() else {}
+    ls_ids = {t["session_id"] for t in ls_j.get("tabs", [])}
+    check("CLI --list reports all remaining sessions with verdict/idle metadata and closes nothing",
+          r_ls.returncode == 0 and ls_j.get("count") == 3
+          and ls_ids == {"S-CURRENT", "S-COLOR", "S-CMAC"}
+          and all("verdict" in t and "idle" in t for t in ls_j.get("tabs", [])),
+          ls_j)
+
+    # 4g. --title / --cwd / --match close targeted tabs while strictly protecting color/continuo-macos/current
+    cur_list = json.loads(sessions_file.read_text())
+    cur_list.extend([
+        {"session_id": "S-FAURE", "tty": "", "name": "antigravity", "title": "agent-ops faure", "path": "/Users/demo/Projects/2026-04-07 Demo Duo", "screen_tail": "v23 shipped\n>\n? for shortcuts"},
+        {"session_id": "S-SAINTS", "tty": "", "name": "antigravity", "title": "2026-12-19 saint-saens", "path": "/Users/demo/Projects/2026-12-19 Demo Concert", "screen_tail": "Paused Order #4\n>\n? for shortcuts"},
+    ])
+    sessions_file.write_text(json.dumps(cur_list))
+    r_flt = subprocess.run([sys.executable, str(BIN), "--title", "faure", "--title", "color", "--match", "Paused Order #4", "--json"], env=base_env, capture_output=True, text=True)
+    flt_j = json.loads(r_flt.stdout) if r_flt.stdout.strip() else {}
+    flt_closed = {x["session_id"] for x in flt_j.get("closed", [])}
+    flt_kept = {x["session_id"] for x in flt_j.get("kept", [])}
+    check("CLI --title/--match closes exact finished tabs while strictly refusing to close protected color tab",
+          r_flt.returncode == 0 and flt_closed == {"S-FAURE", "S-SAINTS"} and "S-COLOR" in flt_kept,
+          flt_j)
 
     # 5. Fallback safety: AppleScript close is NEVER invoked if processes remain on tty (zero confirmation guarantee)
     called_as = []
@@ -333,5 +399,223 @@ with tempfile.TemporaryDirectory(prefix="close-tab-test-") as tmp:
     check("FALLBACK: closes cleanly via AppleScript only after tty processes are gone",
           res_clean["ok"] is True and res_clean["closed"] == ["S-CLEAN"] and called_as2 == ["S-CLEAN"],
           (res_clean, called_as2))
+
+    # 5b. Layer 2 ignores root-owned /usr/bin/login and zombie processes while still blocking on live user jobs
+    with mock.patch.object(ct, "read_tty_processes", return_value=[
+        {"pid": 100, "ppid": 1, "stat": "Ss", "cmd": "login -fp demo"},
+        {"pid": 101, "ppid": 100, "stat": "Z+", "cmd": "(zsh)"},
+    ]):
+        check("FALLBACK: _blocking_tty_processes ignores root login and zombie processes",
+              ct._blocking_tty_processes("/dev/ttys099") == [])
+    with mock.patch.object(ct, "read_tty_processes", return_value=[
+        {"pid": 100, "ppid": 1, "stat": "Ss", "cmd": "login -fp demo"},
+        {"pid": 102, "ppid": 100, "stat": "S+", "cmd": "vim notes.md"},
+    ]):
+        check("FALLBACK CONTROL: _blocking_tty_processes still catches live user processes alongside login",
+              len(ct._blocking_tty_processes("/dev/ttys099")) == 1)
+
+    # 6. Live-caught classifier regressions: self-resume launcher wrapper, -i prompt 'color' false positive, pending .close.json, open-tab banner
+    s_sr_wrap = {
+        "session_id": "S-SR-WRAP", "tty": "/dev/ttys040", "name": "antigravity",
+        "title": "continuo mix-verify", "path": "/Users/demo/Projects/agent-ops",
+        "screen_tail": "All done.\n────────────\n>\n────────────\n? for shortcuts   auto · Gemini",
+    }
+    p_sr_wrap = [
+        {"pid": 81538, "ppid": 1, "stat": "Ss", "cmd": "/bin/zsh -li /tmp/self-resume-run-ezbt2dhs.sh"},
+        {"pid": 81607, "ppid": 81538, "stat": "S+", "cmd": "/opt/homebrew/bin/antigravity --mode auto -i <!-- resume-prompt --> keep color unchanged"},
+    ]
+    check("self-resume launcher script wrapper is recognized as agent wrapper and -i prompt words never trigger false color protection",
+          ct._is_protected(s_sr_wrap, p_sr_wrap) == ""
+          and ct._is_session_idle(s_sr_wrap, p_sr_wrap)[0] is True,
+          (ct._is_protected(s_sr_wrap, p_sr_wrap), ct._is_session_idle(s_sr_wrap, p_sr_wrap)))
+
+    verdict_pc, reason_pc = ct.classify_session(s_sr_wrap, p_sr_wrap, pending_close_ids={"S-SR-WRAP"})
+    verdict_pc_prot, _ = ct.classify_session(s_prot, [], pending_close_ids={"W3"})
+    verdict_ot, _ = ct.classify_session(
+        {"session_id": "S-OT", "tty": "/dev/ttys041", "name": "claude", "title": "arc", "path": "/tmp",
+         "screen_tail": "opened in a new iTerm2 tab, and it took the prompt"},
+        [{"pid": 90, "ppid": 1, "stat": "S+", "cmd": "claude --permission-mode auto"}],
+    )
+    check("pending .close.json marker and open-tab handoff banner classify as retired while protected tabs stay kept",
+          verdict_pc == "retired" and "pending" in reason_pc
+          and verdict_pc_prot == "keep"
+          and verdict_ot == "retired",
+          (verdict_pc, reason_pc, verdict_pc_prot, verdict_ot))
+
+    # 7. Ancestor-TTY fallback when ITERM_SESSION_ID is stripped or stale
+    fake_sessions = [
+        {"session_id": "S-TTY-A", "tty": "/dev/ttys050"},
+        {"session_id": "S-TTY-B", "tty": "/dev/ttys051"},
+    ]
+    fake_ps_tty = {500: (400, "??"), 400: (300, "ttys051"), 300: (1, "??")}
+    check("resolve_iterm_session_id falls back to ancestor TTY when ITERM_SESSION_ID is stripped or stale",
+          ct.iterm_tab_title.resolve_iterm_session_id(fake_sessions, {}, start_pid=500, ps_table=fake_ps_tty) == "S-TTY-B"
+          and ct.iterm_tab_title.resolve_iterm_session_id(fake_sessions, {"ITERM_SESSION_ID": "w0t0p0:S-TTY-A"}, start_pid=500, ps_table=fake_ps_tty) == "S-TTY-B"
+          and ct.iterm_tab_title.resolve_iterm_session_id(fake_sessions, {"TMUX": "/tmp/t,1,0", "TMUX_PANE": "%1", "ITERM_SESSION_ID": "w0t0p0:S-TTY-A"}, start_pid=500, ps_table=fake_ps_tty, allow_in_tmux=False) == "",
+          "resolve_iterm_session_id failed")
+
+    # 8. Direct --session fast-path: closes even if list_iterm_sessions fails, clears .close.json on success, and exits 1 preserving .close.json on failure
+    broken_list_helper = tp / "broken-list-helper"
+    broken_list_helper.write_text("#!/usr/bin/env python3\n" + textwrap.dedent("""\
+        import json, sys
+        cmd = sys.argv[1]
+        if cmd == "list":
+            sys.exit(1)
+        elif cmd == "close":
+            ids = sys.argv[2:]
+            if "S-FAIL" in ids:
+                print(json.dumps({"ok": False, "closed": [], "not_found": [], "errors": {"S-FAIL": "blocked"}}))
+                sys.exit(0)
+            print(json.dumps({"ok": True, "closed": ids, "not_found": [], "errors": {}}))
+    """))
+    broken_list_helper.chmod(0o755)
+    fast_env = {**base_env, "CLOSE_TAB_ITERM_HELPER": str(broken_list_helper)}
+    (state_dir / "S-FAST.close.json").write_text(json.dumps({"session_id": "S-FAST", "delay": 0}))
+    r_fast_ok = subprocess.run([sys.executable, str(BIN), "--session", "S-FAST", "--delay", "0", "--json"], env=fast_env, capture_output=True, text=True)
+    r_fast_fail = subprocess.run([sys.executable, str(BIN), "--session", "S-FAIL", "--delay", "0", "--json"], env={**fast_env, "ITERM_SESSION_ID": "w0t0p0:S-FAIL"}, capture_output=True, text=True)
+    check("direct --session fast-path succeeds even when list fails (clearing .close.json) and exits 1 preserving .close.json when close fails",
+          r_fast_ok.returncode == 0 and not (state_dir / "S-FAST.close.json").exists()
+          and r_fast_fail.returncode == 1 and (state_dir / "S-FAIL.close.json").is_file(),
+          {"ok_rc": r_fast_ok.returncode, "fail_rc": r_fast_fail.returncode, "fail_marker": (state_dir / "S-FAIL.close.json").is_file()})
+
+    # 9. Send & interrupt mode: helper coroutine order + CLI (--session, --title, --interrupt, missing, ambiguous, AppleScript fallback)
+    import asyncio
+    import types
+
+    sent_calls: list[tuple[str, str]] = []
+
+    class _FakeSession:
+        def __init__(self, sid: str) -> None:
+            self.session_id = sid
+
+        async def async_send_text(self, text: str) -> None:
+            sent_calls.append((self.session_id, text))
+
+    class _FakeApp:
+        def __init__(self, sessions: list[_FakeSession]) -> None:
+            self._sessions = {s.session_id: s for s in sessions}
+            self.windows = [types.SimpleNamespace(tabs=[types.SimpleNamespace(sessions=sessions)])]
+
+        def get_session_by_id(self, sid: str):
+            return self._sessions.get(sid)
+
+    fake_iterm2 = types.ModuleType("iterm2")
+    fake_app = _FakeApp([_FakeSession("11111111-2222-3333-4444-555555555555")])
+
+    async def _fake_get_app(_conn):
+        return fake_app
+
+    fake_iterm2.async_get_app = _fake_get_app
+    with mock.patch.dict(sys.modules, {"iterm2": fake_iterm2}):
+        h_loader = importlib.machinery.SourceFileLoader("iterm_close_sessions", str(HELPER))
+        h_spec = importlib.util.spec_from_loader(h_loader.name, h_loader)
+        h_mod = importlib.util.module_from_spec(h_spec)
+        h_loader.exec_module(h_mod)
+
+        import io
+        # 9a. With interrupt=True -> Escape first, then text, then CR
+        sent_calls.clear()
+        buf1 = io.StringIO()
+        with mock.patch("sys.stdout", buf1):
+            asyncio.run(h_mod._send(None, "11111111-2222-3333-4444-555555555555", "switch to *.cno", True, 0.0))
+        j1 = json.loads(buf1.getvalue())
+        calls_int = list(sent_calls)
+
+        # 9b. Without interrupt -> text then CR only (no Escape)
+        sent_calls.clear()
+        buf2 = io.StringIO()
+        with mock.patch("sys.stdout", buf2):
+            asyncio.run(h_mod._send(None, "11111111-2222-3333-4444-555555555555", "check cno", False, 0.0))
+        j2 = json.loads(buf2.getvalue())
+        calls_plain = list(sent_calls)
+
+        # 9c. Missing session -> ok:False, not_found:True, zero writes
+        sent_calls.clear()
+        buf3 = io.StringIO()
+        with mock.patch("sys.stdout", buf3):
+            asyncio.run(h_mod._send(None, "99999999-2222-3333-4444-555555555555", "hello", True, 0.0))
+        j3 = json.loads(buf3.getvalue())
+        calls_miss = list(sent_calls)
+
+    check("lib/iterm-close-sessions _send sends Escape before text+CR with --interrupt, text+CR only without, and errors on missing session",
+          j1.get("ok") is True and calls_int == [("11111111-2222-3333-4444-555555555555", "\x1b"), ("11111111-2222-3333-4444-555555555555", "switch to *.cno"), ("11111111-2222-3333-4444-555555555555", "\r")]
+          and j2.get("ok") is True and calls_plain == [("11111111-2222-3333-4444-555555555555", "check cno"), ("11111111-2222-3333-4444-555555555555", "\r")]
+          and j3.get("ok") is False and j3.get("not_found") is True and calls_miss == [],
+          {"j1": j1, "calls_int": calls_int, "j2": j2, "calls_plain": calls_plain, "j3": j3, "calls_miss": calls_miss})
+
+    # 9d. CLI send mode end-to-end with mocked helper
+    send_log = tp / "sent.jsonl"
+    send_sessions = [
+        {"session_id": "11111111-2222-3333-4444-555555555555", "tty": "", "name": "antigravity", "title": "brian mix", "path": "/tmp/brian", "screen_tail": ">"},
+        {"session_id": "22222222-2222-3333-4444-555555555555", "tty": "", "name": "antigravity", "title": "continuo hall", "path": "/tmp/cno", "screen_tail": ">"},
+        {"session_id": "33333333-2222-3333-4444-555555555555", "tty": "", "name": "antigravity", "title": "continuo mix-verify", "path": "/tmp/cno", "screen_tail": ">"},
+    ]
+    send_sessions_file = tp / "send-sessions.json"
+    send_sessions_file.write_text(json.dumps(send_sessions))
+    send_helper = tp / "fake-send-helper"
+    send_helper.write_text("#!/usr/bin/env python3\n" + textwrap.dedent(f"""\
+        import json, sys
+        from pathlib import Path
+        sf = Path({str(send_sessions_file)!r})
+        sl = Path({str(send_log)!r})
+        cmd = sys.argv[1]
+        if cmd == "list":
+            print(sf.read_text())
+        elif cmd == "send":
+            sid = sys.argv[2]
+            interrupt = "--interrupt" in sys.argv[3:]
+            text = sys.stdin.read() if "--stdin" in sys.argv[3:] else ""
+            known = {{s["session_id"] for s in json.loads(sf.read_text())}}
+            if sid not in known:
+                print(json.dumps({{"ok": False, "not_found": True, "session_id": sid, "error": f"session {{sid}} not found"}}))
+                sys.exit(0)
+            with sl.open("a") as f:
+                f.write(json.dumps({{"session_id": sid, "interrupt": interrupt, "text": text}}) + "\\n")
+            print(json.dumps({{"ok": True, "session_id": sid, "interrupted": interrupt, "text_sent": bool(text)}}))
+    """))
+    send_helper.chmod(0o755)
+    send_env = {**base_env, "CLOSE_TAB_ITERM_HELPER": str(send_helper)}
+
+    r_s1 = subprocess.run([sys.executable, str(BIN), "--session", "11111111-2222-3333-4444-555555555555", "--interrupt", "--interrupt-delay=0", "--send=switch now", "--json"], env=send_env, capture_output=True, text=True)
+    r_s2 = subprocess.run([sys.executable, str(BIN), "--title", "brian mix", "--send=- check cno", "--json"], env=send_env, capture_output=True, text=True)
+    r_s_miss = subprocess.run([sys.executable, str(BIN), "--session", "99999999-2222-3333-4444-555555555555", "--send=hello", "--json"], env=send_env, capture_output=True, text=True)
+    r_s_notitle = subprocess.run([sys.executable, str(BIN), "--title", "does-not-exist", "--send=hello", "--json"], env=send_env, capture_output=True, text=True)
+    r_s_ambig = subprocess.run([sys.executable, str(BIN), "--title", "continuo", "--send=hello", "--json"], env=send_env, capture_output=True, text=True)
+    logged_sends = [json.loads(ln) for ln in send_log.read_text().splitlines() if ln.strip()]
+    check("CLI --send/--interrupt targets UUID or unique title, handles leading-dash text, and rejects missing/ambiguous targets",
+          r_s1.returncode == 0 and json.loads(r_s1.stdout).get("ok") is True and json.loads(r_s1.stdout).get("interrupt") is True
+          and r_s2.returncode == 0 and json.loads(r_s2.stdout).get("ok") is True and json.loads(r_s2.stdout).get("interrupt") is False
+          and r_s_miss.returncode == 1 and json.loads(r_s_miss.stdout).get("ok") is False
+          and r_s_notitle.returncode == 1 and json.loads(r_s_notitle.stdout).get("ok") is False
+          and r_s_ambig.returncode == 1 and json.loads(r_s_ambig.stdout).get("ok") is False and "ambiguous" in json.loads(r_s_ambig.stdout).get("error", "")
+          and logged_sends == [
+              {"session_id": "11111111-2222-3333-4444-555555555555", "interrupt": True, "text": "switch now"},
+              {"session_id": "11111111-2222-3333-4444-555555555555", "interrupt": False, "text": "- check cno"},
+          ],
+          {"s1": r_s1.stdout, "s2": r_s2.stdout, "miss": r_s_miss.stdout, "ambig": r_s_ambig.stdout, "logged": logged_sends})
+
+    # 9e. AppleScript send fallback (verifies Escape flag + temp file cleanup + not found control)
+    as_calls = []
+
+    def _fake_osascript(cmd, **kw):
+        sid_arg, int_arg, delay_arg, path_arg = cmd[3], cmd[4], cmd[5], cmd[6]
+        body = Path(path_arg).read_text(encoding="utf-8") if path_arg else ""
+        as_calls.append({"sid": sid_arg, "interrupt": int_arg, "delay": delay_arg, "text": body, "path": path_arg})
+        out = "sent" if sid_arg == "S-AS-OK" else "not found"
+        return types.SimpleNamespace(returncode=0, stdout=out + "\n", stderr="")
+
+    with mock.patch.object(ct, "is_iterm_running", return_value=True), \
+         mock.patch.object(ct, "iterm_helper_path", return_value=None), \
+         mock.patch.object(ct.subprocess, "run", side_effect=_fake_osascript):
+        r_as_ok = ct.send_session_now("S-AS-OK", "hello from applescript", interrupt=True, interrupt_delay=0.25, env={})
+        r_as_miss = ct.send_session_now("S-AS-MISS", "hello", interrupt=False, interrupt_delay=0.0, env={})
+    check("FALLBACK: AppleScript send passes interrupt flag + UTF-8 message file, cleans up temp file, and errors on missing session",
+          r_as_ok.get("ok") is True and r_as_ok.get("method") == "applescript"
+          and r_as_miss.get("ok") is False and r_as_miss.get("not_found") is True
+          and len(as_calls) == 2
+          and as_calls[0]["interrupt"] == "1" and as_calls[0]["text"] == "hello from applescript"
+          and as_calls[1]["interrupt"] == "0"
+          and not Path(as_calls[0]["path"]).exists(),
+          {"ok": r_as_ok, "miss": r_as_miss, "calls": as_calls})
 
 sys.exit(1 if failures else 0)

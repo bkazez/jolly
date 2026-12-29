@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""Bidirectional tests for lib/worker_rollover.py and `board worker run`."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "lib"))
+import worker_rollover  # noqa: E402
+
+
+def load_board():
+    loader = importlib.machinery.SourceFileLoader("board_mod_rollover", str(REPO / "bin" / "board"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class RolloverDecisionTests(unittest.TestCase):
+    def test_spawn_when_not_running(self):
+        d = worker_rollover.decide_worker_action(
+            {"running": False},
+            expected_dir="/tmp/tournee",
+            expected_tool="agy",
+        )
+        self.assertEqual(d["action"], "spawn")
+        self.assertEqual(d["reason"], "not_running")
+        self.assertIsNone(d["expected_reuse_cost"])
+        self.assertGreater(d["expected_fresh_cost"], 0)
+
+    def test_rollover_when_exited(self):
+        d = worker_rollover.decide_worker_action(
+            {"running": True, "exited": True, "cwd": "/tmp/tournee", "tool": "agy"},
+            expected_dir="/tmp/tournee",
+        )
+        self.assertEqual(d["action"], "rollover")
+        self.assertEqual(d["reason"], "exited")
+
+    def test_busy_never_kills_active_worker(self):
+        # Even if context is huge or idle is high, a mid-turn worker is never killed.
+        d = worker_rollover.decide_worker_action(
+            {
+                "running": True,
+                "exited": False,
+                "busy": True,
+                "cwd": "/tmp/tournee",
+                "tool": "agy",
+                "context_tokens": 500_000,
+                "idle_sec": 30_000,
+            },
+            expected_dir="/tmp/tournee",
+        )
+        self.assertEqual(d["action"], "reuse")
+        self.assertEqual(d["reason"], "busy_reuse")
+
+    def test_cwd_and_tool_mismatch_rollover(self):
+        d_cwd = worker_rollover.decide_worker_action(
+            {"running": True, "cwd": "/tmp/other", "tool": "agy", "context_tokens": 40_000, "idle_sec": 60},
+            expected_dir="/tmp/tournee",
+        )
+        self.assertEqual(d_cwd["action"], "rollover")
+        self.assertEqual(d_cwd["reason"], "cwd_mismatch")
+
+        d_tool = worker_rollover.decide_worker_action(
+            {"running": True, "cwd": "/tmp/tournee", "tool": "claude", "context_tokens": 40_000, "idle_sec": 60},
+            expected_dir="/tmp/tournee",
+            expected_tool="agy",
+        )
+        self.assertEqual(d_tool["action"], "rollover")
+        self.assertEqual(d_tool["reason"], "tool_mismatch")
+
+    def test_agy_hot_cache_small_context_reuses_and_bloated_rolls_over(self):
+        # Bidirectional: hot cache (5m idle) + small context (55k vs 35k base) -> reuse cheaper.
+        d_reuse = worker_rollover.decide_worker_action(
+            {
+                "running": True,
+                "cwd": "/tmp/tournee",
+                "tool": "agy",
+                "context_tokens": 55_000,
+                "base_tokens": 35_000,
+                "idle_sec": 300,
+            },
+            expected_dir="/tmp/tournee",
+            expected_tool="agy",
+            expected_turns=6,
+        )
+        self.assertEqual(d_reuse["action"], "reuse")
+        self.assertEqual(d_reuse["reason"], "cache_warm_cheaper")
+        self.assertLess(d_reuse["expected_reuse_cost"], d_reuse["expected_fresh_cost"])
+        self.assertGreater(d_reuse["savings_pct"], 25.0)
+
+        # Flip context to 140k at the SAME 5m idle -> fresh is cheaper -> rollover.
+        d_roll = worker_rollover.decide_worker_action(
+            {
+                "running": True,
+                "cwd": "/tmp/tournee",
+                "tool": "agy",
+                "context_tokens": 140_000,
+                "base_tokens": 35_000,
+                "idle_sec": 300,
+            },
+            expected_dir="/tmp/tournee",
+            expected_tool="agy",
+            expected_turns=6,
+        )
+        self.assertEqual(d_roll["action"], "rollover")
+        self.assertEqual(d_roll["reason"], "fresh_cheaper")
+        self.assertGreater(d_roll["expected_reuse_cost"], d_roll["expected_fresh_cost"])
+
+    def test_agy_cold_cache_or_stale_age_rolls_over(self):
+        # 45m idle (p_hit=0.43) at 70k ctx -> fresh wins.
+        d_lukewarm = worker_rollover.decide_worker_action(
+            {
+                "running": True,
+                "cwd": "/tmp/tournee",
+                "tool": "agy",
+                "context_tokens": 70_000,
+                "base_tokens": 35_000,
+                "idle_sec": 2700,
+            },
+            expected_dir="/tmp/tournee",
+            expected_tool="agy",
+            expected_turns=6,
+        )
+        self.assertEqual(d_lukewarm["action"], "rollover")
+        self.assertEqual(d_lukewarm["reason"], "fresh_cheaper")
+
+        # Overnight 16h idle even with tiny context -> stale_cache rollover.
+        d_stale = worker_rollover.decide_worker_action(
+            {
+                "running": True,
+                "cwd": "/tmp/tournee",
+                "tool": "agy",
+                "context_tokens": 36_000,
+                "base_tokens": 35_000,
+                "idle_sec": 16 * 3600,
+            },
+            expected_dir="/tmp/tournee",
+            expected_tool="agy",
+        )
+        self.assertEqual(d_stale["action"], "rollover")
+        self.assertEqual(d_stale["reason"], "stale_cache")
+
+    def test_claude_1h_vs_5m_ttl_bidirectional(self):
+        # 45m idle on Claude 1h cache -> hot hit (p_hit=1.0) -> reuse beats fresh!
+        d_1h = worker_rollover.decide_worker_action(
+            {
+                "running": True,
+                "cwd": "/tmp/tournee",
+                "tool": "claude",
+                "context_tokens": 85_000,
+                "base_tokens": 60_000,
+                "idle_sec": 2700,
+                "cache_ttl_sec": 3600,
+            },
+            expected_dir="/tmp/tournee",
+            expected_tool="claude",
+            expected_turns=6,
+        )
+        self.assertEqual(d_1h["action"], "reuse")
+        self.assertEqual(d_1h["cache_hit_prob"], 1.0)
+
+        # Same 45m idle on Claude 5m cache -> expired (p_hit=0.0) -> rollover!
+        d_5m = worker_rollover.decide_worker_action(
+            {
+                "running": True,
+                "cwd": "/tmp/tournee",
+                "tool": "claude",
+                "context_tokens": 85_000,
+                "base_tokens": 60_000,
+                "idle_sec": 2700,
+                "cache_ttl_sec": 300,
+            },
+            expected_dir="/tmp/tournee",
+            expected_tool="claude",
+            expected_turns=6,
+        )
+        self.assertEqual(d_5m["action"], "rollover")
+        self.assertEqual(d_5m["cache_hit_prob"], 0.0)
+        self.assertEqual(d_5m["reason"], "fresh_cheaper")
+
+    def test_hard_context_cap_forces_rollover(self):
+        d = worker_rollover.decide_worker_action(
+            {
+                "running": True,
+                "cwd": "/tmp/tournee",
+                "tool": "agy",
+                "context_tokens": 310_000,
+                "base_tokens": 35_000,
+                "idle_sec": 10,
+            },
+            expected_dir="/tmp/tournee",
+            expected_tool="agy",
+            expected_turns=1,  # even for a 1-turn check, hard cap wins
+            max_context_tokens=300_000,
+        )
+        self.assertEqual(d["action"], "rollover")
+        self.assertEqual(d["reason"], "context_cap")
+
+    def test_read_transcript_usage_agy_and_claude(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t_agy = Path(tmp) / "transcript.jsonl"
+            t_agy.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "Morning"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-27T06:00:00Z", "input_tokens": 34000, "cache_read_tokens": 0}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-27T06:05:00Z", "input_tokens": 2500, "cache_read_tokens": 58000}),
+                ]) + "\n"
+            )
+            u_agy = worker_rollover.read_transcript_usage(t_agy, tool="agy")
+            self.assertEqual(u_agy["base_tokens"], 34000)
+            self.assertEqual(u_agy["context_tokens"], 60500)
+            self.assertIsNotNone(u_agy["last_turn_ts"])
+
+            t_cl = Path(tmp) / "sess.jsonl"
+            t_cl.write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "assistant",
+                        "timestamp": "2026-12-27T06:00:00Z",
+                        "message": {"usage": {"input_tokens": 10, "cache_creation_input_tokens": 62000, "cache_read_input_tokens": 0, "cache_creation": {"ephemeral_1h_input_tokens": 62000}}},
+                    }),
+                    json.dumps({
+                        "type": "assistant",
+                        "timestamp": "2026-12-27T06:10:00Z",
+                        "message": {"usage": {"input_tokens": 5, "cache_creation_input_tokens": 3000, "cache_read_input_tokens": 71000, "cache_creation": {"ephemeral_5m_input_tokens": 3000}}},
+                    }),
+                ]) + "\n"
+            )
+            u_cl = worker_rollover.read_transcript_usage(t_cl, tool="claude")
+            self.assertEqual(u_cl["base_tokens"], 62010)
+            self.assertEqual(u_cl["context_tokens"], 74005)
+            self.assertEqual(u_cl["cache_ttl_sec"], 300)
+
+    def test_decide_resume_action_bidirectional(self):
+        # Warm 208k context at 2m idle -> resumes (real Dover Beach #82 profile).
+        d_warm = worker_rollover.decide_resume_action(
+            session_id="24565a02-3a8b-44a2-af20-f03f263ca5ac",
+            tool="agy",
+            transcript_info={"context_tokens": 208_000, "base_tokens": 32_000, "idle_sec": 120, "transcript_path": "/tmp/t.jsonl"},
+            max_context_tokens=300_000,
+        )
+        self.assertEqual(d_warm["action"], "resume")
+        self.assertEqual(d_warm["reason"], "cache_warm_cheaper")
+
+        # Same 208k context at 90m idle (cold cache) -> falls back to fresh spawn.
+        d_cold = worker_rollover.decide_resume_action(
+            session_id="24565a02-3a8b-44a2-af20-f03f263ca5ac",
+            tool="agy",
+            transcript_info={"context_tokens": 208_000, "base_tokens": 32_000, "idle_sec": 5400, "transcript_path": "/tmp/t.jsonl"},
+            max_context_tokens=300_000,
+        )
+        self.assertEqual(d_cold["action"], "spawn_fresh")
+        self.assertEqual(d_cold["reason"], "fresh_cheaper")
+
+        # Over hard cap (347k >= 300k, real Silenzio #67 profile) even at 2m idle -> fresh fallback.
+        d_cap = worker_rollover.decide_resume_action(
+            session_id="e662583d-8f81-4486-8991-4273c2c3e883",
+            tool="agy",
+            transcript_info={"context_tokens": 347_000, "base_tokens": 49_000, "idle_sec": 120, "transcript_path": "/tmp/t2.jsonl"},
+            max_context_tokens=300_000,
+        )
+        self.assertEqual(d_cap["action"], "spawn_fresh")
+        self.assertEqual(d_cap["reason"], "context_cap")
+        self.assertEqual(d_cap["transcript_path"], "/tmp/t2.jsonl")
+
+        # Overnight stale (8h idle >= 4h cap) even at 60k -> fresh fallback.
+        d_stale = worker_rollover.decide_resume_action(
+            session_id="abc12345-0000-0000-0000-000000000000",
+            tool="agy",
+            transcript_info={"context_tokens": 60_000, "base_tokens": 35_000, "idle_sec": 8 * 3600, "transcript_path": "/tmp/t3.jsonl"},
+        )
+        self.assertEqual(d_stale["action"], "spawn_fresh")
+        self.assertEqual(d_stale["reason"], "stale_cache")
+
+        # Live idle worker with headroom -> reuse_live; live busy worker -> spawn_fresh (never clobber mid-turn).
+        d_live_idle = worker_rollover.decide_resume_action(
+            session_id="live-cid",
+            tool="agy",
+            transcript_info={"context_tokens": 90_000, "base_tokens": 35_000, "idle_sec": 60, "transcript_path": "/tmp/tl.jsonl"},
+            live_worker_state={"running": True, "exited": False, "busy": False},
+        )
+        self.assertEqual(d_live_idle["action"], "reuse_live")
+        self.assertEqual(d_live_idle["reason"], "live_worker_idle")
+
+        d_live_busy = worker_rollover.decide_resume_action(
+            session_id="live-cid",
+            tool="agy",
+            transcript_info={"context_tokens": 90_000, "base_tokens": 35_000, "idle_sec": 5, "transcript_path": "/tmp/tl.jsonl"},
+            live_worker_state={"running": True, "exited": False, "busy": True},
+        )
+        self.assertEqual(d_live_busy["action"], "spawn_fresh")
+        self.assertEqual(d_live_busy["reason"], "live_worker_busy")
+
+        # Missing session ID -> spawn_fresh.
+        d_miss = worker_rollover.decide_resume_action(session_id="", tool="agy")
+        self.assertEqual(d_miss["action"], "spawn_fresh")
+        self.assertEqual(d_miss["reason"], "missing_session_id")
+
+
+class BoardWorkerRunIntegrationTests(unittest.TestCase):
+    def _make_env_and_conn(self, tmp: Path):
+        bmod = load_board()
+        dbp = tmp / "board.db"
+        env_patch = {
+            "BOARD_DB": str(dbp),
+            "BOARD_HOST": "testhost",
+            "BOARD_NO_TMUX": "1",
+            "BOARD_NO_OPEN": "1",
+            "BOARD_NO_OS_SCAN": "1",
+        }
+        return bmod, dbp, env_patch
+
+    def test_run_worker_spawn_reuse_rollover_and_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workdir = root / "tournee"
+            workdir.mkdir()
+            bmod, dbp, env_patch = self._make_env_and_conn(root)
+            calls: list[tuple] = []
+
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                conn = bmod.connect()
+                try:
+                    def fake_spawn(c, *, name, directory, worktree_branch="", order_id=None, tool="agy", prompt="", prompt_file=""):
+                        calls.append(("spawn", name, order_id, prompt))
+                        if order_id is not None:
+                            with c:
+                                c.execute("UPDATE orders SET status = 'running', worker = ?, worktree = ?, host = ? WHERE id = ?",
+                                          (f"w-{name}", directory, "testhost", order_id))
+                        return {"name": name, "session": f"w-{name}", "cwd": directory, "tool": tool, "order_id": order_id}
+
+                    def fake_send(name, text):
+                        calls.append(("send", name, text))
+                        return f"w-{name}"
+
+                    def fake_kill(c, name):
+                        calls.append(("kill", name))
+                        return {"name": name, "session": f"w-{name}", "killed": True, "reopened_orders": [], "tabs": {}}
+
+                    with mock.patch.object(bmod, "spawn_tmux_worker", side_effect=fake_spawn), \
+                         mock.patch.object(bmod, "send_to_tmux_worker", side_effect=fake_send), \
+                         mock.patch.object(bmod, "kill_tmux_worker", side_effect=fake_kill), \
+                         mock.patch.object(bmod, "trigger_bg_sync"), \
+                         mock.patch.object(bmod, "refresh_html_snapshot"):
+
+                        # 1. Dry-run when not running: reports spawn, mutates ZERO orders/tmux.
+                        dry = bmod.run_worker(
+                            conn, name="tournee-morning", directory=str(workdir),
+                            room="tournee", order_title="Morning 1", prompt="FRESH", reuse_prompt="WARM",
+                            dry_run=True, inspected_state={"running": False},
+                        )
+                        self.assertTrue(dry["dry_run"])
+                        self.assertEqual(dry["action"], "spawn")
+                        self.assertEqual(calls, [])
+                        self.assertEqual(conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
+
+                        # 2. Live spawn: creates order #1 and spawns with fresh prompt.
+                        sp = bmod.run_worker(
+                            conn, name="tournee-morning", directory=str(workdir),
+                            room="tournee", order_title="Morning 1", deliverable="One next action",
+                            prompt="FRESH PROMPT", reuse_prompt="WARM PROMPT",
+                            inspected_state={"running": False},
+                        )
+                        self.assertEqual(sp["action"], "spawn")
+                        oid1 = sp["order_id"]
+                        self.assertIsNotNone(oid1)
+                        self.assertEqual(calls[-1], ("spawn", "tournee-morning", oid1, "FRESH PROMPT"))
+
+                        # 3. Warm reuse (small ctx, 5m idle): sends WARM PROMPT and keeps order #1 (no duplicate!).
+                        re_res = bmod.run_worker(
+                            conn, name="tournee-morning", directory=str(workdir),
+                            room="tournee", order_title="Morning 1",
+                            prompt="FRESH PROMPT", reuse_prompt="WARM PROMPT",
+                            inspected_state={
+                                "running": True, "exited": False, "busy": False,
+                                "cwd": str(workdir), "tool": "agy",
+                                "context_tokens": 50_000, "base_tokens": 35_000, "idle_sec": 300,
+                            },
+                        )
+                        self.assertEqual(re_res["action"], "reuse")
+                        self.assertEqual(re_res["reason"], "cache_warm_cheaper")
+                        self.assertEqual(re_res["order_id"], oid1)
+                        self.assertEqual(calls[-1], ("send", "tournee-morning", "WARM PROMPT"))
+                        self.assertEqual(conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 1)
+
+                        # 4. Rollover (stale 18h idle): cancels order #1, kills old worker, spawns fresh with order #2!
+                        ro = bmod.run_worker(
+                            conn, name="tournee-morning", directory=str(workdir),
+                            room="tournee", order_title="Morning 2",
+                            prompt="FRESH DAY 2", reuse_prompt="WARM DAY 2",
+                            inspected_state={
+                                "running": True, "exited": False, "busy": False,
+                                "cwd": str(workdir), "tool": "agy",
+                                "context_tokens": 75_000, "base_tokens": 35_000, "idle_sec": 18 * 3600,
+                            },
+                        )
+                        self.assertEqual(ro["action"], "rollover")
+                        self.assertEqual(ro["reason"], "stale_cache")
+                        self.assertEqual(ro["superseded_orders"], [oid1])
+                        self.assertNotEqual(ro["order_id"], oid1)
+                        st1 = conn.execute("SELECT status, note FROM orders WHERE id = ?", (oid1,)).fetchone()
+                        self.assertEqual(st1["status"], "cancelled")
+                        self.assertIn("stale_cache", st1["note"])
+                        self.assertEqual(calls[-2], ("kill", "tournee-morning"))
+                        self.assertEqual(calls[-1], ("spawn", "tournee-morning", ro["order_id"], "FRESH DAY 2"))
+                finally:
+                    conn.close()
+
+    def test_cli_dry_run_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workdir = root / "tournee"
+            workdir.mkdir()
+            env = {
+                **os.environ,
+                "BOARD_DB": str(root / "board.db"),
+                "BOARD_HOST": "testhost",
+                "BOARD_NO_TMUX": "1",
+                "BOARD_NO_OPEN": "1",
+                "BOARD_NO_OS_SCAN": "1",
+            }
+            res = subprocess.run(
+                [
+                    sys.executable, str(REPO / "bin" / "board"),
+                    "worker", "run", "tournee-morning",
+                    "--dir", str(workdir),
+                    "--room", "tournee",
+                    "--order-title", "Morning check",
+                    "--prompt", "Hello",
+                    "--dry-run", "--json",
+                ],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            payload = json.loads(res.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["dry_run"])
+            self.assertEqual(payload["action"], "spawn")
+            self.assertEqual(payload["session"], "w-tournee-morning")
+
+
+if __name__ == "__main__":
+    unittest.main()

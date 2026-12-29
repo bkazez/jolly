@@ -3,14 +3,16 @@
 # requires-python = ">=3.11"
 # dependencies = ["iterm2"]
 # ///
-"""List or force-close iTerm2 sessions via the native Python API (zero confirmation).
+"""List, send text/interrupt, or force-close iTerm2 sessions via the native Python API.
 
 Usage:
   iterm-close-sessions list
   iterm-close-sessions close <session-uuid>...
+  iterm-close-sessions send <session-uuid> [--interrupt] [--interrupt-delay SEC] [--stdin | --text TEXT]
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 
@@ -90,9 +92,53 @@ async def _close(connection, session_ids: list[str]) -> None:
     print(json.dumps({"ok": not errors, "closed": closed, "not_found": not_found, "errors": errors}))
 
 
+def _find_session(app, session_id: str):
+    sess = app.get_session_by_id(session_id)
+    if sess is not None:
+        return sess
+    want = session_id.lower()
+    for win in app.windows:
+        for tab in win.tabs:
+            for s in tab.sessions:
+                if (s.session_id or "").lower() == want:
+                    return s
+    return None
+
+
+async def _send(connection, session_id: str, text: str, interrupt: bool, interrupt_delay: float) -> None:
+    app = await iterm2.async_get_app(connection)
+    sess = _find_session(app, session_id)
+    if sess is None:
+        print(json.dumps({
+            "ok": False,
+            "not_found": True,
+            "session_id": session_id,
+            "error": f"session {session_id} not found",
+        }))
+        return
+    try:
+        if interrupt:
+            await sess.async_send_text("\x1b")
+            if interrupt_delay > 0:
+                await asyncio.sleep(interrupt_delay)
+        if text:
+            await sess.async_send_text(text)
+            await asyncio.sleep(0.1)
+            await sess.async_send_text("\r")
+        print(json.dumps({
+            "ok": True,
+            "session_id": sess.session_id,
+            "interrupted": interrupt,
+            "text_sent": bool(text),
+            "chars": len(text),
+        }))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "session_id": session_id, "error": str(exc)}))
+
+
 def main() -> int:
     if len(sys.argv) < 2:
-        sys.stderr.write("usage: iterm-close-sessions list | close <session-uuid>...\n")
+        sys.stderr.write("usage: iterm-close-sessions list | close <session-uuid>... | send <session-uuid> [--interrupt] [--interrupt-delay SEC] [--stdin | --text TEXT]\n")
         return 2
     cmd = sys.argv[1]
     if cmd == "list":
@@ -104,6 +150,40 @@ def main() -> int:
             print(json.dumps({"ok": True, "closed": [], "not_found": [], "errors": {}}))
             return 0
         iterm2.run_until_complete(lambda conn: _close(conn, ids))
+        return 0
+    if cmd == "send":
+        if len(sys.argv) < 3:
+            sys.stderr.write("usage: iterm-close-sessions send <session-uuid> [--interrupt] [--interrupt-delay SEC] [--stdin | --text TEXT]\n")
+            return 2
+        sid = sys.argv[2].split(":", 1)[-1].strip()
+        interrupt = False
+        interrupt_delay = 0.4
+        use_stdin = False
+        text = ""
+        i = 3
+        while i < len(sys.argv):
+            arg = sys.argv[i]
+            if arg == "--interrupt":
+                interrupt = True
+            elif arg == "--stdin":
+                use_stdin = True
+            elif arg.startswith("--interrupt-delay="):
+                interrupt_delay = max(0.0, float(arg.split("=", 1)[1]))
+            elif arg == "--interrupt-delay" and i + 1 < len(sys.argv):
+                i += 1
+                interrupt_delay = max(0.0, float(sys.argv[i]))
+            elif arg.startswith("--text="):
+                text = arg.split("=", 1)[1]
+            elif arg == "--text" and i + 1 < len(sys.argv):
+                i += 1
+                text = sys.argv[i]
+            else:
+                text = arg
+            i += 1
+        if use_stdin:
+            text = sys.stdin.read()
+        text = text.rstrip("\r\n")
+        iterm2.run_until_complete(lambda conn: _send(conn, sid, text, interrupt, interrupt_delay))
         return 0
     sys.stderr.write(f"unknown subcommand: {cmd}\n")
     return 2

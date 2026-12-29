@@ -1,0 +1,1084 @@
+"""Deterministic hourly fleet & performance watchdog (`board watchdog`).
+
+Runs zero LLM calls when healthy: computes Mix CI speed/RTF/profile_json metrics,
+order velocity & stalls, ops-cno-worker & AC laptop utilization, stale simq heavy
+jobs, homebase disk free space, and cno version drift. Persists every snapshot in
+SQLite (`watchdog_runs`), runs safe deterministic remediations under `--act`, and
+posts a deduplicated alert to `@overlord` ONLY when a real threshold trips.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import statistics
+import subprocess
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import disk_hygiene
+import mix_ci
+
+WATCHDOG_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS watchdog_runs (
+    uid               TEXT PRIMARY KEY,
+    host              TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    checked_at        TEXT NOT NULL,
+    ci_median_s       REAL,
+    ci_p95_s          REAL,
+    ci_median_rtf     REAL,
+    ci_slowest_slug   TEXT NOT NULL DEFAULT '',
+    ci_slowest_s      REAL,
+    ci_top_phase      TEXT NOT NULL DEFAULT '',
+    orders_done_24h   INTEGER NOT NULL DEFAULT 0,
+    orders_stalled    INTEGER NOT NULL DEFAULT 0,
+    ops_cpu_pct       INTEGER,
+    ops_idle_flagged  INTEGER NOT NULL DEFAULT 0,
+    simq_stale_count  INTEGER NOT NULL DEFAULT 0,
+    disk_free_gb      REAL,
+    cno_drift_min     REAL,
+    findings_count    INTEGER NOT NULL DEFAULT 0,
+    findings_json     TEXT NOT NULL DEFAULT '[]',
+    actions_json      TEXT NOT NULL DEFAULT '[]',
+    metrics_json      TEXT NOT NULL DEFAULT '{}',
+    alert_post_id     INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_watchdog_runs_checked ON watchdog_runs(checked_at DESC);
+"""
+
+# Deterministic thresholds (plain, auditable defaults)
+DEFAULT_CI_STAGE_A_BUDGET_S = 120.0
+DEFAULT_CI_STAGE_A_SEVERE_S = 300.0
+DEFAULT_CI_REGRESSION_RATIO = 2.0
+DEFAULT_CI_REGRESSION_MIN_S = 30.0
+DEFAULT_ORDER_STALL_HOURS = 2.0
+DEFAULT_OPEN_ORDER_QUEUE_MIN = 15.0
+DEFAULT_OPS_IDLE_CPU_PCT = 15
+DEFAULT_SIMQ_STALE_MIN = 45.0
+DEFAULT_HOMEBASE_MIN_DISK_GB = 22.0
+DEFAULT_CNO_DRIFT_MIN = 30.0
+DEFAULT_ALERT_DEDUP_HOURS = 4.0
+
+_SEV_RANK = {"ok": 0, "warn": 1, "degraded": 2}
+_PROFILE_IGNORE_KEYS = frozenset({"total_s", "wall_s", "elapsed_s", "span_s", "audio_s", "rtf"})
+_CI_PROC_RE = re.compile(
+    r"^\s*(?:(?:\S*/)?python\d*(?:\.\d+)?\s+)?(?:\S*/)?board\s+ci\s+(?:run|tick)\b",
+    re.I,
+)
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    s = (ts or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _percentile(vals: list[float], pct: float) -> float | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    if len(s) == 1:
+        return s[0]
+    k = (len(s) - 1) * (pct / 100.0)
+    lo = int(k)
+    hi = min(len(s) - 1, lo + 1)
+    frac = k - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+def ensure_watchdog_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(WATCHDOG_SCHEMA_SQL)
+    conn.commit()
+
+
+def _extract_profile_info(raw: Any) -> tuple[float | None, dict[str, float]]:
+    """Gracefully parse ci_runs.profile_json (supporting #181 dict/list/flat shapes)."""
+    if not raw:
+        return None, {}
+    obj = raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None, {}
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            return None, {}
+    if not isinstance(obj, dict):
+        return None, {}
+
+    wall_s: float | None = None
+    for k in ("wall_s", "total_s", "elapsed_s"):
+        v = obj.get(k)
+        if isinstance(v, (int, float)) and v > 0:
+            wall_s = float(v)
+            break
+
+    phases: dict[str, float] = {}
+    raw_phases = obj.get("phases")
+    if isinstance(raw_phases, dict):
+        for k, v in raw_phases.items():
+            pname = str(k)[:-2] if str(k).endswith("_s") else str(k)
+            if isinstance(v, (int, float)) and v >= 0:
+                phases[pname] = float(v)
+            elif isinstance(v, dict):
+                for sk in ("wall_s", "elapsed_s", "s", "seconds", "duration_s"):
+                    sv = v.get(sk)
+                    if isinstance(sv, (int, float)) and sv >= 0:
+                        phases[pname] = float(sv)
+                        break
+    elif isinstance(raw_phases, list):
+        for item in raw_phases:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("phase") or "").strip()
+            if not name:
+                continue
+            for sk in ("wall_s", "elapsed_s", "s", "seconds", "duration_s"):
+                sv = item.get(sk)
+                if isinstance(sv, (int, float)) and sv >= 0:
+                    phases[name] = float(sv)
+                    break
+
+    # Also support flat numeric *_s keys on top-level profile dict
+    if not phases:
+        for k, v in obj.items():
+            if k in _PROFILE_IGNORE_KEYS:
+                continue
+            if k.endswith("_s") and isinstance(v, (int, float)) and v >= 0:
+                phases[k[:-2]] = float(v)
+
+    if wall_s is None and phases:
+        tot = sum(phases.values())
+        if tot > 0:
+            wall_s = tot
+    return wall_s, phases
+
+
+def analyze_ci_performance(
+    conn: sqlite3.Connection,
+    *,
+    now_dt: datetime,
+    window_hours: float = 72.0,
+    budget_s: float = DEFAULT_CI_STAGE_A_BUDGET_S,
+    severe_s: float = DEFAULT_CI_STAGE_A_SEVERE_S,
+    regression_ratio: float = DEFAULT_CI_REGRESSION_RATIO,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Compute Stage A Mix CI wall-time median/p95, RTF, top profile_json phase, and regressions."""
+    mix_ci.ensure_ci_schema(conn)
+    run_cols = {r[1] for r in conn.execute("PRAGMA table_info(ci_runs)").fetchall()}
+    has_profile_col = "profile_json" in run_cols
+    cutoff_iso = (now_dt - timedelta(hours=window_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    sel_prof = ", r.profile_json" if has_profile_col else ""
+    rows = conn.execute(
+        f"""SELECT r.uid, r.project_slug, r.stage, r.status, r.runner_host, r.cno_sha, r.cno_build,
+                   r.started_at, r.finished_at, p.stage_a_from_s, p.stage_a_to_s{sel_prof}
+            FROM ci_runs r
+            LEFT JOIN ci_projects p ON p.slug = r.project_slug
+            WHERE r.stage = 'a' AND r.status IN ('pass', 'fail')
+              AND r.started_at != '' AND r.finished_at != ''
+              AND r.started_at >= ?
+            ORDER BY r.started_at DESC
+            LIMIT 120""",
+        (cutoff_iso,),
+    ).fetchall()
+
+    by_slug: dict[str, list[dict[str, Any]]] = {}
+    all_walls: list[float] = []
+    all_rtfs: list[float] = []
+    phase_samples: dict[str, list[float]] = {}
+    any_profile = False
+
+    for row in rows:
+        rd = dict(row)
+        prof_wall, phases = _extract_profile_info(rd.get("profile_json") if has_profile_col else None)
+        if phases or prof_wall is not None:
+            any_profile = True
+        wall_s = prof_wall
+        if wall_s is None:
+            t0 = _parse_iso(rd.get("started_at"))
+            t1 = _parse_iso(rd.get("finished_at"))
+            if t0 and t1:
+                dt_s = (t1 - t0).total_seconds()
+                if dt_s > 0.5:
+                    wall_s = dt_s
+        if wall_s is None or wall_s <= 0:
+            continue
+        f_s = rd.get("stage_a_from_s")
+        t_s = rd.get("stage_a_to_s")
+        span_s = float(t_s - f_s) if (isinstance(f_s, (int, float)) and isinstance(t_s, (int, float)) and t_s > f_s) else 30.0
+        rtf = wall_s / max(1.0, span_s)
+        slug = str(rd.get("project_slug") or "")
+        entry = {
+            "uid": rd["uid"],
+            "slug": slug,
+            "status": rd["status"],
+            "runner_host": rd.get("runner_host") or "",
+            "wall_s": round(wall_s, 2),
+            "span_s": round(span_s, 1),
+            "rtf": round(rtf, 2),
+            "phases": {k: round(v, 2) for k, v in phases.items()},
+            "top_phase": max(phases.items(), key=lambda kv: kv[1])[0] if phases else "",
+            "started_at": rd["started_at"],
+        }
+        by_slug.setdefault(slug, []).append(entry)
+        all_walls.append(wall_s)
+        all_rtfs.append(rtf)
+        for pk, pv in phases.items():
+            phase_samples.setdefault(pk, []).append(pv)
+
+    # Latest run per project for budget/slowest/regression checks
+    latest_per_slug = {slug: items[0] for slug, items in by_slug.items() if items}
+    median_s = round(statistics.median(all_walls), 1) if all_walls else None
+    p95_s = round(_percentile(all_walls, 95.0), 1) if all_walls else None
+    median_rtf = round(statistics.median(all_rtfs), 2) if all_rtfs else None
+
+    slowest_slug = ""
+    slowest_s: float | None = None
+    if latest_per_slug:
+        slowest_item = max(latest_per_slug.values(), key=lambda x: x["wall_s"])
+        slowest_slug = slowest_item["slug"]
+        slowest_s = slowest_item["wall_s"]
+
+    top_phase = ""
+    phase_summary: dict[str, dict[str, float]] = {}
+    for pk, vals in phase_samples.items():
+        phase_summary[pk] = {
+            "median_s": round(statistics.median(vals), 2),
+            "max_s": round(max(vals), 2),
+        }
+    if phase_summary:
+        top_phase = max(phase_summary.items(), key=lambda kv: kv[1]["median_s"])[0]
+
+    findings: list[dict[str, Any]] = []
+    regressions: list[dict[str, Any]] = []
+    over_budget: list[dict[str, Any]] = []
+
+    for slug, items in sorted(by_slug.items()):
+        latest = items[0]
+        if len(items) >= 2:
+            prior_walls = [it["wall_s"] for it in items[1:]]
+            prior_med = statistics.median(prior_walls)
+            if prior_med > 0 and latest["wall_s"] >= DEFAULT_CI_REGRESSION_MIN_S and (latest["wall_s"] / prior_med) > regression_ratio:
+                regressions.append({
+                    "slug": slug,
+                    "latest_s": latest["wall_s"],
+                    "prior_median_s": round(prior_med, 1),
+                    "ratio": round(latest["wall_s"] / prior_med, 2),
+                    "top_phase": latest["top_phase"],
+                })
+        if latest["wall_s"] > budget_s:
+            over_budget.append({
+                "slug": slug,
+                "wall_s": latest["wall_s"],
+                "rtf": latest["rtf"],
+                "top_phase": latest["top_phase"],
+            })
+
+    over_budget.sort(key=lambda x: -x["wall_s"])
+    if regressions:
+        desc = ", ".join(
+            f"{r['slug']} {r['latest_s']:.0f}s vs {r['prior_median_s']:.0f}s ({r['ratio']:.1f}×"
+            + (f", phase={r['top_phase']}" if r["top_phase"] else "")
+            + ")"
+            for r in regressions[:4]
+        )
+        findings.append({
+            "code": "ci_runtime_regression",
+            "severity": "degraded",
+            "summary": f"Mix CI Stage A regressed >{regression_ratio:.0f}×: {desc}",
+            "details": {"regressions": regressions},
+        })
+
+    if over_budget:
+        max_w = over_budget[0]["wall_s"]
+        sev = "degraded" if (max_w > severe_s or any_profile) else "warn"
+        top_str = ", ".join(
+            f"{x['slug']} {x['wall_s']:.0f}s ({x['rtf']:.1f}× RT"
+            + (f", {x['top_phase']}" if x["top_phase"] else "")
+            + ")"
+            for x in over_budget[:4]
+        )
+        phase_note = f"; slowest phase: {top_phase} ({phase_summary[top_phase]['median_s']}s med)" if top_phase else ""
+        findings.append({
+            "code": "ci_budget_exceeded",
+            "severity": sev,
+            "summary": f"{len(over_budget)} Mix CI Stage A project(s) exceed {budget_s:.0f}s budget: {top_str}{phase_note}",
+            "details": {"budget_s": budget_s, "over_budget": over_budget[:10], "top_phase": top_phase},
+        })
+
+    metrics = {
+        "sample_count": len(all_walls),
+        "project_count": len(latest_per_slug),
+        "has_profile_json": any_profile,
+        "median_s": median_s,
+        "p95_s": p95_s,
+        "median_rtf": median_rtf,
+        "slowest_slug": slowest_slug,
+        "slowest_s": slowest_s,
+        "top_phase": top_phase,
+        "phases": phase_summary,
+        "over_budget_count": len(over_budget),
+        "regression_count": len(regressions),
+    }
+    return metrics, findings
+
+
+def analyze_orders(
+    conn: sqlite3.Connection,
+    *,
+    now_dt: datetime,
+    stall_hours: float = DEFAULT_ORDER_STALL_HOURS,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Measure 24h order delivery velocity and flag open/running orders stalled >2h."""
+    cutoff_24h = (now_dt - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    done_24h = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM orders WHERE status = 'delivered' AND COALESCE(NULLIF(delivered_at, ''), updated_at) >= ?",
+            (cutoff_24h,),
+        ).fetchone()[0]
+    )
+
+    active_rows = conn.execute(
+        """SELECT id, title, status, worker, host, room, post_id, eta_at, started_at, created_at, updated_at
+           FROM orders WHERE status IN ('open', 'running') ORDER BY id ASC"""
+    ).fetchall()
+
+    stalled: list[dict[str, Any]] = []
+    open_unassigned_ready: list[dict[str, Any]] = []
+    stall_sec = stall_hours * 3600.0
+
+    for row in active_rows:
+        o = dict(row)
+        oid = int(o["id"])
+        worker = str(o.get("worker") or "").strip()
+        eta_dt = _parse_iso(o.get("eta_at"))
+        # An active future ETA means the worker recently gave an honest estimate still in range
+        if eta_dt and eta_dt > now_dt:
+            continue
+
+        # Latest activity across order timestamps and any recent board post by worker or referencing #oid
+        ts_candidates = [
+            _parse_iso(o.get("updated_at")),
+            _parse_iso(o.get("started_at")),
+            _parse_iso(o.get("created_at")),
+        ]
+        if worker:
+            prow = conn.execute(
+                "SELECT MAX(created_at) FROM posts WHERE LOWER(author) = LOWER(?)",
+                (worker,),
+            ).fetchone()
+            if prow and prow[0]:
+                ts_candidates.append(_parse_iso(prow[0]))
+        valid_ts = [t for t in ts_candidates if t is not None]
+        last_act = max(valid_ts) if valid_ts else now_dt
+        idle_s = max(0.0, (now_dt - last_act).total_seconds())
+
+        if o["status"] == "open" and not worker:
+            created_dt = _parse_iso(o.get("created_at")) or last_act
+            q_min = max(0.0, (now_dt - created_dt).total_seconds() / 60.0)
+            if q_min >= DEFAULT_OPEN_ORDER_QUEUE_MIN:
+                open_unassigned_ready.append({"id": oid, "title": o["title"], "queued_min": round(q_min, 1)})
+
+        eta_overdue_s = (now_dt - eta_dt).total_seconds() if eta_dt else None
+        if idle_s > stall_sec and (eta_overdue_s is None or eta_overdue_s > 1800.0):
+            stalled.append({
+                "id": oid,
+                "title": str(o.get("title") or "")[:80],
+                "status": o["status"],
+                "worker": worker,
+                "idle_hours": round(idle_s / 3600.0, 2),
+                "eta_at": o.get("eta_at") or "",
+            })
+
+    findings: list[dict[str, Any]] = []
+    if stalled:
+        worst_h = max(s["idle_hours"] for s in stalled)
+        sev = "degraded" if (len(stalled) >= 2 or worst_h >= 4.0) else "warn"
+        brief = ", ".join(
+            f"#{s['id']} ({s['status']}" + (f" @{s['worker']}" if s["worker"] else "") + f", {s['idle_hours']:.1f}h idle)"
+            for s in stalled[:5]
+        )
+        findings.append({
+            "code": "orders_stalled",
+            "severity": sev,
+            "summary": f"{len(stalled)} open/running order(s) stalled >{stall_hours:.0f}h: {brief}",
+            "details": {"stalled": stalled},
+        })
+
+    metrics = {
+        "delivered_24h": done_24h,
+        "active_count": len(active_rows),
+        "open_count": sum(1 for r in active_rows if r["status"] == "open"),
+        "running_count": sum(1 for r in active_rows if r["status"] == "running"),
+        "stalled_count": len(stalled),
+        "stalled": stalled,
+        "open_unassigned_ready": open_unassigned_ready,
+    }
+    return metrics, findings
+
+
+def find_stale_ci_daemons(
+    *,
+    code_paths: list[Path] | None = None,
+    proc_list: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Detect running `board ci run` / `board ci tick` processes started before code on disk changed."""
+    paths = code_paths or [
+        Path(mix_ci.__file__).resolve(),
+        Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board",
+    ]
+    latest_mtime = 0.0
+    for p in paths:
+        with contextlib.suppress(OSError):
+            st = p.stat()
+            if st.st_mtime > latest_mtime:
+                latest_mtime = st.st_mtime
+    if latest_mtime <= 0:
+        return []
+
+    procs = proc_list
+    if procs is None:
+        procs = _scan_local_ci_processes()
+
+    stale: list[dict[str, Any]] = []
+    for pr in procs:
+        cmd = str(pr.get("command") or "")
+        if not _CI_PROC_RE.match(cmd):
+            continue
+        pid = int(pr.get("pid") or 0)
+        if pid <= 0 or pid == os.getpid():
+            continue
+        started_ts = pr.get("started_ts")
+        if isinstance(started_ts, (int, float)) and started_ts > 0 and started_ts < (latest_mtime - 2.0):
+            stale.append({
+                "pid": pid,
+                "started_ts": float(started_ts),
+                "code_mtime": float(latest_mtime),
+                "stale_by_min": round((latest_mtime - float(started_ts)) / 60.0, 1),
+                "command": cmd[:180],
+            })
+    return stale
+
+
+def _scan_local_ci_processes() -> list[dict[str, Any]]:
+    if os.environ.get("BOARD_NO_OS_SCAN") == "1":
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        res = subprocess.run(
+            ["ps", "-eo", "pid=,etime=,command="],
+            capture_output=True, text=True, timeout=5,
+        )
+        if res.returncode != 0:
+            return []
+        now_ts = time.time()
+        for raw in res.stdout.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            parts = line.split(None, 2)
+            if len(parts) < 3 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            etime_s = _parse_ps_etime(parts[1])
+            if etime_s is None:
+                continue
+            cmd = parts[2]
+            if _CI_PROC_RE.match(cmd):
+                out.append({"pid": pid, "started_ts": now_ts - etime_s, "command": cmd})
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return out
+
+
+def _parse_ps_etime(s: str) -> float | None:
+    """Parse ps etime format `[[DD-]HH:]MM:SS` into elapsed seconds."""
+    m = re.match(r"^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$", s.strip())
+    if not m:
+        return None
+    days = int(m.group(1) or 0)
+    hours = int(m.group(2) or 0)
+    mins = int(m.group(3) or 0)
+    secs = int(m.group(4) or 0)
+    return float(days * 86400 + hours * 3600 + mins * 60 + secs)
+
+
+def _check_gh_linux_arm64_active() -> bool | None:
+    if os.environ.get("BOARD_NO_CONTINUO") == "1" or os.environ.get("BOARD_NO_OS_SCAN") == "1":
+        return None
+    tool_repo = (os.environ.get("BOARD_CI_TOOL_REPO") or "").strip()
+    if not tool_repo:
+        return None
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [gh_bin, "run", "list", "-R", tool_repo, "-w", "linux-arm64-cli.yml", "-L", "3", "--json", "status"],
+            capture_output=True, text=True, timeout=8,
+        )
+        if res.returncode != 0:
+            return None
+        runs = json.loads(res.stdout or "[]")
+        return any(
+            str(r.get("status") or "").lower() in ("queued", "in_progress", "waiting", "pending")
+            for r in runs if isinstance(r, dict)
+        )
+    except Exception:
+        return None
+
+
+def _get_origin_commit_ts(continuo_dir: Path | None, ops_worker: dict[str, Any] | None) -> float | None:
+    if isinstance(ops_worker, dict):
+        orig = ops_worker.get("origin")
+        if isinstance(orig, dict) and isinstance(orig.get("commit_ts"), (int, float)):
+            return float(orig["commit_ts"])
+    cdir = continuo_dir or mix_ci.default_continuo_dir()
+    if cdir and (cdir / ".git").exists():
+        try:
+            r = subprocess.run(
+                ["git", "-C", str(cdir), "show", "-s", "--format=%ct", "origin/main"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if r.returncode == 0 and r.stdout.strip().isdigit():
+                return float(int(r.stdout.strip()))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def run_watchdog(
+    conn: sqlite3.Connection,
+    *,
+    local_host: str = "homebase",
+    active_work: dict[str, Any] | None = None,
+    cno_info: dict[str, Any] | None = None,
+    continuo_dir: Path | None = None,
+    now_dt: datetime | None = None,
+    ci_budget_s: float = DEFAULT_CI_STAGE_A_BUDGET_S,
+    disk_free_gb_override: float | None = None,
+    reclaim_candidates_fn: Callable[[float], tuple[str, list[dict[str, Any]]]] | None = None,
+    reclaim_fn: Callable[[], dict[str, Any]] | None = None,
+    ci_procs: list[dict[str, Any]] | None = None,
+    code_paths: list[Path] | None = None,
+    gh_arm64_active_fn: Callable[[], bool | None] | None = None,
+    origin_commit_ts_override: float | None = None,
+    act: bool = False,
+    record: bool = True,
+    post_alert_fn: Callable[[str, str], int | None] | None = None,
+    restart_ci_fn: Callable[[list[int]], dict[str, Any]] | None = None,
+    trigger_ops_sync_fn: Callable[[], dict[str, Any]] | None = None,
+    trigger_ci_run_fn: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run all deterministic fleet & performance checks, persist snapshot, optionally remediate & alert."""
+    ensure_watchdog_schema(conn)
+    mix_ci.ensure_ci_schema(conn)
+    now = now_dt or datetime.now(timezone.utc)
+    checked_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    aw = active_work or {}
+    ops_worker = aw.get("ops_worker") if isinstance(aw.get("ops_worker"), dict) else {}
+    hosts = aw.get("hosts") if isinstance(aw.get("hosts"), list) else []
+    simq_jobs = aw.get("simq") if isinstance(aw.get("simq"), list) else []
+
+    cdir = continuo_dir or mix_ci.default_continuo_dir()
+    cno = cno_info if cno_info is not None else mix_ci.get_continuo_head_info(cdir, fetch=False)
+
+    findings: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
+
+    # 1. Throughput & Performance: Mix CI + Orders
+    ci_metrics, ci_findings = analyze_ci_performance(conn, now_dt=now, budget_s=ci_budget_s)
+    findings.extend(ci_findings)
+
+    order_metrics, order_findings = analyze_orders(conn, now_dt=now)
+    findings.extend(order_findings)
+
+    # 2. Runner utilization: ops-cno-worker + stale CI daemon + AC laptop
+    projects = mix_ci.list_projects(conn)
+    active_projects = [p for p in projects if p.get("status") == "active"]
+    origin_sha = str(
+        cno.get("origin_sha")
+        or (ops_worker.get("origin") or {}).get("sha")
+        or (ops_worker.get("origin") or {}).get("short_sha")
+        or ""
+    ).strip()
+    target_sha = str(cno.get("installed_sha") or origin_sha or "").strip()
+
+    stale_ci_projects = [
+        p for p in active_projects
+        if not (
+            target_sha
+            and p.get("last_cno_sha")
+            and mix_ci._same_sha(str(p.get("last_cno_sha")), target_sha)
+            and p.get("last_status") in ("pass", "skipped")
+        )
+    ]
+    empty_cloud_slugs = mix_ci._extract_ops_empty_cloud_slugs(ops_worker)
+    missing_cloud_active = sorted(p["slug"] for p in active_projects if p["slug"] in empty_cloud_slugs)
+
+    stale_daemons = find_stale_ci_daemons(code_paths=code_paths, proc_list=ci_procs)
+    live_ci_procs = [
+        p for p in (ci_procs if ci_procs is not None else _scan_local_ci_processes())
+        if _CI_PROC_RE.match(str(p.get("command") or ""))
+    ]
+
+    ops_raw = ops_worker.get("ops") if isinstance(ops_worker.get("ops"), dict) else {}
+    ops_jobs = ops_worker.get("jobs") if isinstance(ops_worker.get("jobs"), dict) else {}
+    ops_reach = bool(ops_raw.get("reachable"))
+    ops_cpu = ops_raw.get("cpu_pct")
+    ops_running = len(ops_jobs.get("running") or []) if isinstance(ops_jobs, dict) else 0
+    ops_active_proc = str(ops_raw.get("active_proc") or "").strip()
+    ops_sha = str(ops_raw.get("cno_sha") or "").strip()
+
+    runner_plan = mix_ci.select_ci_runners(
+        cno_info=cno,
+        ops_worker=ops_worker if ops_raw else None,
+        hosts=hosts,
+        local_host=local_host,
+        continuo_dir=cdir,
+        projects=active_projects,
+    )
+    ops_runner = next((r for r in runner_plan["runners"] if r["kind"] == "ops"), {})
+
+    simq_cloud_waiting = [
+        j for j in simq_jobs
+        if str(j.get("state") or "").lower() == "waiting"
+        and any(tok in str(j.get("command") or j.get("label") or "").lower() for tok in ("cno mix", "cno render", "cno brief", "cno check"))
+    ]
+
+    ops_idle_flagged = False
+    ops_causes: list[str] = []
+    if ops_reach and ops_running == 0 and not ops_active_proc and (ops_cpu is None or int(ops_cpu) < DEFAULT_OPS_IDLE_CPU_PCT):
+        has_work = bool(stale_ci_projects or simq_cloud_waiting)
+        if has_work:
+            ops_idle_flagged = True
+            if stale_daemons:
+                ops_causes.append(f"stale_ci_daemon (PIDs {','.join(str(d['pid']) for d in stale_daemons)})")
+            if ops_sha and target_sha and not mix_ci._same_sha(ops_sha, target_sha) and not ops_runner.get("ready"):
+                wait_step = "auto-update" if ops_raw.get("manifest_current") else "linux-arm64-cli"
+                ops_causes.append(f"version_lag (ops {ops_sha[:7]} vs {target_sha[:7]}, waiting {wait_step})")
+            if missing_cloud_active:
+                ops_causes.append(f"missing_cloud_media ({len(missing_cloud_active)} projects: {', '.join(missing_cloud_active[:5])})")
+            if stale_ci_projects and not live_ci_procs:
+                ops_causes.append(f"no_ci_dispatcher ({len(stale_ci_projects)} stale CI project(s) waiting)")
+            if not ops_causes:
+                ops_causes.append(ops_raw.get("idle_reason") or "no cloud-eligible job dispatched")
+            findings.append({
+                "code": "ops_idle_with_work",
+                "severity": "degraded",
+                "summary": (
+                    f"ops-cno-worker idle ({ops_cpu if ops_cpu is not None else 0}% CPU, 0 jobs) with "
+                    f"{len(stale_ci_projects)} stale CI project(s) & {len(simq_cloud_waiting)} waiting simq cno job(s): "
+                    + "; ".join(ops_causes)
+                ),
+                "details": {
+                    "cpu_pct": ops_cpu,
+                    "stale_ci_projects": len(stale_ci_projects),
+                    "simq_cloud_waiting": len(simq_cloud_waiting),
+                    "causes": ops_causes,
+                    "missing_cloud_media": missing_cloud_active,
+                    "stale_daemons": stale_daemons,
+                },
+            })
+
+    if stale_daemons:
+        findings.append({
+            "code": "stale_ci_daemon",
+            "severity": "warn",
+            "summary": (
+                f"{len(stale_daemons)} running `board ci` process(es) predate code on disk: "
+                + ", ".join(f"PID {d['pid']} ({d['stale_by_min']}m older)" for d in stale_daemons)
+            ),
+            "details": {"daemons": stale_daemons},
+        })
+
+    # Laptop AC underutilization check
+    laptop_underutilized: list[dict[str, Any]] = []
+    if order_metrics["open_unassigned_ready"]:
+        for h in hosts:
+            hname = str(h.get("host") or "")
+            if not hname or hname.lower() in ("homebase", "ops-cno-worker"):
+                continue
+            hl = h.get("host_load") if isinstance(h.get("host_load"), dict) else h
+            on_batt = bool(hl.get("on_battery") or hl.get("not_charging"))
+            at_cap = bool(hl.get("at_cap"))
+            headroom = hl.get("headroom_pct")
+            cpu_busy = hl.get("cpu_busy_pct")
+            act_w = int(h.get("active_workers") or 0)
+            if (
+                not on_batt
+                and not at_cap
+                and (headroom is None or float(headroom) >= 20.0)
+                and (act_w == 0 or (isinstance(cpu_busy, (int, float)) and float(cpu_busy) < 25.0))
+            ):
+                laptop_underutilized.append({
+                    "host": hname,
+                    "cpu_busy_pct": cpu_busy,
+                    "headroom_pct": headroom,
+                    "active_workers": act_w,
+                    "open_orders": len(order_metrics["open_unassigned_ready"]),
+                })
+    if laptop_underutilized:
+        lu = laptop_underutilized[0]
+        findings.append({
+            "code": "laptop_ac_underutilized",
+            "severity": "warn",
+            "summary": (
+                f"{lu['host']} on AC with free capacity (workers={lu['active_workers']}, "
+                f"cpu={lu['cpu_busy_pct'] if lu['cpu_busy_pct'] is not None else '?'}%) "
+                f"while {lu['open_orders']} open order(s) sit unassigned"
+            ),
+            "details": {"hosts": laptop_underutilized, "open_orders": order_metrics["open_unassigned_ready"][:5]},
+        })
+
+    # 3. Resource & drift hygiene: stale simq heavy jobs, homebase disk, cno drift
+    stale_simq: list[dict[str, Any]] = []
+    manifest_mtime: float | None = None
+    manifest_path = Path(os.environ.get("AUDIO_ROUTE_CNO_MANIFEST", str(Path.home() / ".local/cno/current/MANIFEST"))).expanduser()
+    with contextlib.suppress(OSError):
+        if manifest_path.is_file():
+            manifest_mtime = manifest_path.stat().st_mtime
+
+    for j in simq_jobs:
+        if str(j.get("state") or "").lower() != "running":
+            continue
+        is_heavy = bool(j.get("heavy") or j.get("is_heavy") or "cno" in str(j.get("command") or j.get("label") or "").lower())
+        if not is_heavy:
+            continue
+        elapsed_s = j.get("elapsed_s")
+        started_dt = _parse_iso(j.get("started_at"))
+        if elapsed_s is None and started_dt is not None:
+            elapsed_s = max(0.0, (now - started_dt).total_seconds())
+        if not isinstance(elapsed_s, (int, float)):
+            continue
+        elapsed_min = float(elapsed_s) / 60.0
+        if elapsed_min > DEFAULT_SIMQ_STALE_MIN:
+            job_cno_sha = str(j.get("cno_sha") or "").strip()
+            older_cno = False
+            if job_cno_sha and origin_sha and not mix_ci._same_sha(job_cno_sha, origin_sha):
+                older_cno = True
+            elif started_dt is not None and manifest_mtime is not None and started_dt.timestamp() < (manifest_mtime - 60.0):
+                older_cno = True
+            stale_simq.append({
+                "id": j.get("id"),
+                "host": j.get("host") or local_host,
+                "label": str(j.get("label") or j.get("command") or "")[:90],
+                "elapsed_min": round(elapsed_min, 1),
+                "older_cno": older_cno,
+                "cno_sha": job_cno_sha,
+            })
+
+    if stale_simq:
+        brief = ", ".join(
+            f"#{x.get('id') or '?'} ({x['elapsed_min']:.0f}m"
+            + (", OLDER cno" if x["older_cno"] else "")
+            + f": {x['label'][:40]})"
+            for x in stale_simq[:4]
+        )
+        findings.append({
+            "code": "simq_stale_heavy",
+            "severity": "degraded",
+            "summary": f"{len(stale_simq)} heavy simq job(s) running >{DEFAULT_SIMQ_STALE_MIN:.0f}m: {brief}",
+            "details": {"jobs": stale_simq},
+        })
+
+    # Homebase disk free check
+    hb_entry = next((h for h in hosts if str(h.get("host") or "").lower() == "homebase"), None)
+    hb_disk_gb: float | None = None
+    if disk_free_gb_override is not None:
+        hb_disk_gb = round(float(disk_free_gb_override), 1)
+    elif hb_entry and isinstance(hb_entry.get("disk_free_gb"), (int, float)):
+        hb_disk_gb = round(float(hb_entry["disk_free_gb"]), 1)
+    elif local_host.lower() == "homebase":
+        hb_disk_gb = disk_hygiene.disk_free_gb()
+
+    reclaimable_summary: list[dict[str, Any]] = []
+    if hb_disk_gb is not None and hb_disk_gb < DEFAULT_HOMEBASE_MIN_DISK_GB:
+        if reclaim_candidates_fn is not None:
+            _, cands = reclaim_candidates_fn(hb_disk_gb)
+        elif local_host.lower() == "homebase" and os.environ.get("BOARD_NO_OS_SCAN") != "1":
+            _, cands = disk_hygiene.find_reclaimable_disk(free_gb=hb_disk_gb)
+        else:
+            cands = []
+        reclaimable_summary = cands[:8]
+        rec_gb = round(sum(int(c.get("size_bytes") or 0) for c in cands) / (1024 ** 3), 2)
+        findings.append({
+            "code": "homebase_low_disk",
+            "severity": "degraded",
+            "summary": (
+                f"homebase disk low: {hb_disk_gb:.1f} GB free (< {DEFAULT_HOMEBASE_MIN_DISK_GB:.0f} GB floor)"
+                + (f"; {rec_gb:.2f} GiB safely reclaimable across {len(cands)} cache(s)" if cands else "")
+            ),
+            "details": {"free_gb": hb_disk_gb, "floor_gb": DEFAULT_HOMEBASE_MIN_DISK_GB, "reclaimable_gb": rec_gb, "candidates": reclaimable_summary},
+        })
+
+    # cno version drift check (>30 min behind origin/main without active linux-arm64-cli build)
+    origin_ts = origin_commit_ts_override if origin_commit_ts_override is not None else _get_origin_commit_ts(cdir, ops_worker)
+    drift_min: float | None = None
+    hb_sha = str(
+        (ops_worker.get("homebase") or {}).get("short_sha")
+        or (ops_worker.get("homebase") or {}).get("sha")
+        or (cno.get("installed_sha") if local_host.lower() == "homebase" else "")
+        or ""
+    ).strip()
+    hb_lags = bool(origin_sha and hb_sha and not mix_ci._same_sha(hb_sha, origin_sha))
+    ops_lags = bool(origin_sha and ops_reach and ops_sha and not mix_ci._same_sha(ops_sha, origin_sha))
+
+    arm64_active: bool | None = None
+    if (hb_lags or ops_lags) and origin_ts is not None:
+        age_min = max(0.0, (now.timestamp() - float(origin_ts)) / 60.0)
+        drift_min = round(age_min, 1)
+        if age_min > DEFAULT_CNO_DRIFT_MIN:
+            if ops_lags and not ops_raw.get("manifest_current"):
+                arm64_active = gh_arm64_active_fn() if gh_arm64_active_fn is not None else _check_gh_linux_arm64_active()
+            lag_parts: list[str] = []
+            if hb_lags:
+                lag_parts.append(f"homebase={hb_sha[:7]}")
+            if ops_lags and not arm64_active:
+                lag_parts.append(f"ops={ops_sha[:7]}" + (" (manifest ready)" if ops_raw.get("manifest_current") else " (no linux-arm64-cli build running)"))
+            if lag_parts:
+                findings.append({
+                    "code": "cno_drift",
+                    "severity": "degraded" if age_min > 60.0 else "warn",
+                    "summary": f"cno lagging continuo/main {origin_sha[:7]} by {age_min:.0f}m: {', '.join(lag_parts)}",
+                    "details": {
+                        "origin_sha": origin_sha[:7],
+                        "drift_min": drift_min,
+                        "homebase_lags": hb_lags,
+                        "ops_lags": ops_lags,
+                        "arm64_build_active": arm64_active,
+                    },
+                })
+
+    # 4. Safe deterministic auto-remediations (--act)
+    if act:
+        if stale_daemons:
+            pids = [int(d["pid"]) for d in stale_daemons]
+            if restart_ci_fn is not None:
+                actions.append({"action": "restart_stale_ci_daemon", **restart_ci_fn(pids)})
+            else:
+                killed: list[int] = []
+                for pid in pids:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.kill(pid, signal.SIGTERM)
+                        killed.append(pid)
+                spawned = False
+                if killed:
+                    board_bin = shutil.which("board") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board")
+                    with contextlib.suppress(OSError):
+                        subprocess.Popen(
+                            [board_bin, "ci", "run", "--changed"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                        spawned = True
+                actions.append({"action": "restart_stale_ci_daemon", "killed_pids": killed, "respawned": spawned})
+
+        if hb_disk_gb is not None and hb_disk_gb < DEFAULT_HOMEBASE_MIN_DISK_GB and (reclaim_fn is not None or local_host.lower() == "homebase"):
+            rec_res = reclaim_fn() if reclaim_fn is not None else disk_hygiene.reclaim_disk(dry_run=False)
+            actions.append({
+                "action": "reclaim_disk",
+                "freed_gb": rec_res.get("freed_gb", 0.0),
+                "free_gb_before": rec_res.get("free_gb_before"),
+                "free_gb_after": rec_res.get("free_gb_after"),
+            })
+
+        if ops_lags and not ops_raw.get("manifest_current") and not arm64_active and (drift_min or 0.0) > DEFAULT_CNO_DRIFT_MIN:
+            if trigger_ops_sync_fn is not None:
+                actions.append({"action": "trigger_ops_cno_sync", **trigger_ops_sync_fn()})
+            else:
+                ar = shutil.which("audio-route") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "audio-route")
+                if os.path.exists(ar):
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        r = subprocess.run([ar, "ensure-cno", "--target", "ops", "--json"], capture_output=True, text=True, timeout=30)
+                        actions.append({"action": "trigger_ops_cno_sync", "returncode": r.returncode})
+
+        if ops_idle_flagged and ops_runner.get("ready") and stale_ci_projects and not live_ci_procs and not stale_daemons:
+            if trigger_ci_run_fn is not None:
+                actions.append({"action": "trigger_ci_run", **trigger_ci_run_fn()})
+            else:
+                board_bin = shutil.which("board") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board")
+                with contextlib.suppress(OSError):
+                    subprocess.Popen(
+                        [board_bin, "ci", "run", "--changed"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    actions.append({"action": "trigger_ci_run", "spawned": True})
+
+    # Overall status
+    max_sev = max((_SEV_RANK.get(f["severity"], 0) for f in findings), default=0)
+    status = "degraded" if max_sev >= 2 else ("warn" if max_sev == 1 else "ok")
+
+    # Deduplicated alert to @overlord ONLY when status != ok and --act
+    alert_post_id: int | None = None
+    alert_deduped = False
+    fp = _findings_fingerprint(findings)
+    if act and status != "ok" and post_alert_fn is not None:
+        if _recently_alerted(conn, fp, status, now_dt=now):
+            alert_deduped = True
+        else:
+            title = f"Watchdog {status}: {', '.join(sorted({f['code'] for f in findings}))[:90]}"
+            body = format_alert_body(status, findings, actions, ci_metrics, order_metrics, hb_disk_gb, ops_cpu)
+            alert_post_id = post_alert_fn(title, body)
+
+    run_uid = f"wd-{local_host}-{uuid.uuid4().hex[:10]}"
+    all_metrics = {
+        "ci": ci_metrics,
+        "orders": order_metrics,
+        "ops": {
+            "reachable": ops_reach,
+            "cpu_pct": ops_cpu,
+            "running_jobs": ops_running,
+            "cno_sha": ops_sha[:7],
+            "ready": bool(ops_runner.get("ready")),
+            "lag_partial": bool(ops_runner.get("lag_partial")),
+            "idle_flagged": ops_idle_flagged,
+            "causes": ops_causes,
+            "missing_cloud_media": missing_cloud_active,
+        },
+        "simq": {"stale_heavy_count": len(stale_simq), "stale_heavy": stale_simq},
+        "disk": {"homebase_free_gb": hb_disk_gb},
+        "cno": {"origin_sha": origin_sha[:7], "homebase_sha": hb_sha[:7], "ops_sha": ops_sha[:7], "drift_min": drift_min},
+        "alert_fingerprint": fp,
+        "alert_deduped": alert_deduped,
+    }
+
+    if record:
+        conn.execute(
+            """INSERT INTO watchdog_runs (
+                uid, host, status, checked_at, ci_median_s, ci_p95_s, ci_median_rtf,
+                ci_slowest_slug, ci_slowest_s, ci_top_phase, orders_done_24h, orders_stalled,
+                ops_cpu_pct, ops_idle_flagged, simq_stale_count, disk_free_gb, cno_drift_min,
+                findings_count, findings_json, actions_json, metrics_json, alert_post_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                run_uid, local_host, status, checked_at,
+                ci_metrics["median_s"], ci_metrics["p95_s"], ci_metrics["median_rtf"],
+                ci_metrics["slowest_slug"], ci_metrics["slowest_s"], ci_metrics["top_phase"],
+                order_metrics["delivered_24h"], order_metrics["stalled_count"],
+                int(ops_cpu) if isinstance(ops_cpu, (int, float)) else None,
+                1 if ops_idle_flagged else 0,
+                len(stale_simq), hb_disk_gb, drift_min,
+                len(findings), json.dumps(findings), json.dumps(actions), json.dumps(all_metrics),
+                alert_post_id,
+            ),
+        )
+        conn.commit()
+
+    return {
+        "uid": run_uid,
+        "host": local_host,
+        "status": status,
+        "ok": status == "ok",
+        "checked_at": checked_at,
+        "findings": findings,
+        "actions": actions,
+        "metrics": all_metrics,
+        "alert_post_id": alert_post_id,
+        "alert_deduped": alert_deduped,
+    }
+
+
+def _findings_fingerprint(findings: list[dict[str, Any]]) -> str:
+    if not findings:
+        return ""
+    keys = sorted(f"{f.get('code')}:{f.get('severity')}" for f in findings)
+    return hashlib.sha256("|".join(keys).encode()).hexdigest()[:16]
+
+
+def _recently_alerted(
+    conn: sqlite3.Connection,
+    fingerprint: str,
+    status: str,
+    *,
+    now_dt: datetime,
+    hours: float = DEFAULT_ALERT_DEDUP_HOURS,
+) -> bool:
+    if not fingerprint:
+        return False
+    cutoff = (now_dt - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = conn.execute(
+        "SELECT status, metrics_json FROM watchdog_runs WHERE alert_post_id IS NOT NULL AND checked_at >= ? ORDER BY checked_at DESC LIMIT 10",
+        (cutoff,),
+    ).fetchall()
+    cur_rank = _SEV_RANK.get(status, 0)
+    for r in rows:
+        try:
+            m = json.loads(r["metrics_json"] or "{}")
+        except ValueError:
+            continue
+        if m.get("alert_fingerprint") == fingerprint and _SEV_RANK.get(r["status"], 0) >= cur_rank:
+            return True
+    return False
+
+
+def format_alert_body(
+    status: str,
+    findings: list[dict[str, Any]],
+    actions: list[dict[str, Any]],
+    ci_metrics: dict[str, Any],
+    order_metrics: dict[str, Any],
+    hb_disk_gb: float | None,
+    ops_cpu: Any,
+) -> str:
+    lines = [f"@overlord Hourly deterministic watchdog flagged **{status}** ({len(findings)} finding(s)):"]
+    for f in findings:
+        lines.append(f"- **[{f['severity'].upper()}] `{f['code']}`**: {f['summary']}")
+    if actions:
+        act_bits = ", ".join(str(a.get("action") or "?") for a in actions)
+        lines.append(f"- **Auto-remediations run**: {act_bits}")
+    stat_bits = []
+    if ci_metrics.get("median_s") is not None:
+        stat_bits.append(f"CI Stage A med={ci_metrics['median_s']}s p95={ci_metrics['p95_s']}s ({ci_metrics['median_rtf']}× RT)")
+    stat_bits.append(f"orders 24h={order_metrics['delivered_24h']} stalled={order_metrics['stalled_count']}")
+    if ops_cpu is not None:
+        stat_bits.append(f"ops CPU={ops_cpu}%")
+    if hb_disk_gb is not None:
+        stat_bits.append(f"homebase disk={hb_disk_gb:.1f} GB")
+    lines.append("Snapshot: " + " | ".join(stat_bits))
+    return "\n".join(lines)
+
+
+def list_watchdog_runs(conn: sqlite3.Connection, *, limit: int = 24) -> list[dict[str, Any]]:
+    ensure_watchdog_schema(conn)
+    rows = conn.execute(
+        "SELECT * FROM watchdog_runs ORDER BY checked_at DESC LIMIT ?",
+        (max(1, int(limit)),),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        for src, dst, default in (
+            ("findings_json", "findings", []),
+            ("actions_json", "actions", []),
+            ("metrics_json", "metrics", {}),
+        ):
+            try:
+                d[dst] = json.loads(d.get(src) or json.dumps(default))
+            except ValueError:
+                d[dst] = default
+        out.append(d)
+    return out

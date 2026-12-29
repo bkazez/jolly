@@ -1,0 +1,3919 @@
+"""Deterministic staged Mix CI pipeline (a=30s sentinel -> b=1 song -> c=full record).
+
+Backed by SQLite tables in board.db (`ci_projects`, `ci_runs`, `ci_stage_results`),
+synced cleanly across hosts via board JSONL export/merge.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+CI_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS ci_projects (
+    slug                  TEXT PRIMARY KEY,
+    name                  TEXT NOT NULL,
+    repo                  TEXT NOT NULL DEFAULT '',
+    project_file          TEXT NOT NULL DEFAULT '',
+    local_dir             TEXT NOT NULL DEFAULT '',
+    status                TEXT NOT NULL DEFAULT 'active',
+    stage                 TEXT NOT NULL DEFAULT 'a',
+    sequence              TEXT NOT NULL DEFAULT '',
+    stage_a_region        TEXT NOT NULL DEFAULT '',
+    stage_a_from_s        REAL,
+    stage_a_to_s          REAL,
+    stage_b_region        TEXT NOT NULL DEFAULT '',
+    stage_c_sequence      TEXT NOT NULL DEFAULT '',
+    subsystems_json       TEXT NOT NULL DEFAULT '[]',
+    mix_args_json         TEXT NOT NULL DEFAULT '[]',
+    last_cno_sha          TEXT NOT NULL DEFAULT '',
+    last_project_sha      TEXT NOT NULL DEFAULT '',
+    last_status           TEXT NOT NULL DEFAULT 'never',
+    last_run_uid          TEXT NOT NULL DEFAULT '',
+    last_summary          TEXT NOT NULL DEFAULT '',
+    baseline_run_uid      TEXT NOT NULL DEFAULT '',
+    baseline_metrics_json TEXT NOT NULL DEFAULT '{}',
+    baseline_wav_path     TEXT NOT NULL DEFAULT '',
+    deliver_set           TEXT NOT NULL DEFAULT '',
+    deliver_share         TEXT NOT NULL DEFAULT '',
+    deliver_only          TEXT NOT NULL DEFAULT 'continuo',
+    deliver_auto          INTEGER NOT NULL DEFAULT 0,
+    last_delivered_at     TEXT NOT NULL DEFAULT '',
+    last_delivered_url    TEXT NOT NULL DEFAULT '',
+    updated_at            TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ci_runs (
+    uid                     TEXT PRIMARY KEY,
+    project_slug            TEXT NOT NULL REFERENCES ci_projects(slug) ON DELETE CASCADE,
+    stage                   TEXT NOT NULL DEFAULT 'a',
+    status                  TEXT NOT NULL DEFAULT 'queued',
+    trigger                 TEXT NOT NULL DEFAULT 'manual',
+    cno_sha                 TEXT NOT NULL DEFAULT '',
+    cno_build               TEXT NOT NULL DEFAULT '',
+    project_sha             TEXT NOT NULL DEFAULT '',
+    changed_subsystems_json TEXT NOT NULL DEFAULT '[]',
+    skipped_reason          TEXT NOT NULL DEFAULT '',
+    runner_host             TEXT NOT NULL DEFAULT '',
+    cache_hit               INTEGER NOT NULL DEFAULT 0,
+    cache_key               TEXT NOT NULL DEFAULT '',
+    passed_count            INTEGER NOT NULL DEFAULT 0,
+    failed_count            INTEGER NOT NULL DEFAULT 0,
+    metrics_json            TEXT NOT NULL DEFAULT '{}',
+    delta_json              TEXT NOT NULL DEFAULT '{}',
+    diff_notable            INTEGER NOT NULL DEFAULT 0,
+    ab_share_post_id        INTEGER,
+    fix_order_id            INTEGER,
+    delivered               INTEGER NOT NULL DEFAULT 0,
+    delivery_status         TEXT NOT NULL DEFAULT '',
+    delivery_url            TEXT NOT NULL DEFAULT '',
+    delivery_detail         TEXT NOT NULL DEFAULT '',
+    summary                 TEXT NOT NULL DEFAULT '',
+    started_at              TEXT NOT NULL,
+    finished_at             TEXT NOT NULL DEFAULT '',
+    updated_at              TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ci_stage_results (
+    uid          TEXT PRIMARY KEY,
+    run_uid      TEXT NOT NULL REFERENCES ci_runs(uid) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    stage        TEXT NOT NULL DEFAULT 'a',
+    assertion_id TEXT NOT NULL,
+    ok           INTEGER NOT NULL DEFAULT 1,
+    measured     REAL,
+    threshold    TEXT NOT NULL DEFAULT '',
+    unit         TEXT NOT NULL DEFAULT '',
+    at_s         REAL,
+    detail       TEXT NOT NULL DEFAULT '',
+    fix_cmd      TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ci_runs_project ON ci_runs(project_slug, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ci_runs_status ON ci_runs(status, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ci_results_run ON ci_stage_results(run_uid, ok);
+
+CREATE TABLE IF NOT EXISTS ci_mix_sentinels (
+    project_slug   TEXT NOT NULL REFERENCES ci_projects(slug) ON DELETE CASCADE,
+    mix_key        TEXT NOT NULL,
+    mix_name       TEXT NOT NULL,
+    sequence_name  TEXT NOT NULL,
+    excerpt_title  TEXT NOT NULL DEFAULT '',
+    from_s         REAL,
+    to_s           REAL,
+    wav_path       TEXT NOT NULL DEFAULT '',
+    run_uid        TEXT NOT NULL DEFAULT '',
+    cno_sha        TEXT NOT NULL DEFAULT '',
+    project_sha    TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'pending',
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY (project_slug, mix_key)
+);
+CREATE INDEX IF NOT EXISTS idx_ci_mix_sentinels_project ON ci_mix_sentinels(project_slug, sort_order);
+"""
+
+STAGE_ORDER = ("a", "b", "c")
+CI_RUN_UID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+STAGE_LABELS = {
+    "a": "30s sentinel",
+    "b": "1 full song",
+    "c": "Full record",
+}
+
+# Delta thresholds that warrant staging an old-vs-new A/B for Ben on green builds.
+DIFF_THRESHOLDS = {
+    "integrated_lufs": 0.4,
+    "true_peak_dbtp": 0.5,
+    "verified_over_phon": 0.35,
+    "broadband_width_db": 1.0,
+    "broadband_correlation": 0.08,
+    "lean_weighted_db": 0.5,
+    "lra_lu": 1.0,
+}
+
+# Seed projects are loaded from a local JSON catalog (BOARD_CI_SEED_FILE or
+# ~/.config/jolly/ci-projects.json) so private project lists stay out of the repo.
+# Tests or callers may also populate SEED_PROJECTS in memory.
+SEED_PROJECTS: list[dict[str, Any]] = []
+
+
+def load_seed_projects() -> list[dict[str, Any]]:
+    """Return configured Mix CI seed projects from BOARD_CI_SEED_FILE / config dir or SEED_PROJECTS."""
+    if SEED_PROJECTS:
+        return list(SEED_PROJECTS)
+    env_file = (os.environ.get("BOARD_CI_SEED_FILE") or "").strip()
+    candidates: list[Path] = []
+    if env_file:
+        candidates.append(Path(env_file).expanduser())
+    else:
+        try:
+            import jolly_config
+            if os.environ.get("JOLLY_CONFIG_DIR") or not jolly_config.is_isolated_test_db():
+                candidates.append(jolly_config.config_dir() / "ci-projects.json")
+        except Exception:
+            candidates.append(Path("~/.config/jolly/ci-projects.json").expanduser())
+    for path in candidates:
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return [dict(item) for item in data if isinstance(item, dict) and item.get("slug")]
+            except (OSError, ValueError):
+                pass
+    return []
+
+
+# File-path prefix/substring rules mapping continuo source edits -> affected subsystems.
+SUBSYSTEM_PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("core/hall", ("hall",)),
+    ("core/space", ("hall",)),
+    ("core/room", ("hall",)),
+    ("core/mix_room", ("hall", "mix")),
+    ("cli/cmd_hall", ("hall",)),
+    ("cli/cmd_room", ("hall",)),
+    ("core/mix_sep", ("sep", "mix")),
+    ("core/separate", ("sep", "mix")),
+    ("core/heard", ("sep", "mix")),
+    ("core/mix_verify", ("sep", "mix")),
+    ("core/mix_audibility", ("sep", "mix")),
+    ("core/mix_bleed", ("sep", "mix")),
+    ("core/mix_prep", ("prep", "mix")),
+    ("core/align", ("prep",)),
+    ("core/polarity", ("prep", "mono")),
+    ("core/cohere", ("prep", "mono")),
+    ("core/match_eq", ("eq", "prep")),
+    ("core/eq", ("eq",)),
+    ("core/mix_mono_compat", ("mono", "mix")),
+    ("core/mono", ("mono",)),
+    ("core/width", ("mono", "mix")),
+    ("core/stereo", ("mono", "mix")),
+    ("core/mix_spotlight", ("spotlight", "mix")),
+    ("core/spotlight", ("spotlight",)),
+    ("core/applause", ("applause", "mix")),
+    ("cli/mix_loudness", ("applause", "mix")),
+    ("core/tune", ("tune",)),
+    ("cli/cmd_tune", ("tune",)),
+    ("core/noise", ("noise",)),
+    ("core/denoise", ("noise",)),
+    ("core/retouch", ("noise",)),
+    ("core/video", ("video",)),
+    ("core/v", ("video",)),
+    ("cli/cmd_video", ("video",)),
+    ("core/automix", ("ride", "mix")),
+    ("core/level", ("ride", "mix")),
+    ("core/skyline", ("ride", "mix")),
+    ("core/xfade", ("edit",)),
+    ("core/splice", ("edit",)),
+    ("core/edits", ("edit",)),
+    ("core/mix", ("mix",)),
+    ("core/spectral_mix", ("mix",)),
+    ("core/goal", ("mix",)),
+    ("cli/cmd_mix", ("mix",)),
+    ("cli/cmd_check_mix", ("mix",)),
+    ("core/nativefx", ("mix", "hall", "eq")),
+)
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def default_cache_root() -> Path:
+    env = os.environ.get("BOARD_CI_CACHE_DIR")
+    if env:
+        return Path(env).expanduser()
+    return Path("~/.cache/board-mix-ci").expanduser()
+
+
+def is_valid_run_uid(run_uid: str) -> bool:
+    uid = str(run_uid or "").strip()
+    return bool(uid and CI_RUN_UID_RE.fullmatch(uid) and ".." not in uid)
+
+
+def ci_run_wav_path(
+    run_uid: str,
+    *,
+    cache_root: Path | None = None,
+    fallback_path: str = "",
+) -> Path | None:
+    """Resolve a rendered Mix CI WAV safely for `run_uid` inside `<cache_root>/renders/`."""
+    if not is_valid_run_uid(run_uid):
+        return None
+    renders_dir = ((cache_root or default_cache_root()) / "renders").resolve()
+    try:
+        cand = (renders_dir / f"{run_uid}.wav").resolve()
+    except OSError:
+        return None
+    if cand.is_relative_to(renders_dir) and cand.is_file():
+        with contextlib.suppress(OSError):
+            if cand.stat().st_size > 0:
+                return cand
+    if fallback_path:
+        try:
+            fb = Path(fallback_path).expanduser().resolve()
+            if fb.suffix.lower() == ".wav" and fb.stem == run_uid and fb.is_file() and fb.stat().st_size > 0:
+                return fb
+        except OSError:
+            pass
+    return None
+
+
+def default_continuo_dir() -> Path:
+    env = os.environ.get("BOARD_CI_CONTINUO_DIR")
+    if env:
+        return Path(env).expanduser()
+    return Path("~/Projects/continuo").expanduser()
+
+
+def ensure_ci_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(CI_SCHEMA_SQL)
+    # Idempotent migrations for existing board.db files created before Stage c delivery columns
+    proj_cols = {r[1] for r in conn.execute("PRAGMA table_info(ci_projects)").fetchall()}
+    for col, ddl in (
+        ("deliver_set", "TEXT NOT NULL DEFAULT ''"),
+        ("deliver_share", "TEXT NOT NULL DEFAULT ''"),
+        ("deliver_only", "TEXT NOT NULL DEFAULT 'continuo'"),
+        ("deliver_auto", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_delivered_at", "TEXT NOT NULL DEFAULT ''"),
+        ("last_delivered_url", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in proj_cols:
+            conn.execute(f"ALTER TABLE ci_projects ADD COLUMN {col} {ddl}")
+    run_cols = {r[1] for r in conn.execute("PRAGMA table_info(ci_runs)").fetchall()}
+    for col, ddl in (
+        ("delivered", "INTEGER NOT NULL DEFAULT 0"),
+        ("delivery_status", "TEXT NOT NULL DEFAULT ''"),
+        ("delivery_url", "TEXT NOT NULL DEFAULT ''"),
+        ("delivery_detail", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in run_cols:
+            conn.execute(f"ALTER TABLE ci_runs ADD COLUMN {col} {ddl}")
+
+
+def map_paths_to_subsystems(paths: list[str]) -> list[str]:
+    """Deterministically map changed continuo repo file paths to affected subsystems."""
+    hit: set[str] = set()
+    for raw in paths:
+        p = raw.strip().lstrip("./")
+        if not p:
+            continue
+        # Non-DSP / docs / UI / tests never invalidate mix audio outputs.
+        if p.startswith(("tests/", "docs/", "marketing/", "app/", "ios/", "packaging/", "signing/", "evals/")):
+            continue
+        if p.endswith((".md", ".txt", ".json", ".yml", ".yaml")):
+            continue
+        matched = False
+        for prefix, subs in SUBSYSTEM_PATH_RULES:
+            if p.startswith(prefix):
+                hit.update(subs)
+                matched = True
+                break
+        if not matched and p.startswith(("core/", "cli/")):
+            # Conservative fallback for core engine changes (e.g. renderer / DSP primitives)
+            if any(tok in p for tok in ("render", "mix", "graph", "bus", "gain", "limiter", "fader", "pan", "doc")):
+                hit.add("mix")
+    return sorted(hit)
+
+
+def detect_changed_subsystems(continuo_dir: Path, old_sha: str, new_sha: str = "HEAD") -> tuple[list[str], list[str]]:
+    """Return (changed_subsystems, changed_files) between old_sha and new_sha in continuo."""
+    if not old_sha or not continuo_dir.is_dir():
+        return (["mix", "sep", "hall", "prep", "mono", "applause", "spotlight", "tune", "noise", "ride", "eq", "video"], [])
+    if old_sha == new_sha:
+        return ([], [])
+    r = subprocess.run(
+        ["git", "-C", str(continuo_dir), "diff", "--name-only", f"{old_sha}..{new_sha}"],
+        capture_output=True, text=True, timeout=15,
+    )
+    if r.returncode != 0:
+        return (["mix", "sep", "hall", "prep", "mono", "applause", "spotlight", "tune", "noise", "ride", "eq", "video"], [])
+    files = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    return (map_paths_to_subsystems(files), files)
+
+
+def project_affected_by(project_subsystems: list[str], changed_subsystems: list[str]) -> bool:
+    if not changed_subsystems:
+        return False
+    if not project_subsystems:
+        return True
+    return bool(set(project_subsystems) & set(changed_subsystems))
+
+
+def compute_stem_cache_key(project_sha: str, media_sig: str, separator_sha: str) -> str:
+    raw = f"v1|{project_sha}|{media_sig}|{separator_sha}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:20]
+
+
+def compute_run_cache_key(
+    *,
+    project_sha: str,
+    media_sig: str,
+    separator_sha: str,
+    cno_sha: str,
+    stage: str,
+    sequence: str,
+    region: str,
+    from_s: float | None,
+    to_s: float | None,
+) -> str:
+    raw = f"v1|{project_sha}|{media_sig}|{separator_sha}|{cno_sha}|{stage}|{sequence}|{region}|{from_s}|{to_s}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+def compute_media_signature(media_dir: Path) -> str:
+    """Fast deterministic signature over Media/ file names and sizes (no full-file hashing)."""
+    if not media_dir.exists():
+        return "no-media"
+    entries: list[str] = []
+    try:
+        for p in sorted(media_dir.iterdir()):
+            if p.name.startswith("."):
+                continue
+            with contextlib.suppress(OSError):
+                st = p.stat()
+                entries.append(f"{p.name}:{st.st_size}")
+    except OSError:
+        return "no-media"
+    if not entries:
+        return "empty-media"
+    return hashlib.sha256("\n".join(entries).encode()).hexdigest()[:16]
+
+
+def compute_metrics_delta(baseline: dict[str, Any] | None, current: dict[str, Any] | None) -> tuple[dict[str, float], bool, str]:
+    """Compare numeric mix metrics against previous green baseline."""
+    if not isinstance(baseline, dict) or not baseline or not isinstance(current, dict) or not current:
+        return ({}, False, "")
+    delta: dict[str, float] = {}
+    notable_parts: list[str] = []
+    for key, thresh in DIFF_THRESHOLDS.items():
+        bval = baseline.get(key)
+        cval = current.get(key)
+        if isinstance(bval, (int, float)) and isinstance(cval, (int, float)):
+            diff = round(float(cval) - float(bval), 2)
+            delta[key] = diff
+            if abs(diff) >= thresh:
+                notable_parts.append(f"{key} {diff:+.2f}")
+    return (delta, bool(notable_parts), ", ".join(notable_parts))
+
+
+def get_continuo_head_info(continuo_dir: Path | None = None, *, fetch: bool = False) -> dict[str, Any]:
+    cdir = continuo_dir or default_continuo_dir()
+    info: dict[str, Any] = {
+        "origin_sha": "",
+        "origin_short": "",
+        "installed_build": "",
+        "installed_sha": "",
+        "up_to_date": None,
+        "separator_sha": "",
+    }
+    if cdir.is_dir():
+        if fetch:
+            with contextlib.suppress(Exception):
+                subprocess.run(["git", "-C", str(cdir), "fetch", "origin", "--quiet"],
+                               capture_output=True, timeout=15)
+        for ref in ("origin/main", "HEAD"):
+            r = subprocess.run(["git", "-C", str(cdir), "rev-parse", ref],
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and r.stdout.strip():
+                info["origin_sha"] = r.stdout.strip()
+                info["origin_short"] = info["origin_sha"][:7]
+                break
+        r_sep = subprocess.run(
+            ["git", "-C", str(cdir), "log", "-n", "1", "--format=%h", "--",
+             "core/separate.cpp", "core/mix_separate.cpp", "bin/cno-separate"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r_sep.returncode == 0:
+            info["separator_sha"] = r_sep.stdout.strip() or info["origin_short"]
+    cno_bin = shutil.which("cno") or str(Path("~/bin/cno").expanduser())
+    if os.path.exists(cno_bin):
+        r_ver = subprocess.run([cno_bin, "version"], capture_output=True, text=True, timeout=10)
+        if r_ver.returncode == 0:
+            out = r_ver.stdout
+            m_id = re.search(r'\b(?:id|cno_build):\s*"([^"]+)"', out)
+            if m_id:
+                info["installed_build"] = m_id.group(1).strip()
+            m_sha = re.search(r'\bcommit:\s*"([^"]+)"', out)
+            if m_sha:
+                info["installed_sha"] = m_sha.group(1).strip()
+            if not info["installed_build"] or not info["installed_sha"]:
+                for ln in out.splitlines():
+                    parts = ln.split(None, 1)
+                    if len(parts) == 2:
+                        k = parts[0].rstrip(":")
+                        v = parts[1].strip().strip('"')
+                        if k in ("id", "cno_build") and not info["installed_build"]:
+                            info["installed_build"] = v
+                        elif k == "commit" and not info["installed_sha"]:
+                            info["installed_sha"] = v
+    if info["origin_short"] and info["installed_sha"]:
+        info["up_to_date"] = info["installed_sha"].startswith(info["origin_short"][:7]) or info["origin_short"].startswith(info["installed_sha"][:7])
+    return info
+
+
+def preflight_cno(continuo_dir: Path | None = None) -> dict[str, Any]:
+    """Run lightweight pre-flight latest-cno check reusing audio-route when installed."""
+    info = get_continuo_head_info(continuo_dir, fetch=False)
+    ar = shutil.which("audio-route") or str(Path("~/bin/audio-route").expanduser())
+    if os.path.exists(ar):
+        with contextlib.suppress(Exception):
+            r = subprocess.run([ar, "ensure-cno", "--check-only", "--no-fetch", "--json"],
+                               capture_output=True, text=True, timeout=8)
+            if r.stdout.strip().startswith("{"):
+                info["audio_route"] = json.loads(r.stdout)
+    return info
+
+
+def _remote_git_url(repo: str) -> str:
+    """Resolve a CI project's `repo` field into a git remote URL (GitHub slug or local/full URL)."""
+    raw = str(repo or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith(("http://", "https://", "ssh://", "file://", "git@", "/")):
+        return raw
+    if "/" in raw:
+        return f"https://github.com/{raw}.git"
+    return ""
+
+
+def probe_remote_has_branch(repo: str, *, timeout: int = 12) -> dict[str, Any]:
+    """Check via non-interactive `git ls-remote --heads` whether a remote repo exists and has a branch."""
+    url = _remote_git_url(repo)
+    if not url:
+        return {"exists": False, "branch": "", "sha": "", "reason": "no_repo"}
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        r = subprocess.run(
+            ["git", "ls-remote", "--heads", url],
+            capture_output=True, text=True, env=env, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"exists": False, "branch": "", "sha": "", "reason": "timeout"}
+    except OSError as exc:
+        return {"exists": False, "branch": "", "sha": "", "reason": str(exc)[:160]}
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or f"exit {r.returncode}").strip()[:160]
+        return {"exists": False, "branch": "", "sha": "", "reason": err}
+    heads: dict[str, str] = {}
+    for ln in r.stdout.splitlines():
+        parts = ln.strip().split()
+        if len(parts) >= 2 and parts[1].startswith("refs/heads/"):
+            heads[parts[1][len("refs/heads/"):]] = parts[0]
+    if not heads:
+        return {"exists": False, "branch": "", "sha": "", "reason": "empty_repo"}
+    if "main" in heads:
+        return {"exists": True, "branch": "main", "sha": heads["main"]}
+    first_br = next(iter(heads))
+    return {"exists": True, "branch": first_br, "sha": heads[first_br]}
+
+
+def reconcile_pending_remotes(
+    conn: sqlite3.Connection,
+    *,
+    cache_root: Path | None = None,
+    min_interval_sec: float = 180.0,
+    force: bool = False,
+    dry_run: bool = False,
+    probe_fn: Callable[[str], dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Probe `pending-remote` projects against GitHub and auto-promote any that now have a branch."""
+    ensure_ci_schema(conn)
+    rows = conn.execute(
+        "SELECT slug, repo FROM ci_projects WHERE status = 'pending-remote' AND repo != '' ORDER BY slug"
+    ).fetchall()
+    if not rows:
+        return []
+    croot = cache_root or default_cache_root()
+    stamp_path = croot / ".ci-pending-remote-probe.stamp"
+    if not force and min_interval_sec > 0 and stamp_path.exists():
+        with contextlib.suppress(OSError):
+            if (time.time() - stamp_path.stat().st_mtime) < min_interval_sec:
+                return []
+    if not dry_run:
+        with contextlib.suppress(OSError):
+            croot.mkdir(parents=True, exist_ok=True)
+            stamp_path.write_text(f"{now_utc()}\n")
+
+    probe = probe_fn or probe_remote_has_branch
+    promoted: list[dict[str, Any]] = []
+    ts = now_utc()
+    for row in rows:
+        slug = str(row["slug"])
+        repo = str(row["repo"])
+        res = probe(repo)
+        if not isinstance(res, dict) or not res.get("exists"):
+            continue
+        if not dry_run:
+            conn.execute(
+                "UPDATE ci_projects SET status = 'active', updated_at = ? WHERE slug = ? AND status = 'pending-remote'",
+                (ts, slug),
+            )
+        promoted.append({
+            "slug": slug,
+            "repo": repo,
+            "branch": str(res.get("branch") or ""),
+            "sha": str(res.get("sha") or ""),
+            "dry_run": dry_run,
+        })
+    if promoted and not dry_run:
+        conn.commit()
+    return promoted
+
+
+def seed_projects(conn: sqlite3.Connection, *, overwrite: bool = False, projects: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Seed all configured recording projects into `ci_projects` (idempotent unless overwrite=True)."""
+    ensure_ci_schema(conn)
+    ts = now_utc()
+    seeded: list[dict[str, Any]] = []
+    items = list(projects) if projects is not None else load_seed_projects()
+    for p in items:
+        existing = conn.execute("SELECT slug, status FROM ci_projects WHERE slug = ?", (p["slug"],)).fetchone()
+        if existing and not overwrite:
+            # Refresh static metadata without clobbering stage, last_status, baseline, or delivery history!
+            # Auto-promote pending-remote -> active once a seeded project is pushed to GitHub;
+            # never demote an already-active project back to pending-remote.
+            cur_status = str(existing["status"])
+            eff_status = "active" if (cur_status == "pending-remote" and p["status"] == "active") else cur_status
+            conn.execute(
+                """UPDATE ci_projects SET name=?, repo=?, project_file=?, local_dir=?,
+                   status=CASE WHEN status='pending-remote' AND ?='active' THEN 'active' ELSE status END,
+                   sequence=?, stage_a_region=?, stage_a_from_s=?, stage_a_to_s=?,
+                   stage_b_region=?, stage_c_sequence=?, subsystems_json=?, mix_args_json=?,
+                   deliver_set=CASE WHEN deliver_set='' THEN ? ELSE deliver_set END,
+                   deliver_share=CASE WHEN deliver_share='' THEN ? ELSE deliver_share END,
+                   updated_at=? WHERE slug=?""",
+                (
+                    p["name"], p["repo"], p["project_file"], p["local_dir"],
+                    p["status"],
+                    p["sequence"], p["stage_a_region"], p["stage_a_from_s"], p["stage_a_to_s"],
+                    p["stage_b_region"], p["stage_c_sequence"],
+                    json.dumps(p["subsystems"]), json.dumps(p["mix_args"]),
+                    str(p.get("deliver_set") or ""), str(p.get("deliver_share") or ""),
+                    ts, p["slug"],
+                ),
+            )
+            seeded.append({"slug": p["slug"], "action": "updated", "status": eff_status})
+        else:
+            conn.execute(
+                """INSERT INTO ci_projects (
+                    slug, name, repo, project_file, local_dir, status, stage, sequence,
+                    stage_a_region, stage_a_from_s, stage_a_to_s, stage_b_region, stage_c_sequence,
+                    subsystems_json, mix_args_json, deliver_set, deliver_share, deliver_only,
+                    deliver_auto, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    name=excluded.name, repo=excluded.repo, project_file=excluded.project_file,
+                    local_dir=excluded.local_dir, status=excluded.status, stage=excluded.stage,
+                    sequence=excluded.sequence, stage_a_region=excluded.stage_a_region,
+                    stage_a_from_s=excluded.stage_a_from_s, stage_a_to_s=excluded.stage_a_to_s,
+                    stage_b_region=excluded.stage_b_region, stage_c_sequence=excluded.stage_c_sequence,
+                    subsystems_json=excluded.subsystems_json, mix_args_json=excluded.mix_args_json,
+                    deliver_set=excluded.deliver_set, deliver_share=excluded.deliver_share,
+                    deliver_only=excluded.deliver_only, deliver_auto=excluded.deliver_auto,
+                    updated_at=excluded.updated_at""",
+                (
+                    p["slug"], p["name"], p["repo"], p["project_file"], p["local_dir"],
+                    p["status"], p["stage"], p["sequence"], p["stage_a_region"],
+                    p["stage_a_from_s"], p["stage_a_to_s"], p["stage_b_region"], p["stage_c_sequence"],
+                    json.dumps(p["subsystems"]), json.dumps(p["mix_args"]),
+                    str(p.get("deliver_set") or ""), str(p.get("deliver_share") or ""),
+                    str(p.get("deliver_only") or "continuo"), int(bool(p.get("deliver_auto"))),
+                    ts,
+                ),
+            )
+            seeded.append({"slug": p["slug"], "action": "inserted", "status": p["status"]})
+    conn.commit()
+    return seeded
+
+
+def register_project(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str, Any]:
+    """Register or update a single CI project (omitted/None fields preserve existing values)."""
+    ensure_ci_schema(conn)
+    slug = str(spec.get("slug") or "").strip().lower()
+    if not slug:
+        raise ValueError("project slug required")
+    existing = get_project(conn, slug)
+    merged: dict[str, Any] = dict(existing) if existing else {}
+    for k, v in spec.items():
+        if v is not None:
+            merged[k] = v
+    stage = str(merged.get("stage") or "a").strip().lower()
+    if stage not in STAGE_ORDER:
+        raise ValueError(f"stage must be one of {STAGE_ORDER}")
+    status = str(merged.get("status") or "active").strip().lower()
+    if status not in ("active", "pending-remote", "paused"):
+        raise ValueError("status must be active, pending-remote, or paused")
+    ts = now_utc()
+    subsystems = merged.get("subsystems")
+    if subsystems is None:
+        subsystems = ["mix"]
+    elif isinstance(subsystems, str):
+        subsystems = [s.strip() for s in subsystems.split(",") if s.strip()]
+    mix_args = merged.get("mix_args") or []
+    conn.execute(
+        """INSERT INTO ci_projects (
+            slug, name, repo, project_file, local_dir, status, stage, sequence,
+            stage_a_region, stage_a_from_s, stage_a_to_s, stage_b_region, stage_c_sequence,
+            subsystems_json, mix_args_json, deliver_set, deliver_share, deliver_only,
+            deliver_auto, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(slug) DO UPDATE SET
+            name=excluded.name, repo=excluded.repo, project_file=excluded.project_file,
+            local_dir=excluded.local_dir, status=excluded.status, stage=excluded.stage,
+            sequence=excluded.sequence, stage_a_region=excluded.stage_a_region,
+            stage_a_from_s=excluded.stage_a_from_s, stage_a_to_s=excluded.stage_a_to_s,
+            stage_b_region=excluded.stage_b_region, stage_c_sequence=excluded.stage_c_sequence,
+            subsystems_json=excluded.subsystems_json, mix_args_json=excluded.mix_args_json,
+            deliver_set=excluded.deliver_set, deliver_share=excluded.deliver_share,
+            deliver_only=excluded.deliver_only, deliver_auto=excluded.deliver_auto,
+            updated_at=excluded.updated_at""",
+        (
+            slug, str(merged.get("name") or slug), str(merged.get("repo") or ""),
+            str(merged.get("project_file") or ""), str(merged.get("local_dir") or ""),
+            status, stage, str(merged.get("sequence") or ""),
+            str(merged.get("stage_a_region") or ""),
+            merged.get("stage_a_from_s"), merged.get("stage_a_to_s"),
+            str(merged.get("stage_b_region") or ""), str(merged.get("stage_c_sequence") or ""),
+            json.dumps(subsystems), json.dumps(mix_args),
+            str(merged.get("deliver_set") or ""), str(merged.get("deliver_share") or ""),
+            str(merged.get("deliver_only") or "continuo"), int(bool(merged.get("deliver_auto"))),
+            ts,
+        ),
+    )
+    conn.commit()
+    return get_project(conn, slug) or {"slug": slug}
+
+
+def _decode_project_row(r: sqlite3.Row) -> dict[str, Any]:
+    d = dict(r)
+    for k, target, default in (
+        ("subsystems_json", "subsystems", []),
+        ("mix_args_json", "mix_args", []),
+        ("baseline_metrics_json", "baseline_metrics", {}),
+    ):
+        try:
+            d[target] = json.loads(d.get(k) or json.dumps(default))
+        except ValueError:
+            d[target] = default
+    d["deliver_auto"] = bool(d.get("deliver_auto"))
+    return d
+
+
+def _decode_run_row(r: sqlite3.Row) -> dict[str, Any]:
+    d = dict(r)
+    for k, target, default in (
+        ("changed_subsystems_json", "changed_subsystems", []),
+        ("metrics_json", "metrics", {}),
+        ("delta_json", "delta", {}),
+    ):
+        try:
+            d[target] = json.loads(d.get(k) or json.dumps(default))
+        except ValueError:
+            d[target] = default
+    d["cache_hit"] = bool(d.get("cache_hit"))
+    d["diff_notable"] = bool(d.get("diff_notable"))
+    d["delivered"] = bool(d.get("delivered"))
+    return d
+
+
+def get_project(conn: sqlite3.Connection, slug: str) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM ci_projects WHERE slug = ?", (slug,)).fetchone()
+    return _decode_project_row(row) if row else None
+
+
+def list_projects(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    ensure_ci_schema(conn)
+    rows = conn.execute(
+        """SELECT * FROM ci_projects
+           ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'pending-remote' THEN 1 ELSE 2 END, name"""
+    ).fetchall()
+    return [_decode_project_row(r) for r in rows]
+
+
+def list_runs(conn: sqlite3.Connection, *, project_slug: str = "", limit: int = 30) -> list[dict[str, Any]]:
+    ensure_ci_schema(conn)
+    if project_slug:
+        rows = conn.execute(
+            "SELECT * FROM ci_runs WHERE project_slug = ? ORDER BY started_at DESC LIMIT ?",
+            (project_slug, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM ci_runs ORDER BY started_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_decode_run_row(r) for r in rows]
+
+
+def get_run_assertions(conn: sqlite3.Connection, run_uid: str) -> list[dict[str, Any]]:
+    ensure_ci_schema(conn)
+    rows = conn.execute(
+        "SELECT * FROM ci_stage_results WHERE run_uid = ? ORDER BY ok ASC, assertion_id ASC",
+        (run_uid,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["ok"] = bool(d.get("ok"))
+        out.append(d)
+    return out
+
+
+def promote_project(conn: sqlite3.Connection, slug: str, to_stage: str, *, force: bool = False) -> dict[str, Any]:
+    """Explicitly promote a project from a -> b or b -> c (requires green current stage unless force)."""
+    ensure_ci_schema(conn)
+    to_stage = to_stage.strip().lower()
+    if to_stage not in ("b", "c"):
+        raise ValueError("promote target must be 'b' or 'c'")
+    proj = get_project(conn, slug)
+    if not proj:
+        raise KeyError(f"unknown CI project '{slug}'")
+    if proj["status"] == "pending-remote" and not force:
+        raise ValueError(f"project '{slug}' is pending-remote; push to GitHub before promoting")
+    cur_stage = proj["stage"]
+    cur_idx = STAGE_ORDER.index(cur_stage) if cur_stage in STAGE_ORDER else 0
+    tgt_idx = STAGE_ORDER.index(to_stage)
+    if tgt_idx != cur_idx + 1 and not force:
+        raise ValueError(f"cannot promote '{slug}' directly from stage '{cur_stage}' to '{to_stage}' (promote one stage at a time, or pass --force)")
+    if proj["last_status"] != "pass" and not force:
+        raise ValueError(f"stage '{cur_stage}' on '{slug}' is '{proj['last_status']}', not green 'pass' (pass --force to override)")
+    ts = now_utc()
+    conn.execute(
+        "UPDATE ci_projects SET stage = ?, updated_at = ? WHERE slug = ?",
+        (to_stage, ts, slug),
+    )
+    conn.commit()
+    return get_project(conn, slug) or proj
+
+
+def _find_local_media_dir(local_dir: Path | None) -> Path | None:
+    """Locate a project's local Media/ directory (in local_dir or a sibling git worktree)."""
+    if not local_dir or not local_dir.is_dir():
+        return None
+    direct = local_dir / "Media"
+    if direct.exists() and (direct.is_dir() or direct.is_symlink()):
+        return direct.resolve()
+    if (local_dir / ".git").exists():
+        with contextlib.suppress(Exception):
+            r = subprocess.run(
+                ["git", "-C", str(local_dir), "worktree", "list", "--porcelain"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if r.returncode == 0:
+                for ln in r.stdout.splitlines():
+                    if ln.startswith("worktree "):
+                        wt = Path(ln[len("worktree "):].strip())
+                        cand = wt / "Media"
+                        if cand.exists() and (cand.is_dir() or cand.is_symlink()):
+                            return cand.resolve()
+    return None
+
+
+def _symlink_if_missing(src: Path, dst: Path) -> None:
+    if dst.is_symlink():
+        if dst.resolve() != src:
+            dst.unlink()
+            dst.symlink_to(src)
+    elif not dst.exists():
+        dst.symlink_to(src)
+
+
+def prepare_isolated_project(proj: dict[str, Any], cache_root: Path) -> tuple[Path | None, str, str, str]:
+    """Prepare a read-only / isolated clone of `origin/main` so active worker trees are never touched.
+
+    Returns (project_file_path, project_sha, media_sig, note).
+    """
+    slug = proj["slug"]
+    repo = proj["repo"]
+    proj_file = proj["project_file"]
+    local_dir = Path(proj["local_dir"]).expanduser() if proj["local_dir"] else None
+
+    work_dir = cache_root / "repos" / slug
+    work_dir.parent.mkdir(parents=True, exist_ok=True)
+    proj_sha = ""
+
+    # Prefer isolated clone/reset from GitHub origin/main (or local bare/git remote if offline)
+    gh_url = _remote_git_url(repo)
+    if gh_url:
+        if not (work_dir / ".git").exists():
+            # Clone from local git repo if it has origin, else directly from GitHub
+            src = str(local_dir) if (local_dir and (local_dir / ".git").exists()) else gh_url
+            try:
+                r = subprocess.run(["git", "clone", "--depth", "1", src, str(work_dir)],
+                                   capture_output=True, text=True, timeout=120)
+                if r.returncode != 0 and src != gh_url:
+                    r = subprocess.run(["git", "clone", "--depth", "1", gh_url, str(work_dir)],
+                                       capture_output=True, text=True, timeout=120)
+            except subprocess.TimeoutExpired:
+                return (None, "", "no-media", "git clone timed out after 120s (transient network/github)")
+            if r.returncode != 0:
+                return (None, "", "no-media", f"git clone failed: {r.stderr.strip()[:160]}")
+            if src != gh_url:
+                subprocess.run(["git", "-C", str(work_dir), "remote", "set-url", "origin", gh_url],
+                               capture_output=True, timeout=10)
+        # Reset isolated CI workdir cleanly to origin/main (never touches user's checkout).
+        # Retry once on transient network/GitHub timeouts so parallel CI fetches don't false-fail.
+        fetch_ok = False
+        last_fetch_err = ""
+        for _attempt in range(2):
+            try:
+                r_fetch = subprocess.run(
+                    ["git", "-C", str(work_dir), "fetch", "origin", "main", "--depth", "1", "--quiet"],
+                    capture_output=True, text=True, timeout=90,
+                )
+                if r_fetch.returncode == 0:
+                    fetch_ok = True
+                    break
+                last_fetch_err = (r_fetch.stderr or r_fetch.stdout or f"exit {r_fetch.returncode}").strip()[:160]
+            except subprocess.TimeoutExpired:
+                last_fetch_err = "timed out after 90s"
+        if not fetch_ok:
+            return (None, "", "no-media", f"git fetch failed ({last_fetch_err})")
+        r_rst = subprocess.run(["git", "-C", str(work_dir), "reset", "--hard", "FETCH_HEAD"],
+                               capture_output=True, text=True, timeout=15)
+        if r_rst.returncode != 0:
+            subprocess.run(["git", "-C", str(work_dir), "reset", "--hard", "HEAD"],
+                           capture_output=True, timeout=15)
+        r_sha = subprocess.run(["git", "-C", str(work_dir), "rev-parse", "--short=12", "HEAD"],
+                               capture_output=True, text=True, timeout=10)
+        proj_sha = r_sha.stdout.strip()
+    elif local_dir and local_dir.is_dir():
+        work_dir.mkdir(parents=True, exist_ok=True)
+        src_cno = local_dir / proj_file
+        if src_cno.is_file():
+            shutil.copy2(src_cno, work_dir / proj_file)
+            proj_sha = hashlib.sha256(src_cno.read_bytes()).hexdigest()[:12]
+
+    # Symlink local Media/, non-tracked asset dirs (IR/, Prints/, Rooms/, etc.),
+    # and root-level audio files read-only into isolated workdir (and beside nested project files).
+    proj_sub = Path(proj_file).parent if proj_file and Path(proj_file).parent != Path(".") else None
+    sub_work_dir = (work_dir / proj_sub) if proj_sub else None
+    media_sig = "no-media"
+    target_media = work_dir / "Media"
+    src_media = _find_local_media_dir(local_dir)
+    if src_media is None and repo and "/" in repo and not repo.startswith(("/", "http://", "https://", "ssh://", "file://", "git@")):
+        alt_local = Path("~/Projects").expanduser() / repo.split("/", 1)[1]
+        if alt_local.is_dir():
+            src_media = _find_local_media_dir(alt_local)
+            if src_media is not None and (local_dir is None or not local_dir.is_dir()):
+                local_dir = alt_local
+    if src_media is not None:
+        _symlink_if_missing(src_media, target_media)
+        media_sig = compute_media_signature(src_media)
+    elif target_media.exists():
+        media_sig = compute_media_signature(target_media)
+
+    if sub_work_dir is not None and sub_work_dir.is_dir():
+        sub_local_media = _find_local_media_dir(local_dir / proj_sub) if (local_dir and (local_dir / proj_sub).is_dir()) else None
+        chosen_sub_media = sub_local_media or src_media
+        if chosen_sub_media is not None:
+            _symlink_if_missing(chosen_sub_media, sub_work_dir / "Media")
+            if media_sig in ("no-media", "empty-media"):
+                media_sig = compute_media_signature(chosen_sub_media)
+
+    if local_dir and local_dir.is_dir():
+        for extra in ("IR", "Prints", "Rooms", "cedar_roundtrip", "Takes WAV", "Audio Files"):
+            src_extra = local_dir / extra
+            if src_extra.exists() and (src_extra.is_dir() or src_extra.is_symlink()):
+                _symlink_if_missing(src_extra.resolve(), work_dir / extra)
+                if sub_work_dir is not None and sub_work_dir.is_dir():
+                    _symlink_if_missing(src_extra.resolve(), sub_work_dir / extra)
+        root_audio = [
+            p for p in sorted(local_dir.iterdir())
+            if p.is_file() and p.suffix.lower() in (".wav", ".aif", ".aiff", ".flac", ".caf")
+        ]
+        if root_audio:
+            entries = []
+            for p in root_audio:
+                _symlink_if_missing(p.resolve(), work_dir / p.name)
+                if sub_work_dir is not None and sub_work_dir.is_dir():
+                    _symlink_if_missing(p.resolve(), sub_work_dir / p.name)
+                with contextlib.suppress(OSError):
+                    entries.append(f"{p.name}:{p.stat().st_size}")
+            if entries and media_sig in ("no-media", "empty-media"):
+                media_sig = hashlib.sha256("\n".join(entries).encode()).hexdigest()[:16]
+
+    if proj_file:
+        cand = work_dir / proj_file
+        if cand.is_file():
+            return (cand, proj_sha, media_sig, "")
+        # Handle .arc <-> .cno upgrades by exact stem before falling back to globs
+        stem_path = Path(proj_file)
+        alt_ext = ".cno" if stem_path.suffix.lower() == ".arc" else (".arc" if stem_path.suffix.lower() == ".cno" else "")
+        if alt_ext:
+            alt_cand = work_dir / stem_path.with_suffix(alt_ext)
+            if alt_cand.is_file():
+                return (alt_cand, proj_sha, media_sig, "")
+    # Fallback: find first .cno/.arc in work_dir
+    for pat in ("*.cno", "*.arc"):
+        hits = sorted(work_dir.glob(pat))
+        if hits:
+            return (hits[0], proj_sha, media_sig, "")
+    return (None, proj_sha, media_sig, f"project file '{proj_file}' not found in {work_dir}")
+
+
+def _parse_json_stdout(text: str) -> dict[str, Any]:
+    s = text.strip()
+    if not s:
+        return {}
+    if s.startswith("{"):
+        with contextlib.suppress(ValueError):
+            return json.loads(s)
+    # Sometimes warnings precede JSON on stdout; locate last top-level object
+    idx = s.rfind("\n{")
+    if idx != -1:
+        with contextlib.suppress(ValueError):
+            return json.loads(s[idx + 1:])
+    return {}
+
+
+def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 600,
+             use_simq: bool = False, heavy: bool = True) -> subprocess.CompletedProcess:
+    full_cmd = list(cmd)
+    eff_env = env if env is not None else os.environ
+    wall_timeout = timeout
+    if use_simq and not eff_env.get("SIMQ_JOB") and eff_env.get("SIMQ") != "off":
+        simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
+        if os.path.exists(simq):
+            # Pass active run-time timeout to simq so queue wait time never kills a valid job.
+            simq_min = max(1, (timeout + 59) // 60)
+            full_cmd = [simq, "run", "--timeout", str(simq_min), *(["--heavy"] if heavy else []), "--", *full_cmd]
+            wall_timeout = max(timeout * 4, 3600)
+    try:
+        return subprocess.run(full_cmd, capture_output=True, text=True, env=env, timeout=wall_timeout)
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        msg = f"command timed out after {wall_timeout}s: {' '.join(cmd[:4])}"
+        return subprocess.CompletedProcess(full_cmd, 124, out, (err + "\n" + msg).strip())
+
+
+def dispatch_fix_for_run(
+    conn: sqlite3.Connection,
+    run_uid: str,
+    *,
+    order_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Open a structured bugfix Order for a red CI run with exact failing assertions and repro."""
+    ensure_ci_schema(conn)
+    row = conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone()
+    if not row:
+        raise KeyError(f"unknown CI run '{run_uid}'")
+    run = _decode_run_row(row)
+    if run["status"] not in ("fail", "error"):
+        raise ValueError(f"CI run '{run_uid}' status is '{run['status']}', not a failing build")
+    if run.get("fix_order_id"):
+        return {"run_uid": run_uid, "order_id": run["fix_order_id"], "already_dispatched": True}
+
+    proj = get_project(conn, run["project_slug"])
+    proj_name = proj["name"] if proj else run["project_slug"]
+    assertions = [a for a in get_run_assertions(conn, run_uid) if not a["ok"]]
+    fail_ids = ", ".join(a["assertion_id"] for a in assertions) or "build_error"
+    lines = [
+        f"Mix CI red build on {proj_name} (stage {run['stage']}, cno {run['cno_sha'][:7] or 'unknown'}, run {run_uid}):",
+    ]
+    for a in assertions[:8]:
+        lines.append(f"- {a['assertion_id']}: {a['detail']} (threshold: {a['threshold']})" +
+                     (f" | fix: {a['fix_cmd']}" if a.get("fix_cmd") else ""))
+    if not assertions and run.get("summary"):
+        lines.append(f"- {run['summary']}")
+    deliverable = (
+        f"Fix upstream cno regression causing Mix CI failure ({fail_ids}) on {proj_name} "
+        f"(stage {run['stage']}), add bidirectional test in {os.environ.get('BOARD_CI_TOOL_REPO', 'continuo')}, push, and re-run "
+        f"`board ci run --project {run['project_slug']} --stage {run['stage']}` until green."
+    )
+    title = f"Mix CI red ({proj_name} stage {run['stage']}): {fail_ids}"[:120]
+    order_id = None
+    if order_fn is not None:
+        created = order_fn(
+            title=title,
+            ben_words="\n".join(lines),
+            deliverable=deliverable,
+            verify_cmd=f"board ci run --project {run['project_slug']} --stage {run['stage']} --json",
+            room="continuo-mix",
+            note=f"auto-dispatched from ci_run {run_uid}",
+        )
+        order_id = created.get("id")
+    if order_id is not None:
+        conn.execute(
+            "UPDATE ci_runs SET fix_order_id = ?, updated_at = ? WHERE uid = ?",
+            (int(order_id), now_utc(), run_uid),
+        )
+        conn.commit()
+    return {"run_uid": run_uid, "order_id": order_id, "title": title, "failures": fail_ids, "already_dispatched": False}
+
+
+def _locate_existing_isolated_project(proj: dict[str, Any], cache_root: Path) -> Path | None:
+    """Locate the already-mixed project file inside the isolated CI cache checkout."""
+    work_dir = cache_root / "repos" / proj["slug"]
+    if not work_dir.is_dir():
+        return None
+    proj_file = proj.get("project_file") or ""
+    if proj_file:
+        cand = work_dir / proj_file
+        if cand.is_file():
+            return cand
+        sp = Path(proj_file)
+        alt_ext = ".cno" if sp.suffix.lower() == ".arc" else (".arc" if sp.suffix.lower() == ".cno" else "")
+        if alt_ext and (work_dir / (sp.stem + alt_ext)).is_file():
+            return work_dir / (sp.stem + alt_ext)
+    for pat in ("*.cno", "*.arc"):
+        hits = sorted(work_dir.glob(pat))
+        if hits:
+            return hits[0]
+    return None
+
+
+def deliver_project_ci(
+    conn: sqlite3.Connection,
+    slug: str,
+    *,
+    run_uid: str = "",
+    proj_path: Path | None = None,
+    dry_run: bool = False,
+    use_simq: bool = True,
+    cache_root: Path | None = None,
+    cno_bin: str = "cno",
+) -> dict[str, Any]:
+    """Execute declarative Stage c `cno deliver` to continuo.fm after a green Stage c build.
+
+    Refuses unless the project is active, promoted to stage c, has a configured
+    `deliver_set`, and its target Stage c run is green (`pass`). Never pushes to
+    the recording project's GitHub remote or modifies active user checkouts.
+    """
+    ensure_ci_schema(conn)
+    proj = get_project(conn, slug)
+    if not proj:
+        raise KeyError(f"unknown CI project '{slug}'")
+    if proj["status"] != "active":
+        raise ValueError(f"project '{slug}' is '{proj['status']}', not active")
+    if proj["stage"] != "c":
+        raise ValueError(f"project '{slug}' is at stage '{proj['stage']}', not promoted to stage 'c'")
+    deliver_set = (proj.get("deliver_set") or "").strip()
+    if not deliver_set:
+        raise ValueError(f"project '{slug}' has no deliver_set configured for continuo.fm delivery")
+
+    target_uid = run_uid or proj.get("last_run_uid") or ""
+    if not target_uid:
+        raise ValueError(f"project '{slug}' has no completed stage c run to deliver")
+    row = conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (target_uid,)).fetchone()
+    if not row:
+        raise KeyError(f"unknown CI run '{target_uid}'")
+    run = _decode_run_row(row)
+    if run["stage"] != "c" or run["status"] != "pass":
+        raise ValueError(
+            f"refusing delivery for '{slug}': run '{target_uid}' is stage '{run['stage']}' / '{run['status']}' "
+            f"(requires green stage 'c' pass)"
+        )
+
+    croot = cache_root or default_cache_root()
+    pfile = proj_path or _locate_existing_isolated_project(proj, croot)
+    if not pfile or not pfile.is_file():
+        pfile, _, _, prep_err = prepare_isolated_project(proj, croot)
+        if not pfile:
+            raise RuntimeError(f"cannot locate isolated project for delivery: {prep_err}")
+
+    # `cno deliver` requires HEAD to match what renders; commit locally inside the
+    # isolated CI cache clone only (never pushed, never touching user repos).
+    work_dir = pfile.parent
+    if (work_dir / ".git").exists():
+        st = subprocess.run(["git", "-C", str(work_dir), "status", "--porcelain", pfile.name],
+                            capture_output=True, text=True, timeout=15)
+        if st.returncode == 0 and st.stdout.strip():
+            subprocess.run(["git", "-C", str(work_dir), "add", pfile.name], capture_output=True, timeout=15)
+            subprocess.run(
+                ["git", "-C", str(work_dir), "-c", "user.name=Mix CI", "-c", "user.email=ci@local",
+                 "commit", "-m", f"Mix CI stage c ({run['cno_sha'][:7] or 'local'})"],
+                capture_output=True, timeout=15,
+            )
+
+    deliver_only = (proj.get("deliver_only") or "continuo").strip() or "continuo"
+    cmd = [cno_bin, "deliver", str(pfile), "--set", deliver_set, "--only", deliver_only]
+    if dry_run:
+        cmd.append("--dry-run")
+
+    r_del = _run_cmd(cmd, timeout=1800, use_simq=use_simq and not dry_run, heavy=True)
+    combined = ((r_del.stdout or "") + "\n" + (r_del.stderr or "")).strip()
+    m_url = re.search(r"https://continuo\.fm/[^\s\"'<>]+", combined)
+    share_slug = (proj.get("deliver_share") or "").strip()
+    delivery_url = m_url.group(0) if m_url else (f"https://continuo.fm/{share_slug}" if share_slug else "")
+    ts = now_utc()
+    ok = r_del.returncode == 0
+    if ok:
+        del_status = "dry-run" if dry_run else "delivered"
+        detail = combined[-400:] if combined else f"delivered set '{deliver_set}' ({deliver_only})"
+    else:
+        del_status = "failed"
+        detail = combined[-500:] if combined else f"cno deliver exited {r_del.returncode}"
+
+    conn.execute(
+        """UPDATE ci_runs SET delivered=?, delivery_status=?, delivery_url=?, delivery_detail=?, updated_at=?
+           WHERE uid=?""",
+        (1 if (ok and not dry_run) else 0, del_status, delivery_url, detail, ts, target_uid),
+    )
+    if ok and not dry_run:
+        conn.execute(
+            """UPDATE ci_projects SET last_delivered_at=?, last_delivered_url=?, updated_at=?
+               WHERE slug=?""",
+            (ts, delivery_url, ts, slug),
+        )
+    conn.commit()
+    return {
+        "ok": ok,
+        "slug": slug,
+        "run_uid": target_uid,
+        "dry_run": dry_run,
+        "deliver_set": deliver_set,
+        "deliver_only": deliver_only,
+        "delivery_status": del_status,
+        "delivery_url": delivery_url,
+        "detail": detail,
+    }
+
+
+def run_project_ci(
+    conn: sqlite3.Connection,
+    slug: str,
+    *,
+    stage: str | None = None,
+    trigger: str = "manual",
+    changed_since: str = "",
+    dry_run: bool = False,
+    auto_fix: bool = False,
+    skip_mix: bool = False,
+    deliver: bool = False,
+    use_simq: bool = True,
+    host: str = "",
+    continuo_dir: Path | None = None,
+    cache_root: Path | None = None,
+    cno_bin: str = "cno",
+    share_fn: Callable[..., int | None] | None = None,
+    order_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute one deterministic staged Mix CI run for a project and record all SQLite rows."""
+    ensure_ci_schema(conn)
+    proj = get_project(conn, slug)
+    if not proj:
+        raise KeyError(f"unknown CI project '{slug}'")
+
+    eff_stage = (stage or proj["stage"] or "a").strip().lower()
+    if eff_stage not in STAGE_ORDER:
+        raise ValueError(f"invalid stage '{eff_stage}'")
+
+    cdir = continuo_dir or default_continuo_dir()
+    croot = cache_root or default_cache_root()
+    cno_info = preflight_cno(cdir)
+    cno_sha = cno_info.get("origin_sha") or cno_info.get("installed_sha") or ""
+    cno_build = cno_info.get("installed_build") or ""
+    sep_sha = cno_info.get("separator_sha") or cno_sha[:7]
+    run_uid = f"ci-{slug}-{eff_stage}-{uuid.uuid4().hex[:10]}"
+    ts_start = now_utc()
+
+    # Pending-remote laptop projects skip cleanly without failing the pipeline (#5826)
+    if proj["status"] == "pending-remote":
+        reason = "pending-remote: no GitHub repo yet (auto-activates on push)"
+        conn.execute(
+            """INSERT INTO ci_runs (
+                uid, project_slug, stage, status, trigger, cno_sha, cno_build,
+                skipped_reason, runner_host, summary, started_at, finished_at, updated_at
+            ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_uid, slug, eff_stage, trigger, cno_sha, cno_build, reason, host, reason, ts_start, ts_start, ts_start),
+        )
+        conn.commit()
+        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+    # If installed cno lags origin/main (e.g. waiting on CI gate / install ship), skip cleanly
+    # instead of letting simq refuse every project and turning green CI builds falsely red.
+    if use_simq and cno_info.get("up_to_date") is False and cno_info.get("installed_sha") and cno_info.get("origin_sha"):
+        inst_s = str(cno_info["installed_sha"])[:7]
+        orig_s = str(cno_info["origin_sha"])[:7]
+        reason = f"installed cno {inst_s} behind origin/main {orig_s}; waiting for install ship"
+        conn.execute(
+            """INSERT INTO ci_runs (
+                uid, project_slug, stage, status, trigger, cno_sha, cno_build,
+                skipped_reason, runner_host, summary, started_at, finished_at, updated_at
+            ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_uid, slug, eff_stage, trigger, str(cno_info["installed_sha"]), cno_build,
+             reason, host, reason, ts_start, ts_start, ts_start),
+        )
+        conn.commit()
+        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+    # Subsystem-filtered incremental skip check
+    changed_subs: list[str] = []
+    if changed_since:
+        changed_subs, _ = detect_changed_subsystems(cdir, changed_since, cno_sha or "HEAD")
+        if not project_affected_by(proj["subsystems"], changed_subs):
+            reason = (
+                "no DSP/mix changes since " + changed_since[:7]
+                if not changed_subs
+                else f"unaffected subsystems ({','.join(changed_subs)} not in {','.join(proj['subsystems'])})"
+            )
+            conn.execute(
+                """INSERT INTO ci_runs (
+                    uid, project_slug, stage, status, trigger, cno_sha, cno_build,
+                    changed_subsystems_json, skipped_reason, runner_host, summary,
+                    started_at, finished_at, updated_at
+                ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run_uid, slug, eff_stage, trigger, cno_sha, cno_build,
+                    json.dumps(changed_subs), reason, host, reason, ts_start, ts_start, ts_start,
+                ),
+            )
+            conn.execute(
+                """UPDATE ci_projects SET last_cno_sha = ?, last_run_uid = ?,
+                   last_summary = ?, updated_at = ? WHERE slug = ?""",
+                (cno_sha, run_uid, reason, ts_start, slug),
+            )
+            conn.commit()
+            return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+    # Stage span parameters
+    seq = proj["stage_c_sequence"] if eff_stage == "c" and proj["stage_c_sequence"] else proj["sequence"]
+    region = ""
+    from_s: float | None = None
+    to_s: float | None = None
+    if eff_stage == "a":
+        region = proj["stage_a_region"]
+        from_s = proj["stage_a_from_s"]
+        to_s = proj["stage_a_to_s"]
+    elif eff_stage == "b":
+        region = proj["stage_b_region"] or proj["stage_a_region"]
+
+    if dry_run:
+        summary = f"dry-run stage {eff_stage} ({STAGE_LABELS[eff_stage]}): seq={seq or '-'} region={region or '-'}"
+        if from_s is not None and to_s is not None:
+            summary += f" [{from_s:.0f}s..{to_s:.0f}s]"
+        conn.execute(
+            """INSERT INTO ci_runs (
+                uid, project_slug, stage, status, trigger, cno_sha, cno_build,
+                changed_subsystems_json, runner_host, summary, started_at, finished_at, updated_at
+            ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_uid, slug, eff_stage, trigger, cno_sha, cno_build, json.dumps(changed_subs),
+             host, summary, ts_start, ts_start, ts_start),
+        )
+        conn.commit()
+        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+    # Insert running row so UI immediately sees live run
+    conn.execute(
+        """INSERT INTO ci_runs (
+            uid, project_slug, stage, status, trigger, cno_sha, cno_build,
+            changed_subsystems_json, runner_host, summary, started_at, updated_at
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 'running...', ?, ?)""",
+        (run_uid, slug, eff_stage, trigger, cno_sha, cno_build, json.dumps(changed_subs), host, ts_start, ts_start),
+    )
+    conn.execute(
+        "UPDATE ci_projects SET last_status = 'running', last_run_uid = ?, updated_at = ? WHERE slug = ?",
+        (run_uid, ts_start, slug),
+    )
+    conn.commit()
+
+    try:
+        return _execute_project_ci_body(
+            conn, proj, slug, eff_stage, run_uid, ts_start, cdir, croot, cno_sha, cno_build,
+            sep_sha, seq, region, from_s, to_s, skip_mix=skip_mix, deliver=deliver,
+            dry_run=dry_run, auto_fix=auto_fix, use_simq=use_simq, cno_bin=cno_bin,
+            share_fn=share_fn, order_fn=order_fn,
+        )
+    except Exception as exc:
+        ts_err = now_utc()
+        err_detail = f"{type(exc).__name__}: {exc}"[-600:]
+        a_uid = f"res-{uuid.uuid4().hex[:12]}"
+        conn.execute(
+            """INSERT INTO ci_stage_results (
+                uid, run_uid, project_slug, stage, assertion_id, ok, measured,
+                threshold, unit, at_s, detail, fix_cmd, created_at
+            ) VALUES (?, ?, ?, ?, 'ci_harness_error', 0, NULL, 'no exception', 'error', NULL, ?, '', ?)""",
+            (a_uid, run_uid, slug, eff_stage, err_detail, ts_err),
+        )
+        conn.execute(
+            "UPDATE ci_runs SET status='error', failed_count=1, summary=?, finished_at=?, updated_at=? WHERE uid=?",
+            (f"ERROR: {err_detail[:180]}", ts_err, ts_err, run_uid),
+        )
+        conn.execute(
+            "UPDATE ci_projects SET last_status='fail', last_summary=?, updated_at=? WHERE slug=?",
+            (f"ERROR: {err_detail[:180]}", ts_err, slug),
+        )
+        conn.commit()
+        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+
+def _execute_project_ci_body(
+    conn: sqlite3.Connection,
+    proj: dict[str, Any],
+    slug: str,
+    eff_stage: str,
+    run_uid: str,
+    ts_start: str,
+    cdir: Path,
+    croot: Path,
+    cno_sha: str,
+    cno_build: str,
+    sep_sha: str,
+    seq: str,
+    region: str,
+    from_s: float | None,
+    to_s: float | None,
+    *,
+    skip_mix: bool,
+    deliver: bool,
+    dry_run: bool,
+    auto_fix: bool,
+    use_simq: bool,
+    cno_bin: str,
+    share_fn: Callable[..., int | None] | None,
+    order_fn: Callable[..., dict[str, Any]] | None,
+) -> dict[str, Any]:
+    # Prepare isolated project clone from origin/main
+    proj_path, proj_sha, media_sig, prep_err = prepare_isolated_project(proj, croot)
+    if not proj_path:
+        ts_end = now_utc()
+        conn.execute(
+            "UPDATE ci_runs SET status='error', summary=?, finished_at=?, updated_at=? WHERE uid=?",
+            (prep_err, ts_end, ts_end, run_uid),
+        )
+        conn.execute(
+            "UPDATE ci_projects SET last_status='fail', last_summary=?, updated_at=? WHERE slug=?",
+            (prep_err, ts_end, slug),
+        )
+        conn.commit()
+        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+    stem_key = compute_stem_cache_key(proj_sha, media_sig, sep_sha)
+    run_key = compute_run_cache_key(
+        project_sha=proj_sha, media_sig=media_sig, separator_sha=sep_sha, cno_sha=cno_sha,
+        stage=eff_stage, sequence=seq, region=region, from_s=from_s, to_s=to_s,
+    )
+    stem_cache_dir = croot / "stems" / stem_key
+    cache_hit = int(stem_cache_dir.is_dir() and any(stem_cache_dir.iterdir()))
+    stem_cache_dir.mkdir(parents=True, exist_ok=True)
+    renders_dir = croot / "renders"
+    renders_dir.mkdir(parents=True, exist_ok=True)
+
+    run_env = os.environ.copy()
+    run_env["CNO_CACHE_DIR"] = str(stem_cache_dir)
+
+    span_args: list[str] = []
+    if seq:
+        span_args += ["--sequence", seq]
+    if region:
+        span_args += ["--region", region]
+    if from_s is not None:
+        span_args += ["--from", str(from_s)]
+    if to_s is not None:
+        span_args += ["--to", str(to_s)]
+
+    has_media = media_sig not in ("no-media", "empty-media")
+    mix_report_path = renders_dir / f"{run_uid}-mix.json"
+    render_wav_path = renders_dir / f"{run_uid}.wav"
+    mix_err = ""
+
+    # Step 1: Run `cno mix` on isolated clone (preserving git-tracked intent & hand FX)
+    if has_media and not skip_mix:
+        mix_cmd = [cno_bin, "mix", str(proj_path), *span_args, *(proj.get("mix_args") or [])]
+        if eff_stage == "b":
+            # Sampled measurement keeps full-song stage b fast
+            mix_cmd += ["--sample"]
+        r_mix = _run_cmd(mix_cmd, env=run_env, timeout=1800, use_simq=use_simq, heavy=True)
+        if r_mix.returncode != 0:
+            mix_err = (r_mix.stderr or r_mix.stdout or "cno mix failed").strip()[-600:]
+
+    # Step 2: Render sentinel WAV (for stage a A/B comparison & WAV ARCM/ARCV audit)
+    rendered_ok = False
+    if has_media and not mix_err and eff_stage == "a":
+        rend_cmd = [cno_bin, "render", str(proj_path), *span_args, "--no-tests", "--out", str(render_wav_path)]
+        r_rend = _run_cmd(rend_cmd, env=run_env, timeout=300, use_simq=use_simq, heavy=False)
+        rendered_ok = r_rend.returncode == 0 and render_wav_path.is_file()
+        # Record primary sentinel + render additional per-mix sentinels for multi-mix projects (#6450).
+        if rendered_ok:
+            with contextlib.suppress(Exception):
+                record_and_render_mix_sentinels(
+                    conn,
+                    proj,
+                    proj_path,
+                    primary_wav=render_wav_path,
+                    run_uid=run_uid,
+                    cno_bin=cno_bin,
+                    run_env=run_env,
+                    renders_dir=renders_dir,
+                    cno_sha=cno_sha,
+                    proj_sha=proj_sha,
+                    status="pass",
+                    use_simq=use_simq,
+                )
+
+    # Step 3: Run deterministic `cno check PROJ --mix --json` (skip when cno mix failed
+    # so we don't render un-remixed audio and misattribute stale mix assertions).
+    assertions: list[dict[str, Any]] = []
+    metrics: dict[str, Any] = {}
+    passed_count = 0
+    failed_count = 0
+    chk_rc = 0
+    chk_data: dict[str, Any] = {}
+    if not mix_err:
+        check_cmd = [cno_bin, "check", str(proj_path), "--mix", *span_args, "--json"]
+        if rendered_ok:
+            check_cmd += ["--wav", str(render_wav_path)]
+        elif not has_media:
+            check_cmd += ["--no-render"]
+        if mix_report_path.is_file():
+            check_cmd += ["--mix-report", str(mix_report_path)]
+
+        # When --wav is already rendered, cno check reads the WAV directly (~1s) — no extra simq queue trip needed.
+        r_chk = _run_cmd(check_cmd, env=run_env, timeout=300, use_simq=use_simq and has_media and not rendered_ok, heavy=False)
+        chk_rc = r_chk.returncode
+        chk_data = _parse_json_stdout(r_chk.stdout)
+        assertions = chk_data.get("assertions") if isinstance(chk_data.get("assertions"), list) else []
+        metrics = chk_data.get("metrics") if isinstance(chk_data.get("metrics"), dict) else {}
+        passed_count = int(chk_data.get("passed", sum(1 for a in assertions if a.get("ok"))))
+        failed_count = int(chk_data.get("failed", sum(1 for a in assertions if not a.get("ok"))))
+
+    if mix_err:
+        assertions.append({
+            "id": "cno_mix_error",
+            "ok": False,
+            "measured": None,
+            "threshold": "exit 0",
+            "unit": "exit",
+            "at_s": None,
+            "detail": mix_err,
+            "fix": f"cno mix {proj_path}",
+        })
+        failed_count += 1
+    elif not chk_data and chk_rc != 0:
+        err_msg = (r_chk.stderr or r_chk.stdout or "cno check --mix failed").strip()[-600:]
+        assertions.append({
+            "id": "cno_check_error",
+            "ok": False,
+            "measured": None,
+            "threshold": "exit 0",
+            "unit": "exit",
+            "at_s": None,
+            "detail": err_msg,
+            "fix": "",
+        })
+        failed_count += 1
+
+    status = "pass" if (failed_count == 0 and not mix_err and chk_rc == 0) else "fail"
+    ts_end = now_utc()
+
+    for a in assertions:
+        a_uid = f"res-{uuid.uuid4().hex[:12]}"
+        conn.execute(
+            """INSERT INTO ci_stage_results (
+                uid, run_uid, project_slug, stage, assertion_id, ok, measured,
+                threshold, unit, at_s, detail, fix_cmd, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                a_uid, run_uid, slug, eff_stage, str(a.get("id") or "unknown"),
+                1 if a.get("ok") else 0, a.get("measured"),
+                str(a.get("threshold") or ""), str(a.get("unit") or ""),
+                a.get("at_s"), str(a.get("detail") or ""), str(a.get("fix") or ""), ts_end,
+            ),
+        )
+
+    delta, diff_notable, delta_summary = compute_metrics_delta(proj.get("baseline_metrics"), metrics)
+    ab_post_id: int | None = None
+    if status == "pass" and diff_notable and rendered_ok and proj.get("baseline_wav_path"):
+        prev_wav = Path(proj["baseline_wav_path"])
+        if prev_wav.is_file() and share_fn is not None:
+            ab_dir = renders_dir / f"ab-{run_uid}"
+            ab_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(prev_wav, ab_dir / f"01-{slug}-previous-mix.wav")
+            shutil.copy2(render_wav_path, ab_dir / f"02-{slug}-new-mix.wav")
+            note = (
+                f"Mix CI green build with measurable delta on {proj['name']} (stage {eff_stage}, "
+                f"cno {cno_sha[:7] or cno_build}): {delta_summary}.\n"
+                f"01/02 Baseline ({proj['last_cno_sha'][:7] or 'prev'}) vs new ({cno_sha[:7] or 'cur'}) — "
+                f"approve to promote to stage {'b' if eff_stage == 'a' else 'c'}?"
+            )
+            with contextlib.suppress(Exception):
+                ab_post_id = share_fn(ab_dir, slug=f"ci-{slug}-{eff_stage}", room="continuo-mix", note=note)
+
+    fail_ids = [a["id"] for a in assertions if not a.get("ok")]
+    if status == "pass":
+        summary = f"PASS {passed_count}/{passed_count}" + (f" | Δ {delta_summary}" if delta_summary else "")
+        if not has_media:
+            summary += " (no local Media; metadata/doc only)"
+    else:
+        summary = f"FAIL ({failed_count}): {', '.join(fail_ids[:4])}"
+        if mix_err:
+            concise = extract_concise_error(mix_err)
+            if concise:
+                summary = f"FAIL ({failed_count}): {concise}"[:200]
+
+    conn.execute(
+        """UPDATE ci_runs SET
+            status=?, project_sha=?, cache_hit=?, cache_key=?, passed_count=?, failed_count=?,
+            metrics_json=?, delta_json=?, diff_notable=?, ab_share_post_id=?, summary=?,
+            finished_at=?, updated_at=?
+           WHERE uid=?""",
+        (
+            status, proj_sha, cache_hit, run_key, passed_count, failed_count,
+            json.dumps(metrics), json.dumps(delta), 1 if diff_notable else 0,
+            ab_post_id, summary, ts_end, ts_end, run_uid,
+        ),
+    )
+
+    if status == "pass":
+        new_base_wav = str(render_wav_path) if rendered_ok else proj.get("baseline_wav_path", "")
+        conn.execute(
+            """UPDATE ci_projects SET
+                last_cno_sha=?, last_project_sha=?, last_status='pass', last_run_uid=?,
+                last_summary=?, baseline_run_uid=?, baseline_metrics_json=?, baseline_wav_path=?,
+                updated_at=?
+               WHERE slug=?""",
+            (
+                cno_sha, proj_sha, run_uid, summary, run_uid,
+                json.dumps(metrics), new_base_wav, ts_end, slug,
+            ),
+        )
+    else:
+        conn.execute(
+            """UPDATE ci_projects SET
+                last_cno_sha=?, last_project_sha=?, last_status='fail', last_run_uid=?,
+                last_summary=?, updated_at=?
+               WHERE slug=?""",
+            (cno_sha, proj_sha, run_uid, summary, ts_end, slug),
+        )
+    conn.commit()
+
+    if status == "fail" and auto_fix and order_fn is not None:
+        dispatch_fix_for_run(conn, run_uid, order_fn=order_fn)
+
+    # Declarative Stage c delivery to continuo.fm (only when explicitly enabled on a green Stage c run)
+    should_deliver = (
+        status == "pass"
+        and eff_stage == "c"
+        and proj["stage"] == "c"
+        and bool((proj.get("deliver_set") or "").strip())
+        and (deliver or bool(proj.get("deliver_auto")))
+    )
+    if should_deliver:
+        deliver_project_ci(
+            conn,
+            slug,
+            run_uid=run_uid,
+            proj_path=proj_path,
+            dry_run=dry_run,
+            use_simq=use_simq,
+            cache_root=croot,
+            cno_bin=cno_bin,
+        )
+
+    return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+
+def _same_sha(a: str, b: str) -> bool:
+    a, b = (a or "").strip(), (b or "").strip()
+    if not a or not b:
+        return False
+    n = min(len(a), len(b), 7)
+    return n >= 7 and a[:n] == b[:n]
+
+
+def maybe_trigger_ci_rerun(
+    conn: sqlite3.Connection,
+    *,
+    state_dir: Path,
+    continuo_dir: Path | None = None,
+    cno_info: dict[str, Any] | None = None,
+    min_interval_sec: float = 300.0,
+    stale_running_sec: float = 3600.0,
+    board_bin: str = "board",
+    spawn_fn: Callable[[list[str]], Any] | None = None,
+) -> dict[str, Any]:
+    """Debounced trigger: spawn `board ci run --changed` when cno advances and no run is in flight."""
+    ensure_ci_schema(conn)
+    if not conn.execute("SELECT 1 FROM ci_projects WHERE status = 'active' LIMIT 1").fetchone():
+        return {"triggered": False, "cno_sha": "", "reason": "no_active_projects"}
+    info = cno_info if cno_info is not None else get_continuo_head_info(continuo_dir, fetch=False)
+    origin_sha = str(info.get("origin_sha") or "").strip()
+    installed_sha = str(info.get("installed_sha") or "").strip()
+    if origin_sha and installed_sha and info.get("up_to_date") is False:
+        return {"triggered": False, "cno_sha": installed_sha, "reason": "cno_install_pending"}
+    cur_sha = origin_sha if (origin_sha and info.get("up_to_date") is not False) else (installed_sha or origin_sha)
+    if not cur_sha:
+        return {"triggered": False, "cno_sha": "", "reason": "no_cno_sha"}
+
+    row = conn.execute(
+        "SELECT cno_sha FROM ci_runs WHERE cno_sha != '' ORDER BY started_at DESC LIMIT 1"
+    ).fetchone()
+    last_run_sha = str(row[0] or "") if row else ""
+    if _same_sha(cur_sha, last_run_sha):
+        return {"triggered": False, "cno_sha": cur_sha, "reason": "unchanged"}
+
+    cutoff = datetime.fromtimestamp(time.time() - stale_running_sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    active = conn.execute(
+        "SELECT uid FROM ci_runs WHERE status IN ('running', 'queued') AND COALESCE(NULLIF(updated_at, ''), started_at) >= ? LIMIT 1",
+        (cutoff,),
+    ).fetchone()
+    if active:
+        return {"triggered": False, "cno_sha": cur_sha, "reason": "run_in_flight", "active_run_uid": str(active[0])}
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / ".ci-auto-rerun.lock"
+    stamp_path = state_dir / ".ci-auto-rerun.stamp"
+    with open(lock_path, "a+") as lf:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"triggered": False, "cno_sha": cur_sha, "reason": "locked"}
+        try:
+            if stamp_path.exists():
+                lines = stamp_path.read_text().splitlines()
+                prev_sha = lines[0].strip() if lines else ""
+                if _same_sha(cur_sha, prev_sha):
+                    return {"triggered": False, "cno_sha": cur_sha, "reason": "already_triggered"}
+                if min_interval_sec > 0 and (time.time() - stamp_path.stat().st_mtime) < min_interval_sec:
+                    return {"triggered": False, "cno_sha": cur_sha, "reason": "debounced"}
+            cmd = [board_bin, "ci", "run", "--changed"]
+            if spawn_fn is not None:
+                spawn_fn(cmd)
+            else:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            stamp_path.write_text(f"{cur_sha}\n{now_utc()}\n")
+            return {"triggered": True, "cno_sha": cur_sha, "cmd": cmd, "reason": "cno_advanced"}
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def run_ci_tick(
+    conn: sqlite3.Connection,
+    *,
+    dry_run: bool = False,
+    auto_fix: bool = False,
+    skip_mix: bool = False,
+    use_simq: bool = True,
+    host: str = "",
+    continuo_dir: Path | None = None,
+    cache_root: Path | None = None,
+    cno_bin: str = "cno",
+    share_fn: Callable[..., int | None] | None = None,
+    order_fn: Callable[..., dict[str, Any]] | None = None,
+    conn_factory: Callable[[], sqlite3.Connection] | None = None,
+    ops_worker: dict[str, Any] | None = None,
+    hosts: list[dict[str, Any]] | None = None,
+    parallel: bool = True,
+    ops_exec_fn: Callable[..., dict[str, Any] | None] | None = None,
+    peer_exec_fn: Callable[..., dict[str, Any] | None] | None = None,
+    reconcile_remotes: bool = True,
+    remote_probe_fn: Callable[[str], dict[str, Any]] | None = None,
+    remote_probe_interval_sec: float = 0.0,
+    code_fingerprint: tuple[tuple[str, int, int], ...] | None = None,
+    reload_signal: list[bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Incremental trigger: auto-promote pushed pending-remote repos, check continuo HEAD, and run lagging active projects."""
+    if reconcile_remotes:
+        reconcile_pending_remotes(
+            conn,
+            cache_root=cache_root,
+            min_interval_sec=remote_probe_interval_sec,
+            force=remote_probe_interval_sec <= 0,
+            dry_run=dry_run,
+            probe_fn=remote_probe_fn,
+        )
+    cdir = continuo_dir or default_continuo_dir()
+    cno_info = get_continuo_head_info(cdir, fetch=False)
+    origin_sha = str(cno_info.get("origin_sha") or "").strip()
+    installed_sha = str(cno_info.get("installed_sha") or "").strip()
+    head_sha = origin_sha if (origin_sha and cno_info.get("up_to_date") is not False) else (installed_sha or origin_sha)
+    targets: list[dict[str, Any]] = []
+    for proj in list_projects(conn):
+        if proj["status"] != "active":
+            continue
+        if head_sha and _same_sha(proj["last_cno_sha"], head_sha) and proj["last_status"] in ("pass", "skipped"):
+            continue
+        targets.append(proj)
+    if not targets:
+        return []
+    if parallel and not dry_run and conn_factory is not None and len(targets) > 1:
+        return run_ci_parallel(
+            conn_factory,
+            [p["slug"] for p in targets],
+            stage_by_slug={p["slug"]: p["stage"] for p in targets},
+            changed_since_by_slug={p["slug"]: (p["last_cno_sha"] or "") for p in targets},
+            trigger="tick",
+            dry_run=dry_run,
+            auto_fix=auto_fix,
+            skip_mix=skip_mix,
+            use_simq=use_simq,
+            local_host=host or "homebase",
+            continuo_dir=cdir,
+            cache_root=cache_root,
+            cno_bin=cno_bin,
+            ops_worker=ops_worker,
+            hosts=hosts,
+            share_fn=share_fn,
+            order_fn=order_fn,
+            ops_exec_fn=ops_exec_fn,
+            peer_exec_fn=peer_exec_fn,
+            code_fingerprint=code_fingerprint,
+            reload_signal=reload_signal,
+        )
+    results: list[dict[str, Any]] = []
+    for proj in targets:
+        if code_fingerprint is not None and code_changed_on_disk(code_fingerprint):
+            if reload_signal is not None:
+                reload_signal.append(True)
+            break
+        r = run_project_ci(
+            conn,
+            proj["slug"],
+            stage=proj["stage"],
+            trigger="tick",
+            changed_since=proj["last_cno_sha"] or "",
+            dry_run=dry_run,
+            auto_fix=auto_fix,
+            skip_mix=skip_mix,
+            use_simq=use_simq,
+            host=host,
+            continuo_dir=cdir,
+            cache_root=cache_root,
+            cno_bin=cno_bin,
+            share_fn=share_fn,
+            order_fn=order_fn,
+        )
+        results.append(r)
+    return results
+
+
+# ---- Root-cause grouping, live owner resolution, autonomous fixer sweep, and parallel runners ----
+
+_PROJECT_ONLY_ASSERTIONS = {"hand_mix_fx", "hand_mix_lanes"}
+_CI_ROOT_CAUSE_RE = re.compile(r"ci-root-cause:([^\s,;]+)")
+_CI_FP_RE = re.compile(r"ci-fp:([^\s,;]+)")
+_FIXER_NOTE_MARKERS = ("ci-root-cause:", "auto-dispatched from ci_run")
+
+
+def extract_concise_error(detail: str) -> str:
+    """Extract the actionable error line from cno/simq stderr instead of opaque progress noise."""
+    raw = (detail or "").strip()
+    if not raw:
+        return ""
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    # Prefer explicit `cno: <err>` or timeout/error lines over progress ticks (`simq: #N running`, `% left`)
+    for ln in reversed(lines):
+        low = ln.lower()
+        if "ran past " in low or "timed out" in low:
+            # Pair timeout with last progress context if present (e.g. "solving unbleed on Voc")
+            ctx = next((re.sub(r"^(?:cno:\s*)?", "", x).split(":", 1)[0].strip() for x in reversed(lines) if "solving " in x.lower() or "separating " in x.lower()), "")
+            return f"{ln} ({ctx})"[:160] if ctx else ln[:160]
+    _PROGRESS_PREFIXES = (
+        "cno: mix: before:",
+        "cno: mix: [",
+        "cno: mix: done",
+        "cno: separate: running",
+        "cno: separate: done",
+    )
+    for ln in reversed(lines):
+        low = ln.lower()
+        if low.startswith("cno:") and not any(low.startswith(p) for p in _PROGRESS_PREFIXES) and not any(
+            tok in low for tok in ("realtime", "% left", "solving ")
+        ):
+            return ln[:160]
+    for ln in reversed(lines):
+        low = ln.lower()
+        if any(tok in low for tok in ("error:", "failed", "not found", "missing", "no mix goals")):
+            return ln[:160]
+    # Fallback: last non-simq-wrapper line
+    for ln in reversed(lines):
+        if not ln.lower().startswith("simq: #"):
+            return ln[:160]
+    return lines[-1][:160]
+
+
+def make_fix_fingerprint(group_key: str, cno_sha: str, project_shas: list[str]) -> str:
+    """Deterministic fingerprint for anti-infinite-loop protection per (root_cause, cno_sha, project_shas)."""
+    c_short = (cno_sha or "").strip().lower()[:7] or "none"
+    p_sig = ",".join(sorted({(s or "").strip().lower()[:12] for s in project_shas if (s or "").strip()})) or "none"
+    return f"{group_key}@{c_short}@{p_sig}"
+
+
+def _order_fingerprints(order: dict[str, Any]) -> set[str]:
+    note = str(order.get("note") or "")
+    return {m.group(1).strip() for m in _CI_FP_RE.finditer(note) if m.group(1).strip()}
+
+
+def _load_all_ci_fixer_orders(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return historical CI fixer orders (including delivered/cancelled) for anti-loop checks."""
+    try:
+        rows = conn.execute(
+            """SELECT id, status, note, title, created_at, updated_at FROM orders
+               WHERE note LIKE '%ci-fp:%' OR note LIKE '%ci-root-cause:%' OR note LIKE '%auto-dispatched from ci_run%'
+               ORDER BY id DESC LIMIT 200"""
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+def classify_failure_group(
+    proj: dict[str, Any],
+    run: dict[str, Any] | None,
+    assertions: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Deterministically group a red CI build by root cause for dedup & owner matching."""
+    slug = str(proj.get("slug") or "")
+    failed = [a for a in assertions if not a.get("ok")]
+    fail_ids = sorted({str(a.get("assertion_id") or a.get("id") or "unknown") for a in failed})
+    details = " ".join(str(a.get("detail") or "") for a in failed).lower()
+    summary = str((run or {}).get("summary") or proj.get("last_summary") or "").lower()
+    combined = f"{details} {summary}"
+
+    if "refusing to start cno on stale build" in combined or "behind origin/main" in combined:
+        return {
+            "key": "infra:stale_cno_install",
+            "kind": "infra_stale_cno",
+            "is_upstream": False,
+            "skip_sweep": True,
+            "label": "waiting for local cno install",
+            "assertions": fail_ids or ["cno_mix_error"],
+        }
+    if any(tok in combined for tok in ("git fetch", "git clone", "'git'", "could not resolve host", "unable to access")):
+        return {
+            "key": "infra:git_fetch_error",
+            "kind": "infra_git",
+            "is_upstream": False,
+            "skip_sweep": True,
+            "label": "transient git fetch error",
+            "assertions": fail_ids or ["ci_harness_error"],
+        }
+    if "no mix goals set" in combined:
+        return {
+            "key": f"project:{slug}:no_mix_goals",
+            "kind": "project_config",
+            "is_upstream": False,
+            "label": "no mix goals set",
+            "assertions": fail_ids or ["cno_mix_error"],
+        }
+    if "refusing to mix over legacy hand mix state" in combined:
+        return {
+            "key": f"project:{slug}:hand_mix_provenance",
+            "kind": "project_mix",
+            "is_upstream": False,
+            "label": "legacy hand mix state (run cno reset)",
+            "assertions": fail_ids or ["cno_mix_error"],
+        }
+    if "ci_harness_error" not in fail_ids and any(tok in combined for tok in ("ran past ", "timed out", "exit 124")):
+        return {
+            "key": "upstream:cno_mix_timeout",
+            "kind": "upstream_perf",
+            "is_upstream": True,
+            "label": "cno mix timeout",
+            "assertions": fail_ids or ["cno_mix_error"],
+        }
+    if fail_ids and set(fail_ids).issubset(_PROJECT_ONLY_ASSERTIONS):
+        sig = "+".join(fail_ids)
+        return {
+            "key": f"project:{slug}:{sig}",
+            "kind": "project_mix",
+            "is_upstream": False,
+            "label": ", ".join(fail_ids),
+            "assertions": fail_ids,
+        }
+    upstream_ids = [aid for aid in fail_ids if aid not in _PROJECT_ONLY_ASSERTIONS]
+    if upstream_ids:
+        # Primary shared root cause: group projects hitting the same upstream assertion set
+        # (or common balance/solver failure) into one upstream cno fix order.
+        if "verify_balance_miss" in upstream_ids and set(upstream_ids).issubset({"verify_balance_miss", "solver_verify_mismatch"}):
+            key = "upstream:verify_balance_miss"
+            lbl = "verify_balance_miss"
+        else:
+            sig = "+".join(upstream_ids)
+            key = f"upstream:{sig}"
+            lbl = ", ".join(upstream_ids[:3])
+        return {
+            "key": key,
+            "kind": "upstream_dsp",
+            "is_upstream": True,
+            "label": lbl,
+            "assertions": upstream_ids,
+        }
+    return {
+        "key": f"project:{slug}:build_error",
+        "kind": "build_error",
+        "is_upstream": False,
+        "label": "build error",
+        "assertions": fail_ids or ["build_error"],
+    }
+
+
+def _project_match_tokens(proj: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return (identity_tokens, exact_artifact_tokens) for unambiguous project-to-order matching.
+
+    identity_tokens (slug, name, repo tail) match against an order's primary identity
+    fields (room, worker, worktree, title, verify_cmd).
+    exact_artifact_tokens (repo basename, project filename/stem) are specific enough
+    to also match in the order's deliverable without cross-project false positives.
+    """
+    ident_raw: list[str] = []
+    exact_raw: list[str] = []
+    slug = str(proj.get("slug") or "").strip().lower()
+    if slug:
+        ident_raw.append(slug)
+        if "-" in slug:
+            ident_raw.append(slug.replace("-", " "))
+    name = str(proj.get("name") or "").strip().lower()
+    if len(name) >= 4:
+        ident_raw.append(name)
+    repo = str(proj.get("repo") or "").strip().lower()
+    if "/" in repo:
+        repo_base = repo.split("/", 1)[1]
+        exact_raw.append(repo_base)
+        ident_raw.append(repo_base)
+        m_dated = re.match(r"^music-\d{4}-\d{2}-\d{2}-(.+)$", repo_base)
+        if m_dated:
+            tail = m_dated.group(1)
+            ident_raw.append(tail)
+            ident_raw.append(repo_base[len("music-"):])
+            exact_raw.append(repo_base[len("music-"):])
+    pfile = str(proj.get("project_file") or "").strip().lower()
+    if pfile:
+        fname = Path(pfile).name.strip().lower()
+        stem = Path(pfile).stem.strip().lower()
+        if len(fname) >= 6:
+            exact_raw.append(fname)
+            ident_raw.append(fname)
+        if len(stem) >= 5 and stem not in ("remix", "master", "album", "project"):
+            exact_raw.append(stem)
+            ident_raw.append(stem)
+    deliver_share = str(proj.get("deliver_share") or "").strip().lower()
+    if len(deliver_share) >= 4 and deliver_share not in ("masters", "album"):
+        ident_raw.append(deliver_share)
+
+    stop = {"music", "remix", "master", "album", "video", "audio", "tours-songs"}
+
+    def _clean(items: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for tok in sorted(items, key=len, reverse=True):
+            t = tok.strip()
+            if len(t) < 4 or t in seen or t in stop:
+                continue
+            seen.add(t)
+            out.append(t)
+        return out
+
+    return (_clean(ident_raw), _clean(exact_raw))
+
+
+def _token_in_text(token: str, text: str) -> bool:
+    if not token or not text:
+        return False
+    return re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", text) is not None
+
+
+def _is_ci_fixer_order(order: dict[str, Any]) -> bool:
+    note = str(order.get("note") or "").lower()
+    title = str(order.get("title") or "").lower()
+    return any(m in note for m in _FIXER_NOTE_MARKERS) or title.startswith("mix ci red")
+
+
+_MUSIC_CONTEXT_TOKENS = (
+    "cno", "continuo", "music", "mix", "master", "recital", "concert", "album", "cd",
+    "reverb", "hall", "unbleed", "audio", "stem", "vocal", "organ", "piano", "violin",
+    "fortepiano", "track", "take", "recording",
+)
+
+
+def _order_is_music_related(order: dict[str, Any], ident_blob: str) -> bool:
+    if _is_ci_fixer_order(order):
+        return True
+    room = str(order.get("room") or "").strip().lower()
+    if room.startswith(("202", "music", "continuo")):
+        return True
+    return any(_token_in_text(tok, ident_blob) for tok in _MUSIC_CONTEXT_TOKENS)
+
+
+def _order_root_cause_keys(order: dict[str, Any]) -> set[str]:
+    note = str(order.get("note") or "")
+    return {m.group(1).strip() for m in _CI_ROOT_CAUSE_RE.finditer(note) if m.group(1).strip()}
+
+
+def _build_owner_dict(
+    order: dict[str, Any],
+    *,
+    kind: str,
+    workers_by_name: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    raw_worker = str(order.get("worker") or "").strip()
+    wshort = raw_worker[2:] if raw_worker.startswith("w-") else raw_worker
+    live_w = workers_by_name.get(wshort) or workers_by_name.get(raw_worker)
+    status = str(order.get("status") or "open")
+    parked = bool(live_w.get("parked") or live_w.get("state") == "parked") if live_w else bool(order.get("worker_parked"))
+    step = ""
+    if live_w:
+        step = str(live_w.get("last_line") or "").strip()[:120]
+    eta_at = (
+        str((live_w or {}).get("eta_at") or "").strip()
+        or str(order.get("eta_at") or "").strip()
+        or str(order.get("est_eta_at") or "").strip()
+    )
+    return {
+        "order_id": int(order["id"]),
+        "worker": raw_worker,
+        "worker_short": wshort,
+        "host": str((live_w or {}).get("host") or order.get("host") or ""),
+        "status": status,
+        "parked": parked,
+        "kind": kind,
+        "summary": str(order.get("title") or "")[:120],
+        "step": step,
+        "eta_at": eta_at,
+        "room": str(order.get("room") or ""),
+    }
+
+
+def _load_open_orders_from_conn(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            """SELECT * FROM orders
+               WHERE status IN ('open', 'running', 'blocked')
+               ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, id DESC"""
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+def attach_ci_owners(
+    conn: sqlite3.Connection,
+    projects: list[dict[str, Any]],
+    runs_by_uid: dict[str, dict[str, Any]],
+    *,
+    orders: list[dict[str, Any]] | None = None,
+    workers: list[dict[str, Any]] | None = None,
+) -> None:
+    """Attach live fix `owner` and `failure_group` onto each CI project dict in place."""
+    open_orders = list(orders) if orders is not None else _load_open_orders_from_conn(conn)
+    active_orders = [o for o in open_orders if str(o.get("status") or "") in ("open", "running", "blocked")]
+    orders_by_id = {int(o["id"]): o for o in active_orders if o.get("id") is not None}
+
+    workers_by_name: dict[str, dict[str, Any]] = {}
+    for w in (workers or []):
+        if not isinstance(w, dict):
+            continue
+        name = str(w.get("name") or "").strip()
+        sess = str(w.get("session") or "").strip()
+        if name:
+            workers_by_name[name] = w
+        if sess:
+            workers_by_name[sess] = w
+            if sess.startswith("w-"):
+                workers_by_name[sess[2:]] = w
+
+    def _order_rank(o: dict[str, Any]) -> tuple[int, int, int]:
+        st = str(o.get("status") or "open")
+        raw_w = str(o.get("worker") or "").strip()
+        wshort = raw_w[2:] if raw_w.startswith("w-") else raw_w
+        lw = workers_by_name.get(wshort) or workers_by_name.get(raw_w)
+        is_active_w = bool(lw and not (lw.get("parked") or lw.get("state") == "parked"))
+        is_running = st == "running"
+        return (
+            0 if is_active_w else (1 if is_running else (2 if st == "open" else 3)),
+            0 if _is_ci_fixer_order(o) else 1,
+            -int(o.get("id") or 0),
+        )
+
+    ranked_orders = sorted(active_orders, key=_order_rank)
+
+    # Pre-index order identity fields vs deliverable text & root-cause keys (never ben_words)
+    order_ident_texts: dict[int, str] = {}
+    order_deliv_texts: dict[int, str] = {}
+    order_rc_keys: dict[int, set[str]] = {}
+    for o in ranked_orders:
+        oid = int(o["id"])
+        order_ident_texts[oid] = " ".join(
+            str(o.get(k) or "")
+            for k in ("room", "worker", "worktree", "title", "verify_cmd")
+        ).lower()
+        order_deliv_texts[oid] = str(o.get("deliverable") or "").lower()
+        order_rc_keys[oid] = _order_root_cause_keys(o)
+
+    for p in projects:
+        uid = p.get("last_run_uid") or ""
+        latest_run = runs_by_uid.get(uid)
+        assertions = p.get("latest_assertions") or []
+        is_red = p.get("status") == "active" and p["last_status"] == "fail"
+        fgroup = classify_failure_group(p, latest_run, assertions) if is_red else None
+        p["failure_group"] = fgroup
+        fail_reason = ""
+        if is_red:
+            failed_a = [a for a in assertions if not a.get("ok")]
+            cno_err_a = next((a for a in failed_a if a.get("assertion_id") in ("cno_mix_error", "cno_check_error", "ci_harness_error")), None)
+            if cno_err_a and cno_err_a.get("detail"):
+                fail_reason = extract_concise_error(str(cno_err_a["detail"]))
+            elif failed_a and failed_a[0].get("detail"):
+                fail_reason = f"{failed_a[0]['assertion_id']}: {str(failed_a[0]['detail'])[:120]}"
+        p["failure_reason"] = fail_reason
+
+        owner: dict[str, Any] | None = None
+        # 1. Explicit fix_order_id on the latest run (if still open/running/blocked)
+        fix_oid = (latest_run or {}).get("fix_order_id")
+        if fix_oid is not None and int(fix_oid) in orders_by_id:
+            owner = _build_owner_dict(orders_by_id[int(fix_oid)], kind="ci_fix", workers_by_name=workers_by_name)
+
+        # 2. Direct project/repo/file/room match against any open/running order
+        if owner is None:
+            ident_tokens, exact_tokens = _project_match_tokens(p)
+            for o in ranked_orders:
+                oid = int(o["id"])
+                ident_blob = order_ident_texts[oid]
+                deliv_blob = order_deliv_texts[oid]
+                exact_hit = any(_token_in_text(tok, ident_blob) or _token_in_text(tok, deliv_blob) for tok in exact_tokens)
+                ident_hit = _order_is_music_related(o, ident_blob) and any(_token_in_text(tok, ident_blob) for tok in ident_tokens)
+                if exact_hit or ident_hit:
+                    kind = "ci_fix" if _is_ci_fixer_order(o) else "order"
+                    owner = _build_owner_dict(o, kind=kind, workers_by_name=workers_by_name)
+                    break
+
+        # 3. Shared upstream CI fix order covering the exact same failure root cause
+        if owner is None and fgroup and fgroup.get("is_upstream"):
+            rc_key = fgroup["key"]
+            for o in ranked_orders:
+                oid = int(o["id"])
+                if rc_key in order_rc_keys[oid]:
+                    owner = _build_owner_dict(o, kind="shared_fix", workers_by_name=workers_by_name)
+                    break
+
+        p["owner"] = owner
+
+
+def _build_fixer_prompt(group: dict[str, Any], order_id: int) -> str:
+    slugs = ", ".join(group["project_slugs"])
+    names = ", ".join(group["project_names"])
+    asserts = "\n".join(group["failure_lines"][:12])
+    verify_cmds = " && ".join(
+        f"board ci run --project {s} --stage {group['stage']} --json"
+        for s in group["project_slugs"]
+    )
+    share_step = (
+        "Once green, ALWAYS attach the passing Stage a audio clip to your delivery post so `@ben` can hear "
+        "whether the mix goals themselves sound right (never just report 'passes CI cleanly' without audio): "
+        "copy `~/.cache/board-mix-ci/renders/<uid>.wav` (using `uid` from the verify JSON) into a temp folder "
+        "with a plain-English name (e.g. `01-<project>-ci-passing.wav`) and share it via `board share` with "
+        "1-2 plain-English sentences + listening cue, then run `board order done "
+        f"{order_id} --post <POST_ID>`."
+    )
+    if group["is_upstream"]:
+        return (
+            f"You own Mix CI auto-fix Order #{order_id} for shared upstream root cause `{group['key']}` "
+            f"affecting {names} ({slugs}, stage {group['stage']}).\n\n"
+            f"Failing assertions:\n{asserts}\n\n"
+            f"Steps:\n"
+            f"1. Follow `work-the-tracker` + `board` skill; set `board worker eta` early.\n"
+            f"2. Reproduce and diagnose the upstream root cause in `{os.environ.get('BOARD_CI_TOOL_REPO', 'continuo')}` (never a per-song special case).\n"
+            f"3. Land a bidirectional-tested fix on `continuo/main`, install `cno` (`./bin/install ship`), and re-verify with:\n"
+            f"   {verify_cmds}\n"
+            f"4. {share_step}"
+        )
+    slug = group["project_slugs"][0]
+    return (
+        f"You own Mix CI auto-fix Order #{order_id} for {names} ({slug}, stage {group['stage']}: {group['label']}).\n\n"
+        f"Failing assertions:\n{asserts}\n\n"
+        f"Steps:\n"
+        f"1. Follow `board` skill; set `board worker eta` early.\n"
+        f"2. Before touching mix goals or plugins, inspect git log, sequences, and `render_set`: if the repo already "
+        f"contains a finished custom/binaural/alternate master sequence and CI was pointed at an older sequence, DO NOT "
+        f"overwrite it — pause CI (`board ci register {slug} --status paused`) or retarget CI, and explain plainly to `@ben`.\n"
+        f"3. Otherwise diagnose & fix the project/mix issue cleanly (no hand-mix hacks), push to the project repo's `origin/main`.\n"
+        f"4. Verify green with: {verify_cmds}\n"
+        f"5. {share_step}"
+    )
+
+
+def sweep_ci_fixes(
+    conn: sqlite3.Connection,
+    *,
+    stage: str = "a",
+    max_concurrent: int = 2,
+    max_attempts_per_group: int = 2,
+    attempt_window_sec: float = 86400.0,
+    dry_run: bool = False,
+    spawn_workers: bool = True,
+    host_capacity_ok: bool = True,
+    orders: list[dict[str, Any]] | None = None,
+    workers: list[dict[str, Any]] | None = None,
+    order_fn: Callable[..., dict[str, Any]] | None = None,
+    spawn_fn: Callable[..., dict[str, Any] | None] | None = None,
+    continuo_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Find unowned red CI projects, dedup by root cause, guard against infinite loops, respect cap, and dispatch fixes."""
+    ensure_ci_schema(conn)
+    state = build_ci_state(conn, continuo_dir=continuo_dir, orders=orders, workers=workers)
+    open_orders = list(orders) if orders is not None else _load_open_orders_from_conn(conn)
+    active_orders = [o for o in open_orders if str(o.get("status") or "") in ("open", "running", "blocked")]
+    active_fixers = [o for o in active_orders if _is_ci_fixer_order(o)]
+    active_rc_keys: set[str] = set()
+    for o in active_fixers:
+        active_rc_keys.update(_order_root_cause_keys(o))
+
+    # Anti-infinite-loop history: inspect ALL prior CI fixer orders (including delivered/cancelled)
+    # so a failure on the same (root_cause, cno_sha, project_sha) is NEVER re-dispatched in a loop.
+    hist_orders = _load_all_ci_fixer_orders(conn)
+    if orders is not None:
+        known_ids = {int(o["id"]) for o in hist_orders if o.get("id") is not None}
+        for o in orders:
+            if o.get("id") is not None and int(o["id"]) not in known_ids and _is_ci_fixer_order(o):
+                hist_orders.append(o)
+    attempted_fp: dict[str, dict[str, Any]] = {}
+    recent_rc_counts: dict[str, int] = {}
+    cutoff_iso = datetime.fromtimestamp(time.time() - max(0.0, attempt_window_sec), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for o in hist_orders:
+        for fp in _order_fingerprints(o):
+            attempted_fp.setdefault(fp, o)
+        created = str(o.get("created_at") or o.get("updated_at") or "")
+        if not created or created >= cutoff_iso:
+            for rk in _order_root_cause_keys(o):
+                recent_rc_counts[rk] = recent_rc_counts.get(rk, 0) + 1
+
+    cap = max(0, int(max_concurrent))
+    slots = max(0, cap - len(active_fixers))
+
+    # Group unowned red projects by root cause key
+    groups: dict[str, dict[str, Any]] = {}
+    skipped_owned: list[dict[str, Any]] = []
+    skipped_already_attempted: list[dict[str, Any]] = []
+    for p in state["projects"]:
+        if p["status"] != "active" or p["last_status"] != "fail":
+            continue
+        if stage and p.get("stage") != stage:
+            continue
+        if p.get("owner") is not None:
+            skipped_owned.append({
+                "slug": p["slug"],
+                "order_id": p["owner"]["order_id"],
+                "worker": p["owner"].get("worker") or "",
+            })
+            continue
+        uid = p.get("last_run_uid") or ""
+        if not uid:
+            continue
+        fg = p.get("failure_group") or classify_failure_group(p, None, p.get("latest_assertions") or [])
+        if fg.get("skip_sweep"):
+            skipped_owned.append({"slug": p["slug"], "reason": fg.get("label") or fg["key"]})
+            continue
+        key = fg["key"]
+        if key in active_rc_keys:
+            skipped_owned.append({"slug": p["slug"], "reason": f"active fixer for {key}"})
+            continue
+        g = groups.setdefault(key, {
+            "key": key,
+            "kind": fg["kind"],
+            "is_upstream": fg["is_upstream"],
+            "label": fg["label"],
+            "stage": p.get("stage") or "a",
+            "project_slugs": [],
+            "project_names": [],
+            "run_uids": [],
+            "cno_shas": [],
+            "project_shas": [],
+            "local_dirs": [],
+            "failure_lines": [],
+        })
+        g["project_slugs"].append(p["slug"])
+        g["project_names"].append(p["name"])
+        g["run_uids"].append(uid)
+        if p.get("last_cno_sha"):
+            g["cno_shas"].append(str(p["last_cno_sha"]))
+        if p.get("last_project_sha"):
+            g["project_shas"].append(str(p["last_project_sha"]))
+        if p.get("local_dir"):
+            g["local_dirs"].append(p["local_dir"])
+        failed_asserts = [a for a in (p.get("latest_assertions") or []) if not a.get("ok")]
+        for a in failed_asserts[:4]:
+            line = f"- {p['name']} ({p['slug']}): {a['assertion_id']}: {a.get('detail') or ''} (threshold: {a.get('threshold') or ''})"
+            if a.get("fix_cmd"):
+                line += f" | fix: {a['fix_cmd']}"
+            g["failure_lines"].append(line)
+        if not failed_asserts and p.get("last_summary"):
+            g["failure_lines"].append(f"- {p['name']} ({p['slug']}): {p['last_summary']}")
+
+    dispatched: list[dict[str, Any]] = []
+    deferred_cap: list[dict[str, Any]] = []
+    ordered_groups = sorted(groups.values(), key=lambda g: (-len(g["project_slugs"]), g["key"]))
+
+    for g in ordered_groups:
+        cno_sha_key = max(g["cno_shas"], default="") or str((state.get("cno") or {}).get("installed_sha") or "")
+        fp = make_fix_fingerprint(g["key"], cno_sha_key, g["project_shas"])
+        if fp in attempted_fp:
+            prev_o = attempted_fp[fp]
+            skipped_already_attempted.append({
+                "key": g["key"],
+                "fingerprint": fp,
+                "projects": g["project_slugs"],
+                "prior_order_id": prev_o.get("id"),
+                "prior_status": prev_o.get("status"),
+                "reason": f"already_attempted_same_sha (Order #{prev_o.get('id')}, status={prev_o.get('status')})",
+            })
+            continue
+        if max_attempts_per_group > 0 and recent_rc_counts.get(g["key"], 0) >= max_attempts_per_group:
+            skipped_already_attempted.append({
+                "key": g["key"],
+                "fingerprint": fp,
+                "projects": g["project_slugs"],
+                "reason": f"attempt_cap_reached ({recent_rc_counts.get(g['key'], 0)}/{max_attempts_per_group} in 24h)",
+            })
+            continue
+        if not host_capacity_ok:
+            deferred_cap.append({"key": g["key"], "projects": g["project_slugs"], "reason": "host_at_capacity"})
+            continue
+        if len(dispatched) >= slots:
+            deferred_cap.append({"key": g["key"], "projects": g["project_slugs"], "reason": f"concurrency_cap ({cap})"})
+            continue
+
+        proj_str = ", ".join(g["project_names"][:3]) + (f" +{len(g['project_names']) - 3}" if len(g["project_names"]) > 3 else "")
+        title = f"Mix CI red ({proj_str} stage {g['stage']}): {g['label']}"[:120]
+        ben_words = "\n".join([
+            f"Auto-swept Mix CI red group `{g['key']}` affecting {', '.join(g['project_slugs'])} (stage {g['stage']}):",
+            *g["failure_lines"][:10],
+        ])
+        verify_cmd = " && ".join(
+            f"board ci run --project {s} --stage {g['stage']} --json" for s in g["project_slugs"]
+        )
+        deliverable = (
+            f"Fix {'upstream cno root cause' if g['is_upstream'] else 'project CI failure'} ({g['label']}) "
+            f"for {proj_str} (stage {g['stage']}), verify green via `{verify_cmd}`."
+        )
+        note = f"ci-root-cause:{g['key']} ci-fp:{fp} auto-dispatched from ci_run {','.join(g['run_uids'])}"
+
+        if dry_run:
+            dispatched.append({
+                "key": g["key"],
+                "fingerprint": fp,
+                "projects": g["project_slugs"],
+                "run_uids": g["run_uids"],
+                "title": title,
+                "is_upstream": g["is_upstream"],
+                "dry_run": True,
+                "order_id": None,
+                "worker": "",
+            })
+            continue
+
+        order_id = None
+        if order_fn is not None:
+            created = order_fn(
+                title=title,
+                ben_words=ben_words,
+                deliverable=deliverable,
+                verify_cmd=verify_cmd,
+                room="continuo-mix",
+                note=note,
+            )
+            order_id = created.get("id")
+        if order_id is not None:
+            ts = now_utc()
+            for ruid in g["run_uids"]:
+                conn.execute(
+                    "UPDATE ci_runs SET fix_order_id = ?, updated_at = ? WHERE uid = ?",
+                    (int(order_id), ts, ruid),
+                )
+            conn.commit()
+            attempted_fp[fp] = {"id": order_id, "status": "open"}
+            recent_rc_counts[g["key"]] = recent_rc_counts.get(g["key"], 0) + 1
+
+        worker_name = ""
+        spawn_err = ""
+        if spawn_workers and spawn_fn is not None and order_id is not None:
+            slug_part = re.sub(r"[^a-z0-9-]+", "-", g["project_slugs"][0].lower()).strip("-")[:18] or "mix"
+            worker_short = f"ci-fix-{slug_part}-{order_id}"
+            cdir = continuo_dir or default_continuo_dir()
+            target_dir = str(cdir) if g["is_upstream"] else (g["local_dirs"][0] if g["local_dirs"] else str(cdir))
+            prompt = _build_fixer_prompt(g, int(order_id))
+            try:
+                sp = spawn_fn(
+                    name=worker_short,
+                    order_id=int(order_id),
+                    directory=target_dir,
+                    worktree_branch=f"ci-fix-{slug_part}-{order_id}" if g["is_upstream"] else "",
+                    prompt=prompt,
+                    group=g,
+                )
+                if isinstance(sp, dict):
+                    worker_name = str(sp.get("session") or sp.get("worker") or f"w-{worker_short}")
+            except Exception as exc:
+                spawn_err = str(exc)[:200]
+
+        dispatched.append({
+            "key": g["key"],
+            "fingerprint": fp,
+            "projects": g["project_slugs"],
+            "run_uids": g["run_uids"],
+            "title": title,
+            "is_upstream": g["is_upstream"],
+            "order_id": order_id,
+            "worker": worker_name,
+            **({"spawn_error": spawn_err} if spawn_err else {}),
+        })
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "max_concurrent": cap,
+        "active_fixers": len(active_fixers),
+        "dispatched": dispatched,
+        "skipped_owned": skipped_owned,
+        "skipped_already_attempted": skipped_already_attempted,
+        "deferred": deferred_cap,
+    }
+
+
+OPS_MAX_QUEUED_JOBS = 2
+_CNO_BUILD_LOG_RE = re.compile(r"\bcno\s+(\d+)\s+\(([0-9a-f]{7,40})\)", re.I)
+
+
+def snapshot_code_fingerprint(extra_paths: list[Path] | None = None) -> tuple[tuple[str, int, int], ...]:
+    """Capture (path, mtime_ns, size) for mix_ci.py and optional caller scripts to detect deploys mid-run."""
+    paths: list[Path] = [Path(__file__).resolve()]
+    for p in (extra_paths or []):
+        try:
+            rp = Path(p).resolve()
+        except OSError:
+            continue
+        if rp not in paths:
+            paths.append(rp)
+    out: list[tuple[str, int, int]] = []
+    for p in paths:
+        try:
+            st = p.stat()
+            out.append((str(p), int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            out.append((str(p), 0, 0))
+    return tuple(out)
+
+
+def code_changed_on_disk(initial_fp: tuple[tuple[str, int, int], ...] | None) -> bool:
+    """Return True if any fingerprinted Python source file changed mtime or size since initial_fp."""
+    if not initial_fp:
+        return False
+    for path_s, old_mtime, old_size in initial_fp:
+        try:
+            st = Path(path_s).stat()
+            if int(st.st_mtime_ns) != old_mtime or int(st.st_size) != old_size:
+                return True
+        except OSError:
+            if old_mtime != 0 or old_size != 0:
+                return True
+    return False
+
+
+def _git_commit_exists(repo_dir: Path | None, sha: str) -> bool:
+    if not repo_dir or not sha or not repo_dir.is_dir():
+        return False
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _is_sha_ahead(
+    repo_dir: Path | None,
+    older_sha: str,
+    newer_sha: str,
+    *,
+    cache: dict[tuple[str, str], bool] | None = None,
+) -> bool:
+    """True when newer_sha is strictly ahead of older_sha (older_sha is a proper ancestor of newer_sha, or empty)."""
+    new_s = (newer_sha or "").strip()
+    old_s = (older_sha or "").strip()
+    if not new_s:
+        return False
+    if not old_s:
+        return True
+    if _same_sha(old_s, new_s):
+        return False
+    if not repo_dir or not repo_dir.is_dir():
+        return False
+    key = (old_s[:12], new_s[:12])
+    if cache is not None and key in cache:
+        return cache[key]
+    ok = False
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", old_s, new_s],
+            capture_output=True, text=True, timeout=5,
+        )
+        ok = r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    if cache is not None:
+        cache[key] = ok
+    return ok
+
+
+def ops_lag_allows_project(
+    proj: dict[str, Any],
+    *,
+    ops_sha: str,
+    target_sha: str,
+    continuo_dir: Path | None = None,
+    lag_changed_subs: list[str] | None = None,
+    manifest_current: bool = False,
+    ahead_cache: dict[tuple[str, str], bool] | None = None,
+) -> tuple[bool, str]:
+    """Decide whether a lagging ops-cno-worker build (ops_sha != target_sha) is valid to run PROJ.
+
+    Allows execution when EITHER:
+      1) No subsystem used by PROJ changed in `ops_sha..target_sha`, OR
+      2) `target_sha` is still building Linux ARM64 (`not manifest_current`) AND `ops_sha` is
+         strictly ahead of `proj['last_cno_sha']` (so ops advances the project with honest provenance).
+    """
+    if _same_sha(ops_sha, target_sha):
+        return True, "sha_matches"
+    if not ops_sha or not target_sha:
+        return False, "missing_sha"
+    if continuo_dir is not None and _is_sha_ahead(continuo_dir, target_sha, ops_sha, cache=ahead_cache):
+        return True, "ops_newer_than_target"
+
+    eff_subs = lag_changed_subs
+    if eff_subs is None and continuo_dir is not None and _git_commit_exists(continuo_dir, ops_sha) and _git_commit_exists(continuo_dir, target_sha):
+        eff_subs, _ = detect_changed_subsystems(continuo_dir, ops_sha, target_sha)
+
+    if eff_subs is not None and not project_affected_by(proj.get("subsystems") or [], eff_subs):
+        return True, "unaffected_subsystems"
+
+    if not manifest_current and continuo_dir is not None:
+        last_sha = str(proj.get("last_cno_sha") or "").strip()
+        if not last_sha or _is_sha_ahead(continuo_dir, last_sha, ops_sha, cache=ahead_cache):
+            return True, "ops_ahead_while_building"
+
+    return False, "lag_affects_project"
+
+
+def _normalize_repo_id(repo: str) -> str:
+    s = str(repo or "").strip().lower()
+    if s.startswith("git@github.com:"):
+        s = s[len("git@github.com:"):]
+    elif "github.com/" in s:
+        s = s.split("github.com/", 1)[1]
+    if s.endswith(".git"):
+        s = s[:-4]
+    return s.strip("/")
+
+
+def _extract_ops_cloud_maps(ops_worker: dict[str, Any] | None) -> tuple[set[str] | None, dict[str, str]]:
+    """Return (slugs_set_or_None, repo_id_to_slug) from ops_worker['cloud_projects'] that have uploaded files."""
+    if not isinstance(ops_worker, dict):
+        return None, {}
+    raw = ops_worker.get("cloud_projects")
+    if not isinstance(raw, list) or not raw:
+        return None, {}
+    slugs: set[str] = set()
+    by_repo: dict[str, str] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        sl = str(item.get("slug") or "").strip()
+        if not sl:
+            continue
+        # When file_count is explicitly reported as 0, skip so Mix CI never wastes an ops job on empty storage.
+        if "file_count" in item and item["file_count"] is not None:
+            try:
+                if int(item["file_count"]) <= 0:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        slugs.add(sl)
+        rp = _normalize_repo_id(str(item.get("repo") or ""))
+        if rp:
+            by_repo[rp] = sl
+    return (slugs if slugs else set()), by_repo
+
+
+def _extract_ops_empty_cloud_slugs(ops_worker: dict[str, Any] | None) -> set[str]:
+    """Return cloud project slugs explicitly reported with file_count == 0."""
+    if not isinstance(ops_worker, dict):
+        return set()
+    raw = ops_worker.get("cloud_projects")
+    if not isinstance(raw, list):
+        return set()
+    empty: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        sl = str(item.get("slug") or "").strip()
+        if not sl or "file_count" not in item or item["file_count"] is None:
+            continue
+        try:
+            if int(item["file_count"]) <= 0:
+                empty.add(sl)
+        except (TypeError, ValueError):
+            pass
+    return empty
+
+
+def resolve_ops_cloud_slug(
+    proj: dict[str, Any],
+    *,
+    ops_cloud_slugs: set[str] | None = None,
+    ops_cloud_repos: dict[str, str] | None = None,
+) -> str:
+    """Resolve the continuo.fm cloud project slug for PROJ (by slug, share slug, or repo URL)."""
+    slug = str(proj.get("slug") or "").strip()
+    share_slug = str(proj.get("deliver_share") or "").strip()
+    repo_id = _normalize_repo_id(str(proj.get("repo") or ""))
+    if ops_cloud_repos and repo_id and repo_id in ops_cloud_repos:
+        return ops_cloud_repos[repo_id]
+    if ops_cloud_slugs is None:
+        return slug
+    if slug in ops_cloud_slugs:
+        return slug
+    if share_slug and share_slug in ops_cloud_slugs:
+        return share_slug
+    return ""
+
+
+def select_ci_runners(
+    *,
+    cno_info: dict[str, Any],
+    ops_worker: dict[str, Any] | None = None,
+    hosts: list[dict[str, Any]] | None = None,
+    local_host: str = "homebase",
+    allow_ops: bool = True,
+    allow_peer: bool = True,
+    continuo_dir: Path | None = None,
+    projects: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Deterministically evaluate available Mix CI runners: homebase + ops-cno-worker + AC peer (50% cap when active)."""
+    target_sha = str(cno_info.get("installed_sha") or cno_info.get("origin_sha") or "").strip()
+    target_short = target_sha[:7]
+    target_build = str(cno_info.get("installed_build") or "").strip()
+    if not target_build and ops_worker:
+        hb_o = (ops_worker.get("homebase") or {})
+        if hb_o.get("build"):
+            target_build = f"cno {hb_o['build']}"
+    if not target_short and ops_worker:
+        target_short = str((ops_worker.get("homebase") or {}).get("short_sha") or (ops_worker.get("origin") or {}).get("short_sha") or "")[:7]
+        if not target_sha:
+            target_sha = target_short
+
+    runners: list[dict[str, Any]] = []
+
+    # 1. Local host (homebase)
+    local_entry = next((h for h in (hosts or []) if str(h.get("host") or "").lower() == local_host.lower()), None)
+    local_hl = (local_entry or {}).get("host_load") or local_entry or {}
+    local_cpus = int(local_hl.get("cpus") or os.cpu_count() or 4)
+    local_util = local_hl.get("utilization_pct")
+    local_at_cap = bool(local_hl.get("at_cap"))
+    local_active_w = int((local_entry or {}).get("active_workers") or 0)
+    local_busy = bool(local_at_cap or (isinstance(local_util, (int, float)) and local_util >= 45) or local_active_w >= 3)
+    local_slots = 1 if local_at_cap else min(2, max(1, int((local_entry or {}).get("simq_slots") or 2) // 2))
+    local_reason = (
+        f"local primary ({local_cpus} cores"
+        + (f", {int(local_util)}% busy" if isinstance(local_util, (int, float)) else "")
+        + f", {local_slots} parallel slot{'s' if local_slots != 1 else ''})"
+    )
+    runners.append({
+        "id": local_host,
+        "kind": "local",
+        "ready": True,
+        "slots": local_slots,
+        "cpus": local_cpus,
+        "busy": local_busy,
+        "cno_build": target_build or target_short,
+        "cno_sha": target_short,
+        "reason": local_reason,
+    })
+
+    # 2. ops-cno-worker (GCP ARM64 VM)
+    ops_raw = (ops_worker or {}).get("ops") if isinstance(ops_worker, dict) else None
+    ops_jobs = (ops_worker or {}).get("jobs") if isinstance(ops_worker, dict) else None
+    if isinstance(ops_raw, dict):
+        ops_id = str(ops_raw.get("runner_id") or "ops-cno-worker")
+        ops_reach = bool(ops_raw.get("reachable"))
+        ops_sha = str(ops_raw.get("cno_sha") or "").strip()
+        ops_build = ops_raw.get("cno_build")
+        ops_ver = f"cno {ops_build}" if ops_build else (ops_sha or "unknown")
+        ops_vcpus = int(ops_raw.get("vcpus") or 2)
+        ops_cpu = ops_raw.get("cpu_pct")
+        if ops_cpu is None and isinstance(ops_raw.get("load_1m"), (int, float)):
+            ops_cpu = max(0, min(100, int(round((float(ops_raw["load_1m"]) / max(1, ops_vcpus)) * 100.0))))
+        ops_running = len((ops_jobs or {}).get("running") or []) if isinstance(ops_jobs, dict) else 0
+        ops_queued = len((ops_jobs or {}).get("queued") or []) if isinstance(ops_jobs, dict) else 0
+        origin_sha_cand = str(
+            cno_info.get("origin_sha")
+            or ((ops_worker or {}).get("origin") or {}).get("sha")
+            or ((ops_worker or {}).get("origin") or {}).get("short_sha")
+            or ""
+        ).strip()
+        m_tb = re.search(r"\b(\d+)\b", target_build)
+        target_build_num = int(m_tb.group(1)) if m_tb else None
+        if target_build_num is None and isinstance(ops_worker, dict):
+            hb_b = (ops_worker.get("homebase") or {}).get("build")
+            if isinstance(hb_b, int):
+                target_build_num = hb_b
+        ops_build_num = int(ops_build) if isinstance(ops_build, int) or (isinstance(ops_build, str) and ops_build.isdigit()) else None
+        ops_at_origin = bool(ops_sha and origin_sha_cand and _same_sha(ops_sha, origin_sha_cand))
+        ops_newer_build = bool(ops_build_num is not None and target_build_num is not None and ops_build_num >= target_build_num)
+        ops_newer_git = bool(
+            continuo_dir is not None and ops_sha and target_sha
+            and _is_sha_ahead(continuo_dir, target_sha, ops_sha)
+        )
+        sha_ok = bool(
+            (ops_sha and target_short and _same_sha(ops_sha, target_short))
+            or ops_at_origin
+            or ops_newer_build
+            or ops_newer_git
+        )
+        manifest_ok = bool(ops_raw.get("manifest_current"))
+        lag_partial = False
+        lag_changed_subs: list[str] | None = None
+        lag_eligible_slugs: list[str] = []
+
+        if not allow_ops:
+            ops_ready, ops_slots, ops_reason = False, 0, "disabled"
+        elif not ops_reach:
+            err = str(ops_raw.get("error") or "unreachable")[:80]
+            ops_ready, ops_slots, ops_reason = False, 0, f"ops-cno-worker unreachable ({err})"
+        elif ops_running >= 1 and ops_queued >= OPS_MAX_QUEUED_JOBS:
+            ops_ready, ops_slots = False, 0
+            ops_reason = f"ops-cno-worker queue full ({ops_running} running, {ops_queued} queued)"
+        elif not sha_ok:
+            wait_step = "auto-update" if manifest_ok else "linux-arm64-cli"
+            # Determine if lagging ops_sha is valid for unaffected or older-last_cno_sha projects
+            if continuo_dir is not None and ops_sha and target_sha:
+                if _git_commit_exists(continuo_dir, ops_sha) and _git_commit_exists(continuo_dir, target_sha):
+                    lag_changed_subs, _ = detect_changed_subsystems(continuo_dir, ops_sha, target_sha)
+                ahead_cache: dict[tuple[str, str], bool] = {}
+                if projects is not None:
+                    c_slugs, c_repos = _extract_ops_cloud_maps(ops_worker)
+                    for p in projects:
+                        if p.get("status", "active") != "active":
+                            continue
+                        if c_slugs is not None and not resolve_ops_cloud_slug(p, ops_cloud_slugs=c_slugs, ops_cloud_repos=c_repos):
+                            continue
+                        ok_p, _ = ops_lag_allows_project(
+                            p,
+                            ops_sha=ops_sha,
+                            target_sha=target_sha,
+                            continuo_dir=continuo_dir,
+                            lag_changed_subs=lag_changed_subs,
+                            manifest_current=manifest_ok,
+                            ahead_cache=ahead_cache,
+                        )
+                        if ok_p:
+                            lag_eligible_slugs.append(str(p.get("slug") or ""))
+            if lag_eligible_slugs or (projects is None and lag_changed_subs == []):
+                lag_partial = True
+                ops_ready, ops_slots = True, 1
+                if ops_running >= 1:
+                    ops_reason = f"running ({ops_running} running, {ops_queued} queued · lag-eligible {ops_ver})"
+                elif lag_changed_subs == []:
+                    ops_reason = (
+                        f"ready ({ops_ver}, {ops_vcpus} vCPU"
+                        + (f", {ops_cpu}% CPU" if ops_cpu is not None else "")
+                        + f" · lagging commits unaffected, waiting {wait_step})"
+                    )
+                else:
+                    ops_reason = (
+                        f"ready ({ops_ver}, {ops_vcpus} vCPU"
+                        + (f", {ops_cpu}% CPU" if ops_cpu is not None else "")
+                        + f" · lag-eligible {len(lag_eligible_slugs)} project(s), {target_build or target_short} {wait_step})"
+                    )
+            else:
+                ops_ready, ops_slots = False, 0
+                ops_reason = (
+                    f"ops-cno-worker on older {ops_ver} ({ops_sha or '?'}) vs {target_build or target_short}; "
+                    f"waiting for {wait_step} upgrade"
+                )
+        elif ops_running >= 1:
+            ops_ready, ops_slots = True, 1
+            ops_reason = f"running ({ops_running} running, {ops_queued} queued · accepting next)"
+        else:
+            ops_ready, ops_slots = True, 1
+            ops_reason = f"ready ({ops_ver}, {ops_vcpus} vCPU" + (f", {ops_cpu}% CPU" if ops_cpu is not None else "") + ")"
+        runners.append({
+            "id": ops_id,
+            "kind": "ops",
+            "ready": ops_ready,
+            "slots": ops_slots,
+            "busy": bool(ops_running >= 1),
+            "reachable": ops_reach,
+            "cpus": ops_vcpus,
+            "cpu_pct": ops_cpu,
+            "cno_build": ops_ver,
+            "cno_sha": ops_sha,
+            "running_jobs": ops_running,
+            "queued_jobs": ops_queued,
+            "sha_matches": sha_ok,
+            "manifest_current": manifest_ok,
+            "lag_partial": lag_partial,
+            "lag_changed_subsystems": lag_changed_subs,
+            "lag_eligible_slugs": lag_eligible_slugs,
+            "reason": ops_reason,
+        })
+    else:
+        runners.append({
+            "id": "ops-cno-worker",
+            "kind": "ops",
+            "ready": False,
+            "slots": 0,
+            "reachable": False,
+            "cpus": 2,
+            "cpu_pct": None,
+            "cno_build": "",
+            "cno_sha": "",
+            "running_jobs": 0,
+            "queued_jobs": 0,
+            "sha_matches": False,
+            "manifest_current": False,
+            "lag_partial": False,
+            "lag_changed_subsystems": None,
+            "lag_eligible_slugs": [],
+            "reason": "ops-cno-worker status not yet cached",
+        })
+
+    # 3. Awake AC peer(s) (50% CPU cap while the operator is active on AC, full when idle, never on battery)
+    for h in (hosts or []):
+        hname = str(h.get("host") or "").strip()
+        if not hname or hname.lower() in (local_host.lower(), "ops-cno-worker"):
+            continue
+        hl = h.get("host_load") if isinstance(h.get("host_load"), dict) else h
+        on_batt = bool(hl.get("on_battery"))
+        not_chg = bool(hl.get("not_charging"))
+        user_act = bool(hl.get("user_active"))
+        at_cap = bool(hl.get("at_cap"))
+        mode = str(hl.get("mode") or "full")
+        headroom = hl.get("headroom_pct")
+        cpu_busy = hl.get("cpu_busy_pct")
+        cpu_cap = hl.get("cpu_cap_pct")
+        cpus = int(hl.get("cpus") or h.get("cpus") or 4)
+        if not allow_peer:
+            p_ready, p_slots, p_reason = False, 0, "disabled"
+        elif on_batt or not_chg or mode in ("battery", "low_battery"):
+            p_ready, p_slots, p_reason = False, 0, "on battery (never spill CI onto battery)"
+        elif mode == "throttled":
+            p_ready, p_slots, p_reason = False, 0, f"throttled ({hl.get('reason') or mode})"
+        elif at_cap:
+            if user_act and isinstance(cpu_cap, (int, float)):
+                p_ready, p_slots, p_reason = False, 0, f"at {int(round(cpu_cap))}% active AC cap"
+            else:
+                p_ready, p_slots, p_reason = False, 0, f"busy/throttled ({mode})"
+        elif user_act:
+            if isinstance(headroom, (int, float)) and headroom < 10.0:
+                p_ready, p_slots, p_reason = False, 0, f"near active AC cap ({int(headroom)}% headroom)"
+            else:
+                p_ready, p_slots = True, 1
+                if isinstance(cpu_busy, (int, float)) and isinstance(cpu_cap, (int, float)):
+                    p_reason = f"AC active peer ({cpus} cores, {int(round(cpu_busy))}%/{int(round(cpu_cap))}% CPU)"
+                else:
+                    hr_s = f", {int(headroom)}% headroom" if isinstance(headroom, (int, float)) else ""
+                    p_reason = f"AC active peer ({cpus} cores, 50% cap{hr_s})"
+        elif isinstance(headroom, (int, float)) and headroom < 25.0:
+            p_ready, p_slots, p_reason = False, 0, f"low CPU headroom ({int(headroom)}%)"
+        else:
+            p_ready, p_slots = True, 1
+            hr_s = f", {int(headroom)}% headroom" if isinstance(headroom, (int, float)) else ""
+            p_reason = f"AC idle peer ({cpus} cores{hr_s})"
+        runners.append({
+            "id": hname,
+            "kind": "peer",
+            "ready": p_ready,
+            "slots": p_slots,
+            "cpus": cpus,
+            "cpu_pct": int(round(cpu_busy)) if isinstance(cpu_busy, (int, float)) else None,
+            "cpu_cap_pct": int(round(cpu_cap)) if isinstance(cpu_cap, (int, float)) else None,
+            "on_battery": on_batt,
+            "user_active": user_act,
+            "headroom_pct": headroom,
+            "overflow_ready": bool(p_ready and local_busy),
+            "reason": p_reason,
+        })
+
+    return {
+        "target_cno_sha": target_short,
+        "target_cno_build": target_build,
+        "local_busy": local_busy,
+        "runners": runners,
+    }
+
+
+def plan_parallel_assignments(
+    projects: list[dict[str, Any]],
+    runner_plan: dict[str, Any],
+    *,
+    ops_cloud_slugs: set[str] | None = None,
+    ops_cloud_repos: dict[str, str] | None = None,
+    continuo_dir: Path | None = None,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Assign target projects across ready runners (ops-cno-worker, AC peer, homebase)."""
+    runners = runner_plan.get("runners") or []
+    local_r = next((r for r in runners if r["kind"] == "local"), {"id": "homebase", "kind": "local", "ready": True, "slots": 1})
+    ops_r = next((r for r in runners if r["kind"] == "ops" and r.get("ready")), None)
+    peer_rs = [r for r in runners if r["kind"] == "peer" and r.get("ready")]
+    use_peer = bool(peer_rs and (runner_plan.get("local_busy") or len(projects) > int(local_r.get("slots") or 1)))
+
+    # Weighted round-robin pool: ops takes eligible cloud-slug projects first, then peer on overflow, then local.
+    assignments: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    counts: dict[str, int] = {r["id"]: 0 for r in runners}
+    ahead_cache: dict[tuple[str, str], bool] = {}
+    target_sha = str(runner_plan.get("target_cno_sha") or "")
+
+    for proj in projects:
+        ops_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=ops_cloud_slugs, ops_cloud_repos=ops_cloud_repos)
+        candidates: list[dict[str, Any]] = []
+        if ops_r is not None and ops_slug:
+            if ops_r.get("sha_matches", True):
+                candidates.append(ops_r)
+            elif ops_r.get("lag_partial"):
+                ok_lag, _ = ops_lag_allows_project(
+                    proj,
+                    ops_sha=str(ops_r.get("cno_sha") or ""),
+                    target_sha=target_sha,
+                    continuo_dir=continuo_dir,
+                    lag_changed_subs=ops_r.get("lag_changed_subsystems"),
+                    manifest_current=bool(ops_r.get("manifest_current")),
+                    ahead_cache=ahead_cache,
+                )
+                if ok_lag:
+                    candidates.append(ops_r)
+        if use_peer:
+            candidates.extend(peer_rs)
+        candidates.append(local_r)
+        # Pick candidate with lowest load ratio (assigned / slots); prefer ops when tied at 0.
+        def _cand_key(r: dict[str, Any]) -> tuple[float, int, str]:
+            slots = max(1, int(r.get("slots") or 1))
+            prio = 0 if r["kind"] == "ops" else (1 if r["kind"] == "peer" else 2)
+            return (counts.get(r["id"], 0) / slots, prio, r["id"])
+        pick = min(candidates, key=_cand_key)
+        counts[pick["id"]] = counts.get(pick["id"], 0) + 1
+        assignments.append((proj, pick))
+    return assignments
+
+
+def _run_project_on_peer(
+    peer_host: str,
+    slug: str,
+    stage: str,
+    *,
+    skip_mix: bool = False,
+    timeout: int = 1800,
+) -> dict[str, Any] | None:
+    """Dispatch a single project CI run to an idle AC peer Mac over SSH; return run dict or None to fallback."""
+    remote_cmd = f"~/bin/board ci run --project {shlex.quote(slug)} --stage {shlex.quote(stage)} --json"
+    if skip_mix:
+        remote_cmd += " --skip-mix"
+    try:
+        r = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", peer_host, remote_cmd],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        data = _parse_json_stdout(r.stdout)
+        runs = data.get("runs") if isinstance(data, dict) else None
+        if isinstance(runs, list) and runs and isinstance(runs[0], dict):
+            run_obj = runs[0]
+            # If peer lacked local Media/ or failed harness setup, let homebase run it instead.
+            if run_obj.get("status") == "error" and "not found" in str(run_obj.get("summary") or "").lower():
+                return None
+            return run_obj
+    except Exception:
+        return None
+    return None
+
+
+def _extract_check_json(text: str) -> dict[str, Any]:
+    """Extract the cno check --mix --json object from stdout (even when wrapped by cloud-run logs)."""
+    s = (text or "").strip()
+    if not s:
+        return {}
+    dec = json.JSONDecoder()
+    best: dict[str, Any] = {}
+    idx = 0
+    while True:
+        pos = s.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = dec.raw_decode(s, pos)
+        except ValueError:
+            idx = pos + 1
+            continue
+        if isinstance(obj, dict) and ("assertions" in obj or ("passed" in obj and "failed" in obj)):
+            best = obj
+        idx = max(pos + 1, end)
+    return best
+
+
+def _region_media_files(proj_path: Path | None, seq: str, region: str) -> list[str]:
+    """Query the local .cno SQLite DB for relative Media/ asset paths needed by (seq, region)."""
+    if not proj_path or not proj_path.is_file():
+        return []
+    files: set[str] = set()
+    try:
+        conn = sqlite3.connect(f"file:{proj_path}?mode=ro", uri=True, timeout=5)
+        try:
+            seen_seqs: set[tuple[str, str, tuple[float, float] | None]] = set()
+            queue: list[tuple[str, str, tuple[float, float] | None]] = [(seq, region, None)]
+            while queue:
+                cur_seq, cur_reg, inherited_bounds = queue.pop(0)
+                if (cur_seq, cur_reg, inherited_bounds) in seen_seqs:
+                    continue
+                seen_seqs.add((cur_seq, cur_reg, inherited_bounds))
+                s_row = (
+                    conn.execute("SELECT id, through FROM sequence WHERE name = ?", (cur_seq,)).fetchone()
+                    if cur_seq
+                    else conn.execute("SELECT id, through FROM sequence ORDER BY ord LIMIT 1").fetchone()
+                )
+                if not s_row:
+                    continue
+                seq_id, through_seq = s_row[0], s_row[1]
+                r_bounds: tuple[float, float] | None = inherited_bounds
+                if cur_reg:
+                    r_row = conn.execute(
+                        "SELECT start, finish FROM region WHERE sequence_id = ? AND name = ? LIMIT 1",
+                        (seq_id, cur_reg),
+                    ).fetchone()
+                    if r_row and r_row[0] is not None and r_row[1] is not None:
+                        r_bounds = (float(r_row[0]), float(r_row[1]))
+                if r_bounds is not None:
+                    rows = conn.execute(
+                        """SELECT i.src, i.ref_sequence, i.ref_region
+                           FROM item i JOIN track t ON t.id = i.track_id
+                           WHERE t.sequence_id = ?
+                             AND COALESCE(i.at, 0) < ?
+                             AND (COALESCE(i.at, 0) + COALESCE(i.len, 0)) > ?""",
+                        (seq_id, r_bounds[1], r_bounds[0]),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """SELECT i.src, i.ref_sequence, i.ref_region
+                           FROM item i JOIN track t ON t.id = i.track_id
+                           WHERE t.sequence_id = ?""",
+                        (seq_id,),
+                    ).fetchall()
+                for src, ref_seq, ref_reg in rows:
+                    if src and not str(src).startswith(("/", "~")):
+                        files.add(str(src).replace("\\", "/").lstrip("./"))
+                    if ref_seq:
+                        queue.append((str(ref_seq), str(ref_reg or ""), None))
+                # Follow embedded sequences (`embed` table) and `through` sequences preserving region bounds.
+                with contextlib.suppress(sqlite3.OperationalError):
+                    for (emb_seq,) in conn.execute(
+                        "SELECT of_sequence FROM embed WHERE sequence_id = ?", (seq_id,)
+                    ).fetchall():
+                        if emb_seq:
+                            queue.append((str(emb_seq), cur_reg, r_bounds))
+                if through_seq:
+                    queue.append((str(through_seq), cur_reg, r_bounds))
+                # Include any impulse response / asset file referenced by FX parameters on this sequence.
+                for (txt,) in conn.execute(
+                    """SELECT p.text FROM fx_param p
+                       JOIN fx f ON f.id = p.fx_id
+                       JOIN track t ON t.id = f.owner_id
+                       WHERE f.owner_kind = 'track' AND t.sequence_id = ? AND p.text IS NOT NULL""",
+                    (seq_id,),
+                ).fetchall():
+                    tval = str(txt or "").strip()
+                    if tval and not tval.startswith(("/", "~")) and tval.lower().endswith((".wav", ".aif", ".aiff", ".flac", ".caf")):
+                        files.add(tval.replace("\\", "/").lstrip("./"))
+        finally:
+            conn.close()
+    except Exception:
+        return []
+    return sorted(files)
+
+
+def _run_project_on_ops(
+    proj: dict[str, Any],
+    stage: str,
+    *,
+    cno_info: dict[str, Any],
+    cache_root: Path,
+    cloud_slug: str = "",
+    ops_cno_sha: str = "",
+    ops_cno_build: str = "",
+    skip_cno_check: bool = True,
+    timeout: int = 1800,
+) -> dict[str, Any] | None:
+    """Dispatch an eligible Stage a/b project CI run to ops-cno-worker via audio-route; return parsed result or None."""
+    ar = shutil.which("audio-route") or str(Path("~/bin/audio-route").expanduser())
+    if not os.path.exists(ar):
+        return None
+    slug = str(proj.get("slug") or "")
+    eff_cloud_slug = (cloud_slug or slug).strip()
+    pfile = str(proj.get("project_file") or "")
+    seq = proj["stage_c_sequence"] if stage == "c" and proj.get("stage_c_sequence") else (proj.get("sequence") or "")
+    region = proj.get("stage_a_region") if stage == "a" else (proj.get("stage_b_region") or proj.get("stage_a_region") or "")
+
+    # Resolve real .cno/.arc filename, HEAD commit, and minimal region media filter from local isolated clone.
+    proj_sha = ""
+    file_filters: list[str] = []
+    local_proj = _locate_existing_isolated_project(proj, cache_root)
+    if local_proj is None:
+        local_proj, proj_sha, _, _ = prepare_isolated_project(proj, cache_root)
+    elif (local_proj.parent / ".git").exists():
+        with contextlib.suppress(Exception):
+            r_sha = subprocess.run(
+                ["git", "-C", str(local_proj.parent), "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if r_sha.returncode == 0:
+                proj_sha = r_sha.stdout.strip()
+    if local_proj is not None:
+        work_dir = cache_root / "repos" / slug
+        with contextlib.suppress(ValueError):
+            pfile = str(local_proj.relative_to(work_dir))
+        file_filters = _region_media_files(local_proj, seq, region)
+
+    span_parts: list[str] = []
+    if seq:
+        span_parts += ["--sequence", shlex.quote(seq)]
+    if region:
+        span_parts += ["--region", shlex.quote(region)]
+    if stage == "a":
+        if proj.get("stage_a_from_s") is not None:
+            span_parts += ["--from", str(proj["stage_a_from_s"])]
+        if proj.get("stage_a_to_s") is not None:
+            span_parts += ["--to", str(proj["stage_a_to_s"])]
+    span = " ".join(span_parts)
+    dl_dir = cache_root / "ops-runs" / f"{slug}-{uuid.uuid4().hex[:8]}"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    # cloud-script.js runs cno with shell:false and rejects redirects (>); read cno check JSON from streamed stdout.
+    # Use a slash path (`renders/ci-sentinel.wav`) so `cno render --out` writes inside projectDir instead of cno scratch.
+    out_rel = "renders/ci-sentinel.wav"
+    script = (
+        f"cno version\n"
+        f"cno mix {shlex.quote(pfile)} {span}\n"
+        f"cno render {shlex.quote(pfile)} {span} --no-tests --out {out_rel}\n"
+        f"cno check {shlex.quote(pfile)} --mix {span} --wav {out_rel} --json"
+    )
+    cmd = [
+        ar, "run", "--slug", eff_cloud_slug,
+        "--script", script,
+        "--output", out_rel,
+        "--download", str(dl_dir),
+    ]
+    if skip_cno_check:
+        cmd.append("--skip-cno-check")
+    if proj_sha:
+        cmd += ["--commit", proj_sha]
+    for fpat in file_filters:
+        cmd += ["--file", fpat]
+    started_at = now_utc()
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        chk_data = _extract_check_json(r.stdout)
+        if not chk_data:
+            return None
+        # Record the exact cno build/SHA ops-cno-worker actually executed (zero false provenance).
+        actual_sha = str(ops_cno_sha or "").strip()
+        actual_build = str(ops_cno_build or "").strip()
+        out_txt = r.stdout or ""
+        m_ver = _CNO_BUILD_LOG_RE.search(out_txt)
+        if m_ver:
+            actual_build = f"cno {m_ver.group(1)} ({m_ver.group(2)[:7]})"
+            actual_sha = m_ver.group(2).lower()
+        else:
+            m_b = re.search(r"^\s*build[:=\s]+(\d+)\b", out_txt, re.I | re.M)
+            m_c = re.search(r'^\s*commit[:=\s]+"?([0-9a-f]{7,40})"?', out_txt, re.I | re.M)
+            if m_b and m_c:
+                actual_sha = m_c.group(1).lower()
+                actual_build = f"cno {m_b.group(1)} ({actual_sha[:7]})"
+            elif actual_build and actual_sha and "(" not in actual_build:
+                actual_build = f"{actual_build} ({actual_sha[:7]})"
+        if not actual_sha:
+            actual_sha = str(cno_info.get("installed_sha") or cno_info.get("origin_sha") or "")
+        if not actual_build:
+            actual_build = str(cno_info.get("installed_build") or "")
+        dl_wav = dl_dir / out_rel
+        if not dl_wav.is_file():
+            dl_wav = dl_dir / "ci-sentinel.wav"
+        return {
+            "chk_data": chk_data,
+            "wav_path": str(dl_wav) if dl_wav.is_file() else "",
+            "runner_host": "ops-cno-worker",
+            "project_sha": proj_sha[:12],
+            "cno_sha": actual_sha,
+            "cno_build": actual_build,
+            "started_at": started_at,
+        }
+    except Exception:
+        return None
+
+
+def _record_external_ci_result(
+    conn: sqlite3.Connection,
+    proj: dict[str, Any],
+    *,
+    stage: str,
+    trigger: str,
+    runner_host: str,
+    ext: dict[str, Any],
+    cache_root: Path | None = None,
+    auto_fix: bool = False,
+    order_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Persist a completed remote (ops-cno-worker or peer) CI check result into SQLite."""
+    ensure_ci_schema(conn)
+    slug = proj["slug"]
+    # If a peer returned a full ci_runs row (from `board ci run --json`), ensure runner_host is recorded.
+    if ext.get("uid") and ext.get("status") in ("pass", "fail", "error", "skipped"):
+        existing = conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (ext["uid"],)).fetchone()
+        if existing:
+            return _decode_run_row(existing)
+        ts = str(ext.get("finished_at") or ext.get("updated_at") or now_utc())
+        conn.execute(
+            """INSERT OR REPLACE INTO ci_runs (
+                uid, project_slug, stage, status, trigger, cno_sha, cno_build, project_sha,
+                runner_host, passed_count, failed_count, metrics_json, delta_json, summary,
+                started_at, finished_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                ext["uid"], slug, stage, ext["status"], trigger,
+                str(ext.get("cno_sha") or ""), str(ext.get("cno_build") or ""), str(ext.get("project_sha") or ""),
+                str(ext.get("runner_host") or runner_host),
+                int(ext.get("passed_count") or 0), int(ext.get("failed_count") or 0),
+                json.dumps(ext.get("metrics") or {}), json.dumps(ext.get("delta") or {}),
+                str(ext.get("summary") or ""), str(ext.get("started_at") or ts), ts, ts,
+            ),
+        )
+        for a in (ext.get("assertions") or []):
+            a_uid = str(a.get("uid") or f"res-{uuid.uuid4().hex[:12]}")
+            conn.execute(
+                """INSERT OR REPLACE INTO ci_stage_results (
+                    uid, run_uid, project_slug, stage, assertion_id, ok, measured,
+                    threshold, unit, at_s, detail, fix_cmd, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    a_uid, ext["uid"], slug, stage, str(a.get("assertion_id") or a.get("id") or "unknown"),
+                    1 if a.get("ok") else 0, a.get("measured"),
+                    str(a.get("threshold") or ""), str(a.get("unit") or ""),
+                    a.get("at_s"), str(a.get("detail") or ""), str(a.get("fix_cmd") or a.get("fix") or ""), ts,
+                ),
+            )
+        if ext["status"] in ("pass", "fail"):
+            conn.execute(
+                """UPDATE ci_projects SET last_cno_sha=?, last_status=?, last_run_uid=?, last_summary=?, updated_at=?
+                   WHERE slug=?""",
+                (str(ext.get("cno_sha") or ""), ext["status"], ext["uid"], str(ext.get("summary") or ""), ts, slug),
+            )
+        conn.commit()
+        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (ext["uid"],)).fetchone())
+
+    # Raw cno check --mix --json payload from ops-cno-worker
+    chk_data = ext.get("chk_data") or {}
+    assertions = chk_data.get("assertions") if isinstance(chk_data.get("assertions"), list) else []
+    metrics = chk_data.get("metrics") if isinstance(chk_data.get("metrics"), dict) else {}
+    passed_count = int(chk_data.get("passed", sum(1 for a in assertions if a.get("ok"))))
+    failed_count = int(chk_data.get("failed", sum(1 for a in assertions if not a.get("ok"))))
+    status = "pass" if failed_count == 0 else "fail"
+    run_uid = f"ci-{slug}-{stage}-{uuid.uuid4().hex[:10]}"
+    ts = now_utc()
+    delta, diff_notable, delta_summary = compute_metrics_delta(proj.get("baseline_metrics"), metrics)
+    fail_ids = [str(a.get("id") or "unknown") for a in assertions if not a.get("ok")]
+    summary = (
+        f"PASS {passed_count}/{passed_count}" + (f" | Δ {delta_summary}" if delta_summary else "")
+        if status == "pass"
+        else f"FAIL ({failed_count}): {', '.join(fail_ids[:4])}"
+    )
+    started_at = str(ext.get("started_at") or ts)
+    conn.execute(
+        """INSERT INTO ci_runs (
+            uid, project_slug, stage, status, trigger, cno_sha, cno_build, project_sha, runner_host,
+            passed_count, failed_count, metrics_json, delta_json, diff_notable, summary,
+            started_at, finished_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            run_uid, slug, stage, status, trigger,
+            str(ext.get("cno_sha") or ""), str(ext.get("cno_build") or ""), str(ext.get("project_sha") or ""), runner_host,
+            passed_count, failed_count, json.dumps(metrics), json.dumps(delta),
+            1 if diff_notable else 0, summary, started_at, ts, ts,
+        ),
+    )
+    for a in assertions:
+        a_uid = f"res-{uuid.uuid4().hex[:12]}"
+        conn.execute(
+            """INSERT INTO ci_stage_results (
+                uid, run_uid, project_slug, stage, assertion_id, ok, measured,
+                threshold, unit, at_s, detail, fix_cmd, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                a_uid, run_uid, slug, stage, str(a.get("id") or "unknown"),
+                1 if a.get("ok") else 0, a.get("measured"),
+                str(a.get("threshold") or ""), str(a.get("unit") or ""),
+                a.get("at_s"), str(a.get("detail") or ""), str(a.get("fix") or ""), ts,
+            ),
+        )
+    # Stage downloaded ops WAV into <cache_root>/renders/<run_uid>.wav so board.html plays it seamlessly.
+    staged_wav = ""
+    raw_wav = str(ext.get("wav_path") or "")
+    if raw_wav and Path(raw_wav).is_file():
+        croot = cache_root or default_cache_root()
+        renders_dir = croot / "renders"
+        renders_dir.mkdir(parents=True, exist_ok=True)
+        dest_wav = renders_dir / f"{run_uid}.wav"
+        with contextlib.suppress(OSError):
+            shutil.copy2(raw_wav, dest_wav)
+            staged_wav = str(dest_wav)
+    if status == "pass":
+        new_base_wav = staged_wav or raw_wav or proj.get("baseline_wav_path") or ""
+        conn.execute(
+            """UPDATE ci_projects SET
+                last_cno_sha=?, last_project_sha=COALESCE(NULLIF(?, ''), last_project_sha),
+                last_status='pass', last_run_uid=?, last_summary=?,
+                baseline_run_uid=?, baseline_metrics_json=?, baseline_wav_path=?, updated_at=?
+               WHERE slug=?""",
+            (str(ext.get("cno_sha") or ""), str(ext.get("project_sha") or ""), run_uid, summary, run_uid, json.dumps(metrics), new_base_wav, ts, slug),
+        )
+    else:
+        conn.execute(
+            """UPDATE ci_projects SET last_cno_sha=?, last_project_sha=COALESCE(NULLIF(?, ''), last_project_sha),
+               last_status='fail', last_run_uid=?, last_summary=?, updated_at=?
+               WHERE slug=?""",
+            (str(ext.get("cno_sha") or ""), str(ext.get("project_sha") or ""), run_uid, summary, ts, slug),
+        )
+    conn.commit()
+    if status == "fail" and auto_fix and order_fn is not None:
+        dispatch_fix_for_run(conn, run_uid, order_fn=order_fn)
+    return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+
+def run_ci_parallel(
+    conn_factory: Callable[[], sqlite3.Connection],
+    slugs: list[str],
+    *,
+    stage: str | None = None,
+    stage_by_slug: dict[str, str] | None = None,
+    changed_since: str = "",
+    changed_since_by_slug: dict[str, str] | None = None,
+    trigger: str = "manual",
+    dry_run: bool = False,
+    auto_fix: bool = False,
+    skip_mix: bool = False,
+    deliver: bool = False,
+    use_simq: bool = True,
+    local_host: str = "homebase",
+    continuo_dir: Path | None = None,
+    cache_root: Path | None = None,
+    cno_bin: str = "cno",
+    ops_worker: dict[str, Any] | None = None,
+    hosts: list[dict[str, Any]] | None = None,
+    ops_cloud_slugs: set[str] | None = None,
+    share_fn: Callable[..., int | None] | None = None,
+    order_fn: Callable[..., dict[str, Any]] | None = None,
+    ops_exec_fn: Callable[..., dict[str, Any] | None] | None = None,
+    peer_exec_fn: Callable[..., dict[str, Any] | None] | None = None,
+    code_fingerprint: tuple[tuple[str, int, int], ...] | None = None,
+    reload_signal: list[bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Run independent Mix CI projects concurrently across homebase, ops-cno-worker, and idle AC peers."""
+    if not slugs:
+        return []
+    cdir = continuo_dir or default_continuo_dir()
+    croot = cache_root or default_cache_root()
+    cno_info = get_continuo_head_info(cdir, fetch=False)
+    with contextlib.closing(conn_factory()) as c0:
+        ensure_ci_schema(c0)
+        projects = [p for s in slugs if (p := get_project(c0, s)) is not None]
+    if not projects:
+        return []
+
+    runner_plan = select_ci_runners(
+        cno_info=cno_info,
+        ops_worker=ops_worker,
+        hosts=hosts,
+        local_host=local_host,
+        allow_ops=not dry_run and not skip_mix,
+        allow_peer=not dry_run,
+        continuo_dir=cdir,
+        projects=projects,
+    )
+    detected_slugs, detected_repos = _extract_ops_cloud_maps(ops_worker)
+    eff_ops_slugs = ops_cloud_slugs if ops_cloud_slugs is not None else detected_slugs
+    assignments = plan_parallel_assignments(
+        projects, runner_plan, ops_cloud_slugs=eff_ops_slugs, ops_cloud_repos=detected_repos, continuo_dir=cdir,
+    )
+    sems = {
+        r["id"]: threading.Semaphore(max(1, int(r.get("slots") or 1)))
+        for r in runner_plan["runners"]
+    }
+    max_workers = max(1, min(len(assignments), sum(max(0, int(r.get("slots") or 0)) for r in runner_plan["runners"] if r.get("ready"))))
+    reload_event = threading.Event()
+
+    def _exec_one(item: tuple[dict[str, Any], dict[str, Any]]) -> dict[str, Any] | None:
+        proj, runner = item
+        slug = proj["slug"]
+        eff_stage = (stage_by_slug or {}).get(slug) or stage or proj.get("stage") or "a"
+        eff_since = (changed_since_by_slug or {}).get(slug, changed_since)
+        rid = runner["id"]
+        rkind = runner["kind"]
+        sem = sems.get(rid) or threading.Semaphore(1)
+        with sem:
+            if reload_event.is_set() or (code_fingerprint is not None and code_changed_on_disk(code_fingerprint)):
+                reload_event.set()
+                if reload_signal is not None:
+                    reload_signal.append(True)
+                return None
+            if rkind == "ops" and not dry_run:
+                c_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=eff_ops_slugs, ops_cloud_repos=detected_repos) or slug
+                ext = (
+                    ops_exec_fn(proj, eff_stage, cno_info=cno_info, cache_root=croot)
+                    if ops_exec_fn is not None
+                    else _run_project_on_ops(
+                        proj, eff_stage, cno_info=cno_info, cache_root=croot, cloud_slug=c_slug,
+                        ops_cno_sha=str(runner.get("cno_sha") or ""),
+                        ops_cno_build=str(runner.get("cno_build") or ""),
+                    )
+                )
+                if ext:
+                    with contextlib.closing(conn_factory()) as cw:
+                        return _record_external_ci_result(
+                            cw, proj, stage=eff_stage, trigger=trigger,
+                            runner_host=rid, ext=ext, cache_root=croot, auto_fix=auto_fix, order_fn=order_fn,
+                        )
+            elif rkind == "peer" and not dry_run:
+                ext = (
+                    peer_exec_fn(rid, slug, eff_stage, skip_mix=skip_mix)
+                    if peer_exec_fn is not None
+                    else _run_project_on_peer(rid, slug, eff_stage, skip_mix=skip_mix)
+                )
+                if ext:
+                    with contextlib.closing(conn_factory()) as cw:
+                        return _record_external_ci_result(
+                            cw, proj, stage=eff_stage, trigger=trigger,
+                            runner_host=rid, ext=ext, cache_root=croot, auto_fix=auto_fix, order_fn=order_fn,
+                        )
+            # Local execution (or clean fallback when remote runner couldn't execute this project)
+            with contextlib.closing(conn_factory()) as cw:
+                return run_project_ci(
+                    cw,
+                    slug,
+                    stage=eff_stage,
+                    trigger=trigger,
+                    changed_since=eff_since,
+                    dry_run=dry_run,
+                    auto_fix=auto_fix,
+                    skip_mix=skip_mix,
+                    deliver=deliver,
+                    use_simq=use_simq,
+                    host=local_host,
+                    continuo_dir=cdir,
+                    cache_root=croot,
+                    cno_bin=cno_bin,
+                    share_fn=share_fn,
+                    order_fn=order_fn,
+                )
+
+    if max_workers <= 1 or len(assignments) <= 1:
+        out: list[dict[str, Any]] = []
+        for a in assignments:
+            res = _exec_one(a)
+            if res is not None:
+                out.append(res)
+            if reload_event.is_set():
+                break
+        return out
+
+    results_by_slug: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(_exec_one, a): a[0]["slug"] for a in assignments}
+        for fut in concurrent.futures.as_completed(futs):
+            slug = futs[fut]
+            res = fut.result()
+            if res is not None:
+                results_by_slug[slug] = res
+    return [results_by_slug[p["slug"]] for p in projects if p["slug"] in results_by_slug]
+
+
+def build_ci_state(
+    conn: sqlite3.Connection,
+    *,
+    continuo_dir: Path | None = None,
+    cache_root: Path | None = None,
+    has_remote_peer: bool = False,
+    orders: list[dict[str, Any]] | None = None,
+    workers: list[dict[str, Any]] | None = None,
+    ops_worker: dict[str, Any] | None = None,
+    hosts: list[dict[str, Any]] | None = None,
+    local_host: str = "homebase",
+    reconcile_remotes: bool = False,
+    remote_probe_interval_sec: float = 180.0,
+    remote_probe_fn: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Return full structured CI state for `board ci status --json`, `/api/ci`, and `board.html`."""
+    ensure_ci_schema(conn)
+    croot = cache_root or default_cache_root()
+    if reconcile_remotes and os.environ.get("BOARD_NO_REMOTE_PROBE") != "1":
+        with contextlib.suppress(Exception):
+            reconcile_pending_remotes(
+                conn,
+                cache_root=croot,
+                min_interval_sec=remote_probe_interval_sec,
+                force=False,
+                probe_fn=remote_probe_fn,
+            )
+    projects = list_projects(conn)
+    runs = list_runs(conn, limit=40)
+    runs_by_uid: dict[str, dict[str, Any]] = {r["uid"]: r for r in runs}
+    # Ensure any referenced last_run_uid / baseline_run_uid outside the top 40 runs is loaded for metadata
+    extra_uids = {
+        uid for p in projects for uid in (p.get("last_run_uid") or "", p.get("baseline_run_uid") or "")
+        if uid and uid not in runs_by_uid
+    }
+    if extra_uids:
+        placeholders = ",".join("?" for _ in extra_uids)
+        for row in conn.execute(f"SELECT * FROM ci_runs WHERE uid IN ({placeholders})", tuple(extra_uids)):
+            dec = _decode_run_row(row)
+            runs_by_uid[dec["uid"]] = dec
+
+    def _run_has_audio(uid: str, *, fallback_wav: str = "") -> bool:
+        if not is_valid_run_uid(uid):
+            return False
+        if ci_run_wav_path(uid, cache_root=croot, fallback_path=fallback_wav):
+            return True
+        if has_remote_peer:
+            r_obj = runs_by_uid.get(uid)
+            r_host = str((r_obj or {}).get("runner_host") or "").strip().lower()
+            loc = local_host.strip().lower()
+            if fallback_wav and (not loc or not r_host or r_host != loc):
+                return True
+            if r_obj and r_host and r_host != loc and (r_obj.get("metrics") or {}).get("has_audio"):
+                return True
+        return False
+
+    # Attach assertions for the latest run of each project + recent failing runs
+    want_uids = {p["last_run_uid"] for p in projects if p.get("last_run_uid")}
+    want_uids.update(r["uid"] for r in runs[:15])
+    assertions_by_run: dict[str, list[dict[str, Any]]] = {}
+    for uid in want_uids:
+        if uid:
+            assertions_by_run[uid] = get_run_assertions(conn, uid)
+    for r in runs:
+        r["assertions"] = assertions_by_run.get(r["uid"], [])
+        r["audio_url"] = f"/api/ci/audio/{r['uid']}" if _run_has_audio(r["uid"]) else ""
+
+    runs_by_slug: dict[str, list[dict[str, Any]]] = {}
+    for r in runs:
+        runs_by_slug.setdefault(r["project_slug"], []).append(r)
+
+    for p in projects:
+        uid = p.get("last_run_uid") or ""
+        base_uid = p.get("baseline_run_uid") or ""
+        base_wav = p.get("baseline_wav_path") or ""
+        p["latest_assertions"] = assertions_by_run.get(uid, [])
+
+        primary_uid = ""
+        if uid and _run_has_audio(uid, fallback_wav=base_wav if uid == base_uid else ""):
+            primary_uid = uid
+        elif base_uid and _run_has_audio(base_uid, fallback_wav=base_wav):
+            primary_uid = base_uid
+        else:
+            for r_cand in runs_by_slug.get(p["slug"], []):
+                if r_cand.get("audio_url"):
+                    primary_uid = r_cand["uid"]
+                    break
+
+        primary_run = runs_by_uid.get(primary_uid) if primary_uid else None
+        p["audio_run_uid"] = primary_uid
+        p["audio_url"] = f"/api/ci/audio/{primary_uid}" if primary_uid else ""
+        p["audio_cno_build"] = str((primary_run or {}).get("cno_build") or "")
+        p["audio_finished_at"] = str((primary_run or {}).get("finished_at") or "")
+        p["audio_stage"] = str((primary_run or {}).get("stage") or p.get("stage") or "")
+        p["audio_status"] = str((primary_run or {}).get("status") or "")
+
+        if base_uid and base_uid != primary_uid and _run_has_audio(base_uid, fallback_wav=base_wav):
+            base_run = runs_by_uid.get(base_uid)
+            p["baseline_audio_run_uid"] = base_uid
+            p["baseline_audio_url"] = f"/api/ci/audio/{base_uid}"
+            p["baseline_audio_cno_build"] = str((base_run or {}).get("cno_build") or "")
+            p["baseline_audio_finished_at"] = str((base_run or {}).get("finished_at") or "")
+        else:
+            p["baseline_audio_run_uid"] = ""
+            p["baseline_audio_url"] = ""
+            p["baseline_audio_cno_build"] = ""
+            p["baseline_audio_finished_at"] = ""
+
+    attach_ci_owners(conn, projects, runs_by_uid, orders=orders, workers=workers)
+
+    cdir_eff = continuo_dir or default_continuo_dir()
+    cno_head = get_continuo_head_info(cdir_eff, fetch=False)
+    runner_plan = select_ci_runners(
+        cno_info=cno_head,
+        ops_worker=ops_worker,
+        hosts=hosts,
+        local_host=local_host,
+        continuo_dir=cdir_eff,
+        projects=projects,
+    )
+    failing_active = [p for p in projects if p["status"] == "active" and p["last_status"] == "fail"]
+    owned_fail = sum(1 for p in failing_active if p.get("owner") is not None)
+    counts = {
+        "total": len(projects),
+        "active": sum(1 for p in projects if p["status"] == "active"),
+        "pending_remote": sum(1 for p in projects if p["status"] == "pending-remote"),
+        "pass": sum(1 for p in projects if p["status"] == "active" and p["last_status"] == "pass"),
+        "fail": len(failing_active),
+        "owned_fail": owned_fail,
+        "unowned_fail": len(failing_active) - owned_fail,
+        "running": sum(1 for p in projects if p["last_status"] == "running"),
+        "stale": sum(
+            1 for p in projects
+            if p["status"] == "active"
+            and cno_head.get("origin_sha")
+            and p.get("last_cno_sha")
+            and not p["last_cno_sha"].startswith(cno_head["origin_sha"][:7])
+        ),
+    }
+    return {
+        "cno": cno_head,
+        "counts": counts,
+        "projects": projects,
+        "runs": runs,
+        "runners": runner_plan["runners"],
+        "ops_worker": ops_worker,
+    }
+
+
+def normalize_mix_key(raw: str) -> str:
+    """Deterministic slug matching continuo-web's normalizeMixKey()."""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", str(raw or "").strip().lower())
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:80]
+    return s or "default"
+
+
+def _pick_sentinel_region(regions: list[dict[str, Any]], preferred: str = "") -> tuple[str, float | None, float | None]:
+    if preferred:
+        pref_low = preferred.strip().lower()
+        for r in regions:
+            if str(r.get("name") or "").strip().lower() == pref_low:
+                start = float(r.get("start") or 0.0)
+                finish = float(r.get("finish") or 0.0)
+                dur = max(0.0, finish - start)
+                if dur >= 60.0:
+                    return str(r["name"]), 30.0, 60.0
+                if dur > 0.0:
+                    return str(r["name"]), 0.0, round(min(30.0, dur), 1)
+                return str(r["name"]), 30.0, 60.0
+    if not regions:
+        return "", None, None
+    # Prefer non-archival, starred regions, then regions >= 30s, else first region.
+    def _score(r: dict[str, Any]) -> tuple[int, int, int, float]:
+        name = str(r.get("name") or "").strip()
+        dur = max(0.0, float(r.get("finish") or 0.0) - float(r.get("start") or 0.0))
+        is_archival = 1 if re.search(r"\b(?:archival|full|raw|speech|spoken|applause)\b", name, re.I) else 0
+        is_starred = 0 if "*" in name else 1
+        short = 0 if dur >= 30.0 else 1
+        return (is_archival, is_starred, short, float(r.get("ord") or 0))
+    chosen = min(regions, key=_score)
+    dur = max(0.0, float(chosen.get("finish") or 0.0) - float(chosen.get("start") or 0.0))
+    if dur >= 60.0:
+        return str(chosen["name"]), 30.0, 60.0
+    if dur > 0.0:
+        return str(chosen["name"]), 0.0, round(min(30.0, dur), 1)
+    return str(chosen["name"]), 30.0, 60.0
+
+
+def discover_project_mixes(proj_path: Path | None, proj: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return every distinct mix sequence (`sequence.kind = 'mix'`) in a .cno/.arc project
+    with a deterministic sentinel region and 30s span (falling back to the configured
+    primary sequence when a project has no `kind = 'mix'` rows)."""
+    cfg_seq = str(proj.get("sequence") or "").strip()
+    cfg_reg = str(proj.get("stage_a_region") or proj.get("stage_b_region") or "").strip()
+    cfg_from = proj.get("stage_a_from_s")
+    cfg_to = proj.get("stage_a_to_s")
+
+    mixes: list[dict[str, Any]] = []
+    if proj_path is not None and proj_path.is_file():
+        try:
+            c = sqlite3.connect(f"file:{proj_path}?mode=ro", uri=True)
+            c.row_factory = sqlite3.Row
+            tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "sequence" in tables:
+                cols = {r[1] for r in c.execute("PRAGMA table_info(sequence)").fetchall()}
+                if "kind" in cols:
+                    rows = c.execute(
+                        "SELECT id, name, ord FROM sequence WHERE kind = 'mix' ORDER BY ord ASC, name ASC"
+                    ).fetchall()
+                    for r in rows:
+                        seq_name = str(r["name"] or "").strip()
+                        if not seq_name:
+                            continue
+                        regs: list[dict[str, Any]] = []
+                        if "region" in tables:
+                            regs = [
+                                dict(rr)
+                                for rr in c.execute(
+                                    "SELECT name, start, finish, ord FROM region WHERE sequence_id = ? ORDER BY ord ASC, start ASC",
+                                    (r["id"],),
+                                ).fetchall()
+                            ]
+                        if not regs and seq_name.lower() != cfg_seq.lower():
+                            continue
+                        is_primary = bool(cfg_seq and seq_name.lower() == cfg_seq.lower())
+                        if is_primary and cfg_reg:
+                            reg_name = cfg_reg
+                            from_s = float(cfg_from) if cfg_from is not None else 30.0
+                            to_s = float(cfg_to) if cfg_to is not None else 60.0
+                        else:
+                            reg_name, from_s, to_s = _pick_sentinel_region(regs, preferred=cfg_reg if is_primary else "")
+                        mixes.append({
+                            "mix_key": normalize_mix_key(seq_name),
+                            "mix_name": seq_name,
+                            "sequence": seq_name,
+                            "region": reg_name,
+                            "from_s": from_s,
+                            "to_s": to_s,
+                            "is_primary": is_primary,
+                            "ord": int(r["ord"] or 0),
+                        })
+            c.close()
+        except sqlite3.Error:
+            mixes = []
+
+    if not mixes:
+        fallback_name = cfg_seq or "Mix"
+        mixes.append({
+            "mix_key": normalize_mix_key(fallback_name),
+            "mix_name": fallback_name,
+            "sequence": cfg_seq,
+            "region": cfg_reg,
+            "from_s": float(cfg_from) if cfg_from is not None else 30.0,
+            "to_s": float(cfg_to) if cfg_to is not None else 60.0,
+            "is_primary": True,
+            "ord": 0,
+        })
+
+    # Deduplicate by mix_key and put the configured primary mix first.
+    seen: set[str] = set()
+    unique: list[dict[str, Any]] = []
+    mixes.sort(key=lambda m: (0 if m["is_primary"] else 1, m["ord"], m["mix_name"].lower()))
+    for idx, m in enumerate(mixes):
+        if m["mix_key"] in seen:
+            continue
+        seen.add(m["mix_key"])
+        m["sort_order"] = idx
+        unique.append(m)
+    return unique
+
+
+def list_mix_sentinels(conn: sqlite3.Connection, project_slug: str = "") -> list[dict[str, Any]]:
+    ensure_ci_schema(conn)
+    if project_slug:
+        rows = conn.execute(
+            "SELECT * FROM ci_mix_sentinels WHERE project_slug = ? ORDER BY sort_order ASC, mix_key ASC",
+            (project_slug,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM ci_mix_sentinels ORDER BY project_slug ASC, sort_order ASC, mix_key ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def record_and_render_mix_sentinels(
+    conn: sqlite3.Connection,
+    proj: dict[str, Any],
+    proj_path: Path | None,
+    *,
+    primary_wav: Path | None = None,
+    run_uid: str = "",
+    cno_bin: str = "cno",
+    run_env: dict[str, str] | None = None,
+    renders_dir: Path | None = None,
+    cno_sha: str = "",
+    proj_sha: str = "",
+    status: str = "pass",
+    use_simq: bool = False,
+) -> list[dict[str, Any]]:
+    """Record the primary mix sentinel and render 30s sentinels for every additional
+    mix in a multi-mix project (`#6450`)."""
+    ensure_ci_schema(conn)
+    slug = proj["slug"]
+    mixes = discover_project_mixes(proj_path, proj)
+    ts = now_utc()
+    out_dir = renders_dir or (default_cache_root() / "renders")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[dict[str, Any]] = []
+
+    for m in mixes:
+        mix_key = m["mix_key"]
+        wav_path = ""
+        mix_status = status
+        if m["is_primary"] and primary_wav and primary_wav.is_file():
+            wav_path = str(primary_wav)
+        elif not m["is_primary"] and proj_path is not None and proj_path.is_file():
+            target = out_dir / f"{run_uid or slug}-{mix_key}.wav"
+            span: list[str] = []
+            if m["sequence"]:
+                span += ["--sequence", m["sequence"]]
+            if m["region"]:
+                span += ["--region", m["region"]]
+            if m["from_s"] is not None:
+                span += ["--from", str(m["from_s"])]
+            if m["to_s"] is not None:
+                span += ["--to", str(m["to_s"])]
+            r = _run_cmd(
+                [cno_bin, "render", str(proj_path), *span, "--no-tests", "--out", str(target)],
+                env=run_env,
+                timeout=300,
+                use_simq=use_simq,
+                heavy=False,
+            )
+            if r.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+                wav_path = str(target)
+                mix_status = "pass"
+            else:
+                mix_status = "fail"
+
+        conn.execute(
+            """INSERT INTO ci_mix_sentinels (
+                project_slug, mix_key, mix_name, sequence_name, excerpt_title,
+                from_s, to_s, wav_path, run_uid, cno_sha, project_sha,
+                status, sort_order, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(project_slug, mix_key) DO UPDATE SET
+                mix_name=excluded.mix_name,
+                sequence_name=excluded.sequence_name,
+                excerpt_title=excluded.excerpt_title,
+                from_s=excluded.from_s,
+                to_s=excluded.to_s,
+                wav_path=CASE WHEN excluded.wav_path != '' THEN excluded.wav_path ELSE ci_mix_sentinels.wav_path END,
+                run_uid=CASE WHEN excluded.run_uid != '' THEN excluded.run_uid ELSE ci_mix_sentinels.run_uid END,
+                cno_sha=excluded.cno_sha,
+                project_sha=excluded.project_sha,
+                status=excluded.status,
+                sort_order=excluded.sort_order,
+                updated_at=excluded.updated_at""",
+            (
+                slug, mix_key, m["mix_name"], m["sequence"], m["region"],
+                m["from_s"], m["to_s"], wav_path, run_uid, cno_sha, proj_sha,
+                mix_status, int(m["sort_order"]), ts,
+            ),
+        )
+        saved.append({
+            "project_slug": slug,
+            "mix_key": mix_key,
+            "mix_name": m["mix_name"],
+            "excerpt_title": m["region"],
+            "wav_path": wav_path,
+            "status": mix_status,
+        })
+    conn.commit()
+    return saved

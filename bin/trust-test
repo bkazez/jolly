@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Checks lib/trust.py: only owned, unguarded repositories are trusted, under the right account, and nothing else in the file changes."""
+import json, os, subprocess, sys, tempfile, unittest
+from unittest import mock
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import trust
+
+
+class Trust(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.home = Path(t.name).resolve()
+        self._env_backup = {k: os.environ.get(k) for k in ("HOME", "JOLLY_TRUST_OWNER_RE", "JOLLY_GUARDED_REPOS_FILE", "JOLLY_NO_CONFIG")}
+        os.environ["HOME"] = str(self.home)
+        os.environ["JOLLY_NO_CONFIG"] = "1"
+        os.environ["JOLLY_TRUST_OWNER_RE"] = r"(?:https://|git@|ssh://git@)github\.com[:/]owner/"
+        guarded = self.home / "guarded-repos"
+        guarded.write_text("money\nsecrets\n")
+        os.environ["JOLLY_GUARDED_REPOS_FILE"] = str(guarded)
+        self.addCleanup(self._restore_env)
+        self.file = self.home / ".claude.json"
+        self.file.write_text(json.dumps({"keep": 1, "projects": {"/x": {"allowedTools": ["a"]}}}))
+
+    def _restore_env(self):
+        for k, v in self._env_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def repo(self, name, url):
+        d = self.home / name; d.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        subprocess.run(["git", "-C", str(d), "remote", "add", "origin", url], check=True)
+        return d
+
+    def trusted(self, path=None):
+        return sorted(k for k, v in json.loads((path or self.file).read_text())["projects"].items() if v.get("hasTrustDialogAccepted"))
+
+    def test_owned_repo_is_trusted_from_a_folder_inside_it_and_the_rest_is_kept(self):
+        d = self.repo("mine", "https://github.com/owner/mine.git"); (d / "sub").mkdir()
+        self.assertTrue(trust.trust(d / "sub"))
+        self.assertEqual(self.trusted(), [str(d)])
+        now = json.loads(self.file.read_text())
+        self.assertEqual((now["keep"], now["projects"]["/x"]), (1, {"allowedTools": ["a"]}))
+        self.assertFalse(Path(f"{self.file}.lock").exists())
+
+    def test_other_peoples_code_look_alikes_guarded_and_loose_folders_still_ask(self):
+        (self.home / "loose").mkdir()
+        for d in (self.repo("theirs", "https://github.com/intuit/x.git"), self.repo("fake", "https://github.com/owner-evil/x.git"),
+                  self.repo("fake2", "https://evil.com/github.com/owner/x.git"), self.repo("money", "https://github.com/owner/money.git"),
+                  self.home / "loose"):
+            self.assertFalse(trust.trust(d), d)
+        self.assertEqual(self.trusted(), [])
+
+    def test_the_account_is_the_nearest_envrc_above(self):
+        d = self.repo("biz", "git@github.com:owner/biz.git"); (d / "sub").mkdir()
+        self.assertIsNone(trust.account_config(d / "sub"))
+        (d / ".envrc").write_text('export CLAUDE_CONFIG_DIR="$HOME/.claude-biz"\n')
+        c = self.home / ".claude-biz"; c.mkdir(); (c / ".claude.json").write_text("{}")
+        self.assertEqual(trust.account_config(d / "sub"), c)
+        self.assertTrue(trust.trust(d / "sub", config=c))
+        self.assertEqual((self.trusted(c / ".claude.json"), self.trusted()), ([str(d)], []))
+
+    def test_a_signed_out_account_falls_back_only_to_the_same_one(self):
+        c = self.home / ".claude-biz"; c.mkdir(); (c / ".claude.json").write_text('{"oauthAccount": {"emailAddress": "a@x"}}')
+        default = self.home / ".claude"
+        for signed, want in (({c: "a@x"}, c), ({default: "a@x"}, default), ({default: "b@x"}, c), ({}, c)):
+            with mock.patch.object(trust, "signed_in", lambda f: signed.get(Path(f))):
+                self.assertEqual(trust.usable(c), want)
+        self.assertEqual(trust.usable(None), default)
+        d = self.repo("mine", "https://github.com/owner/mine.git")
+        self.assertTrue(trust.trust(d, config=default)); self.assertEqual(self.trusted(), [str(d)])
+
+    def test_antigravity_keeps_its_own_list(self):
+        s = self.home / ".gemini/antigravity-cli/settings.json"; s.parent.mkdir(parents=True); s.write_text('{"agentMode": "auto"}')
+        d = self.repo("mine", "https://github.com/owner/mine.git"); (d / "sub").mkdir()
+        self.assertTrue(trust.trust(d, "agy")); self.assertTrue(trust.trust(d, "agy"))
+        self.assertEqual(json.loads(s.read_text()), {"agentMode": "auto", "trustedWorkspaces": [str(d)]})
+        # Subdirectory of owned repo is ALSO added for agy (agy checks exact cwd match).
+        self.assertTrue(trust.trust(d / "sub", "agy"))
+        self.assertEqual(json.loads(s.read_text())["trustedWorkspaces"], [str(d), str(d / "sub")])
+
+    def test_trust_workspace_creates_settings_and_blocks_guarded_and_third_party(self):
+        s = self.home / ".gemini/antigravity-cli/settings.json"
+        self.assertFalse(s.exists())
+        plain = self.home / "Workspaces" / "session-1"
+        plain.mkdir(parents=True)
+        wt_repo = self.repo("app", "https://github.com/owner/app.git")
+        self.assertTrue(trust.trust_workspace(plain, "agy"))
+        self.assertTrue(trust.trust_workspace(wt_repo, "agy"))
+        tw = json.loads(s.read_text())["trustedWorkspaces"]
+        self.assertIn(str(plain.resolve()), tw)
+        self.assertIn(str(wt_repo.resolve()), tw)
+        # Bidirectional control: guarded repos and third-party repos are NEVER auto-trusted.
+        guarded = self.repo("money-fix", "https://github.com/owner/money.git")
+        foreign = self.repo("other-org", "https://github.com/intuit/other.git")
+        self.assertFalse(trust.trust_workspace(guarded, "agy"))
+        self.assertFalse(trust.trust_workspace(foreign, "agy"))
+        tw_after = json.loads(s.read_text())["trustedWorkspaces"]
+        self.assertNotIn(str(guarded.resolve()), tw_after)
+        self.assertNotIn(str(foreign.resolve()), tw_after)
+
+
+unittest.main()

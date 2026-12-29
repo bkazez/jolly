@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Tests for lib/mix_showcase.py and `board ci showcase-sync`."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.parse
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+BOARD = ROOT / "bin" / "board"
+
+import mix_ci
+import mix_showcase
+
+passed = 0
+failed = 0
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    global passed, failed
+    if cond:
+        passed += 1
+        print(f"  PASS  {name}")
+    else:
+        failed += 1
+        print(f"  FAIL  {name}" + (f" :: {detail}" if detail else ""))
+
+
+def write_sine_wav(path: Path, *, duration_s: float = 1.5, freq_hz: float = 440.0, amp: float = 0.2, sr: int = 48000) -> None:
+    n = int(round(duration_s * sr))
+    frames = bytearray()
+    for i in range(n):
+        v = int(max(-1.0, min(1.0, amp * math.sin(2.0 * math.pi * freq_hz * i / sr))) * 32767)
+        frames += struct.pack("<hh", v, v)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(frames))
+
+
+def make_fake_cno(path: Path) -> None:
+    con = sqlite3.connect(str(path))
+    con.executescript(
+        """
+        CREATE TABLE sequence (id TEXT PRIMARY KEY, ord INT, name TEXT, kind TEXT, through TEXT);
+        CREATE TABLE master (id TEXT PRIMARY KEY, sequence_id TEXT, volume_db REAL, mute INT, why TEXT);
+        CREATE TABLE track (
+            id TEXT PRIMARY KEY, sequence_id TEXT, ord INT, name TEXT,
+            volume_db REAL, pan REAL, mute INT, role TEXT, play_offset_samples INT
+        );
+        CREATE TABLE fx (id TEXT PRIMARY KEY, owner_kind TEXT, owner_id TEXT, ord INT, plugin TEXT, bypass INT, origin TEXT, slot_key TEXT);
+        CREATE TABLE fx_param (id TEXT PRIMARY KEY, fx_id TEXT, name TEXT, value TEXT);
+        CREATE TABLE send (id TEXT PRIMARY KEY, track_id TEXT, ord INT, dest TEXT, gain_db REAL, origin TEXT, slot_key TEXT);
+        CREATE TABLE lane (id TEXT PRIMARY KEY, owner_kind TEXT, owner_id TEXT, ord INT, name TEXT, target TEXT, origin TEXT);
+        CREATE TABLE point (id TEXT PRIMARY KEY, lane_id TEXT, t REAL, v REAL);
+        CREATE TABLE item (id TEXT PRIMARY KEY, track_id TEXT, name TEXT, gain_db REAL);
+        CREATE TABLE scene_track (id TEXT PRIMARY KEY, scene_id TEXT, track_name TEXT, volume_db REAL, pan REAL, mute INT, play_offset_samples INT, replaces_fx INT, replaces_automation INT);
+        CREATE TABLE scene_master (id TEXT PRIMARY KEY, scene_id TEXT, volume_db REAL);
+
+        INSERT INTO sequence VALUES ('s1', 0, 'Session', 'session', NULL);
+        INSERT INTO sequence VALUES ('s2', 1, 'Mix', 'mix', NULL);
+        INSERT INTO master VALUES ('m2', 's2', 1.5, 0, NULL);
+        -- Note: s1 intentionally has NO master row to verify strip_cno_to_raw inserts headroom on every sequence!
+        INSERT INTO track VALUES ('t1', 's2', 0, 'AB', 5.3, 0.25, 0, 'ensemble', 12);
+        INSERT INTO track VALUES ('t2', 's2', 1, 'Voc', -3.2, -0.4, 0, 'spot', 0);
+        INSERT INTO track VALUES ('t3', 's2', 2, 'Pno', 0.0, 0.0, 1, 'spot', 0);
+        INSERT INTO track VALUES ('t4', 's2', 3, 'Hall', 2.0, 0.0, 0, 'return', 0);
+        INSERT INTO track VALUES ('t5', 's1', 0, 'AB', 8.0, 0.0, 0, 'ensemble', 0);
+        INSERT INTO fx VALUES ('f1', 'track', 't1', 0, 'cno: denoise', 0, 'compiled', 'prep.denoise');
+        INSERT INTO fx VALUES ('f2', 'track', 't4', 0, 'cno: hall', 0, 'compiled', 'space.reverb');
+        INSERT INTO fx VALUES ('f3', 'master', 'm2', 0, 'cno: limiter', 0, NULL, NULL);
+        INSERT INTO fx VALUES ('f4', 'track', 't5', 0, 'cno: eq', 0, NULL, NULL);
+        INSERT INTO fx_param VALUES ('fp1', 'f1', 'strength', '0.5');
+        INSERT INTO send VALUES ('sd1', 't2', 0, 'Hall', -12.0, 'compiled', 'send.Hall');
+        INSERT INTO lane VALUES ('l1', 'track', 't2', 0, 'ride', 'volume_db', 'compiled');
+        INSERT INTO point VALUES ('p1', 'l1', 10.0, -2.5);
+        INSERT INTO item VALUES ('i1', 't5', 'raw.wav', 6.5);
+        INSERT INTO scene_track VALUES ('st1', 'sc1', 'Voc', 4.0, 0.2, 0, 5, 1, 1);
+        INSERT INTO scene_master VALUES ('sm1', 'sc1', 2.0);
+        """
+    )
+    con.commit()
+    con.close()
+
+
+def main() -> int:
+    print("mix-showcase-test:")
+
+    # 1. Clean musical titles across representative project/region fixtures (zero internal slugs, stars, or T-numbers)
+    sample_projects = [
+        {"slug": "aria", "name": "Aria (Handel)", "stage_a_region": "Aria"},
+        {"slug": "piano", "name": "Fortepiano", "stage_a_region": "Der Schiffer**"},
+        {"slug": "cycle", "name": "Recital", "stage_a_region": "18. Trockne Blumen"},
+        {"slug": "album-a", "name": "Chamber CD", "stage_a_region": "Brahms1 T1"},
+        {"slug": "concert-b", "name": "Live Hall (Schütz)", "stage_a_region": "Schütz Eile T4 video"},
+        {"slug": "guitar", "name": "Studio Duo", "stage_a_region": "Dear Guitar T2"},
+        {"slug": "duo", "name": "Brahms & Fauré", "stage_a_region": "Brahms & Fauré"},
+    ]
+    titles = {p["slug"]: mix_showcase.clean_showcase_title(p["name"], p["stage_a_region"]) for p in sample_projects}
+    check("title avoids duplicate", titles["aria"] == "Aria (Handel)", titles["aria"])
+    check("title strips keeper stars", titles["piano"] == "Fortepiano — Der Schiffer", titles["piano"])
+    check("title strips leading track number", titles["cycle"] == "Recital — Trockne Blumen", titles["cycle"])
+    check("title splits Brahms1 and strips T1", titles["album-a"] == "Chamber CD — Brahms 1", titles["album-a"])
+    check("title drops duplicate (Schütz) and T4 video", titles["concert-b"] == "Live Hall — Schütz Eile", titles["concert-b"])
+    check("title strips T2", titles["guitar"] == "Studio Duo — Dear Guitar", titles["guitar"])
+    check("title avoids Fauré echo", titles["duo"] == "Brahms & Fauré", titles["duo"])
+    check(
+        "no showcase title contains slashes, trailing stars, or take markers",
+        all("/" not in t and not t.endswith("*") and not t.endswith(" T1") and not t.endswith(" T2") for t in titles.values()),
+        json.dumps(titles),
+    )
+
+    # 2. Level-matching math (normal headroom and peak-limited shift on both tracks)
+    bg, ag, tgt = mix_showcase.compute_level_match_gains(-26.0, -9.0, -18.0, -2.0)
+    check("level match raises Before to After LUFS when peak headroom allows", abs(bg - 8.0) < 1e-3 and abs(ag) < 1e-3 and abs(tgt - (-18.0)) < 1e-2, f"{bg}, {ag}, {tgt}")
+    bg2, ag2, tgt2 = mix_showcase.compute_level_match_gains(-26.0, -6.0, -18.0, -2.0, max_tp_dbtp=-0.5)
+    # Raising Before by +8 would push Before TP to +2.0 dBTP (+2.5 over -0.5), so both trim by -2.5 dB -> Before +5.5, After -2.5, both at -20.5 LUFS!
+    check(
+        "level match trims both equally when Before crest factor would exceed -0.5 dBTP",
+        abs(bg2 - 5.5) < 1e-3 and abs(ag2 - (-2.5)) < 1e-3 and abs((-26.0 + bg2) - (-18.0 + ag2)) < 1e-3 and (-6.0 + bg2) <= -0.5 + 1e-6,
+        f"{bg2}, {ag2}, {tgt2}",
+    )
+
+    # 3. strip_cno_to_raw strips FX/sends/lanes/returns/faders/pan across all sequences & preserves mute + item.gain_db
+    tmp = Path(tempfile.mkdtemp(prefix="mix-showcase-test-"))
+    try:
+        orig_cno = tmp / "orig.cno"
+        make_fake_cno(orig_cno)
+        orig_hash = hashlib.sha256(orig_cno.read_bytes()).hexdigest()
+        work_cno = tmp / "work.cno"
+        shutil.copy2(orig_cno, work_cno)
+        counts = mix_showcase.strip_cno_to_raw(work_cno)
+        check("strip_cno_to_raw removed all fx/sends/lanes", counts["fx_deleted"] == 4 and counts["sends_deleted"] == 1 and counts["lanes_deleted"] == 1, str(counts))
+        con = sqlite3.connect(str(work_cno))
+        con.row_factory = sqlite3.Row
+        tracks = {r["id"]: dict(r) for r in con.execute("SELECT * FROM track").fetchall()}
+        masters = {r["sequence_id"]: r["volume_db"] for r in con.execute("SELECT sequence_id, volume_db FROM master").fetchall()}
+        item_gain = con.execute("SELECT gain_db FROM item WHERE id='i1'").fetchone()[0]
+        sc = dict(con.execute("SELECT * FROM scene_track WHERE id='st1'").fetchone())
+        con.close()
+        check("active tracks flattened to 0 dB / center pan", tracks["t1"]["volume_db"] == 0.0 and tracks["t1"]["pan"] == 0.0 and tracks["t5"]["volume_db"] == 0.0, str(tracks))
+        check("return track muted while pre-muted spot track stays muted", tracks["t4"]["mute"] == 1 and tracks["t3"]["mute"] == 1 and tracks["t1"]["mute"] == 0, str(tracks))
+        check("headroom applied on every sequence master (including newly created row)", masters.get("s1") == mix_showcase.RAW_MASTER_HEADROOM_DB and masters.get("s2") == mix_showcase.RAW_MASTER_HEADROOM_DB, str(masters))
+        check("item.gain_db preserved and scene_track flattened", abs(item_gain - 6.5) < 1e-6 and sc["volume_db"] == 0.0 and sc["replaces_fx"] == 0, f"{item_gain}, {sc}")
+        check("original .cno byte-for-byte untouched", hashlib.sha256(orig_cno.read_bytes()).hexdigest() == orig_hash)
+
+        # 4. End-to-end sync against stub continuo.fm API + fake cno render binary
+        stub_lock = threading.Lock()
+        stub: dict = {
+            "shares": {},
+            "files": {},  # share_slug -> {filename: bytes}
+            "orders": {},
+            "uploads": [],
+        }
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _send(self, code: int, obj: dict):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_body(self) -> bytes:
+                n = int(self.headers.get("Content-Length") or "0")
+                return self.rfile.read(n) if n > 0 else b""
+
+            def do_POST(self):
+                p = urllib.parse.urlsplit(self.path).path
+                body = json.loads(self._read_body().decode("utf-8") or "{}")
+                with stub_lock:
+                    if p == "/api/v1/shares":
+                        slug = body["slug"]
+                        if slug in stub["shares"]:
+                            return self._send(409, {"error": "Share already exists"})
+                        stub["shares"][slug] = dict(body)
+                        stub["files"][slug] = {}
+                        return self._send(200, {"ok": True, "slug": slug, "versions": body.get("versions")})
+                return self._send(404, {"error": p})
+
+            def do_PUT(self):
+                sp = urllib.parse.urlsplit(self.path)
+                p = sp.path
+                parts = [urllib.parse.unquote(x) for x in p.strip("/").split("/")]
+                raw = self._read_body()
+                with stub_lock:
+                    if len(parts) == 5 and parts[:3] == ["api", "v1", "shares"]:
+                        slug, field = parts[3], parts[4]
+                        if slug not in stub["shares"]:
+                            return self._send(404, {"error": "Share not found"})
+                        body = json.loads(raw.decode("utf-8") or "{}")
+                        if field == "order":
+                            stub["orders"][slug] = body.get("order")
+                        else:
+                            stub["shares"][slug].update(body)
+                        return self._send(200, {"ok": True})
+                    if len(parts) == 6 and parts[:3] == ["api", "v1", "shares"] and parts[4] == "upload":
+                        slug, fname = parts[3], parts[5]
+                        stub["files"].setdefault(slug, {})[fname] = raw
+                        stub["uploads"].append((slug, fname, len(raw)))
+                        return self._send(200, {"ok": True, "filename": fname})
+                return self._send(404, {"error": p})
+
+            def do_GET(self):
+                p = urllib.parse.urlsplit(self.path).path
+                parts = [urllib.parse.unquote(x) for x in p.strip("/").split("/")]
+                with stub_lock:
+                    if len(parts) == 5 and parts[:3] == ["api", "v1", "shares"] and parts[4] == "links":
+                        slug = parts[3]
+                        return self._send(200, {"slug": slug, "url": f"http://127.0.0.1:{srv.server_port}/demo/{slug}"})
+                    if len(parts) == 5 and parts[:3] == ["api", "v1", "shares"] and parts[4] == "tracks":
+                        slug = parts[3]
+                        fmap = stub["files"].get(slug, {})
+                        groups: dict[str, list[dict]] = {}
+                        for fn in sorted(fmap):
+                            stem = Path(fn).stem
+                            if " T1 (Before)" in stem:
+                                g, lbl, tk = stem.replace(" T1 (Before)", ""), "Before", 1
+                            elif " T2 (After)" in stem:
+                                g, lbl, tk = stem.replace(" T2 (After)", ""), "After", 2
+                            else:
+                                g, lbl, tk = stem, "Original", None
+                            groups.setdefault(g, []).append({"filename": fn, "name": stem, "label": lbl, "take": tk})
+                        tracks_out = [{"group": g, "title": g, "takes": tks} for g, tks in groups.items()]
+                        return self._send(200, {"versions": stub["shares"].get(slug, {}).get("versions"), "tracks": tracks_out})
+                return self._send(404, {"error": p})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            cache_root = tmp / "ci-cache"
+            repo_dir = cache_root / "repos" / "polyphemus"
+            repo_dir.mkdir(parents=True)
+            shutil.copy2(orig_cno, repo_dir / "Polyphemus mix.cno")
+            renders_dir = cache_root / "renders"
+            renders_dir.mkdir(parents=True)
+            after_wav_1 = renders_dir / "ci-polyphemus-a-111111.wav"
+            after_wav_2 = renders_dir / "ci-polyphemus-a-222222.wav"
+            # After at ~-18 LUFS (amp ~0.22), fake raw Before at ~-28 LUFS (amp ~0.07)
+            write_sine_wav(after_wav_1, duration_s=1.5, freq_hz=440.0, amp=0.22)
+            write_sine_wav(after_wav_2, duration_s=1.5, freq_hz=440.0, amp=0.225)
+
+            fake_cno = tmp / "fake-cno"
+            fake_cno.write_text(
+                f"""#!/usr/bin/env python3
+import sys, pathlib, math, struct, wave
+out = None
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--out" and i + 1 < len(args):
+        out = pathlib.Path(args[i + 1])
+if out is None:
+    sys.exit(2)
+sr = 48000
+n = int(1.5 * sr)
+buf = bytearray()
+for i in range(n):
+    v = int(0.07 * math.sin(2.0 * math.pi * 440.0 * i / sr) * 32767)
+    buf += struct.pack("<hh", v, v)
+with wave.open(str(out), "wb") as wf:
+    wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(sr); wf.writeframes(bytes(buf))
+""",
+                encoding="utf-8",
+            )
+            fake_cno.chmod(0o755)
+
+            db_path = tmp / "board.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            conn.executescript(mix_ci.CI_SCHEMA_SQL)
+            conn.execute(
+                """INSERT INTO ci_projects (
+                    slug, name, repo, project_file, local_dir, status, stage, sequence,
+                    stage_a_region, stage_a_from_s, stage_a_to_s, last_status, last_run_uid,
+                    last_project_sha, baseline_run_uid, baseline_wav_path, updated_at
+                ) VALUES (
+                    'polyphemus', 'Polyphemus (Handel)', 'demo/music-test', 'Polyphemus mix.cno', '',
+                    'active', 'a', 'Mix', 'Polyphemus', 30.0, 60.0, 'pass', 'ci-polyphemus-a-111111',
+                    'abc1234', 'ci-polyphemus-a-111111', ?, '2026-12-28T20:00:00Z'
+                )""",
+                (str(after_wav_1),),
+            )
+            conn.execute(
+                """INSERT INTO ci_projects (
+                    slug, name, repo, project_file, local_dir, status, stage, sequence,
+                    stage_a_region, stage_a_from_s, stage_a_to_s, last_status, last_run_uid,
+                    last_summary, updated_at
+                ) VALUES (
+                    'dover-beach', 'Dover Beach', 'demo/music-test-2', 'Dover.cno', '',
+                    'active', 'a', '7 Aug', 'Barber Dover Beach', 300.0, 335.0, 'fail', 'ci-dover-a-000',
+                    'FAIL (1): verify_balance_miss', '2026-12-28T20:00:00Z'
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO ci_runs (uid, project_slug, stage, status, started_at, finished_at, updated_at)
+                   VALUES ('ci-polyphemus-a-111111', 'polyphemus', 'a', 'pass', '2026-12-28T20:00:00Z', '2026-12-28T20:00:10Z', '2026-12-28T20:00:10Z')"""
+            )
+            conn.commit()
+
+            cfg = {"url": f"http://127.0.0.1:{srv.server_port}", "token": "test-tok", "webhook_url": "", "webhook_secret": ""}
+
+            check("has_pending_updates is True before initial sync", mix_showcase.has_pending_updates(conn, cache_root=cache_root))
+
+            res1 = mix_showcase.sync_mix_ci_showcase(
+                conn, cfg=cfg, cache_root=cache_root, cno_bin=str(fake_cno), use_simq=False,
+            )
+            check(
+                "initial sync creates album-version share and uploads level-matched Before + After FLACs",
+                res1.get("ok") is True
+                and len(res1.get("synced") or []) == 1
+                and len(res1.get("pending_red") or []) == 1
+                and stub["shares"]["before-after"]["versions"] == "album"
+                and "Polyphemus (Handel) T1 (Before).flac" in stub["files"]["before-after"]
+                and "Polyphemus (Handel) T2 (After).flac" in stub["files"]["before-after"],
+                json.dumps(res1),
+            )
+
+            # Verify uploaded Before and After FLACs actually measure within 0.15 LUFS of each other!
+            b_check = tmp / "check-before.flac"
+            a_check = tmp / "check-after.flac"
+            b_check.write_bytes(stub["files"]["before-after"]["Polyphemus (Handel) T1 (Before).flac"])
+            a_check.write_bytes(stub["files"]["before-after"]["Polyphemus (Handel) T2 (After).flac"])
+            mb = mix_showcase.measure_loudness(b_check)
+            ma = mix_showcase.measure_loudness(a_check)
+            check(
+                "uploaded Before and After FLACs are loudness-matched (<= 0.05 LU) and identical duration",
+                abs(mb["lufs"] - ma["lufs"]) <= 0.05 and abs(mb["duration_s"] - ma["duration_s"]) <= 0.05 and mb["true_peak_dbtp"] <= -0.45,
+                f"before={mb} after={ma}",
+            )
+            check("ensure_showcase_share resets playlist artist to owner", stub["shares"]["before-after"].get("artist") == "")
+            check("ensure_showcase_share disables auto_advance so playback stops after each track", stub["shares"]["before-after"].get("auto_advance") is False, json.dumps(stub["shares"]["before-after"]))
+
+            # Verify no leftover temp .cno files in cached repo dir
+            leftover = [p.name for p in repo_dir.iterdir() if p.name.startswith(".showcase-raw-")]
+            check("no leftover temp .cno files in cached repo", len(leftover) == 0, str(leftover))
+            check("has_pending_updates is False after sync", not mix_showcase.has_pending_updates(conn, cache_root=cache_root))
+
+            # Second sync is completely idempotent (0 uploads)
+            uploads_before = len(stub["uploads"])
+            res2 = mix_showcase.sync_mix_ci_showcase(
+                conn, cfg=cfg, cache_root=cache_root, cno_bin=str(fake_cno), use_simq=False,
+            )
+            check(
+                "repeat sync skips unchanged tracks with zero uploads",
+                res2.get("ok") is True and len(res2.get("unchanged") or []) == 1 and len(stub["uploads"]) == uploads_before,
+                json.dumps(res2),
+            )
+
+            # New passing CI run on same project_sha only re-uploads After (reuses Before!)
+            conn.execute(
+                """INSERT INTO ci_runs (uid, project_slug, stage, status, started_at, finished_at, updated_at)
+                   VALUES ('ci-polyphemus-a-222222', 'polyphemus', 'a', 'pass', '2026-12-28T20:05:00Z', '2026-12-28T20:05:10Z', '2026-12-28T20:05:10Z')"""
+            )
+            conn.execute(
+                "UPDATE ci_projects SET last_run_uid='ci-polyphemus-a-222222', baseline_run_uid='ci-polyphemus-a-222222', baseline_wav_path=? WHERE slug='polyphemus'",
+                (str(after_wav_2),),
+            )
+            conn.commit()
+            check("has_pending_updates flips True when newer passing CI run arrives", mix_showcase.has_pending_updates(conn, cache_root=cache_root))
+            res3 = mix_showcase.sync_mix_ci_showcase(
+                conn, cfg=cfg, cache_root=cache_root, cno_bin=str(fake_cno), use_simq=False,
+            )
+            check(
+                "newer passing CI run refreshes After only when Before is unchanged and LUFS within tolerance",
+                res3.get("ok") is True
+                and len(res3.get("synced") or []) == 1
+                and res3["synced"][0]["uploaded"] == ["Polyphemus (Handel) T2 (After).flac"],
+                json.dumps(res3),
+            )
+
+            # CLI dry-run via `board ci showcase-sync --dry-run --json`
+            env = {
+                **os.environ,
+                "BOARD_DB": str(db_path),
+                "BOARD_CI_CACHE_DIR": str(cache_root),
+                "BOARD_NO_SYNC": "1",
+                "BOARD_CONTINUO_URL": f"http://127.0.0.1:{srv.server_port}",
+                "BOARD_CONTINUO_TOKEN": "test-tok",
+            }
+            cli = subprocess.run([sys.executable, str(BOARD), "ci", "showcase-sync", "--dry-run", "--json"], capture_output=True, text=True, env=env, timeout=30)
+            cli_out = json.loads(cli.stdout) if cli.returncode == 0 and cli.stdout.strip() else {}
+            check(
+                "CLI `board ci showcase-sync --dry-run --json` lists passing and pending red projects",
+                cli.returncode == 0 and len(cli_out.get("passing") or []) == 1 and len(cli_out.get("pending_red") or []) == 1,
+                f"rc={cli.returncode} out={cli.stdout[:200]} err={cli.stderr[:200]}",
+            )
+            conn.close()
+        finally:
+            srv.shutdown()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print(f"\n{passed} passed, {failed} failed")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

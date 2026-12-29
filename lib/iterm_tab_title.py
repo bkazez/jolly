@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -19,9 +20,158 @@ def session_uuid(env=None):
     return sid.split(":", 1)[-1].strip()
 
 
+def in_tmux(env=None):
+    env = env if env is not None else os.environ
+    return bool((env.get("TMUX") or "").strip() and (env.get("TMUX_PANE") or "").strip())
+
+
+def norm_tty(raw):
+    s = (raw or "").strip()
+    if not s or s in ("?", "??", "-"):
+        return ""
+    return s if s.startswith("/dev/") else f"/dev/{s}"
+
+
+def ancestor_ttys(start_pid=None, ps_table=None):
+    """Return normalized `/dev/<tty>` paths from stdio and ancestor PIDs (nearest first)."""
+    found = []
+    seen = set()
+
+    def _add(raw):
+        t = norm_tty(raw)
+        if t and t not in seen:
+            seen.add(t)
+            found.append(t)
+
+    if start_pid is None and ps_table is None:
+        for fd in (0, 1, 2):
+            try:
+                _add(os.ttyname(fd))
+            except OSError:
+                pass
+
+    table = ps_table
+    if table is None:
+        table = {}
+        try:
+            res = subprocess.run(
+                ["ps", "-eo", "pid=,ppid=,tty="],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.strip().split(None, 2)
+                    if len(parts) < 3:
+                        continue
+                    try:
+                        table[int(parts[0])] = (int(parts[1]), parts[2].strip())
+                    except ValueError:
+                        continue
+        except (OSError, subprocess.SubprocessError):
+            table = {}
+
+    cur = os.getpid() if start_pid is None else int(start_pid)
+    visited = set()
+    while cur > 1 and cur not in visited:
+        visited.add(cur)
+        entry = table.get(cur)
+        if not entry:
+            break
+        ppid, tty = entry[0], entry[1]
+        _add(tty)
+        cur = ppid
+    return found
+
+
+def resolve_iterm_session_id(
+    sessions,
+    env=None,
+    *,
+    start_pid=None,
+    ps_table=None,
+    allow_in_tmux=True,
+):
+    """Resolve the current iTerm2 session UUID using $ITERM_SESSION_ID with ancestor-TTY fallback.
+
+    Pass `allow_in_tmux=False` in callers that have a dedicated tmux backend so they never target
+    a stale $ITERM_SESSION_ID inherited from a tmux server.
+    """
+    env = env if env is not None else os.environ
+    if not allow_in_tmux and in_tmux(env):
+        return ""
+
+    env_uuid = session_uuid(env)
+    by_id = {}
+    by_tty = {}
+    for s in sessions or ():
+        sid = str(s.get("session_id") or "").strip()
+        if ":" in sid:
+            sid = sid.split(":", 1)[1].strip()
+        if not sid:
+            continue
+        by_id[sid] = s
+        stty = norm_tty(s.get("tty"))
+        if stty and stty not in by_tty:
+            by_tty[stty] = sid
+
+    ttys = ancestor_ttys(start_pid=start_pid, ps_table=ps_table)
+    if env_uuid and env_uuid in by_id:
+        stty = norm_tty(by_id[env_uuid].get("tty"))
+        if not ttys or not stty or stty in ttys:
+            return env_uuid
+
+    for t in ttys:
+        if t in by_tty:
+            return by_tty[t]
+
+    if env_uuid and (not by_id or env_uuid in by_id):
+        return env_uuid
+    return ""
+
+
 def state_path(uuid, env=None):
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", uuid)
     return state_dir(env) / f"{safe}.json"
+
+
+def close_marker_path(uuid, env=None):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", uuid)
+    return state_dir(env) / f"{safe}.close.json"
+
+
+def write_close_marker(uuid, *, delay=3.0, reason="handoff", env=None):
+    if not uuid:
+        return None
+    path = close_marker_path(uuid, env)
+    now = time.time()
+    prev = read_state(path)
+    data = {
+        "session_id": uuid,
+        "delay": max(0.0, float(delay)),
+        "reason": str(reason or "handoff"),
+        "requested_at": float(prev.get("requested_at") or now) if prev.get("session_id") == uuid else now,
+    }
+    if prev.get("session_id") == uuid and prev.get("dispatched_at"):
+        data["dispatched_at"] = float(prev["dispatched_at"])
+    write_state(path, data)
+    return path
+
+
+def read_close_marker(uuid, env=None):
+    if not uuid:
+        return {}
+    return read_state(close_marker_path(uuid, env))
+
+
+def clear_close_marker(uuid, env=None):
+    if not uuid:
+        return
+    try:
+        close_marker_path(uuid, env).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def read_state(path):
