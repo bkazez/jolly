@@ -1355,6 +1355,33 @@ def _parse_json_stdout(text: str) -> dict[str, Any]:
     return {}
 
 
+def _infer_single_region_stage_c(proj_path: Path | None, seq_name: str) -> str:
+    """When a Stage C sequence defines exactly one region (e.g. a single piece inside
+    a multi-hour concert timeline), return that region so cno mix/check scope to it
+    rather than processing hours of unregioned raw recording."""
+    if not proj_path or not proj_path.is_file() or not (seq_name or "").strip():
+        return ""
+    with contextlib.suppress(Exception):
+        c = sqlite3.connect(f"file:{proj_path}?mode=ro", uri=True, timeout=5)
+        try:
+            row = c.execute("SELECT id FROM sequence WHERE name = ? LIMIT 1", (seq_name.strip(),)).fetchone()
+            if not row:
+                return ""
+            regs = [
+                str(r[0]).strip()
+                for r in c.execute(
+                    "SELECT name FROM region WHERE sequence_id = ? AND TRIM(COALESCE(name, '')) != '' ORDER BY ord ASC, start ASC",
+                    (row[0],),
+                ).fetchall()
+                if str(r[0] or "").strip()
+            ]
+            if len(regs) == 1:
+                return regs[0]
+        finally:
+            c.close()
+    return ""
+
+
 def _stage_phase_timeout(stage: str, phase: str) -> int:
     """Active run-time budget (seconds) per Mix CI stage and phase."""
     s = (stage or "a").strip().lower()
@@ -1860,6 +1887,11 @@ def _execute_project_ci_body(
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
 
+    seq_list = parse_csv_names(seq) if eff_stage == "c" else ([seq.strip()] if seq.strip() else [])
+    multi_seq_stage_c = eff_stage == "c" and len(seq_list) > 1
+    if eff_stage == "c" and not multi_seq_stage_c and not region and seq:
+        region = _infer_single_region_stage_c(proj_path, seq)
+
     stem_key = compute_stem_cache_key(proj_sha, media_sig, sep_sha)
     run_key = compute_run_cache_key(
         project_sha=proj_sha, media_sig=media_sig, separator_sha=sep_sha, cno_sha=cno_sha,
@@ -1878,9 +1910,6 @@ def _execute_project_ci_body(
     run_env = os.environ.copy()
     run_env["CNO_CACHE_DIR"] = str(stem_cache_dir)
     run_env["BOARD_CI_RUN"] = "1"
-
-    seq_list = parse_csv_names(seq) if eff_stage == "c" else ([seq.strip()] if seq.strip() else [])
-    multi_seq_stage_c = eff_stage == "c" and len(seq_list) > 1
 
     span_args: list[str] = []
     if seq and not multi_seq_stage_c:

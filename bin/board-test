@@ -8595,6 +8595,29 @@ def test_ci_slots(_copt_tmp_s):
               and mci_opt._stage_phase_timeout("c", "deliver") == 2400,
               {s: {p: mci_opt._stage_phase_timeout(s, p) for p in ("mix", "check", "deliver")} for s in ("a", "b", "c")})
 
+        # Stage C single-region inference: scopes single-piece sequences inside raw concert timelines, leaves multi-region/empty sequences whole
+        sc_db = copt_tmp / "stage_c_region_test.cno"
+        scc = sqlite3.connect(str(sc_db))
+        scc.execute("CREATE TABLE sequence (id TEXT PRIMARY KEY, name TEXT)")
+        scc.execute("CREATE TABLE region (id TEXT PRIMARY KEY, sequence_id TEXT, ord INTEGER, name TEXT, start REAL)")
+        scc.executemany("INSERT INTO sequence VALUES (?, ?)", [("s1", "Encore"), ("s2", "Final CD"), ("s3", "Empty")])
+        scc.executemany(
+            "INSERT INTO region VALUES (?, ?, ?, ?, ?)",
+            [
+                ("r1", "s1", 0, "Silenzio cantatore", 10065.9),
+                ("r2", "s2", 0, "Track 1", 0.0),
+                ("r3", "s2", 1, "Track 2", 120.0),
+            ],
+        )
+        scc.commit()
+        scc.close()
+        check("_infer_single_region_stage_c scopes 1-region sequences and leaves multi-region/empty sequences whole",
+              mci_opt._infer_single_region_stage_c(sc_db, "Encore") == "Silenzio cantatore"
+              and mci_opt._infer_single_region_stage_c(sc_db, "Final CD") == ""
+              and mci_opt._infer_single_region_stage_c(sc_db, "Empty") == ""
+              and mci_opt._infer_single_region_stage_c(sc_db, "Missing") == "",
+              {k: mci_opt._infer_single_region_stage_c(sc_db, k) for k in ("Encore", "Final CD", "Empty", "Missing")})
+
 GROUPS = {
     "core": test_core,
     "sync": test_sync,
