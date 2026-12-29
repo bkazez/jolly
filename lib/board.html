@@ -4866,7 +4866,7 @@ function patchMessages(list, htmls) {
     const li = make.content.firstElementChild;
     const old = kept.get(li.dataset.id);
     const playing = old && [...old.querySelectorAll('audio, video')].some((el) => !el.paused);
-    const editing = old && !!old.querySelector('.att-reply-form:not([hidden])');
+    const editing = old && typeof old.querySelector === 'function' && !!old.querySelector('.att-reply-form:not([hidden])');
     if (old && (old._html === html || playing || editing)) return old;
     li._html = html;
     return li;
