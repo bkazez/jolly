@@ -5898,7 +5898,7 @@ function renderCi() {
     let subCls = 'ci-proj-sub';
     let subAttr = '';
     if (isPending) {
-      subTip = 'Push to GitHub to enable CI';
+      subTip = 'No GitHub repo yet (auto-activates on push)';
       subHtml = esc(subTip);
     } else if (st === 'fail') {
       if (owner && owner.worker_short) {
