@@ -6,6 +6,7 @@ or `#continuo-mix` for Mix CI feedback.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -879,9 +880,21 @@ def sync_mix_ci_project(
             "cno_sha": str(primary_run.get("cno_sha") or ""),
         },
     }
-    # Reopen to pending only when a genuinely new CI run lands (or item is brand new);
-    # keep existing status (e.g. done) when re-syncing the exact same run.
-    if existing_remote is None or run_changed:
+    # Reopen to pending only when a genuinely new CI run lands (or item is brand new)
+    # AND the stage has NOT already been approved on an unchanged passing build.
+    approved_stage = str(proj.get("approved_stage") or "").strip().lower()
+    approved_run = str(proj.get("approved_run_uid") or "").strip()
+    cur_stage = str(primary_run.get("stage") or proj.get("stage") or "a").strip().lower()
+    already_approved_unchanged = bool(
+        approved_run
+        and approved_stage == cur_stage
+        and str(primary_run.get("status") or "").lower() == "pass"
+        and not bool(primary_run.get("diff_notable"))
+    )
+    if already_approved_unchanged:
+        if existing_remote is None:
+            upsert_body["status"] = "done"
+    elif existing_remote is None or run_changed:
         upsert_body["status"] = "pending"
 
     status, resp = _http_json(
@@ -1455,14 +1468,22 @@ def pull_replies(
                 slug = str(ctx.get("project_slug") or str(r.get("source_id") or "").removeprefix("mix-ci:"))
                 run_uid = str(ctx.get("run_uid") or "")
                 title = str(r.get("item_title") or slug or "Mix CI")
-                created = create_mix_ci_feedback_fn(
-                    conn,
-                    project_slug=slug,
-                    run_uid=run_uid,
-                    item_title=title,
-                    body=formatted,
-                    external_reply_id=ext_key,
-                )
+                kwargs = {
+                    "project_slug": slug,
+                    "run_uid": run_uid,
+                    "item_title": title,
+                    "body": formatted,
+                    "external_reply_id": ext_key,
+                }
+                sig = inspect.signature(create_mix_ci_feedback_fn)
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if has_varkw or "choice" in sig.parameters:
+                    kwargs["choice"] = str(r.get("choice") or "")
+                if has_varkw or "stage" in sig.parameters:
+                    kwargs["stage"] = str(ctx.get("stage") or "")
+                if has_varkw or "cno_sha" in sig.parameters:
+                    kwargs["cno_sha"] = str(ctx.get("cno_sha") or "")
+                created = create_mix_ci_feedback_fn(conn, **kwargs)
             else:
                 continue
         except Exception as exc:

@@ -16,6 +16,8 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -54,6 +56,10 @@ CREATE TABLE IF NOT EXISTS ci_projects (
     deliver_auto          INTEGER NOT NULL DEFAULT 0,
     last_delivered_at     TEXT NOT NULL DEFAULT '',
     last_delivered_url    TEXT NOT NULL DEFAULT '',
+    approved_run_uid      TEXT NOT NULL DEFAULT '',
+    approved_stage        TEXT NOT NULL DEFAULT '',
+    approved_cno_sha      TEXT NOT NULL DEFAULT '',
+    approved_at           TEXT NOT NULL DEFAULT '',
     updated_at            TEXT NOT NULL
 );
 
@@ -82,6 +88,9 @@ CREATE TABLE IF NOT EXISTS ci_runs (
     delivery_status         TEXT NOT NULL DEFAULT '',
     delivery_url            TEXT NOT NULL DEFAULT '',
     delivery_detail         TEXT NOT NULL DEFAULT '',
+    profile_json            TEXT NOT NULL DEFAULT '{}',
+    queue_wait_s            REAL NOT NULL DEFAULT 0.0,
+    run_s                   REAL NOT NULL DEFAULT 0.0,
     summary                 TEXT NOT NULL DEFAULT '',
     started_at              TEXT NOT NULL,
     finished_at             TEXT NOT NULL DEFAULT '',
@@ -292,6 +301,10 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
         ("deliver_auto", "INTEGER NOT NULL DEFAULT 0"),
         ("last_delivered_at", "TEXT NOT NULL DEFAULT ''"),
         ("last_delivered_url", "TEXT NOT NULL DEFAULT ''"),
+        ("approved_run_uid", "TEXT NOT NULL DEFAULT ''"),
+        ("approved_stage", "TEXT NOT NULL DEFAULT ''"),
+        ("approved_cno_sha", "TEXT NOT NULL DEFAULT ''"),
+        ("approved_at", "TEXT NOT NULL DEFAULT ''"),
     ):
         if col not in proj_cols:
             conn.execute(f"ALTER TABLE ci_projects ADD COLUMN {col} {ddl}")
@@ -301,6 +314,9 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
         ("delivery_status", "TEXT NOT NULL DEFAULT ''"),
         ("delivery_url", "TEXT NOT NULL DEFAULT ''"),
         ("delivery_detail", "TEXT NOT NULL DEFAULT ''"),
+        ("profile_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("queue_wait_s", "REAL NOT NULL DEFAULT 0.0"),
+        ("run_s", "REAL NOT NULL DEFAULT 0.0"),
     ):
         if col not in run_cols:
             conn.execute(f"ALTER TABLE ci_runs ADD COLUMN {col} {ddl}")
@@ -356,8 +372,236 @@ def project_affected_by(project_subsystems: list[str], changed_subsystems: list[
 
 
 def compute_stem_cache_key(project_sha: str, media_sig: str, separator_sha: str) -> str:
-    raw = f"v1|{project_sha}|{media_sig}|{separator_sha}"
+    # cno's stem/prep/soundstage caches are strictly audio-content-keyed (media_sig + separator),
+    # so omit project_sha to keep warm stems across .cno intent commits that leave Media/ untouched.
+    _ = project_sha
+    raw = f"v2|{media_sig}|{separator_sha}"
     return hashlib.sha256(raw.encode()).hexdigest()[:20]
+
+
+def prune_stem_cache(
+    cache_root: Path,
+    *,
+    max_bytes: int = 12 * 1024 * 1024 * 1024,
+    max_dirs: int = 15,
+    keep: set[str] | None = None,
+) -> dict[str, Any]:
+    """LRU-prune ~/.cache/board-mix-ci/stems/ by mtime so stem caches stay bounded on disk."""
+    stems_root = cache_root / "stems"
+    if not stems_root.is_dir():
+        return {"pruned": [], "kept": 0, "total_bytes": 0}
+    protected = set(keep or ())
+    entries: list[tuple[float, int, Path]] = []
+    for p in stems_root.iterdir():
+        if not p.is_dir() or p.name.startswith("."):
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        size = 0
+        for root_dir, _, files in os.walk(p):
+            for fn in files:
+                with contextlib.suppress(OSError):
+                    size += (Path(root_dir) / fn).lstat().st_size
+        entries.append((mtime, size, p))
+    # Sort newest first so oldest entries are evicted from the tail.
+    entries.sort(key=lambda x: x[0], reverse=True)
+    total_bytes = sum(sz for _, sz, _ in entries)
+    pruned: list[str] = []
+    kept = list(entries)
+    idx = len(kept) - 1
+    while idx >= 0 and (len(kept) > max_dirs or total_bytes > max_bytes):
+        mtime, sz, p = kept[idx]
+        if p.name in protected:
+            idx -= 1
+            continue
+        shutil.rmtree(p, ignore_errors=True)
+        pruned.append(p.name)
+        total_bytes = max(0, total_bytes - sz)
+        kept.pop(idx)
+        idx -= 1
+    return {"pruned": pruned, "kept": len(kept), "total_bytes": total_bytes}
+
+
+def _discover_live_ci_slugs() -> tuple[set[str], set[str]]:
+    """Return (simq_active_slugs, proc_active_slugs) observed right now on this host."""
+    simq_slugs: set[str] = set()
+    proc_slugs: set[str] = set()
+    repo_re = re.compile(r"board-mix-ci/repos/([a-z0-9._-]+)", re.I)
+    proj_flag_re = re.compile(r"--project(?:=|\s+)([a-z0-9._-]+)", re.I)
+
+    simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
+    if os.path.exists(simq):
+        with contextlib.suppress(Exception):
+            r = subprocess.run([simq, "ls", "--json"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                data = json.loads(r.stdout)
+                for job in (data.get("jobs") or []):
+                    if str(job.get("state") or "").lower() not in ("running", "waiting"):
+                        continue
+                    lbl = str(job.get("label") or "")
+                    for m in repo_re.finditer(lbl):
+                        simq_slugs.add(m.group(1))
+                    for m in proj_flag_re.finditer(lbl):
+                        simq_slugs.add(m.group(1))
+
+    with contextlib.suppress(Exception):
+        r_ps = subprocess.run(["ps", "-ax", "-o", "args="], capture_output=True, text=True, timeout=5)
+        if r_ps.returncode == 0:
+            for line in r_ps.stdout.splitlines():
+                if "board-mix-ci/repos/" in line:
+                    for m in repo_re.finditer(line):
+                        proc_slugs.add(m.group(1))
+                if "board" in line and " ci " in line:
+                    for m in proj_flag_re.finditer(line):
+                        proc_slugs.add(m.group(1))
+    return simq_slugs, proc_slugs
+
+
+def _parse_iso_utc(ts: str) -> float | None:
+    if not ts:
+        return None
+    try:
+        return datetime.strptime(ts.strip(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def reap_orphan_running_runs(
+    conn: sqlite3.Connection,
+    *,
+    local_host: str = "",
+    max_age_sec: float = 2700.0,
+    active_slugs_fn: Callable[[], tuple[set[str], set[str]]] | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Mark orphaned local `ci_runs` rows stuck in `status='running'` as `aborted` and refresh project status."""
+    ensure_ci_schema(conn)
+    rows = conn.execute(
+        "SELECT uid, project_slug, runner_host, started_at, updated_at FROM ci_runs WHERE status = 'running'"
+    ).fetchall()
+    if not rows:
+        return {"reaped": [], "refreshed_projects": []}
+
+    loc = (local_host or "").strip().lower()
+    simq_slugs, proc_slugs = (active_slugs_fn or _discover_live_ci_slugs)()
+    live_any = simq_slugs | proc_slugs
+    cur_ts = float(now_ts if now_ts is not None else time.time())
+    ts_str = now_utc()
+    reaped: list[str] = []
+    affected_slugs: set[str] = set()
+
+    for r in rows:
+        uid = str(r["uid"])
+        slug = str(r["project_slug"])
+        r_host = str(r["runner_host"] or "").strip().lower()
+        if loc and r_host and r_host != loc:
+            continue
+        ref_iso = str(r["updated_at"] or r["started_at"] or "")
+        ref_t = _parse_iso_utc(ref_iso)
+        age_s = (cur_ts - ref_t) if ref_t is not None else (max_age_sec + 1.0)
+        is_dead = (slug not in live_any) or (age_s > max_age_sec and slug not in simq_slugs)
+        if not is_dead:
+            continue
+        conn.execute(
+            """UPDATE ci_runs
+               SET status = 'aborted',
+                   summary = 'reaped orphaned running row after daemon restart',
+                   finished_at = ?,
+                   updated_at = ?
+               WHERE uid = ? AND status = 'running'""",
+            (ts_str, ts_str, uid),
+        )
+        reaped.append(uid)
+        affected_slugs.add(slug)
+
+    refreshed: list[str] = []
+    for slug in sorted(affected_slugs):
+        latest = conn.execute(
+            """SELECT uid, status, summary FROM ci_runs
+               WHERE project_slug = ? AND status IN ('pass', 'fail', 'error', 'skipped')
+               ORDER BY started_at DESC LIMIT 1""",
+            (slug,),
+        ).fetchone()
+        if latest:
+            new_status = "fail" if str(latest["status"]) == "error" else str(latest["status"])
+            conn.execute(
+                """UPDATE ci_projects
+                   SET last_status = ?, last_run_uid = ?, last_summary = ?, updated_at = ?
+                   WHERE slug = ? AND last_status = 'running'""",
+                (new_status, str(latest["uid"]), str(latest["summary"] or ""), ts_str, slug),
+            )
+        else:
+            conn.execute(
+                """UPDATE ci_projects
+                   SET last_status = 'never', last_run_uid = '', last_summary = '', updated_at = ?
+                   WHERE slug = ? AND last_status = 'running'""",
+                (ts_str, slug),
+            )
+        refreshed.append(slug)
+
+    if reaped:
+        conn.commit()
+    return {"reaped": reaped, "refreshed_projects": refreshed}
+
+
+def summarize_run_profile(run: dict[str, Any]) -> dict[str, Any]:
+    """Extract concise wall/queue/run/phase breakdown from a decoded ci_runs dict."""
+    prof = run.get("profile") if isinstance(run.get("profile"), dict) else {}
+    phases_raw = prof.get("phases") if isinstance(prof.get("phases"), dict) else {}
+    queue_wait_s = float(run.get("queue_wait_s") or prof.get("queue_wait_s") or 0.0)
+    run_s = float(run.get("run_s") or prof.get("run_s") or 0.0)
+    total_wall_s = float(prof.get("total_wall_s") or (queue_wait_s + run_s) or 0.0)
+    if run_s <= 0.0 and total_wall_s > 0.0:
+        run_s = max(0.0, total_wall_s - queue_wait_s)
+
+    phase_summary: dict[str, Any] = {}
+    top_cno_phases: list[dict[str, Any]] = []
+    counters: dict[str, int] = {}
+    for pname in ("mix", "render", "check"):
+        pdata = phases_raw.get(pname)
+        if not isinstance(pdata, dict):
+            continue
+        p_entry: dict[str, Any] = {
+            "wall_s": round(float(pdata.get("wall_s") or 0.0), 3),
+            "queue_wait_s": round(float(pdata.get("queue_wait_s") or 0.0), 3),
+            "run_s": round(float(pdata.get("run_s") if pdata.get("run_s") is not None else (pdata.get("wall_s") or 0.0)), 3),
+            "rc": pdata.get("rc"),
+        }
+        cno_prof = pdata.get("cno")
+        if isinstance(cno_prof, dict):
+            if cno_prof.get("total_ms") is not None:
+                p_entry["cno_total_ms"] = round(float(cno_prof["total_ms"]), 1)
+            for ck, cv in (cno_prof.get("counters") or {}).items():
+                if isinstance(cv, (int, float)):
+                    counters[str(ck)] = counters.get(str(ck), 0) + int(cv)
+            for ph in (cno_prof.get("phases") or []):
+                if isinstance(ph, dict) and ph.get("name"):
+                    top_cno_phases.append({
+                        "step": pname,
+                        "name": str(ph["name"]),
+                        "self_ms": round(float(ph.get("self_ms") or ph.get("ms") or 0.0), 1),
+                        "ms": round(float(ph.get("ms") or 0.0), 1),
+                        "calls": int(ph.get("calls") or 1),
+                    })
+        phase_summary[pname] = p_entry
+
+    top_cno_phases.sort(key=lambda x: x["self_ms"], reverse=True)
+    return {
+        "uid": run.get("uid", ""),
+        "project_slug": run.get("project_slug", ""),
+        "stage": run.get("stage", ""),
+        "status": run.get("status", ""),
+        "cno_sha": (run.get("cno_sha") or "")[:7],
+        "started_at": run.get("started_at", ""),
+        "total_wall_s": round(total_wall_s, 3),
+        "queue_wait_s": round(queue_wait_s, 3),
+        "run_s": round(run_s, 3),
+        "phases": phase_summary,
+        "top_cno_phases": top_cno_phases[:8],
+        "counters": counters,
+    }
 
 
 def compute_run_cache_key(
@@ -721,6 +965,7 @@ def _decode_run_row(r: sqlite3.Row) -> dict[str, Any]:
         ("changed_subsystems_json", "changed_subsystems", []),
         ("metrics_json", "metrics", {}),
         ("delta_json", "delta", {}),
+        ("profile_json", "profile", {}),
     ):
         try:
             d[target] = json.loads(d.get(k) or json.dumps(default))
@@ -802,26 +1047,82 @@ def promote_project(conn: sqlite3.Connection, slug: str, to_stage: str, *, force
     return get_project(conn, slug) or proj
 
 
+def record_project_approval(
+    conn: sqlite3.Connection,
+    slug: str,
+    *,
+    run_uid: str = "",
+    stage: str = "",
+    cno_sha: str = "",
+    auto_promote: bool = True,
+    deliver_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Record Ben's approval on a Mix CI project and auto-promote a->b / b->c (or trigger Stage c deliver_auto)."""
+    ensure_ci_schema(conn)
+    proj = get_project(conn, slug)
+    if not proj:
+        raise KeyError(f"unknown CI project '{slug}'")
+    eff_run_uid = (run_uid or proj.get("last_run_uid") or "").strip()
+    eff_stage = (stage or proj.get("stage") or "a").strip().lower()
+    eff_cno_sha = (cno_sha or proj.get("last_cno_sha") or "").strip()
+    ts = now_utc()
+    conn.execute(
+        """UPDATE ci_projects SET
+            approved_run_uid = ?, approved_stage = ?, approved_cno_sha = ?, approved_at = ?, updated_at = ?
+           WHERE slug = ?""",
+        (eff_run_uid, eff_stage, eff_cno_sha, ts, ts, slug),
+    )
+    conn.commit()
+    promoted_to = ""
+    delivered_res: dict[str, Any] | None = None
+    if auto_promote and proj.get("status") == "active" and proj.get("last_status") == "pass":
+        cur_stage = str(proj.get("stage") or "a").strip().lower()
+        if cur_stage == "a":
+            promote_project(conn, slug, "b")
+            promoted_to = "b"
+        elif cur_stage == "b":
+            promote_project(conn, slug, "c")
+            promoted_to = "c"
+        elif cur_stage == "c" and proj.get("deliver_auto") and (proj.get("deliver_set") or "").strip():
+            fn = deliver_fn or deliver_project_ci
+            delivered_res = fn(conn, slug, run_uid=eff_run_uid)
+    return {
+        "ok": True,
+        "slug": slug,
+        "approved_run_uid": eff_run_uid,
+        "approved_stage": eff_stage,
+        "approved_cno_sha": eff_cno_sha,
+        "approved_at": ts,
+        "promoted_to": promoted_to,
+        "delivered": delivered_res,
+    }
+
+
 def _find_local_media_dir(local_dir: Path | None) -> Path | None:
-    """Locate a project's local Media/ directory (in local_dir or a sibling git worktree)."""
-    if not local_dir or not local_dir.is_dir():
+    """Locate a project's local Media/ directory (in local_dir, a sibling git worktree, or ~/Documents/Music/Recordings)."""
+    if not local_dir:
         return None
-    direct = local_dir / "Media"
-    if direct.exists() and (direct.is_dir() or direct.is_symlink()):
-        return direct.resolve()
-    if (local_dir / ".git").exists():
-        with contextlib.suppress(Exception):
-            r = subprocess.run(
-                ["git", "-C", str(local_dir), "worktree", "list", "--porcelain"],
-                capture_output=True, text=True, timeout=10,
-            )
-            if r.returncode == 0:
-                for ln in r.stdout.splitlines():
-                    if ln.startswith("worktree "):
-                        wt = Path(ln[len("worktree "):].strip())
-                        cand = wt / "Media"
-                        if cand.exists() and (cand.is_dir() or cand.is_symlink()):
-                            return cand.resolve()
+    if local_dir.is_dir():
+        direct = local_dir / "Media"
+        if direct.exists() and (direct.is_dir() or direct.is_symlink()):
+            return direct.resolve()
+        if (local_dir / ".git").exists():
+            with contextlib.suppress(Exception):
+                r = subprocess.run(
+                    ["git", "-C", str(local_dir), "worktree", "list", "--porcelain"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if r.returncode == 0:
+                    for ln in r.stdout.splitlines():
+                        if ln.startswith("worktree "):
+                            wt = Path(ln[len("worktree "):].strip())
+                            cand = wt / "Media"
+                            if cand.exists() and (cand.is_dir() or cand.is_symlink()):
+                                return cand.resolve()
+    # Fallback: ~/Documents/Music/Recordings/<name>/Media
+    rec_fallback = Path("~/Documents/Music/Recordings").expanduser() / local_dir.name / "Media"
+    if rec_fallback.exists() and (rec_fallback.is_dir() or rec_fallback.is_symlink()):
+        return rec_fallback.resolve()
     return None
 
 
@@ -984,24 +1285,65 @@ def _parse_json_stdout(text: str) -> dict[str, Any]:
 
 
 def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 600,
-             use_simq: bool = False, heavy: bool = True) -> subprocess.CompletedProcess:
+             use_simq: bool = False, heavy: bool = True,
+             timing_out: dict[str, float] | None = None) -> subprocess.CompletedProcess:
     full_cmd = list(cmd)
     eff_env = env if env is not None else os.environ
     wall_timeout = timeout
+    stamp_path: Path | None = None
+    using_simq = False
     if use_simq and not eff_env.get("SIMQ_JOB") and eff_env.get("SIMQ") != "off":
         simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
         if os.path.exists(simq):
+            using_simq = True
             # Pass active run-time timeout to simq so queue wait time never kills a valid job.
             simq_min = max(1, (timeout + 59) // 60)
-            full_cmd = [simq, "run", "--timeout", str(simq_min), *(["--heavy"] if heavy else []), "--", *full_cmd]
+            label = " ".join(cmd[:8])[:160]
+            if timing_out is not None:
+                fd, tmp_stamp = tempfile.mkstemp(prefix="board-ci-start-", suffix=".ts")
+                os.close(fd)
+                stamp_path = Path(tmp_stamp)
+                wrapper = (
+                    "import os, sys, time; "
+                    "open(sys.argv[1], 'w').write(f'{time.time():.6f}'); "
+                    "os.execvp(sys.argv[2], sys.argv[2:])"
+                )
+                inner_cmd = [sys.executable, "-c", wrapper, str(stamp_path), *full_cmd]
+            else:
+                inner_cmd = full_cmd
+            full_cmd = [
+                simq, "run", "--label", label, "--timeout", str(simq_min),
+                *(["--heavy"] if heavy else []), "--", *inner_cmd,
+            ]
             wall_timeout = max(timeout * 4, 3600)
+    t_enqueue = time.time()
     try:
-        return subprocess.run(full_cmd, capture_output=True, text=True, env=env, timeout=wall_timeout)
+        res = subprocess.run(full_cmd, capture_output=True, text=True, env=env, timeout=wall_timeout)
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         msg = f"command timed out after {wall_timeout}s: {' '.join(cmd[:4])}"
-        return subprocess.CompletedProcess(full_cmd, 124, out, (err + "\n" + msg).strip())
+        res = subprocess.CompletedProcess(full_cmd, 124, out, (err + "\n" + msg).strip())
+    finally:
+        t_end = time.time()
+        if timing_out is not None:
+            total_s = max(0.0, t_end - t_enqueue)
+            queue_wait_s = 0.0
+            run_s = total_s
+            if using_simq and stamp_path is not None and stamp_path.is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    raw_ts = stamp_path.read_text(encoding="utf-8").strip()
+                    if raw_ts:
+                        t_start = float(raw_ts)
+                        queue_wait_s = max(0.0, min(total_s, t_start - t_enqueue))
+                        run_s = max(0.0, t_end - t_start)
+            timing_out["wall_s"] = round(total_s, 3)
+            timing_out["queue_wait_s"] = round(queue_wait_s, 3)
+            timing_out["run_s"] = round(run_s, 3)
+        if stamp_path is not None:
+            with contextlib.suppress(OSError):
+                stamp_path.unlink()
+    return res
 
 
 def dispatch_fix_for_run(
@@ -1148,7 +1490,9 @@ def deliver_project_ci(
     if dry_run:
         cmd.append("--dry-run")
 
-    r_del = _run_cmd(cmd, timeout=1800, use_simq=use_simq and not dry_run, heavy=True)
+    del_env = os.environ.copy()
+    del_env["BOARD_CI_RUN"] = "1"
+    r_del = _run_cmd(cmd, env=del_env, timeout=1800, use_simq=use_simq and not dry_run, heavy=True)
     combined = ((r_del.stdout or "") + "\n" + (r_del.stderr or "")).strip()
     m_url = re.search(r"https://continuo\.fm/[^\s\"'<>]+", combined)
     share_slug = (proj.get("deliver_share") or "").strip()
@@ -1404,11 +1748,16 @@ def _execute_project_ci_body(
     stem_cache_dir = croot / "stems" / stem_key
     cache_hit = int(stem_cache_dir.is_dir() and any(stem_cache_dir.iterdir()))
     stem_cache_dir.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.utime(stem_cache_dir, None)
+    with contextlib.suppress(Exception):
+        prune_stem_cache(croot, keep={stem_key})
     renders_dir = croot / "renders"
     renders_dir.mkdir(parents=True, exist_ok=True)
 
     run_env = os.environ.copy()
     run_env["CNO_CACHE_DIR"] = str(stem_cache_dir)
+    run_env["BOARD_CI_RUN"] = "1"
 
     span_args: list[str] = []
     if seq:
@@ -1424,22 +1773,68 @@ def _execute_project_ci_body(
     mix_report_path = renders_dir / f"{run_uid}-mix.json"
     render_wav_path = renders_dir / f"{run_uid}.wav"
     mix_err = ""
+    ci_t0 = time.monotonic()
+    profile_phases: dict[str, Any] = {}
+
+    def _read_profile_file(path: Path) -> dict[str, Any]:
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+        finally:
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+    total_queue_wait_s = 0.0
+    total_run_s = 0.0
 
     # Step 1: Run `cno mix` on isolated clone (preserving git-tracked intent & hand FX)
     if has_media and not skip_mix:
-        mix_cmd = [cno_bin, "mix", str(proj_path), *span_args, *(proj.get("mix_args") or [])]
-        if eff_stage == "b":
-            # Sampled measurement keeps full-song stage b fast
-            mix_cmd += ["--sample"]
-        r_mix = _run_cmd(mix_cmd, env=run_env, timeout=1800, use_simq=use_simq, heavy=True)
+        mix_prof_path = renders_dir / f"{run_uid}-prof-mix.json"
+        mix_cmd = [
+            cno_bin, "mix", str(proj_path), *span_args, *(proj.get("mix_args") or []),
+            "--profile-json", str(mix_prof_path),
+        ]
+        t_mix = time.monotonic()
+        mix_timing: dict[str, float] = {}
+        r_mix = _run_cmd(mix_cmd, env=run_env, timeout=1800, use_simq=use_simq, heavy=True, timing_out=mix_timing)
+        mix_wall_s = round(time.monotonic() - t_mix, 3)
+        mix_wait_s = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
+        mix_run_s = round(float(mix_timing.get("run_s", mix_wall_s)), 3)
+        total_queue_wait_s += mix_wait_s
+        total_run_s += mix_run_s
+        mix_prof = _read_profile_file(mix_prof_path)
+        profile_phases["mix"] = {
+            "wall_s": mix_wall_s, "queue_wait_s": mix_wait_s, "run_s": mix_run_s,
+            "rc": r_mix.returncode, **({"cno": mix_prof} if mix_prof else {}),
+        }
         if r_mix.returncode != 0:
             mix_err = (r_mix.stderr or r_mix.stdout or "cno mix failed").strip()[-600:]
 
     # Step 2: Render sentinel WAV (for stage a A/B comparison & WAV ARCM/ARCV audit)
     rendered_ok = False
     if has_media and not mix_err and eff_stage == "a":
-        rend_cmd = [cno_bin, "render", str(proj_path), *span_args, "--no-tests", "--out", str(render_wav_path)]
-        r_rend = _run_cmd(rend_cmd, env=run_env, timeout=300, use_simq=use_simq, heavy=False)
+        rend_prof_path = renders_dir / f"{run_uid}-prof-render.json"
+        rend_cmd = [
+            cno_bin, "render", str(proj_path), *span_args, "--no-tests",
+            "--profile-json", str(rend_prof_path), "--out", str(render_wav_path),
+        ]
+        t_rend = time.monotonic()
+        rend_timing: dict[str, float] = {}
+        r_rend = _run_cmd(rend_cmd, env=run_env, timeout=300, use_simq=use_simq, heavy=False, timing_out=rend_timing)
+        rend_wall_s = round(time.monotonic() - t_rend, 3)
+        rend_wait_s = round(float(rend_timing.get("queue_wait_s", 0.0)), 3)
+        rend_run_s = round(float(rend_timing.get("run_s", rend_wall_s)), 3)
+        total_queue_wait_s += rend_wait_s
+        total_run_s += rend_run_s
+        rend_prof = _read_profile_file(rend_prof_path)
+        profile_phases["render"] = {
+            "wall_s": rend_wall_s, "queue_wait_s": rend_wait_s, "run_s": rend_run_s,
+            "rc": r_rend.returncode, **({"cno": rend_prof} if rend_prof else {}),
+        }
         rendered_ok = r_rend.returncode == 0 and render_wav_path.is_file()
         # Record primary sentinel + render additional per-mix sentinels for multi-mix projects (#6450).
         if rendered_ok:
@@ -1468,7 +1863,11 @@ def _execute_project_ci_body(
     chk_rc = 0
     chk_data: dict[str, Any] = {}
     if not mix_err:
-        check_cmd = [cno_bin, "check", str(proj_path), "--mix", *span_args, "--json"]
+        chk_prof_path = renders_dir / f"{run_uid}-prof-check.json"
+        check_cmd = [
+            cno_bin, "check", str(proj_path), "--mix", *span_args, "--json",
+            "--profile-json", str(chk_prof_path),
+        ]
         if rendered_ok:
             check_cmd += ["--wav", str(render_wav_path)]
         elif not has_media:
@@ -1477,7 +1876,19 @@ def _execute_project_ci_body(
             check_cmd += ["--mix-report", str(mix_report_path)]
 
         # When --wav is already rendered, cno check reads the WAV directly (~1s) — no extra simq queue trip needed.
-        r_chk = _run_cmd(check_cmd, env=run_env, timeout=300, use_simq=use_simq and has_media and not rendered_ok, heavy=False)
+        t_chk = time.monotonic()
+        chk_timing: dict[str, float] = {}
+        r_chk = _run_cmd(check_cmd, env=run_env, timeout=300, use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing)
+        chk_wall_s = round(time.monotonic() - t_chk, 3)
+        chk_wait_s = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
+        chk_run_s = round(float(chk_timing.get("run_s", chk_wall_s)), 3)
+        total_queue_wait_s += chk_wait_s
+        total_run_s += chk_run_s
+        chk_prof = _read_profile_file(chk_prof_path)
+        profile_phases["check"] = {
+            "wall_s": chk_wall_s, "queue_wait_s": chk_wait_s, "run_s": chk_run_s,
+            "rc": r_chk.returncode, **({"cno": chk_prof} if chk_prof else {}),
+        }
         chk_rc = r_chk.returncode
         chk_data = _parse_json_stdout(r_chk.stdout)
         assertions = chk_data.get("assertions") if isinstance(chk_data.get("assertions"), list) else []
@@ -1559,16 +1970,26 @@ def _execute_project_ci_body(
             if concise:
                 summary = f"FAIL ({failed_count}): {concise}"[:200]
 
+    total_wall_s = round(time.monotonic() - ci_t0, 3)
+    total_queue_wait_s = round(total_queue_wait_s, 3)
+    total_run_s = round(total_run_s if total_run_s > 0.0 else max(0.0, total_wall_s - total_queue_wait_s), 3)
+    profile_blob = {
+        "total_wall_s": total_wall_s,
+        "queue_wait_s": total_queue_wait_s,
+        "run_s": total_run_s,
+        "phases": profile_phases,
+    }
     conn.execute(
         """UPDATE ci_runs SET
             status=?, project_sha=?, cache_hit=?, cache_key=?, passed_count=?, failed_count=?,
-            metrics_json=?, delta_json=?, diff_notable=?, ab_share_post_id=?, summary=?,
-            finished_at=?, updated_at=?
+            metrics_json=?, delta_json=?, diff_notable=?, ab_share_post_id=?, profile_json=?,
+            queue_wait_s=?, run_s=?, summary=?, finished_at=?, updated_at=?
            WHERE uid=?""",
         (
             status, proj_sha, cache_hit, run_key, passed_count, failed_count,
             json.dumps(metrics), json.dumps(delta), 1 if diff_notable else 0,
-            ab_post_id, summary, ts_end, ts_end, run_uid,
+            ab_post_id, json.dumps(profile_blob), total_queue_wait_s, total_run_s,
+            summary, ts_end, ts_end, run_uid,
         ),
     )
 
@@ -1685,6 +2106,8 @@ def maybe_trigger_ci_rerun(
                 if min_interval_sec > 0 and (time.time() - stamp_path.stat().st_mtime) < min_interval_sec:
                     return {"triggered": False, "cno_sha": cur_sha, "reason": "debounced"}
             cmd = [board_bin, "ci", "run", "--changed"]
+            if os.environ.get("BOARD_CI_AUTO_FIX") != "0":
+                cmd.append("--auto-fix")
             if spawn_fn is not None:
                 spawn_fn(cmd)
             else:
@@ -1723,6 +2146,9 @@ def run_ci_tick(
     reload_signal: list[bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Incremental trigger: auto-promote pushed pending-remote repos, check continuo HEAD, and run lagging active projects."""
+    if not dry_run:
+        with contextlib.suppress(Exception):
+            reap_orphan_running_runs(conn, local_host=host)
     if reconcile_remotes:
         reconcile_pending_remotes(
             conn,
@@ -3183,6 +3609,17 @@ def _run_project_on_ops(
         local_proj = _locate_existing_isolated_project(proj, cache_root)
     work_dir = cache_root / "repos" / slug
     if local_proj is not None and (work_dir / ".git").exists():
+        if not (proj.get("repo") or proj.get("local_dir")):
+            with contextlib.suppress(Exception):
+                r_fetch = subprocess.run(
+                    ["git", "-C", str(work_dir), "fetch", "origin", "main", "--depth", "1", "--quiet"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                if r_fetch.returncode == 0:
+                    subprocess.run(
+                        ["git", "-C", str(work_dir), "reset", "--hard", "FETCH_HEAD"],
+                        capture_output=True, text=True, timeout=15,
+                    )
         with contextlib.suppress(Exception):
             r_sha = subprocess.run(
                 ["git", "-C", str(work_dir), "rev-parse", "HEAD"],
@@ -3573,6 +4010,9 @@ def build_ci_state(
     """Return full structured CI state for `board ci status --json`, `/api/ci`, and `board.html`."""
     ensure_ci_schema(conn)
     croot = cache_root or default_cache_root()
+    if reconcile_remotes:
+        with contextlib.suppress(Exception):
+            reap_orphan_running_runs(conn, local_host=local_host)
     if reconcile_remotes and os.environ.get("BOARD_NO_REMOTE_PROBE") != "1":
         with contextlib.suppress(Exception):
             reconcile_pending_remotes(

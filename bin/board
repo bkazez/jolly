@@ -4489,6 +4489,16 @@ def cmd_ci(args) -> int:
     try:
         if action in ("status", "projects"):
             state = _build_ci_state(conn, include_live=True)
+            show_profile = bool(getattr(args, "profile", False))
+            runs_by_uid = {r["uid"]: r for r in (state.get("runs") or []) if r.get("uid")}
+            if show_profile:
+                for p in state["projects"]:
+                    r_latest = runs_by_uid.get(p.get("last_run_uid") or "")
+                    if r_latest is None and p.get("last_run_uid"):
+                        row = conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (p["last_run_uid"],)).fetchone()
+                        if row:
+                            r_latest = mix_ci._decode_run_row(row)
+                    p["profile_summary"] = mix_ci.summarize_run_profile(r_latest) if r_latest else None
             if args.json:
                 print(json.dumps(state if action == "status" else state["projects"]))
                 return 0
@@ -4516,7 +4526,50 @@ def cmd_ci(args) -> int:
                         own_tag = f"  [owner=#{own['order_id']}{wlbl}]"
                     else:
                         own_tag = "  [UNOWNED]"
-                print(f"  {p['slug']:<16} stage={p['stage']}  {st:<14} cno={sha:<8} [{sub}]  {p.get('last_summary') or ''}{own_tag}")
+                prof_tag = ""
+                if show_profile:
+                    ps = p.get("profile_summary")
+                    if isinstance(ps, dict):
+                        top_p = (ps.get("top_cno_phases") or [None])[0]
+                        top_txt = f" top={top_p['name']}:{top_p['self_ms']:.0f}ms" if top_p else ""
+                        prof_tag = f"  [run={ps['run_s']:.1f}s wait={ps['queue_wait_s']:.1f}s{top_txt}]"
+                print(f"  {p['slug']:<16} stage={p['stage']}  {st:<14} cno={sha:<8} [{sub}]  {p.get('last_summary') or ''}{own_tag}{prof_tag}")
+            return 0
+
+        if action == "profile":
+            run_uid = (getattr(args, "run", "") or "").strip()
+            proj_slug = (getattr(args, "project", "") or "").strip()
+            limit = int(getattr(args, "limit", 10) or 10)
+            if run_uid:
+                row = conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone()
+                if not row:
+                    sys.exit(f"board ci profile: unknown CI run '{run_uid}'")
+                raw_runs = [mix_ci._decode_run_row(row)]
+            else:
+                raw_runs = mix_ci.list_runs(conn, project_slug=proj_slug, limit=limit)
+            summaries = [mix_ci.summarize_run_profile(r) for r in raw_runs]
+            if args.json:
+                print(json.dumps({"runs": summaries}))
+                return 0
+            if not summaries:
+                print("(no CI runs)")
+                return 0
+            for s in summaries:
+                ph_bits = []
+                for pn in ("mix", "render", "check"):
+                    if pn in s["phases"]:
+                        pd = s["phases"][pn]
+                        ph_bits.append(f"{pn}={pd['run_s']:.1f}s(wait={pd['queue_wait_s']:.1f}s)")
+                ph_txt = "  ".join(ph_bits) if ph_bits else "(no phase data)"
+                print(f"{s['uid']}  {s['project_slug']:<14} stage={s['stage']}  {s['status']:<7} "
+                      f"cno={s['cno_sha'] or '-':<7}  run={s['run_s']:.1f}s  wait={s['queue_wait_s']:.1f}s  wall={s['total_wall_s']:.1f}s")
+                print(f"  steps: {ph_txt}")
+                if s["top_cno_phases"]:
+                    top_bits = [f"{p['step']}.{p['name']}={p['self_ms']:.0f}ms({p['calls']}x)" for p in s["top_cno_phases"][:5]]
+                    print(f"  top cno phases: {', '.join(top_bits)}")
+                if s["counters"]:
+                    cnt_bits = [f"{k}={v}" for k, v in sorted(s["counters"].items())]
+                    print(f"  counters: {', '.join(cnt_bits)}")
             return 0
 
         if action == "seed":
@@ -4787,7 +4840,16 @@ def cmd_ci(args) -> int:
             if reload_sig and _maybe_reexec_ci(conn):
                 return 0
             sweep_res = None
-            if bool(args.auto_fix) and not bool(args.dry_run) and (getattr(args, "changed", False) or getattr(args, "all", False)):
+            has_failures = any(r.get("status") in ("fail", "error") for r in runs)
+            auto_fix_enabled = os.environ.get("BOARD_CI_AUTO_FIX") != "0"
+            should_sweep = (
+                not bool(args.dry_run)
+                and (
+                    (bool(args.auto_fix) and (getattr(args, "changed", False) or getattr(args, "all", False)))
+                    or (bool(getattr(args, "changed", False)) and has_failures and auto_fix_enabled)
+                )
+            )
+            if should_sweep:
                 sweep_res = _ci_sweep_now(conn, stage=args.stage or "a", max_fixers=int(os.environ.get("BOARD_CI_MAX_FIXERS", "2") or 2))
             refresh_html_snapshot(conn)
             trigger_bg_sync()
@@ -9137,6 +9199,15 @@ def create_external_reply(
     return row, True
 
 
+def _is_mix_ci_approval_choice(choice: str) -> bool:
+    c = (choice or "").strip().lower()
+    if not c:
+        return False
+    return c in {"sounds good", "latest mix", "sounds fine", "approve"} or any(
+        c.startswith(pfx) for pfx in ("sounds good", "latest mix", "sounds fine", "approve")
+    )
+
+
 def create_mix_ci_feedback_post(
     conn: sqlite3.Connection,
     *,
@@ -9147,6 +9218,9 @@ def create_mix_ci_feedback_post(
     external_reply_id: str | None = None,
     author: str = "ben",
     source: str = "continuo",
+    choice: str = "",
+    stage: str = "",
+    cno_sha: str = "",
 ) -> tuple[sqlite3.Row, bool]:
     ext_id = (external_reply_id or "").strip()
     if ext_id:
@@ -9158,19 +9232,81 @@ def create_mix_ci_feedback_post(
             return existing, False
     title_label = (item_title or project_slug or "Mix CI").strip()
     meta_suffix = f" ({project_slug}" + (f" · {run_uid}" if run_uid else "") + ")" if project_slug else ""
-    row = create_post_record(
-        conn,
-        board="continuo-mix",
-        title=f"Mix CI feedback: {title_label}",
-        body=f"{body.strip()}{meta_suffix}",
-        author=author,
-        to=None,
-        tags="mix-ci,feedback",
-        reply_id=None,
-        project="continuo",
-        host=local_host(),
-        session_id="",
-    )
+    is_approval = _is_mix_ci_approval_choice(choice)
+
+    if is_approval and project_slug:
+        approval_note = ""
+        try:
+            app_res = mix_ci.record_project_approval(
+                conn,
+                project_slug,
+                run_uid=run_uid,
+                stage=stage,
+                cno_sha=cno_sha,
+                auto_promote=True,
+            )
+            parts = [f"Approved stage {app_res.get('approved_stage') or stage or '?'}"]
+            if app_res.get("promoted_to"):
+                parts.append(f"auto-promoted -> stage {app_res['promoted_to']}")
+            deliv = app_res.get("delivered")
+            if isinstance(deliv, dict):
+                parts.append(f"delivery={deliv.get('delivery_status') or ('ok' if deliv.get('ok') else 'failed')}")
+            approval_note = "\n[" + "; ".join(parts) + "]"
+        except (KeyError, ValueError) as exc:
+            approval_note = f"\n[approval note: {exc}]"
+        row = create_post_record(
+            conn,
+            board="continuo-mix",
+            title=f"Mix CI feedback: {title_label} (approved)",
+            body=f"{body.strip()}{meta_suffix}{approval_note}",
+            author=author,
+            to=None,
+            tags="mix-ci,approval",
+            reply_id=None,
+            project="continuo",
+            host=local_host(),
+            session_id="",
+        )
+    else:
+        body_clean = body.strip()
+        tagged_body = body_clean if "@overlord" in body_clean.lower() else f"@overlord {body_clean}"
+        order_suffix = ""
+        if project_slug:
+            dedupe_key = f"mix-ci-feedback:{project_slug}"
+            existing_order = conn.execute(
+                "SELECT id FROM orders WHERE status IN ('open', 'claimed') AND note LIKE ? ORDER BY id DESC LIMIT 1",
+                (f"%{dedupe_key}%",),
+            ).fetchone()
+            if existing_order:
+                order_suffix = f"\n[linked existing feedback Order #{int(existing_order['id'])}]"
+            else:
+                created_order = _ci_create_order(
+                    conn,
+                    title=f"Mix CI feedback ({title_label})",
+                    ben_words=body_clean,
+                    deliverable=(
+                        f"Address Ben's Mix CI listening feedback on {title_label} ({project_slug}), "
+                        f"update intent in .cno or fix cno mix upstream, push, and verify with "
+                        f"`board ci run --project {project_slug}`."
+                    ),
+                    verify_cmd=f"board ci run --project {project_slug} --json",
+                    room="continuo-mix",
+                    note=f"{dedupe_key} run={run_uid}",
+                )
+                order_suffix = f"\n[opened feedback Order #{created_order['id']}]"
+        row = create_post_record(
+            conn,
+            board="continuo-mix",
+            title=f"Mix CI feedback: {title_label}",
+            body=f"{tagged_body}{meta_suffix}{order_suffix}",
+            author=author,
+            to="overlord",
+            tags="mix-ci,feedback",
+            reply_id=None,
+            project="continuo",
+            host=local_host(),
+            session_id="",
+        )
     if ext_id:
         with conn:
             conn.execute(
@@ -9558,9 +9694,8 @@ def cmd_review_sync(args) -> int:
                 create_reply_fn=lambda c, post_id, body, external_reply_id: create_external_reply(
                     c, post_id=post_id, body=body, external_reply_id=external_reply_id, author="ben", source="continuo",
                 )[0],
-                create_mix_ci_feedback_fn=lambda c, project_slug, run_uid, item_title, body, external_reply_id: create_mix_ci_feedback_post(
-                    c, project_slug=project_slug, run_uid=run_uid, item_title=item_title,
-                    body=body, external_reply_id=external_reply_id, author="ben", source="continuo",
+                create_mix_ci_feedback_fn=lambda c, **kw: create_mix_ci_feedback_post(
+                    c, author="ben", source="continuo", **kw,
                 )[0],
             )
             out["pull"] = pulled
@@ -11217,8 +11352,9 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             subsystems_json, mix_args_json, last_cno_sha, last_project_sha, last_status,
                             last_run_uid, last_summary, baseline_run_uid, baseline_metrics_json,
                             baseline_wav_path, deliver_set, deliver_share, deliver_only, deliver_auto,
-                            last_delivered_at, last_delivered_url, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            last_delivered_at, last_delivered_url,
+                            approved_run_uid, approved_stage, approved_cno_sha, approved_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(slug) DO UPDATE SET
                             name=excluded.name, repo=excluded.repo, project_file=excluded.project_file,
                             local_dir=excluded.local_dir, status=excluded.status, stage=excluded.stage,
@@ -11234,7 +11370,12 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             deliver_set=excluded.deliver_set, deliver_share=excluded.deliver_share,
                             deliver_only=excluded.deliver_only, deliver_auto=excluded.deliver_auto,
                             last_delivered_at=excluded.last_delivered_at,
-                            last_delivered_url=excluded.last_delivered_url, updated_at=excluded.updated_at
+                            last_delivered_url=excluded.last_delivered_url,
+                            approved_run_uid=excluded.approved_run_uid,
+                            approved_stage=excluded.approved_stage,
+                            approved_cno_sha=excluded.approved_cno_sha,
+                            approved_at=excluded.approved_at,
+                            updated_at=excluded.updated_at
                         WHERE excluded.updated_at >= ci_projects.updated_at""",
                         (
                             slug, str(cp.get("name") or slug), str(cp.get("repo") or ""),
@@ -11251,6 +11392,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             str(cp.get("deliver_set") or ""), str(cp.get("deliver_share") or ""),
                             str(cp.get("deliver_only") or "continuo"), int(cp.get("deliver_auto") or 0),
                             str(cp.get("last_delivered_at") or ""), str(cp.get("last_delivered_url") or ""),
+                            str(cp.get("approved_run_uid") or ""), str(cp.get("approved_stage") or ""),
+                            str(cp.get("approved_cno_sha") or ""), str(cp.get("approved_at") or ""),
                             inc_upd,
                         ),
                     )
@@ -11266,8 +11409,9 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             changed_subsystems_json, skipped_reason, runner_host, cache_hit, cache_key,
                             passed_count, failed_count, metrics_json, delta_json, diff_notable,
                             ab_share_post_id, fix_order_id, delivered, delivery_status, delivery_url,
-                            delivery_detail, summary, started_at, finished_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            delivery_detail, profile_json, queue_wait_s, run_s,
+                            summary, started_at, finished_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(uid) DO UPDATE SET
                             status=excluded.status, project_sha=excluded.project_sha, cache_hit=excluded.cache_hit,
                             cache_key=excluded.cache_key, passed_count=excluded.passed_count,
@@ -11276,6 +11420,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             ab_share_post_id=excluded.ab_share_post_id, fix_order_id=excluded.fix_order_id,
                             delivered=excluded.delivered, delivery_status=excluded.delivery_status,
                             delivery_url=excluded.delivery_url, delivery_detail=excluded.delivery_detail,
+                            profile_json=excluded.profile_json, queue_wait_s=excluded.queue_wait_s,
+                            run_s=excluded.run_s,
                             summary=excluded.summary, finished_at=excluded.finished_at, updated_at=excluded.updated_at
                         WHERE excluded.updated_at >= ci_runs.updated_at""",
                         (
@@ -11290,6 +11436,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             cr.get("ab_share_post_id"), cr.get("fix_order_id"),
                             int(cr.get("delivered") or 0), str(cr.get("delivery_status") or ""),
                             str(cr.get("delivery_url") or ""), str(cr.get("delivery_detail") or ""),
+                            str(cr.get("profile_json") or "{}"), float(cr.get("queue_wait_s") or 0.0),
+                            float(cr.get("run_s") or 0.0),
                             str(cr.get("summary") or ""), str(cr.get("started_at") or inc_upd),
                             str(cr.get("finished_at") or ""), inc_upd,
                         ),
@@ -13221,9 +13369,8 @@ def cmd_serve(args) -> int:
                                 create_reply_fn=lambda c, post_id, body, external_reply_id: create_external_reply(
                                     c, post_id=post_id, body=body, external_reply_id=external_reply_id, author="ben", source="continuo",
                                 )[0],
-                                create_mix_ci_feedback_fn=lambda c, project_slug, run_uid, item_title, body, external_reply_id: create_mix_ci_feedback_post(
-                                    c, project_slug=project_slug, run_uid=run_uid, item_title=item_title,
-                                    body=body, external_reply_id=external_reply_id, author="ben", source="continuo",
+                                create_mix_ci_feedback_fn=lambda c, **kw: create_mix_ci_feedback_post(
+                                    c, author="ben", source="continuo", **kw,
                                 )[0],
                             )
                             if pulled.get("delivered"):
@@ -13691,7 +13838,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ci = sub.add_parser("ci", help="staged Mix CI pipeline (a=30s -> b=1 song -> c=full record)")
     cisub = p_ci.add_subparsers(dest="ci_action")
     ci_st = cisub.add_parser("status", help="Mix CI status across all projects")
+    ci_st.add_argument("--profile", action="store_true", help="include latest run timing and top profiler phase per project")
     ci_st.add_argument("--json", action="store_true")
+    ci_pf = cisub.add_parser("profile", help="show Mix CI timing and cno per-phase profiler breakdown")
+    ci_pf.add_argument("--project", default="", help="filter by Mix CI project slug")
+    ci_pf.add_argument("--run", default="", help="inspect a single CI run UID")
+    ci_pf.add_argument("--limit", type=int, default=10, help="max recent runs to show (default 10)")
+    ci_pf.add_argument("--json", action="store_true")
     ci_pr = cisub.add_parser("projects", help="list registered Mix CI projects")
     ci_pr.add_argument("--json", action="store_true")
     ci_sd = cisub.add_parser("seed", help="seed all active recording projects into Mix CI")

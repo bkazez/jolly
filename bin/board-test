@@ -3874,7 +3874,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                       and not r_repeat["triggered"] and r_repeat["reason"] == "already_triggered"
                       and not r_deb["triggered"] and r_deb["reason"] == "debounced"
                       and r_fire2["triggered"] and r_fire2["reason"] == "cno_advanced"
-                      and spawned == [["board-test-bin", "ci", "run", "--changed"], ["board-test-bin", "ci", "run", "--changed"]]
+                      and spawned == [["board-test-bin", "ci", "run", "--changed", "--auto-fix"], ["board-test-bin", "ci", "run", "--changed", "--auto-fix"]]
                       and r_cli_changed.get("ok") is True,
                       json.dumps({"same": r_same, "busy": r_busy, "fire": r_fire, "repeat": r_repeat, "deb": r_deb, "fire2": r_fire2, "spawned": spawned, "cli": r_cli_changed}))
 
@@ -4404,6 +4404,250 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="baf-") as atmp:
                       and isinstance(res_v1, dict) and res_v1.get("project_sha") == sha_v1[:12]
                       and isinstance(res_v2, dict) and res_v2.get("project_sha") == sha_v2[:12],
                       json.dumps({"sha_v1": sha_v1, "sha_v2": sha_v2, "cmd_v1": cmd_v1_sha, "cmd_v2": cmd_v2_sha, "res_v2": res_v2}))
+
+                # 6h. Step 4 Mix CI hardening tests (#6528 / Order #181):
+                # (1) compute_stem_cache_key ignores project_sha so .cno commits keep warm stems
+                sk_a = mci.compute_stem_cache_key("sha1111", "mediaA", "sep1")
+                sk_b = mci.compute_stem_cache_key("sha2222", "mediaA", "sep1")
+                sk_c = mci.compute_stem_cache_key("sha1111", "mediaB", "sep1")
+                check("compute_stem_cache_key ignores project_sha and invalidates on media_sig",
+                      sk_a == sk_b and sk_a != sk_c, f"sk_a={sk_a} sk_b={sk_b} sk_c={sk_c}")
+
+                # (2) Stage B builds valid `cno mix` command WITHOUT bogus --sample, sets BOARD_CI_RUN=1, and records profile_json/run_s
+                sb_tmp = ci_tmp / "stage_b_check"
+                sb_proj = sb_tmp / "proj"
+                (sb_proj / "Media").mkdir(parents=True)
+                (sb_proj / "Media" / "voc.wav").write_bytes(b"RIFF0000WAVE")
+                (sb_proj / "demo.cno").write_text('{"name":"demo"}\n')
+                sb_seen = sb_tmp / "seen.json"
+                sb_cno = sb_tmp / "fake-cno-sb"
+                sb_cno.write_text(textwrap.dedent(f"""\
+                    #!/usr/bin/env python3
+                    import json, os, sys
+                    from pathlib import Path
+                    seen_p = Path({str(sb_seen)!r})
+                    seen = json.loads(seen_p.read_text()) if seen_p.exists() else []
+                    seen.append({{"argv": sys.argv[1:], "ci_run": os.environ.get("BOARD_CI_RUN", "")}})
+                    seen_p.write_text(json.dumps(seen))
+                    if "--profile-json" in sys.argv:
+                        pf = Path(sys.argv[sys.argv.index("--profile-json") + 1])
+                        pf.write_text(json.dumps({{
+                            "total_ms": 420.5,
+                            "phases": [{{"name": "mix.solve", "ms": 300.0, "self_ms": 250.0, "calls": 1}}],
+                            "counters": {{"doc_materialize": 0, "doc_reseat": 0}},
+                        }}))
+                    if len(sys.argv) > 1 and sys.argv[1] == "check":
+                        print(json.dumps({{"passed": 1, "failed": 0, "assertions": [{{"id": "ok", "ok": True}}], "metrics": {{"lufs": -16.0}}}}))
+                    sys.exit(0)
+                """))
+                sb_cno.chmod(0o755)
+                sb_db = sb_tmp / "sb.db"
+                sb_conn = sqlite3.connect(str(sb_db))
+                sb_conn.row_factory = sqlite3.Row
+                mci.ensure_ci_schema(sb_conn)
+                mci.register_project(sb_conn, {
+                    "slug": "sb-demo", "name": "SB Demo", "repo": "", "project_file": "demo.cno",
+                    "local_dir": str(sb_proj), "status": "active", "stage": "b",
+                    "sequence": "Mix", "stage_b_region": "Song1",
+                })
+                sb_run = mci.run_project_ci(
+                    sb_conn, "sb-demo", stage="b", use_simq=False,
+                    cache_root=sb_tmp / "cache", cno_bin=str(sb_cno),
+                )
+                sb_invocations = json.loads(sb_seen.read_text())
+                sb_mix_inv = [x for x in sb_invocations if x["argv"] and x["argv"][0] == "mix"]
+                check("Stage B omits bogus --sample flag, sets BOARD_CI_RUN=1, and stores profile/run_s",
+                      sb_run["status"] == "pass"
+                      and len(sb_mix_inv) == 1
+                      and "--sample" not in sb_mix_inv[0]["argv"]
+                      and sb_mix_inv[0]["ci_run"] == "1"
+                      and float(sb_run.get("run_s") or 0.0) >= 0.0
+                      and isinstance(sb_run.get("profile"), dict)
+                      and "mix" in (sb_run["profile"].get("phases") or {}),
+                      json.dumps({"inv": sb_mix_inv, "run": sb_run}))
+
+                # (3) CLI `board ci profile` & `board ci status --profile`
+                sb_env = {**env, "BOARD_DB": str(sb_db), "BOARD_NO_SYNC": "1", "BOARD_NO_CONTINUO": "1"}
+                prof_out = json.loads(run(sb_env, "ci", "profile", "--project", "sb-demo", "--json").stdout)
+                prof_txt = run(sb_env, "ci", "profile", "--run", sb_run["uid"]).stdout
+                stat_prof_txt = run(sb_env, "ci", "status", "--profile").stdout
+                check("board ci profile and board ci status --profile report per-phase timings and zero doc_materialize",
+                      len(prof_out.get("runs") or []) == 1
+                      and prof_out["runs"][0]["counters"].get("doc_materialize") == 0
+                      and "mix.solve" in prof_txt
+                      and "run=" in stat_prof_txt and "wait=" in stat_prof_txt,
+                      json.dumps({"json": prof_out, "txt": prof_txt, "status": stat_prof_txt}))
+
+                # (4) reap_orphan_running_runs reaps dead running rows and restores project last_status
+                ts_old = "2026-01-01T00:00:00Z"
+                sb_conn.execute(
+                    """INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, runner_host, summary, started_at, updated_at)
+                       VALUES ('ci-sb-orphan', 'sb-demo', 'b', 'running', 'manual', 'homebase', 'stuck', ?, ?)""",
+                    (ts_old, ts_old),
+                )
+                sb_conn.execute(
+                    "UPDATE ci_projects SET last_status='running', last_run_uid='ci-sb-orphan', updated_at=? WHERE slug='sb-demo'",
+                    (ts_old,),
+                )
+                sb_conn.commit()
+                reap_res = mci.reap_orphan_running_runs(
+                    sb_conn, local_host="homebase", active_slugs_fn=lambda: (set(), set()),
+                )
+                orphan_row = sb_conn.execute("SELECT status, summary FROM ci_runs WHERE uid='ci-sb-orphan'").fetchone()
+                proj_after_reap = mci.get_project(sb_conn, "sb-demo")
+                check("reap_orphan_running_runs marks stuck running rows aborted and restores latest finished project status",
+                      "ci-sb-orphan" in reap_res["reaped"]
+                      and orphan_row["status"] == "aborted"
+                      and "reaped orphaned" in orphan_row["summary"]
+                      and proj_after_reap["last_status"] == "pass"
+                      and proj_after_reap["last_run_uid"] == sb_run["uid"],
+                      json.dumps({"reap": reap_res, "orphan": dict(orphan_row), "proj": proj_after_reap}))
+
+                # (5) prune_stem_cache LRU evicts oldest dirs while respecting keep set
+                prune_root = sb_tmp / "prune_cache"
+                for i_d, nm in enumerate(("old1", "old2", "mid3", "new4")):
+                    d_p = prune_root / "stems" / nm
+                    d_p.mkdir(parents=True, exist_ok=True)
+                    (d_p / "stem.bin").write_bytes(b"x" * 1024)
+                    t_m = 1700000000 + i_d * 100
+                    os.utime(d_p, (t_m, t_m))
+                pr_res = mci.prune_stem_cache(prune_root, max_bytes=10_000_000, max_dirs=2, keep={"old1"})
+                remaining_dirs = sorted(p.name for p in (prune_root / "stems").iterdir() if p.is_dir())
+                check("prune_stem_cache LRU-evicts oldest dirs beyond max_dirs while keeping protected dirs",
+                      "old2" in pr_res["pruned"] and "mid3" in pr_res["pruned"]
+                      and remaining_dirs == ["new4", "old1"],
+                      json.dumps({"res": pr_res, "remaining": remaining_dirs}))
+
+                # (6) _run_project_on_ops refreshes existing isolated git clone to origin/main before reading proj_sha
+                ops_git_tmp = sb_tmp / "ops_git"
+                bare_repo = ops_git_tmp / "origin.git"
+                src_repo = ops_git_tmp / "src"
+                ops_cache = ops_git_tmp / "cache"
+                clone_dir = ops_cache / "repos" / "ops-refresh"
+                subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_repo)], check=True, capture_output=True)
+                subprocess.run(["git", "init", "-b", "main", str(src_repo)], check=True, capture_output=True)
+                (src_repo / "song.cno").write_text('{"v":1}\n')
+                subprocess.run(["git", "-C", str(src_repo), "add", "song.cno"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(src_repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "v1"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(src_repo), "remote", "add", "origin", str(bare_repo)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(src_repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
+                subprocess.run(["git", "clone", str(bare_repo), str(clone_dir)], check=True, capture_output=True)
+                # Push v2 to origin/main while clone_dir still sits on v1
+                (src_repo / "song.cno").write_text('{"v":2}\n')
+                subprocess.run(["git", "-C", str(src_repo), "add", "song.cno"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(src_repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "v2"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(src_repo), "push", "origin", "main"], check=True, capture_output=True)
+                v2_sha = subprocess.check_output(["git", "-C", str(src_repo), "rev-parse", "HEAD"], text=True).strip()
+                seen_ops_ref: list[str] = []
+                def _fake_ops_ref_subproc(cmd, *a, **kw):
+                    if isinstance(cmd, list) and len(cmd) >= 2 and cmd[1] == "run":
+                        seen_ops_ref[:] = cmd
+                        dl_idx = cmd.index("--download") + 1
+                        dl_out = Path(cmd[dl_idx]) / "renders" / "ci-sentinel.wav"
+                        dl_out.parent.mkdir(parents=True, exist_ok=True)
+                        dl_out.write_bytes(b"RIFF")
+                        return subprocess.CompletedProcess(cmd, 0, wrapped_cloud_log, "")
+                    return orig_subproc_run(cmd, *a, **kw)
+                mci.subprocess.run = _fake_ops_ref_subproc
+                mci.shutil.which = lambda name, *a, **kw: str(fake_ar) if name == "audio-route" else orig_shutil_which(name, *a, **kw)
+                try:
+                    mci._run_project_on_ops(
+                        {"slug": "ops-refresh", "project_file": "song.cno", "sequence": "Main"},
+                        "a",
+                        cno_info={"installed_sha": "abc1234", "installed_build": "cno 4190 (abc1234)"},
+                        cache_root=ops_cache,
+                    )
+                finally:
+                    mci.subprocess.run = orig_subproc_run
+                    mci.shutil.which = orig_shutil_which
+                commit_arg = seen_ops_ref[seen_ops_ref.index("--commit") + 1] if "--commit" in seen_ops_ref else ""
+                check("_run_project_on_ops refreshes stale isolated clone to origin/main before passing --commit",
+                      commit_arg == v2_sha, f"commit_arg={commit_arg} want={v2_sha}")
+
+                # (7) Closed approval & feedback loop + sync export/merge of approved_* and profile/run_s columns
+                fb_db = sb_tmp / "fb.db"
+                fb_env = {**env, "BOARD_DB": str(fb_db), "BOARD_NO_SYNC": "1", "BOARD_NO_CONTINUO": "1"}
+                # Seed schema via board command
+                run(fb_env, "ci", "register", "fb-proj", "--name", "FB Proj", "--status", "active", "--stage", "a")
+                # Import board module dynamically to call create_mix_ci_feedback_post directly
+                import importlib.machinery, importlib.util
+                _b_loader = importlib.machinery.SourceFileLoader("board_mod_test", str(BOARD))
+                _b_spec = importlib.util.spec_from_loader("board_mod_test", _b_loader)
+                _b_mod = importlib.util.module_from_spec(_b_spec)
+                _b_loader.exec_module(_b_mod)
+                os.environ["BOARD_DB"] = str(fb_db)
+                os.environ["BOARD_NO_SYNC"] = "1"
+                try:
+                    fb_conn = _b_mod.connect()
+                    fb_conn.execute(
+                        "UPDATE ci_projects SET last_status='pass', last_run_uid='ci-fb-1', last_cno_sha='abcdef1' WHERE slug='fb-proj'"
+                    )
+                    fb_conn.execute(
+                        """INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, profile_json, queue_wait_s, run_s, summary, started_at, finished_at, updated_at)
+                           VALUES ('ci-fb-1', 'fb-proj', 'a', 'pass', 'manual', 'abcdef1', ?, 12.5, 4.2, 'PASS 1/1', '2026-12-28T00:00:00Z', '2026-12-28T00:00:17Z', '2026-12-28T00:00:17Z')""",
+                        (json.dumps({"total_wall_s": 16.7, "queue_wait_s": 12.5, "run_s": 4.2, "phases": {}}),),
+                    )
+                    fb_conn.commit()
+                    # Non-approval feedback -> tags @overlord + opens deduped Order
+                    p_fb1, _ = _b_mod.create_mix_ci_feedback_post(
+                        fb_conn, project_slug="fb-proj", run_uid="ci-fb-1", item_title="FB Proj",
+                        body="Voice is a bit too quiet", external_reply_id="ext-fb-1",
+                        choice="Needs work", stage="a", cno_sha="abcdef1",
+                    )
+                    p_fb2, _ = _b_mod.create_mix_ci_feedback_post(
+                        fb_conn, project_slug="fb-proj", run_uid="ci-fb-1", item_title="FB Proj",
+                        body="Still quiet in chorus", external_reply_id="ext-fb-2",
+                        choice="Needs work", stage="a", cno_sha="abcdef1",
+                    )
+                    fb_orders = fb_conn.execute(
+                        "SELECT id FROM orders WHERE note LIKE '%mix-ci-feedback:fb-proj%'"
+                    ).fetchall()
+                    # Approval -> records approved_* + auto-promotes a -> b
+                    p_app, _ = _b_mod.create_mix_ci_feedback_post(
+                        fb_conn, project_slug="fb-proj", run_uid="ci-fb-1", item_title="FB Proj",
+                        body="Sounds great!", external_reply_id="ext-app-1",
+                        choice="Sounds good", stage="a", cno_sha="abcdef1",
+                    )
+                    fb_proj_after = mci.get_project(fb_conn, "fb-proj")
+                    exported_txt = _b_mod.export_jsonl(fb_conn)
+                    fb_conn.close()
+                finally:
+                    os.environ.pop("BOARD_DB", None)
+                    os.environ.pop("BOARD_NO_SYNC", None)
+                check("create_mix_ci_feedback_post closes approval (auto-promote a->b) and feedback (@overlord + deduped Order) loops",
+                      "@overlord" in p_fb1["body"] and p_fb1["to_agent"] == "overlord"
+                      and len(fb_orders) == 1
+                      and fb_proj_after["approved_run_uid"] == "ci-fb-1"
+                      and fb_proj_after["approved_stage"] == "a"
+                      and fb_proj_after["stage"] == "b"
+                      and "auto-promoted -> stage b" in p_app["body"],
+                      json.dumps({"fb1": dict(p_fb1), "orders": len(fb_orders), "proj": fb_proj_after, "app": dict(p_app)}))
+
+                # Sync export/import round-trip for approved_* and profile_json/queue_wait_s/run_s
+                fb_db2 = sb_tmp / "fb2.db"
+                os.environ["BOARD_DB"] = str(fb_db2)
+                os.environ["BOARD_NO_SYNC"] = "1"
+                try:
+                    c_sync2 = _b_mod.connect()
+                    _b_mod.import_jsonl(c_sync2, exported_txt)
+                    synced_proj = mci.get_project(c_sync2, "fb-proj")
+                    synced_run_row = c_sync2.execute("SELECT * FROM ci_runs WHERE uid='ci-fb-1'").fetchone()
+                    synced_run = mci._decode_run_row(synced_run_row) if synced_run_row else None
+                    c_sync2.close()
+                finally:
+                    os.environ.pop("BOARD_DB", None)
+                    os.environ.pop("BOARD_NO_SYNC", None)
+                check("sync export/import preserves ci_projects.approved_* and ci_runs.profile_json/queue_wait_s/run_s",
+                      synced_proj is not None
+                      and synced_proj["approved_run_uid"] == "ci-fb-1"
+                      and synced_proj["approved_stage"] == "a"
+                      and synced_proj["approved_cno_sha"] == "abcdef1"
+                      and synced_run is not None
+                      and abs(float(synced_run.get("queue_wait_s") or 0.0) - 12.5) < 1e-6
+                      and abs(float(synced_run.get("run_s") or 0.0) - 4.2) < 1e-6
+                      and synced_run.get("profile", {}).get("total_wall_s") == 16.7,
+                      json.dumps({"proj": synced_proj, "run": synced_run}))
+                sb_conn.close()
 
             # 7. --needs-reply / --no-reply flags on post, reply, share + waiting_for_ben + tidy-rooms (#5936)
             nr_db = ci_tmp / "needs_reply.db"
