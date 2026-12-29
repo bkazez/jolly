@@ -142,10 +142,14 @@ TIMED_OUT = 124
 CALM_MINUTES = 60
 NOT_CALM = 76
 PRIORITIES = {"low": -1, "normal": 0, "high": 1, "urgent": 2}
+PRIORITY_NAMES = {v: k for k, v in PRIORITIES.items()}
 STAGGER_SECONDS = 15.0        # pause between starting two jobs so load_1m catches up
 RESERVE_WINDOW = 90.0         # seconds a newly started job carries a synthetic core reserve
 RESERVE_CORES = 3.5           # synthetic cores reserved per newly started job
 AGING_FACTOR = 2.0            # each second waited reduces effective job size by 2s (prevents starvation)
+FOCUS_HEAD_START_MINUTES = 15 # bounded focus preference: equal-size non-focus overtakes fresh focus after 15m
+FOCUS_BONUS_SEC = FOCUS_HEAD_START_MINUTES * 60 * AGING_FACTOR  # finite effective-size head start for focus jobs
+PRIORITY_AGE_MINUTES = 20     # waiting minutes per cross-tier escalation (low->normal, normal->high; capped at high)
 PROFILE = HOME / "Projects/dotfiles/lib/session_profile.py"
 HOST = os.uname().nodename.split(".")[0]
 _SCRIPT_PATH = Path(__file__).resolve()
@@ -1062,12 +1066,14 @@ def age(since):
     return seconds(time.time() - since)
 
 
-def describe(job):
+def describe(job, now=None):
     who = job["session"] or f"pid {job['pid']}"
     prio = f" [{job['priority']}]" if job.get("priority") in ("urgent", "high", "low") else ""
-    due = f" [{deadlines.format_due(job.get('due_at'))}]" if job.get("due_at") else ""
+    aged = aging_note(job, now=now)
+    aged_tag = f" [{aged}]" if aged else ""
+    due = f" [{deadlines.format_due(job.get('due_at'), now=now)}]" if job.get("due_at") else ""
     kind = " [heavy]" if job.get("kind") == "heavy" else ""
-    return f"#{job['id']} {who}: {job['label']}{prio}{due}{kind}"
+    return f"#{job['id']} {who}: {job['label']}{prio}{aged_tag}{due}{kind}"
 
 
 CALM_AGES = 30            # minutes a calm job waits before it goes ahead of later high-priority ones
@@ -1167,6 +1173,30 @@ def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_g
 heavy_room = load_room
 
 
+def battery_pause_reason(job, policy, now=None):
+    """Reason JOB is paused by laptop battery rails, or '' when allowed.
+    Uses unaged base_priority so wait-time aging never bypasses battery protection."""
+    prio = base_priority(job, now=now) if isinstance(job, dict) else 0
+    if policy["mode"] == "low_battery" and prio < PRIORITIES["urgent"]:
+        return f"{policy['reason']} (non-urgent jobs paused)"
+    if policy["mode"] == "battery" and prio < PRIORITIES["normal"]:
+        return f"{policy['reason']} (low-priority jobs paused)"
+    return ""
+
+
+def runnable_line(waiting, running, policy=None, now=None):
+    """Waiting jobs eligible to start right now (not blocked by a busy checkout or battery pause)."""
+    busy_cwds = {j.get("cwd") for j in running if j.get("cwd")}
+    out = []
+    for j in waiting:
+        if j.get("cwd") and j.get("cwd") in busy_cwds:
+            continue
+        if policy is not None and battery_pause_reason(j, policy, now=now):
+            continue
+        out.append(j)
+    return out
+
+
 def slot_available(job, running, place, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_gb=None, cpus=None, cap=None, hw=None):
     """Whether JOB at position PLACE in line may start now alongside RUNNING.
     Both simulator and heavy jobs share the unified hardware-adaptive admission pool.
@@ -1178,11 +1208,9 @@ def slot_available(job, running, place, now=None, *, load_1m=None, cpu_idle_pct=
     if cap is None:
         policy_hw = hw if hw is not None else ({"cpus": cpus} if cpus is not None else None)
         policy = hardware_load_policy(policy_hw, load_1m=load_1m, cpu_idle_pct=cpu_idle_pct)
-        eff_prio = rank(job, now=now)[0] if isinstance(job, dict) else 0
-        if policy["mode"] == "low_battery" and eff_prio < PRIORITIES["urgent"]:
-            return False, f"{policy['reason']} (non-urgent jobs paused)"
-        if policy["mode"] == "battery" and eff_prio < PRIORITIES["normal"]:
-            return False, f"{policy['reason']} (low-priority jobs paused)"
+        paused = battery_pause_reason(job, policy, now=now)
+        if paused:
+            return False, paused
     return load_room(running, now=now, load_1m=load_1m, cpu_idle_pct=cpu_idle_pct, disk_free_gb=disk_free_gb, cpus=cpus, cap=cap, hw=hw)
 
 
@@ -1193,43 +1221,78 @@ def _deadline_info(job, now=None):
     return deadlines.deadline_metrics(due_at, now=now, est_sec=float(job.get("est_sec") or 0.0))
 
 
-def rank(job, now=None):
-    """Priority tuple (effective_priority_level, focus_boost).
-    Approaching/critical deadlines automatically elevate effective priority above open-ended
-    work (overdue/critical -> urgent, soon -> high). A calm job that has waited CALM_AGES
-    minutes also ranks with high priority (Sunsets film, 2026-11-24)."""
+def base_priority(job, now=None):
+    """Unaged priority level: explicit priority plus any approaching deadline floor.
+    Used for battery pause rails and preemption so wait-time aging orders the queue without
+    unpausing low-priority work on battery or preempting peer running jobs."""
     now_ts = time.time() if now is None else now
-    focus = 1 if job.get("focus") else 0
     base = PRIORITIES.get(job.get("priority", "normal"), 0)
-    if job.get("calm") and job.get("state") == "waiting" and now_ts - job["enqueued"] > CALM_AGES * 60:
-        base = max(base, PRIORITIES["high"])
     dm = _deadline_info(job, now=now_ts)
     if dm and dm["simq_floor_priority"]:
         base = max(base, PRIORITIES[dm["simq_floor_priority"]])
-    return (base, focus)
+    return base
+
+
+def rank(job, now=None):
+    """Priority tuple (effective_priority_level, focus_flag).
+    Approaching/critical deadlines elevate effective priority (overdue/critical -> urgent,
+    soon -> high). Waiting non-urgent jobs age up one priority tier per PRIORITY_AGE_MINUTES
+    (low -> normal -> high, capped at high so urgent and critical deadlines stay strictly
+    ahead); calm jobs also reach high after CALM_AGES minutes."""
+    now_ts = time.time() if now is None else now
+    focus = 1 if job.get("focus") else 0
+    prio = base_priority(job, now=now_ts)
+    if job.get("state") == "waiting" and job.get("enqueued") is not None:
+        waited = max(0.0, now_ts - float(job["enqueued"]))
+        if prio < PRIORITIES["high"]:
+            steps = int(waited // (PRIORITY_AGE_MINUTES * 60))
+            if steps > 0:
+                prio = min(PRIORITIES["high"], prio + steps)
+        if job.get("calm") and waited > CALM_AGES * 60:
+            prio = max(prio, PRIORITIES["high"])
+    return (prio, focus)
+
+
+def aging_note(job, now=None):
+    """Compact badge explaining why a waiting job rose via anti-starvation aging, or ''."""
+    if job.get("state") != "waiting" or job.get("enqueued") is None:
+        return ""
+    now_ts = time.time() if now is None else now
+    base = base_priority(job, now=now_ts)
+    eff, focus = rank(job, now=now_ts)
+    if eff > base:
+        return f"aged->{PRIORITY_NAMES.get(eff, str(eff))}"
+    waited = max(0.0, now_ts - float(job["enqueued"]))
+    if not focus and waited >= FOCUS_HEAD_START_MINUTES * 60:
+        return "aged>focus"
+    return ""
 
 
 def sjf_score(job, now=None):
-    """Effective size for Shortest-Job-First ordering with anti-starvation aging.
-    Smaller jobs run first within the same priority tier; each second waited shaves
-    AGING_FACTOR seconds off a job's effective size so long jobs never starve."""
+    """Effective size for Shortest-Job-First ordering with bounded focus preference and
+    anti-starvation aging. Smaller jobs run first within the same priority tier; focus
+    projects receive a finite FOCUS_BONUS_SEC head start rather than unbounded dominance;
+    each second waited shaves AGING_FACTOR seconds off a job's effective size so neither
+    long nor non-focus jobs ever starve."""
     now = time.time() if now is None else now
     est = float(job.get("est_sec") or (TIMEOUT_MINUTES * 60))
     waited = max(0.0, now - float(job.get("enqueued") or now))
-    return est - AGING_FACTOR * waited
+    focus_bonus = FOCUS_BONUS_SEC if job.get("focus") else 0.0
+    return est - focus_bonus - AGING_FACTOR * waited
 
 
 def in_line(everyone, now=None):
-    """The waiting jobs in the order they run: effective priority (with deadline escalation),
-    deadline urgency band + Earliest-Deadline-First, focus boost, SJF with aging, then ID."""
+    """The waiting jobs in the order they run: effective priority (with deadline escalation
+    and bounded cross-tier wait aging), deadline urgency band + Earliest-Deadline-First,
+    SJF score (with bounded focus head start and wait aging), then ID."""
     now = time.time() if now is None else now
 
     def sort_key(j):
-        prio, focus = rank(j, now=now)
+        prio, _focus = rank(j, now=now)
         dm = _deadline_info(j, now=now)
         band = dm["simq_band"] if dm else 0
         due_ts = dm["due_ts"] if (dm and dm["due_ts"] is not None) else float("inf")
-        return (-prio, -band, due_ts, -focus, sjf_score(j, now), j["id"])
+        return (-prio, -band, due_ts, sjf_score(j, now), j["id"])
 
     return sorted((j for j in everyone if j["state"] == "waiting"), key=sort_key)
 
@@ -1297,7 +1360,7 @@ def preempt_candidate(job, running, place, reason="", now=None):
     if reason and (reason.startswith("staggering") or "this checkout" in reason or "paused" in reason):
         return None
     now_ts = time.time() if now is None else now
-    my_prio = rank(job, now=now_ts)[0]
+    my_prio = base_priority(job, now=now_ts)
     my_dm = _deadline_info(job, now=now_ts)
     my_band = my_dm["simq_band"] if my_dm else 0
     my_due = my_dm["due_ts"] if (my_dm and my_dm["due_ts"] is not None) else float("inf")
@@ -1305,7 +1368,7 @@ def preempt_candidate(job, running, place, reason="", now=None):
     def can_preempt(other):
         if other.get("yield") or other.get("calm") or other.get("held"):
             return False
-        o_prio = rank(other, now=now_ts)[0]
+        o_prio = base_priority(other, now=now_ts)
         o_dm = _deadline_info(other, now=now_ts)
         o_band = o_dm["simq_band"] if o_dm else 0
         o_due = o_dm["due_ts"] if (o_dm and o_dm["due_ts"] is not None) else float("inf")
@@ -1473,11 +1536,12 @@ def wait_for_slot(job, path, finish, wait_limit):
             everyone = jobs()
             running = [j for j in everyone if j["state"] == "running"]
             waiting = in_line(everyone)
-            busy_cwds = {j.get("cwd") for j in running if j.get("cwd")}
-            runnable = [j for j in waiting if not (j.get("cwd") and j.get("cwd") in busy_cwds)]
+            policy = hardware_load_policy(waiting_count=len(waiting)) if len(waiting) > 1 else None
+            runnable = runnable_line(waiting, running, policy=policy)
             place = next(i for i, j in enumerate(waiting) if j["id"] == job["id"])
             run_place = next((i for i, j in enumerate(runnable) if j["id"] == job["id"]), place)
-            reason = held_back(job, running, waiting[:place])
+            ahead = [j for j in waiting[:place] if policy is None or not battery_pause_reason(j, policy)]
+            reason = held_back(job, running, ahead)
             if reason:
                 free = False
             else:
@@ -1502,12 +1566,13 @@ def wait_for_slot(job, path, finish, wait_limit):
                 everyone = jobs()
                 running = [j for j in everyone if j["state"] == "running"]
                 waiting = in_line(everyone)
-                busy_cwds = {j.get("cwd") for j in running if j.get("cwd")}
-                runnable = [j for j in waiting if not (j.get("cwd") and j.get("cwd") in busy_cwds)]
+                policy = hardware_load_policy(waiting_count=len(waiting)) if len(waiting) > 1 else None
+                runnable = runnable_line(waiting, running, policy=policy)
                 place = next(i for i, j in enumerate(waiting) if j["id"] == job["id"])
                 run_place = next((i for i, j in enumerate(runnable) if j["id"] == job["id"]), place)
+                ahead = [j for j in waiting[:place] if policy is None or not battery_pause_reason(j, policy)]
                 can_run, _ = slot_available(job, running, run_place)
-                if calm and can_run and not held_back(job, running, waiting[:place]):
+                if calm and can_run and not held_back(job, running, ahead):
                     job.update(state="running", started=time.time(), quiet=measured)
                     job.pop("yield", None)
                     write(job)
@@ -1635,22 +1700,38 @@ def _format_cli_policy(policy):
 def ls(args):
     with locked():
         everyone = jobs()
-    waiting_count = sum(1 for j in everyone if j.get("state") == "waiting")
-    policy = hardware_load_policy(waiting_count=waiting_count)
+    now_ts = time.time()
+    running = [j for j in everyone if j.get("state") == "running"]
+    waiting = in_line(everyone, now=now_ts)
+    other = [j for j in everyone if j.get("state") not in ("running", "waiting")]
+    ordered = running + waiting + other
+    policy = hardware_load_policy(waiting_count=len(waiting))
     if "--json" in args:
+        pos_by_id = {j["id"]: i for i, j in enumerate(waiting)}
+        enriched = []
+        for j in ordered:
+            item = dict(j)
+            eff_prio, _ = rank(j, now=now_ts)
+            item["effective_priority"] = PRIORITY_NAMES.get(eff_prio, j.get("priority", "normal"))
+            note = aging_note(j, now=now_ts)
+            if note:
+                item["aged_reason"] = note
+            if j["id"] in pos_by_id:
+                item["queue_pos"] = pos_by_id[j["id"]]
+            enriched.append(item)
         print(json.dumps({
-            "jobs": everyone,
+            "jobs": enriched,
             **policy,
         }))
         return
     status = _format_cli_policy(policy)
-    if not everyone:
+    if not ordered:
         print(f"simq: nothing running or waiting ({status})")
         return
     print(status)
-    for j in everyone:
+    for j in ordered:
         when = age(j["started"]) if j["state"] == "running" else age(j["enqueued"])
-        print(f"{describe(j)}  [{j['state']} {when}]  in {j['cwd']}")
+        print(f"{describe(j, now=now_ts)}  [{j['state']} {when}]  in {j['cwd']}")
 
 
 def status_cmd(args):

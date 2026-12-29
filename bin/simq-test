@@ -457,6 +457,135 @@ check("describe shows deadline countdown when due_at is set",
       "due in" in simq.describe({"id": 47, "pid": 1, "session": "s", "label": "reel", "priority": "normal",
                                  "due_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))}))
 
+# Bounded anti-starvation aging across focus and priority tiers (#7054, bidirectional)
+# (a) Fresh precedence holds: focus=1 > focus=0 (even default 30m focus vs short 5m non-focus) and high > normal > low
+t_starve = 200000.0
+fresh_foc_default = {"id": 501, "priority": "normal", "focus": True, "state": "waiting", "enqueued": t_starve, "est_sec": 1800}
+fresh_bg_short = {"id": 502, "priority": "normal", "focus": False, "state": "waiting", "enqueued": t_starve, "est_sec": 300}
+bg_almost_aged = {"id": 503, "priority": "normal", "focus": False, "state": "waiting", "enqueued": t_starve - (simq.FOCUS_HEAD_START_MINUTES * 60 - 1), "est_sec": 300}
+fresh_foc_short = {"id": 504, "priority": "normal", "focus": True, "state": "waiting", "enqueued": t_starve, "est_sec": 300}
+bg_past_focus = {"id": 505, "priority": "normal", "focus": False, "state": "waiting", "enqueued": t_starve - (simq.FOCUS_HEAD_START_MINUTES * 60 + 1), "est_sec": 300}
+check("fresh focus=1 beats fresh focus=0 (including default 30m focus vs 5m non-focus) and holds until exact head-start bound",
+      [j["id"] for j in simq.in_line([fresh_bg_short, fresh_foc_default], now=t_starve)] == [501, 502]
+      and [j["id"] for j in simq.in_line([bg_almost_aged, fresh_foc_short], now=t_starve)] == [504, 503]
+      and [j["id"] for j in simq.in_line([bg_past_focus, fresh_foc_short], now=t_starve)] == [505, 504])
+
+# (b) Continuous-arrival simulations proving zero starvation across focus=0, normal, and low tiers
+def simulate_admission_wait(target_job, arrival_template, *, step_sec=120, max_sec=3600):
+    """Arrive a fresh higher-ranked job every step_sec and admit in_line()[0]; return wait when target_job is admitted."""
+    q = [dict(target_job)]
+    nid = 1000
+    for elapsed in range(step_sec, max_sec + 1, step_sec):
+        now_sim = target_job["enqueued"] + elapsed
+        nid += 1
+        q.append({**arrival_template, "id": nid, "state": "waiting", "enqueued": now_sim})
+        ordered = simq.in_line(q, now=now_sim)
+        admitted = ordered[0]
+        if admitted["id"] == target_job["id"]:
+            return elapsed
+        q = [j for j in q if j["id"] != admitted["id"]]
+    return None
+
+w_focus_eq = simulate_admission_wait(
+    {"id": 601, "priority": "normal", "focus": False, "state": "waiting", "enqueued": t_starve, "est_sec": 300},
+    {"priority": "normal", "focus": True, "est_sec": 300},
+)
+w_focus_long_vs_short = simulate_admission_wait(
+    {"id": 602, "priority": "normal", "focus": False, "state": "waiting", "enqueued": t_starve, "est_sec": 1800},
+    {"priority": "normal", "focus": True, "est_sec": 300},
+)
+w_norm_vs_high = simulate_admission_wait(
+    {"id": 603, "priority": "normal", "focus": False, "state": "waiting", "enqueued": t_starve, "est_sec": 300},
+    {"priority": "high", "focus": True, "est_sec": 300},
+)
+w_low_vs_high = simulate_admission_wait(
+    {"id": 604, "priority": "low", "focus": False, "state": "waiting", "enqueued": t_starve, "est_sec": 300},
+    {"priority": "high", "focus": True, "est_sec": 300},
+)
+check("continuous arrivals never starve focus=0, normal, or low jobs (all admitted within bounded wait)",
+      w_focus_eq is not None and w_focus_eq <= 16 * 60
+      and w_focus_long_vs_short is not None and w_focus_long_vs_short <= 22 * 60
+      and w_norm_vs_high is not None and w_norm_vs_high <= 22 * 60
+      and w_low_vs_high is not None and w_low_vs_high <= 42 * 60)
+
+# (c) Urgent and critical/soon deadlines stay strictly ahead of aged non-urgent work; battery & preemption rails hold
+very_aged_low = {"id": 701, "priority": "low", "focus": False, "state": "waiting", "enqueued": t_starve - 3 * 3600, "est_sec": 300}
+very_aged_norm = {"id": 702, "priority": "normal", "focus": False, "state": "waiting", "enqueued": t_starve - 3 * 3600, "est_sec": 300}
+fresh_urgent_bg = {"id": 703, "priority": "urgent", "focus": False, "state": "waiting", "enqueued": t_starve, "est_sec": 1800}
+fresh_crit_due = {"id": 704, "priority": "normal", "focus": False, "state": "waiting", "enqueued": t_starve, "est_sec": 300,
+                  "due_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_starve + 45 * 60))}
+fresh_soon_due = {"id": 705, "priority": "normal", "focus": False, "state": "waiting", "enqueued": t_starve, "est_sec": 300,
+                  "due_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_starve + 4 * 3600))}
+check("urgent, critical deadline, and soon deadline strictly outrank 3h-aged normal/low jobs",
+      [j["id"] for j in simq.in_line([very_aged_low, very_aged_norm, fresh_urgent_bg, fresh_crit_due, fresh_soon_due], now=t_starve)][:3] == [704, 703, 705]
+      and simq.rank(very_aged_low, now=t_starve)[0] == simq.PRIORITIES["high"]
+      and simq.rank(very_aged_norm, now=t_starve)[0] == simq.PRIORITIES["high"])
+
+hw_batt_rail = {"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": True, "battery_pct": 65, "hid_idle_sec": 600.0, "display_awake": True, "memory_pressure": 1, "thermal_speed_limit": 100}
+hw_lowb_rail = {**hw_batt_rail, "on_battery": False, "battery_pct": 12, "not_charging": True}
+hw_ac_rail = {**hw_batt_rail, "on_battery": False, "battery_pct": 100}
+ok_aged_low_batt, why_aged_low_batt = simq.slot_available(very_aged_low, [], 0, now=t_starve, load_1m=1.0, disk_free_gb=100.0, hw=hw_batt_rail)
+ok_aged_low_ac, _ = simq.slot_available(very_aged_low, [], 0, now=t_starve, load_1m=1.0, disk_free_gb=100.0, hw=hw_ac_rail)
+ok_aged_norm_lowb, why_aged_norm_lowb = simq.slot_available(very_aged_norm, [], 0, now=t_starve, load_1m=1.0, disk_free_gb=100.0, hw=hw_lowb_rail)
+ok_crit_lowb, _ = simq.slot_available(fresh_crit_due, [], 0, now=t_starve, load_1m=1.0, disk_free_gb=100.0, hw=hw_lowb_rail)
+pol_batt_rail = simq.hardware_load_policy(hw_batt_rail, load_1m=1.0)
+fresh_norm_batt = {"id": 706, "priority": "normal", "focus": False, "state": "waiting", "enqueued": t_starve, "est_sec": 300}
+waiting_batt = simq.in_line([very_aged_low, fresh_norm_batt], now=t_starve)
+runnable_batt = simq.runnable_line(waiting_batt, [], policy=pol_batt_rail, now=t_starve)
+check("battery pause rails stay intact for aged jobs (no unpausing on battery/low-battery, no head-of-line blocking, runs once back on AC)",
+      not ok_aged_low_batt and "low-priority jobs paused" in why_aged_low_batt
+      and ok_aged_low_ac
+      and not ok_aged_norm_lowb and "non-urgent jobs paused" in why_aged_norm_lowb
+      and ok_crit_lowb
+      and waiting_batt[0]["id"] == 701
+      and [j["id"] for j in runnable_batt] == [706])
+
+run_peer_norm = {"id": 707, "priority": "normal", "focus": False, "state": "running", "started": t_starve - 60}
+check("wait-time aging never preempts an already-running peer job",
+      simq.preempt_candidate(very_aged_norm, [run_peer_norm], 0, "load 21 >= cap 20", now=t_starve) is None
+      and simq.preempt_candidate(very_aged_low, [run_peer_norm], 0, "load 21 >= cap 20", now=t_starve) is None)
+
+# (d) Compact aging display in describe() and `simq ls` / `simq ls --json`
+check("describe and aging_note show compact aging badges only when a waiting job rose (zero clutter on fresh/running)",
+      simq.aging_note(fresh_bg_short, now=t_starve) == ""
+      and "[aged" not in simq.describe({**fresh_bg_short, "pid": 1, "session": "s", "label": "fresh"}, now=t_starve)
+      and simq.aging_note(bg_past_focus, now=t_starve) == "aged>focus"
+      and "[aged>focus]" in simq.describe({**bg_past_focus, "pid": 1, "session": "s", "label": "bg"}, now=t_starve)
+      and simq.aging_note({"id": 710, "priority": "low", "focus": False, "state": "waiting", "enqueued": t_starve - 22 * 60}, now=t_starve) == "aged->normal"
+      and "[low] [aged->normal]" in simq.describe({"id": 710, "pid": 1, "session": "s", "label": "bg", "priority": "low", "focus": False, "state": "waiting", "enqueued": t_starve - 22 * 60}, now=t_starve)
+      and simq.aging_note(very_aged_norm, now=t_starve) == "aged->high"
+      and "[aged->high]" in simq.describe({**very_aged_norm, "pid": 1, "session": "s", "label": "norm"}, now=t_starve)
+      and simq.aging_note({**very_aged_norm, "state": "running"}, now=t_starve) == "")
+
+with tempfile.TemporaryDirectory(prefix="simq-ls-aged-") as ls_td:
+    qjobs = Path(ls_td) / "jobs"
+    qjobs.mkdir(parents=True)
+    now_live = time.time()
+    (qjobs / "801.json").write_text(json.dumps({
+        "id": 801, "pid": os.getpid(), "state": "waiting", "priority": "normal", "kind": "heavy",
+        "focus": False, "est_sec": 300.0, "label": "mix-ci", "cwd": ls_td, "session": "w-mix",
+        "enqueued": now_live - 25 * 60,
+    }))
+    (qjobs / "802.json").write_text(json.dumps({
+        "id": 802, "pid": os.getpid(), "state": "waiting", "priority": "high", "kind": "heavy",
+        "focus": True, "est_sec": 300.0, "label": "cno-build", "cwd": ls_td, "session": "w-cno",
+        "enqueued": now_live - 10,
+    }))
+    ls_env = {**{k: v for k, v in os.environ.items() if k not in ("SIMQ_JOB", "SIMQ")},
+              "SIMQ_DIR": ls_td, "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_LOAD_1M": "4.0"}
+    r_ls_txt = subprocess.run([sys.executable, SIMQ, "ls"], env=ls_env, capture_output=True, text=True)
+    r_ls_json = subprocess.run([sys.executable, SIMQ, "ls", "--json"], env=ls_env, capture_output=True, text=True)
+    ls_j = json.loads(r_ls_json.stdout)
+    check("simq ls lists aged job first in run order with [aged->high] and exposes effective_priority/aged_reason/queue_pos in --json",
+          r_ls_txt.returncode == 0
+          and "[aged->high]" in r_ls_txt.stdout
+          and r_ls_txt.stdout.index("#801") < r_ls_txt.stdout.index("#802")
+          and [j["id"] for j in ls_j["jobs"]] == [801, 802]
+          and ls_j["jobs"][0].get("effective_priority") == "high"
+          and ls_j["jobs"][0].get("aged_reason") == "aged->high"
+          and ls_j["jobs"][0].get("queue_pos") == 0
+          and "aged_reason" not in ls_j["jobs"][1])
+
 from concurrent.futures import ThreadPoolExecutor
 ways = ("passes", "fails", "times out", "is stopped", "has its simq killed")
 with ThreadPoolExecutor() as pool:
