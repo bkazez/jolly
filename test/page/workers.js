@@ -385,7 +385,7 @@ const assert = require('assert');
       page.waitForResponse((r) => r.url().endsWith('/api/workers/lap-demo/send') && r.status() === 200),
       page.click('#compose-bar [type=submit]'),
     ]);
-    await page.waitForFunction(() => document.getElementById('said').textContent.includes('Queued for laptop'), { timeout: 5000 });
+    await page.waitForFunction(() => document.getElementById('said').textContent.includes('Queued for peer-laptop'), { timeout: 5000 });
     await page.click('#worker-back');
     await page.waitForSelector('.worker-btn[data-worker="demo"]', { timeout: 5000 });
 

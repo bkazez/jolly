@@ -285,6 +285,165 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
       && !deskClick.bannerHidden && deskClick.bannerText.includes(`#${ids.longId}`)
       && deskClick.focused === 'msg-input',
       deskClick);
+
+    // Order #197 / #6738: compact single-line reply bar + write reply while reading/scrolling parent post (desktop + mobile)
+    const replyUxPosts = await page.evaluate(async () => {
+      const post = async (author, body) => {
+        const r = await fetch('/api/posts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ board: 'team', author, body }),
+        });
+        return (await r.json()).id;
+      };
+      const longBody = Array.from({ length: 24 }, (_, i) => `Section ${i + 1}: detailed acoustic notes about fortepiano clarity, room decay, and balance checks so this post spans multiple screens.`).join('\n\n');
+      const parentId = await post('continuo-reset-provenance-6476/resume-order', `@ben ${longBody}`);
+      const newer1 = await post('overlord', 'Newer status note 1 after the long post.');
+      const newer2 = await post('overlord', 'Newer status note 2 after the long post.');
+      await refresh(false);
+      openRoom('team', { type: false });
+      return { parentId, newer1, newer2 };
+    });
+
+    const verifyReplyUx = async (label, viewport, mobile) => {
+      await page.setViewport(viewport);
+      await pause(120);
+      await page.evaluate(() => {
+        state.replyTo = null; state.replyCleared = false; renderReplyBanner();
+        const ta = document.getElementById('msg-input');
+        ta.value = ''; ta.dispatchEvent(new Event('input', { bubbles: true })); ta.blur();
+        openRoom('team', { type: false });
+      });
+      await pause(150);
+
+      // Scroll to top of the long parent post (not the bottom of the room), click Reply, verify NO jump & compact single-line bar
+      const onReply = await page.evaluate((pid) => {
+        const stream = document.getElementById('stream');
+        const li = document.querySelector(`#msgs > .msg[data-id="${pid}"]`);
+        const sr = stream.getBoundingClientRect();
+        stream.scrollTop += (li.getBoundingClientRect().top - sr.top) - 8;
+        notePlace();
+        const beforeTop = Math.round(stream.scrollTop);
+        li.querySelector('.msg-reply-btn').click();
+        const afterTop = Math.round(stream.scrollTop);
+        const rb = document.getElementById('reply-bar');
+        const jump = document.getElementById('reply-jump');
+        const cancel = document.getElementById('cancel-reply');
+        const micOrSend = document.querySelector('#compose-bar #mic:not([hidden]), #compose-bar .send-btn:not([hidden])');
+        const rbr = rb.getBoundingClientRect();
+        const jr = jump.getBoundingClientRect();
+        const cr = cancel.getBoundingClientRect();
+        const mr = micOrSend ? micOrSend.getBoundingClientRect() : null;
+        const liCS = getComputedStyle(li);
+        return {
+          beforeTop,
+          afterTop,
+          delta: Math.abs(afterTop - beforeTop),
+          focused: document.activeElement?.id || '',
+          bannerText: rb.innerText.trim(),
+          hasVerbose: /Replying to/i.test(rb.innerText),
+          rbH: Math.round(rbr.height),
+          jumpH: Math.round(jr.height),
+          cancelW: Math.round(cr.width),
+          cancelH: Math.round(cr.height),
+          horizGap: Math.round(cr.left - jr.right),
+          vertGap: mr ? Math.round(mr.top - cr.bottom) : null,
+          rbOverflow: rb.scrollWidth > rb.clientWidth + 1,
+          isReplying: li.classList.contains('is-replying'),
+          borderLeft: liCS.borderLeftWidth,
+          boxShadow: liCS.boxShadow,
+        };
+      }, replyUxPosts.parentId);
+
+      check(`${label}: tapping Reply on long post keeps reading position, highlights parent flush without left bar, and shows compact single-line indicator (#6738)`,
+        onReply.delta <= 2
+        && onReply.focused === 'msg-input'
+        && !onReply.hasVerbose
+        && onReply.bannerText.includes(`#${replyUxPosts.parentId}`)
+        && !onReply.rbOverflow
+        && onReply.rbH <= (mobile ? 46 : 36)
+        && (!mobile || (onReply.jumpH >= 44 && onReply.cancelW >= 44 && onReply.cancelH >= 44 && onReply.horizGap >= 16 && onReply.vertGap >= 16))
+        && onReply.isReplying && onReply.borderLeft === '0px' && onReply.boxShadow === 'none',
+        onReply);
+
+      // Scroll inside parent post while typing multi-line reply + incoming message arrives: position stays put!
+      const whileTyping = await page.evaluate(async (pid) => {
+        const stream = document.getElementById('stream');
+        stream.scrollTop += 260;
+        notePlace();
+        const midTop = Math.round(stream.scrollTop);
+        const ta = document.getElementById('msg-input');
+        ta.value = 'Point 1: piano clarity sounds better.\nPoint 2: keep the hall decay.\nPoint 3: voice balance is right.';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 150));
+        const afterTypeTop = Math.round(stream.scrollTop);
+        // Simulate an incoming message from another agent while composing an explicit reply
+        const nextId = Math.max(...DATA.posts.map((p) => p.id)) + 1;
+        DATA.posts.push({
+          id: nextId, arrived: nextId, author: 'overlord', to_agent: '', channel: 'team',
+          tags: '', created_at: new Date().toISOString(), title: '', status: 'open',
+          parent_id: null, body: 'Background agent update while Ben is replying.',
+        });
+        renderChat(activePosts(), false);
+        await new Promise((r) => setTimeout(r, 120));
+        const afterIncomingTop = Math.round(stream.scrollTop);
+        // Scroll far away, then click #reply-jump -> returns to parent post WITHOUT blurring #msg-input
+        stream.scrollTop = stream.scrollHeight;
+        notePlace();
+        document.getElementById('reply-jump').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        document.getElementById('reply-jump').click();
+        const sr = stream.getBoundingClientRect();
+        const lr = document.querySelector(`#msgs > .msg[data-id="${pid}"]`).getBoundingClientRect();
+        const jumpVisible = lr.bottom > sr.top + 40 && lr.top < sr.bottom - 40;
+        const stillFocused = document.activeElement?.id === 'msg-input';
+        return { midTop, afterTypeTop, afterIncomingTop, jumpVisible, stillFocused };
+      }, replyUxPosts.parentId);
+
+      check(`${label}: scrolling parent post while typing + incoming message keeps scroll steady, and #reply-jump returns to parent without blurring composer (#6738)`,
+        Math.abs(whileTyping.afterTypeTop - whileTyping.midTop) <= 2
+        && Math.abs(whileTyping.afterIncomingTop - whileTyping.midTop) <= 2
+        && whileTyping.jumpVisible && whileTyping.stillFocused,
+        whileTyping);
+
+      // Mobile keyboard-open viewport check (real 844->420 shrink): kb-open activates automatically on first open, waiting strip hides, textarea caps cleanly, and parent stream stays >=150px scrollable
+      if (mobile) {
+        await page.setViewport({ width: 390, height: 420, isMobile: true, hasTouch: true });
+        await pause(120);
+        const kbState = await page.evaluate(() => {
+          const ta = document.getElementById('msg-input');
+          ta.value = Array.from({ length: 10 }, (_, i) => `Reply line ${i + 1} referencing the parent post above.`).join('\n');
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+          const stream = document.getElementById('stream');
+          const ws = document.getElementById('ben-waiting-strip');
+          return {
+            kbOpen: document.documentElement.classList.contains('kb-open'),
+            taH: Math.round(ta.getBoundingClientRect().height),
+            streamH: stream.clientHeight,
+            wsH: ws ? Math.round(ws.getBoundingClientRect().height) : 0,
+            canScroll: stream.scrollHeight > stream.clientHeight + 40,
+          };
+        });
+        await page.setViewport(viewport);
+        await pause(120);
+        check(`${label}: with keyboard open (420px) and 10-line reply, kb-open triggers automatically, textarea caps cleanly, waiting strip hides, and parent stream stays >=150px scrollable (#6738)`,
+          kbState.kbOpen && kbState.wsH === 0 && kbState.taH <= 130 && kbState.streamH >= 150 && kbState.canScroll,
+          kbState);
+      }
+
+      // Cancel reply clears indicator & highlight
+      const afterCancel = await page.evaluate((pid) => {
+        document.getElementById('cancel-reply').click();
+        return {
+          hidden: document.getElementById('reply-bar').hidden,
+          stillReplying: !!document.querySelector(`#msgs > .msg[data-id="${pid}"]`)?.classList.contains('is-replying'),
+        };
+      }, replyUxPosts.parentId);
+      check(`${label}: clicking × cancels reply and clears parent highlight (#6738)`,
+        afterCancel.hidden && !afterCancel.stillReplying, afterCancel);
+    };
+
+    await verifyReplyUx('desktop 1280px', { width: 1280, height: 900, isMobile: false, hasTouch: false }, false);
+    await verifyReplyUx('mobile 390px', { width: 390, height: 844, isMobile: true, hasTouch: true }, true);
   } finally { await browser.close(); }
   process.exit(failed);
 })();

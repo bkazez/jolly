@@ -69,19 +69,39 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
     check('opening a room via Rooms picker shows everything said in it and updates the trigger label',
       at.trigger === '#team' && /two pairs/.test(at.text) && /bridge is yours/.test(at.text) && !/which hall/.test(at.text), at);
     await open('For you');
-    await page.type('#msg-input', 'T'); at = await look();
-    check('the first letter typed there shows whom he is answering', /cy/.test(at.banner) && /#hall/.test(at.banner), at.banner);
-    await page.type('#msg-input', 'he big one');
+    const homeRoomInit = await page.evaluate(() => DATA.home);
+    // Typing in @ben WITHOUT clicking Reply must NEVER hijack parent_id onto an older unanswered/needs-reply post (#6746/#6748)
+    await page.type('#msg-input', 'Fresh note without clicking reply');
+    at = await look();
+    const noAutoState = await page.evaluate(() => ({ replyTo: state.replyTo }));
+    check('typing in @ben without clicking Reply previews Posting to home room and NEVER auto-targets an older needs-reply post (#6746/#6748)',
+      noAutoState.replyTo === null && at.banner.includes(`Posting to #${homeRoomInit}`) && !/cy/.test(at.banner) && !/#hall/.test(at.banner),
+      { noAutoState, banner: at.banner, homeRoomInit });
+    const [sentFresh] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
+    const freshPost = await sentFresh.json();
+    check('sending from @ben without clicking Reply creates a clean root post (parent_id null) in home room (#6746/#6748)',
+      freshPost.channel === homeRoomInit && !freshPost.parent_id, freshPost);
+
+    // Explicit Reply click on "which hall?" targets that exact post, routes to #hall, and threads cleanly
+    const hallAskId = await page.evaluate(() => {
+      const p = activePosts().find((x) => /which hall/.test(x.body));
+      document.querySelector(`#msgs [data-id="${p.id}"] .msg-reply-btn`).click();
+      return p.id;
+    });
+    at = await look();
+    check('clicking Reply in @ben shows compact indicator with post id, author, and room',
+      at.banner.includes(`#${hallAskId}`) && /cy/.test(at.banner) && /#hall/.test(at.banner) && !/Replying to/i.test(at.banner), at.banner);
+    await page.type('#msg-input', 'The big one');
     const [sent] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
     const post = await sent.json(); at = await look();
     check('answering in @ben routes to that room, keeps the replied-to post visible in @ben (#5930), shows his reply like a normal message with #room link, and never flashes #said',
-      post.channel === 'hall' && post.parent_id && at.open === 'For you' && /The big one/.test(at.text) && /which hall/.test(at.text)
+      post.channel === 'hall' && post.parent_id === hallAskId && at.open === 'For you' && /The big one/.test(at.text) && /which hall/.test(at.text)
       && !at.said && !!await page.$(`#msgs [data-id="${post.id}"] [data-go="${post.id}"]`), { post, at });
 
     // Explicit @room mention from @ben routes to that room as a root post instead of hijacking an unrelated unanswered thread (#4998).
     await page.type('#msg-input', '@hall check the room acoustics');
     at = await look();
-    check('explicit @room mention in @ben switches banner from unrelated reply to Posting to #room',
+    check('explicit @room mention in @ben previews Posting to #room',
       /Posting to #hall/.test(at.banner) && !/ann/.test(at.banner), at.banner);
     const [sentMention] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
     const mentionPost = await sentMention.json(); at = await look();
@@ -94,22 +114,27 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
     check('clicking the #room button on a sent message in @ben jumps straight to his post in that room',
       at.open === 'hall' && at.trigger === '#hall' && /check the room acoustics/.test(at.text) && !at.said, at);
 
-    // Posting directly inside a normal room appears immediately and persists through save + refresh.
+    // Posting directly inside a normal room without clicking Reply creates a clean root post (never hijacking an older thread, #6746) and persists through refresh.
     await page.type('#msg-input', 'normal room direct post stays put');
     const [sentNormal] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
     const normalPost = await sentNormal.json();
     await page.evaluate(() => refresh(false));
     at = await look();
-    check('posting inside a normal room stays visible after save and refresh',
-      normalPost.channel === 'hall' && at.open === 'hall' && /normal room direct post stays put/.test(at.text) && !at.said, { normalPost, at });
+    check('posting inside a normal room without clicking Reply creates a clean root post and stays visible after save and refresh (#6746)',
+      normalPost.channel === 'hall' && !normalPost.parent_id && at.open === 'hall' && /normal room direct post stays put/.test(at.text) && !at.said, { normalPost, at });
 
-    // Empty @ben: answering the last ask and posting twice keeps messages visible as normal messages without flashing #said (#5180, #5232).
+    // Empty @ben: explicitly answering the last ask and posting twice keeps messages visible as normal messages without flashing #said (#5180, #5232).
     await open('For you');
+    const teamAskId = await page.evaluate(() => {
+      const p = activePosts().find((x) => /two pairs/.test(x.body));
+      document.querySelector(`#msgs [data-id="${p.id}"] .msg-reply-btn`).click();
+      return p.id;
+    });
     await page.type('#msg-input', 'Closing the last ask');
     const [sentLast] = await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/posts')), page.click('#compose-bar [type=submit]')]);
     const lastPost = await sentLast.json(); at = await look();
     check('answering the last ask in @ben keeps it visible (#5930) and shows his message like a normal message with its room button',
-      lastPost.channel === 'team' && !/No messages here yet\./.test(at.text) && /two pairs/.test(at.text)
+      lastPost.channel === 'team' && lastPost.parent_id === teamAskId && !/No messages here yet\./.test(at.text) && /two pairs/.test(at.text)
       && /Closing the last ask/.test(at.text) && /#team/.test(at.text) && !at.said && !!await page.$(`#msgs [data-id="${lastPost.id}"] [data-go="${lastPost.id}"]`),
       { lastPost, at });
 
@@ -592,7 +617,11 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
       count: document.getElementById('ben-filter-count').textContent.trim(),
       text: document.getElementById('msgs').innerText,
     }));
-    // Answer the --needs-reply post -> Needs reply count drops to 0 and shows calm empty state; switching back to All still keeps it visible (#5930)
+    // Answer the --needs-reply post via explicit Reply -> Needs reply count drops to 0 and shows calm empty state; switching back to All still keeps it visible (#5930)
+    await page.evaluate(() => {
+      const p = activePosts().find((x) => /Should we ship option A or B/.test(x.body));
+      document.querySelector(`#msgs [data-id="${p.id}"] .msg-reply-btn`).click();
+    });
     await page.type('#msg-input', 'Ship option A');
     const aimBanner = await page.evaluate(() => document.getElementById('reply-bar').innerText);
     const [ansNr] = await Promise.all([

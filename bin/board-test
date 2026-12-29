@@ -5580,6 +5580,13 @@ with tempfile.TemporaryDirectory() as qtmp:
     board_html_txt = (repo_root / "lib" / "board.html").read_text()
     check("lib/board.html omits 'Move to homebase on handoff' and act-migrate-row",
           "Move to homebase on handoff" not in board_html_txt and "act-migrate-row" not in board_html_txt)
+    check("lib/board.html uses compact single-line reply indicator, reply-while-reading controls, and never auto-targets older threads (#6738/#6746/#6748)",
+          "Replying to " not in board_html_txt
+          and "aimReply" not in board_html_txt
+          and 'id="reply-jump"' in board_html_txt
+          and 'focus({ preventScroll: true })' in board_html_txt
+          and ".msg.is-replying" in board_html_txt
+          and "html.kb-open" in board_html_txt)
 
     # disk_hygiene: reclaims stale $TMPDIR ephemeral dirs & Mix CI stems caches in urgent mode while sparing active/fresh ones
     sys.path.insert(0, str(repo_root / "lib"))
