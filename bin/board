@@ -5248,7 +5248,7 @@ def cmd_order(args) -> int:
 SCRUB_ENV_PREFIXES = ("CLAUDE_CODE_", "AGY_", "ANTIGRAVITY_", "BOARD_")
 # antigravity-cli skips macOS keychain auth whenever SSH_* vars leak into tmux.
 SCRUB_ENV_EXACT = {
-    "CLAUDECODE",
+    "CLAUDECODE", "CODEX_THREAD_ID",
     "LC_CLAUDE_SESSION_ID",
     "ITERM_SESSION_ID",
     "SSH_CLIENT",
@@ -7556,6 +7556,9 @@ def _find_thread_prior_order(
     return None
 
 
+SPAWN_TOOLS = ("agy", "claude", "codex")
+
+
 def _build_worker_run_line(
     tool: str,
     work_dir: Path,
@@ -7564,10 +7567,13 @@ def _build_worker_run_line(
     has_prompt: bool = False,
     resume_session_id: str = "",
     custom_cmd: str = "",
+    codex_bin: str = "",
 ) -> str:
     """Build the shell invocation line for a spawned or resumed tmux worker."""
     if custom_cmd:
         return f"{direnv_prefix}{custom_cmd}"
+    if tool == "codex":
+        return direnv_prefix + shlex.quote(codex_bin or "codex") + (' -- "$PROMPT"' if has_prompt else "")
     rsid = (resume_session_id or "").strip()
     if tool == "claude":
         cli = ["claude", "--permission-mode", "auto"]
@@ -7851,8 +7857,8 @@ def spawn_tmux_worker(
     sess = f"w-{short}"
     raw_dir = (directory or "").strip()
     clean_tool = (tool or "agy").strip().lower()
-    if clean_tool not in ("agy", "claude"):
-        raise ValueError(f"invalid tool: {tool!r} (expected agy or claude)")
+    if clean_tool not in SPAWN_TOOLS:
+        raise ValueError(f"invalid tool: {tool!r} (expected agy, claude or codex)")
     eff_tool = clean_tool
     worktree_branch = _validate_worktree_branch(worktree_branch)
 
@@ -7879,6 +7885,16 @@ def spawn_tmux_worker(
             else:
                 resume_order = int(auto_prev["id"])
                 auto_resumed_from_thread = True
+
+    codex_bin = ""
+    if eff_tool == "codex":
+        if resume_order is not None or (resume_session_id or "").strip():
+            raise ValueError("Codex supports fresh spawns only. Omit --resume or --resume-order, or pass --fresh REASON for a prior thread.")
+        if not os.environ.get("BOARD_WORKER_CMD", "").strip():
+            executable = shutil.which("codex")
+            if not executable:
+                raise ValueError("codex not found on PATH")
+            codex_bin = os.path.abspath(executable)
 
     # Resolve optional --resume-order / --resume target before validating session collision or dir.
     resume_decision: dict | None = None
@@ -8084,8 +8100,9 @@ def spawn_tmux_worker(
     scrub_sh = _worker_scrub_shell(sess)
     if active_resume_sid:
         scrub_sh += f"export BOARD_RESUME_SESSION_ID={shlex.quote(active_resume_sid)} BOARD_RESUME_TOOL={shlex.quote(eff_tool)}; "
-    with contextlib.suppress(Exception):
-        trust.trust_workspace(work_dir, tool=eff_tool)
+    if eff_tool != "codex":
+        with contextlib.suppress(Exception):
+            trust.trust_workspace(work_dir, tool=eff_tool)
     run_line = _build_worker_run_line(
         eff_tool,
         work_dir,
@@ -8093,6 +8110,7 @@ def spawn_tmux_worker(
         has_prompt=bool(pf_path),
         resume_session_id=active_resume_sid,
         custom_cmd=custom_cmd,
+        codex_bin=codex_bin,
     )
 
     if pf_path:
@@ -8200,8 +8218,8 @@ def spawn_worker(
     if not raw_dir:
         raise ValueError("directory is required")
     clean_tool = (tool or "agy").strip().lower()
-    if clean_tool not in ("agy", "claude"):
-        raise ValueError(f"invalid tool: {tool!r} (expected agy or claude)")
+    if clean_tool not in SPAWN_TOOLS:
+        raise ValueError(f"invalid tool: {tool!r} (expected agy, claude or codex)")
     wt = _validate_worktree_branch(worktree_branch)
     auto_plan: dict | None = None
     if (host or "").strip().lower() == "auto":
@@ -13927,7 +13945,7 @@ def build_parser() -> argparse.ArgumentParser:
     w_sp.add_argument("--dir", default="", help="working directory (or base repo for --worktree; defaults to prior order's worktree when --resume-order is used)")
     w_sp.add_argument("--worktree", default="", help="create git worktree on this new branch")
     w_sp.add_argument("--order", type=lambda x: int(str(x).lstrip("#")), default=None, help="attach and mark order running")
-    w_sp.add_argument("--tool", choices=("agy", "claude"), default=None, help="agent CLI (defaults to prior order's tool with --resume-order, else agy)")
+    w_sp.add_argument("--tool", choices=SPAWN_TOOLS, default=None, help="agent CLI (defaults to prior order's tool with --resume-order, else agy)")
     w_sp.add_argument("--resume-order", type=lambda x: int(str(x).lstrip("#")), default=None, help="resume the original worker's conversation from a prior order when context headroom & cache fit (falls back cleanly to fresh spawn with transcript path)")
     w_sp.add_argument("--resume", default="", help="directly resume a specific agy conversation or claude session ID when context headroom fits")
     w_sp.add_argument("--fresh", default=None, metavar="REASON", help="explicitly override thread auto-resume and spawn cold (requires a non-empty reason)")

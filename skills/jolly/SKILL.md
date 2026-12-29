@@ -26,7 +26,7 @@ board order cancel <id> ["<why>"]
 Spawn isolated parallel workers locally or on any synced peer (`--host`):
 
 ```bash
-board worker spawn <name> --dir <dir> [--worktree <branch>] [--order <id>] [--tool agy|claude] [--prompt "..."] [--prompt-file PATH] [--host <peer>] [--iterm]
+board worker spawn <name> --dir <dir> [--worktree <branch>] [--order <id>] [--tool agy|claude|codex] [--prompt "..."] [--prompt-file PATH] [--host <peer>] [--iterm]
 board worker auto-resume [--host <peer>] [--dry-run] [--json] # resume running-order workers paused by transient network disconnects
 board worker ls [--json]                      # live w-* tmux sessions across hosts
 board worker tail <name> [-n 40]              # capture recent output lines

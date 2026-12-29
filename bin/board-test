@@ -659,6 +659,33 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["git", "-C", str(git_repo), "add", "README.md"], check=True)
     subprocess.run(["git", "-C", str(git_repo), "commit", "-m", "init"], check=True, capture_output=True)
 
+    # Exercise the native launch path without an account or a model request.
+    fake_bin = Path(tmp) / "fake tools"
+    fake_bin.mkdir()
+    fake_codex = fake_bin / "codex"
+    fake_codex.write_text("#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" > codex.args\nsleep 30\n")
+    fake_codex.chmod(0o755)
+    codex_env = {**ord_env, "PATH": f"{fake_bin}:{ord_env['PATH']}", "BOARD_WORKER_CMD": ""}
+    rejected = run(codex_env, "worker", "spawn", "cx", "--dir", str(git_repo), "--tool", "codex",
+                   "--resume", "session-id", expect_ok=False)
+    check("Codex rejects unsupported native resume", rejected.returncode and "fresh spawns only" in rejected.stderr)
+    for prompt in ("", "--help $(echo unsafe) 'quoted'\nsecond line"):
+        args_file = git_repo / "codex.args"
+        args_file.unlink(missing_ok=True)
+        try:
+            info = json.loads(run(codex_env, "worker", "spawn", "cx", "--dir", str(git_repo),
+                                  "--tool", "codex", f"--prompt={prompt}", "--json").stdout)
+            for _ in range(50):
+                if args_file.exists() and args_file.stat().st_size:
+                    break
+                time.sleep(0.1)
+            expected = f"2\n--\n{prompt}\n" if prompt else "0\n"
+            check(f"interactive Codex worker preserves argv (prompt={bool(prompt)})",
+                  info["tool"] == "codex" and args_file.read_text().split("\nWorker board etiquette:")[0] == expected)
+        finally:
+            run(codex_env, "worker", "kill", "cx", expect_ok=False)
+            args_file.unlink(missing_ok=True)
+
     o3 = json.loads(run(ord_env, "order", "add", "Fix UI spacing", "--deliverable", "clean CSS", "--from-post", str(ben_req["id"]), "--json").stdout)
     w_env = {
         **ord_env,
@@ -1703,7 +1730,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 sender_pf.write_text("REMOTE_PROMPT_FILE_PAYLOAD")
                 cli_rspawn = json.loads(run(
                     mh_hb_env, "worker", "spawn", "lap-remote", "--dir", tmp,
-                    "--order", str(hb_rord["id"]), "--prompt-file", str(sender_pf), "--prompt", "EXTRA_INLINE_LINE",
+                    "--tool", "codex", "--order", str(hb_rord["id"]), "--prompt-file", str(sender_pf), "--prompt", "EXTRA_INLINE_LINE",
                     "--host", "peer-laptop", "--json",
                 ).stdout)
                 # Remove sender prompt file before peer syncs to prove prompt_file was inlined on the sending host
@@ -1729,7 +1756,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 check("board worker spawn --host and POST /api/workers/spawn queue worker_spawn, execute on peer (with order_uid & prompt-file), and record errors",
                       bad_spawn_cli.returncode != 0
                       and bad_spawn_http_codes == [400, 400, 400, 400, 404]
-                      and cli_rspawn.get("queued") is True and cli_rspawn.get("host") == "peer-laptop"
+                      and cli_rspawn.get("tool") == "codex" and cli_rspawn.get("queued") is True and cli_rspawn.get("host") == "peer-laptop"
                       and c_sp_bad_dir == 200 and d_sp_bad_dir.get("queued") is True
                       and imp_sp.get("executed_actions") == 2
                       and "REMOTE_SPAWN_READY" in lap_remote_tail
