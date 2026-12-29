@@ -888,6 +888,21 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
     return Handler
 
 
+class _FrontServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
+
+    def server_bind(self) -> None:
+        # Skip HTTPServer's socket.getfqdn(host) reverse-DNS lookup, which can stall on macOS/offline hosts.
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 if __name__ == "__main__":
     folder = Path(os.environ.get("BOARD_DATA", "/data"))
-    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), handler(Board(folder), os.environ["BOARD_FRONT_KEY"])).serve_forever()
+    host = os.environ.get("HOST", "0.0.0.0")
+    _FrontServer((host, int(os.environ.get("PORT", "8080"))), handler(Board(folder), os.environ["BOARD_FRONT_KEY"])).serve_forever()

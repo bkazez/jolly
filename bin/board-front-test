@@ -65,12 +65,29 @@ with tempfile.TemporaryDirectory() as tmp:
     wav.write_bytes(bytes(range(256)) * 40000)
     board("post", "-b", "team", "--from", "ann", "--plan", "@ben the first word")
     board("share", str(wav.parent), "-b", "team", "--from", "ann", "--not-a-mix", "test bytes", "-m", "@ben listen")
+    front_log = Path(tmp) / "front.log"
     run = lambda *a, **e: subprocess.Popen([sys.executable, *a], env=dict(env, **e), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    start_front = lambda: run(ROOT / "front/front.py", PORT=str(there), BOARD_DATA=f"{tmp}/data", BOARD_NO_FFMPEG="1")
+    def start_front():
+        with front_log.open("ab") as lf:
+            return subprocess.Popen([sys.executable, ROOT / "front/front.py"], env=dict(env, HOST="127.0.0.1", PORT=str(there), BOARD_DATA=f"{tmp}/data", BOARD_NO_FFMPEG="1"), stdout=subprocess.DEVNULL, stderr=lf)
+    def stop_proc(p):
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=5)
+    def wait_front(p):
+        def probe():
+            if p.poll() is not None:
+                raise RuntimeError(f"front exited early (rc={p.poll()}): {front_log.read_text(errors='replace')[-500:]}")
+            return ask(there, "GET", "/healthz", timeout=5)[0].status == 200
+        if not until(probe):
+            raise RuntimeError(f"front did not become ready (rc={p.poll()}): {front_log.read_text(errors='replace')[-500:]}")
     start_home = lambda: run(ROOT / "bin/board", "serve", "--port", str(here), "--no-open")
     front, home = start_front(), start_home()
     try:
-        until(lambda: ask(there, "GET", "/healthz")[0].status == 200)
+        wait_front(front)
         for method, path in (("GET", "/"), ("GET", "/api/state"), ("GET", "/files/x"), ("GET", "/sync/jobs"), ("POST", "/api/posts"), ("POST", "/sync/state")):
             r, data = ask(there, method, path, {} if method == "POST" else None, {"Cookie": "__Host-board=1999999999.00", "Authorization": "Bearer no"})
             check(f"a stranger gets nothing from {method} {path}", r.status == 403 and b"first word" not in data, r.status)
@@ -401,13 +418,14 @@ with tempfile.TemporaryDirectory() as tmp:
               bool(ans_holder) and ans_holder[0] and ans_holder[0].get("headers") == {"X-Dictation-Status": "silent-mic"},
               ans_holder)
 
-        home.kill(); home.wait()
-        front.kill(); front.wait(); front = start_front()
-        until(lambda: ask(there, "GET", "/healthz")[0].status == 200)
+        stop_proc(home)
+        stop_proc(front); front = start_front()
+        wait_front(front)
         check("with homebase away and the server restarted, the page is all there", b"news from homebase" in ask(there, "GET", "/", headers=me)[1])
         r, _ = ask(there, "POST", "/api/posts", {"board": "team", "body": "said while it was away", "author": "ben"}, me)
         check("what he writes then is kept", r.status == 202, r.status)
-        front.kill(); front.wait(); front = start_front()
+        stop_proc(front); front = start_front()
+        wait_front(front)
         home = start_home()
         check("and goes out when homebase is back, once", bool(until(lambda: "said while it was away" in board("-b", "team"), 100)) and
               (time.sleep(2) or board("-b", "team").count("said while it was away") == 1), board("-b", "team")[-500:])
