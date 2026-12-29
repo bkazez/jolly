@@ -844,6 +844,19 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
                     board.answer(u.path.rsplit("/", 1)[1], int(self.headers["X-Code"]), self.headers.get("Content-Type", ""), data, extra)
                     return self.reply(200, {"ok": True})
                 return self.reply(404, {"error": "not found"})
+            if u.path == "/api/attention/events":
+                secret = (review_webhook_secret if review_webhook_secret is not None else os.environ.get("REVIEW_WEBHOOK_SECRET", "")).strip()
+                if not secret:
+                    return self.reply(403, {"error": "attention webhook not configured"})
+                data = self.body()
+                sig = (self.headers.get("X-Continuo-Signature") or "").strip()
+                expected = "sha256=" + hmac.new(secret.encode(), data, hashlib.sha256).hexdigest()
+                if not sig or not hmac.compare_digest(sig, expected):
+                    return self.reply(403, {"error": "invalid signature"})
+                got = board.ask("POST", "/api/attention/events", "application/json", data, wait=25)
+                if not got:
+                    return self.reply(202, {"ok": True, "queued": True})
+                return self.pass_on(got)
             if u.path == "/api/review-reply":
                 secret = (review_webhook_secret if review_webhook_secret is not None else os.environ.get("REVIEW_WEBHOOK_SECRET", "")).strip()
                 if not secret:

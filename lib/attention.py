@@ -1,0 +1,1544 @@
+"""Canonical attention_items state machine for Jolly (`board`).
+
+Unifies every ask waiting on Ben — board chat questions/plans/reviews,
+continuo.fm audio reviews & Mix CI sentinels, Tournee travel decisions/due items,
+venture manager `for-ben` items, and GitHub asks — into one typed SQLite table
+with:
+
+  - Auto-supersede on `subject_key` (new ask on the same subject closes prior
+    open asks by the same owner/source automatically).
+  - Global READ ("on Ben's plate") so every agent (Tournee, venture managers,
+    overlord, workers) sees everything currently waiting on Ben in one call.
+  - Owner-scoped WRITE guard so no agent can silently withdraw or overwrite
+    another agent's live ask (only Ben, the item's owner, or its source adapter
+    can mutate/withdraw it).
+  - Bidirectional signed event pub-sub + pull sync with `continuo.fm`.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+VALID_KINDS = (
+    "decision",
+    "audio_review",
+    "mix_sentinel",
+    "share_review",
+    "approval",
+    "question",
+    "travel",
+    "venture",
+)
+VALID_STATUSES = ("open", "answered", "superseded", "withdrawn", "expired")
+VALID_PRIORITIES = ("urgent", "normal", "low")
+VALID_SOURCES = ("jolly", "continuo.fm", "tournee", "manager", "github")
+PRIORITY_RANK = {"urgent": 0, "normal": 1, "low": 2}
+
+ATTENTION_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS attention_items (
+    uid             TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL DEFAULT 'question',
+    subject_key     TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'open',
+    owner           TEXT NOT NULL DEFAULT '',
+    source_system   TEXT NOT NULL DEFAULT 'jolly',
+    source_ref      TEXT NOT NULL DEFAULT '',
+    priority        TEXT NOT NULL DEFAULT 'normal',
+    due_at          TEXT NOT NULL DEFAULT '',
+    title           TEXT NOT NULL DEFAULT '',
+    summary         TEXT NOT NULL DEFAULT '',
+    payload_json    TEXT NOT NULL DEFAULT '{}',
+    resolution_json TEXT NOT NULL DEFAULT '{}',
+    resolved_by     TEXT NOT NULL DEFAULT '',
+    superseded_by   TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    resolved_at     TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_attention_status
+    ON attention_items(status, priority, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_attention_subject
+    ON attention_items(subject_key, status);
+CREATE INDEX IF NOT EXISTS idx_attention_source
+    ON attention_items(source_system, source_ref);
+CREATE INDEX IF NOT EXISTS idx_attention_owner
+    ON attention_items(owner, status);
+"""
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ensure_attention_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(ATTENTION_SCHEMA_SQL)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(attention_items)")}
+    for col, ddl in (
+        ("superseded_by", "ALTER TABLE attention_items ADD COLUMN superseded_by TEXT NOT NULL DEFAULT ''"),
+        ("due_at", "ALTER TABLE attention_items ADD COLUMN due_at TEXT NOT NULL DEFAULT ''"),
+        ("priority", "ALTER TABLE attention_items ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'"),
+        ("resolved_by", "ALTER TABLE attention_items ADD COLUMN resolved_by TEXT NOT NULL DEFAULT ''"),
+        ("resolved_at", "ALTER TABLE attention_items ADD COLUMN resolved_at TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in cols:
+            conn.execute(ddl)
+
+
+def _norm_actor(raw: str | None) -> str:
+    return str(raw or "").strip().lstrip("@")
+
+
+def _norm_kind(raw: str | None) -> str:
+    val = str(raw or "question").strip().lower()
+    if val not in VALID_KINDS:
+        raise ValueError(f"invalid attention kind {val!r}; expected one of {', '.join(VALID_KINDS)}")
+    return val
+
+
+def _norm_status(raw: str | None) -> str:
+    val = str(raw or "open").strip().lower()
+    if val not in VALID_STATUSES:
+        raise ValueError(f"invalid attention status {val!r}; expected one of {', '.join(VALID_STATUSES)}")
+    return val
+
+
+def _norm_priority(raw: str | None) -> str:
+    val = str(raw or "normal").strip().lower()
+    if val not in VALID_PRIORITIES:
+        raise ValueError(f"invalid attention priority {val!r}; expected one of {', '.join(VALID_PRIORITIES)}")
+    return val
+
+
+def _norm_source(raw: str | None) -> str:
+    val = str(raw or "jolly").strip().lower()
+    if not val:
+        return "jolly"
+    if val in ("continuo", "continuo-web", "continuo.fm"):
+        return "continuo.fm"
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,40}", val):
+        raise ValueError(f"invalid source_system {val!r}")
+    return val
+
+
+def _norm_json_obj(raw) -> str:
+    if raw is None or raw == "":
+        return "{}"
+    if isinstance(raw, str):
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON payload must be an object")
+        return json.dumps(parsed, ensure_ascii=False)
+    if isinstance(raw, dict):
+        return json.dumps(raw, ensure_ascii=False)
+    raise ValueError("JSON payload must be an object")
+
+
+def _parse_json_obj(raw: str | None) -> dict:
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def decode_row(row: sqlite3.Row | dict) -> dict:
+    d = dict(row)
+    d["payload"] = _parse_json_obj(d.get("payload_json"))
+    d["resolution"] = _parse_json_obj(d.get("resolution_json"))
+    return d
+
+
+def is_human_actor(actor: str | None) -> bool:
+    return _norm_actor(actor).lower() == "ben"
+
+
+def can_mutate(
+    item: sqlite3.Row | dict,
+    *,
+    actor: str | None = None,
+    actor_source: str | None = None,
+    allow_same_source: bool = False,
+) -> bool:
+    """Owner-scoped write guard (per #6592).
+
+    - Ben can mutate, resolve, withdraw, or dismiss any item.
+    - The item's owner can mutate/withdraw/supersede their own item.
+    - A source adapter (`allow_same_source=True`) can mutate items belonging to
+      that exact `source_system`, and can NEVER touch another source's items.
+    """
+    act = _norm_actor(actor).lower()
+    if act == "ben":
+        return True
+    item_owner = _norm_actor(item["owner"]).lower()
+    if act and item_owner and act == item_owner:
+        return True
+    if allow_same_source and actor_source:
+        if _norm_source(actor_source) == _norm_source(item["source_system"]):
+            return True
+    return False
+
+
+def _assert_can_mutate(
+    item: sqlite3.Row | dict,
+    *,
+    actor: str | None = None,
+    actor_source: str | None = None,
+    allow_same_source: bool = False,
+    action: str = "modify",
+) -> None:
+    if not can_mutate(item, actor=actor, actor_source=actor_source, allow_same_source=allow_same_source):
+        who = _norm_actor(actor) or "(unknown)"
+        raise PermissionError(
+            f"ownership guard: '{who}' cannot {action} attention item {item['uid']} "
+            f"(owned by '{item['owner']}', source '{item['source_system']}')"
+        )
+
+
+def new_uid(prefix: str = "att") -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:12]}"
+
+
+def get_item(conn: sqlite3.Connection, uid: str) -> dict | None:
+    row = conn.execute("SELECT * FROM attention_items WHERE uid = ?", (str(uid).strip(),)).fetchone()
+    return decode_row(row) if row else None
+
+
+def find_by_source_ref(conn: sqlite3.Connection, source_system: str, source_ref: str) -> dict | None:
+    src = _norm_source(source_system)
+    ref = str(source_ref or "").strip()
+    if not ref:
+        return None
+    row = conn.execute(
+        "SELECT * FROM attention_items WHERE source_system = ? AND source_ref = ? ORDER BY created_at DESC LIMIT 1",
+        (src, ref),
+    ).fetchone()
+    return decode_row(row) if row else None
+
+
+def open_item(
+    conn: sqlite3.Connection,
+    *,
+    title: str,
+    kind: str = "question",
+    subject_key: str = "",
+    owner: str = "",
+    source_system: str = "jolly",
+    source_ref: str = "",
+    priority: str = "normal",
+    due_at: str = "",
+    summary: str = "",
+    payload: dict | str | None = None,
+    uid: str = "",
+    actor: str = "",
+    allow_same_source_supersede: bool = False,
+    upsert_same_ref: bool = True,
+    created_at: str = "",
+) -> dict:
+    """Open a new attention item, auto-superseding prior open items with the
+    same `subject_key` (subject to ownership guard).
+    """
+    clean_title = str(title or "").strip()[:240]
+    if not clean_title:
+        raise ValueError("title is required")
+    clean_kind = _norm_kind(kind)
+    clean_priority = _norm_priority(priority)
+    clean_source = _norm_source(source_system)
+    clean_owner = _norm_actor(owner) or clean_source
+    clean_actor = _norm_actor(actor) or clean_owner
+    clean_subject = str(subject_key or "").strip()[:200]
+    clean_ref = str(source_ref or "").strip()[:400]
+    clean_due = str(due_at or "").strip()[:40]
+    clean_summary = str(summary or "").strip()[:2000]
+    payload_str = _norm_json_obj(payload)
+    ts = now_utc()
+    c_at = str(created_at or "").strip() or ts
+
+    # Idempotent upsert when exact uid or (source_system, source_ref) already exists.
+    existing = None
+    if uid:
+        existing = conn.execute("SELECT * FROM attention_items WHERE uid = ?", (uid.strip(),)).fetchone()
+    elif upsert_same_ref and clean_ref:
+        existing = conn.execute(
+            "SELECT * FROM attention_items WHERE source_system = ? AND source_ref = ? AND status = 'open' ORDER BY created_at DESC LIMIT 1",
+            (clean_source, clean_ref),
+        ).fetchone()
+
+    if existing is not None:
+        _assert_can_mutate(
+            existing,
+            actor=clean_actor,
+            actor_source=clean_source,
+            allow_same_source=True,
+            action="update",
+        )
+        with conn:
+            conn.execute(
+                """UPDATE attention_items
+                   SET kind = ?, subject_key = ?, priority = ?, due_at = ?, title = ?,
+                       summary = ?, payload_json = ?, updated_at = ?
+                   WHERE uid = ?""",
+                (
+                    clean_kind,
+                    clean_subject or existing["subject_key"],
+                    clean_priority,
+                    clean_due,
+                    clean_title,
+                    clean_summary,
+                    payload_str,
+                    ts,
+                    existing["uid"],
+                ),
+            )
+            # Also auto-supersede any other open items sharing this subject_key.
+            eff_subject = clean_subject or existing["subject_key"]
+            superseded_uids = _supersede_open_by_subject(
+                conn,
+                eff_subject,
+                new_uid=existing["uid"],
+                actor=clean_actor,
+                actor_source=clean_source,
+                allow_same_source=allow_same_source_supersede or (clean_source != "jolly"),
+                ts=ts,
+            )
+        out = get_item(conn, existing["uid"])
+        out["created"] = False
+        out["superseded"] = superseded_uids
+        return out
+
+    item_uid = str(uid or "").strip() or new_uid("att")
+    with conn:
+        superseded_uids = _supersede_open_by_subject(
+            conn,
+            clean_subject,
+            new_uid=item_uid,
+            actor=clean_actor,
+            actor_source=clean_source,
+            allow_same_source=allow_same_source_supersede or (clean_source != "jolly"),
+            ts=ts,
+        )
+        conn.execute(
+            """INSERT INTO attention_items (
+                uid, kind, subject_key, status, owner, source_system, source_ref,
+                priority, due_at, title, summary, payload_json, resolution_json,
+                resolved_by, superseded_by, created_at, updated_at, resolved_at
+            ) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, '{}', '', '', ?, ?, '')""",
+            (
+                item_uid,
+                clean_kind,
+                clean_subject,
+                clean_owner,
+                clean_source,
+                clean_ref,
+                clean_priority,
+                clean_due,
+                clean_title,
+                clean_summary,
+                payload_str,
+                c_at,
+                ts,
+            ),
+        )
+    out = get_item(conn, item_uid)
+    out["created"] = True
+    out["superseded"] = superseded_uids
+    return out
+
+
+def _supersede_open_by_subject(
+    conn: sqlite3.Connection,
+    subject_key: str,
+    *,
+    new_uid: str,
+    actor: str,
+    actor_source: str,
+    allow_same_source: bool,
+    ts: str,
+) -> list[str]:
+    if not subject_key:
+        return []
+    priors = conn.execute(
+        "SELECT * FROM attention_items WHERE subject_key = ? AND status = 'open' AND uid != ?",
+        (subject_key, new_uid),
+    ).fetchall()
+    if not priors:
+        return []
+    for p in priors:
+        _assert_can_mutate(
+            p,
+            actor=actor,
+            actor_source=actor_source,
+            allow_same_source=allow_same_source,
+            action="supersede",
+        )
+    superseded: list[str] = []
+    for p in priors:
+        res = {"reason": "superseded", "superseded_by": new_uid}
+        conn.execute(
+            """UPDATE attention_items
+               SET status = 'superseded', superseded_by = ?, resolution_json = ?,
+                   resolved_by = ?, resolved_at = ?, updated_at = ?
+               WHERE uid = ?""",
+            (new_uid, json.dumps(res), actor, ts, ts, p["uid"]),
+        )
+        superseded.append(str(p["uid"]))
+    return superseded
+
+
+def update_item(
+    conn: sqlite3.Connection,
+    uid: str,
+    *,
+    actor: str,
+    actor_source: str | None = None,
+    allow_same_source: bool = False,
+    title: str | None = None,
+    summary: str | None = None,
+    priority: str | None = None,
+    due_at: str | None = None,
+    kind: str | None = None,
+    payload: dict | str | None = None,
+) -> dict:
+    row = conn.execute("SELECT * FROM attention_items WHERE uid = ?", (str(uid).strip(),)).fetchone()
+    if not row:
+        raise KeyError(f"attention item {uid!r} not found")
+    _assert_can_mutate(
+        row,
+        actor=actor,
+        actor_source=actor_source,
+        allow_same_source=allow_same_source,
+        action="update",
+    )
+    next_title = str(title).strip()[:240] if title is not None else row["title"]
+    if not next_title:
+        raise ValueError("title cannot be empty")
+    next_summary = str(summary).strip()[:2000] if summary is not None else row["summary"]
+    next_priority = _norm_priority(priority) if priority is not None else row["priority"]
+    next_due = str(due_at).strip()[:40] if due_at is not None else row["due_at"]
+    next_kind = _norm_kind(kind) if kind is not None else row["kind"]
+    next_payload = _norm_json_obj(payload) if payload is not None else row["payload_json"]
+    ts = now_utc()
+    with conn:
+        conn.execute(
+            """UPDATE attention_items
+               SET kind = ?, priority = ?, due_at = ?, title = ?, summary = ?,
+                   payload_json = ?, updated_at = ?
+               WHERE uid = ?""",
+            (next_kind, next_priority, next_due, next_title, next_summary, next_payload, ts, row["uid"]),
+        )
+    return get_item(conn, row["uid"])
+
+
+def withdraw_item(
+    conn: sqlite3.Connection,
+    uid: str,
+    *,
+    actor: str,
+    reason: str = "",
+    actor_source: str | None = None,
+    allow_same_source: bool = False,
+) -> dict:
+    row = conn.execute("SELECT * FROM attention_items WHERE uid = ?", (str(uid).strip(),)).fetchone()
+    if not row:
+        raise KeyError(f"attention item {uid!r} not found")
+    _assert_can_mutate(
+        row,
+        actor=actor,
+        actor_source=actor_source,
+        allow_same_source=allow_same_source,
+        action="withdraw",
+    )
+    ts = now_utc()
+    res = {"reason": str(reason or "withdrawn").strip()[:500]}
+    with conn:
+        conn.execute(
+            """UPDATE attention_items
+               SET status = 'withdrawn', resolution_json = ?, resolved_by = ?,
+                   resolved_at = ?, updated_at = ?
+               WHERE uid = ?""",
+            (json.dumps(res, ensure_ascii=False), _norm_actor(actor) or row["owner"], ts, ts, row["uid"]),
+        )
+    return get_item(conn, row["uid"])
+
+
+def resolve_item(
+    conn: sqlite3.Connection,
+    uid: str,
+    *,
+    actor: str = "ben",
+    answer: str = "",
+    choice: str = "",
+    resolution: dict | None = None,
+    status: str = "answered",
+    actor_source: str | None = None,
+    allow_same_source: bool = False,
+) -> dict:
+    row = conn.execute("SELECT * FROM attention_items WHERE uid = ?", (str(uid).strip(),)).fetchone()
+    if not row:
+        raise KeyError(f"attention item {uid!r} not found")
+    clean_status = _norm_status(status)
+    if clean_status == "open":
+        raise ValueError("resolve_item cannot set status to 'open'")
+    _assert_can_mutate(
+        row,
+        actor=actor,
+        actor_source=actor_source,
+        allow_same_source=allow_same_source,
+        action="resolve",
+    )
+    res_obj = dict(resolution) if isinstance(resolution, dict) else {}
+    if answer:
+        res_obj.setdefault("answer", str(answer).strip()[:4000])
+    if choice:
+        res_obj.setdefault("choice", str(choice).strip()[:200])
+    ts = now_utc()
+    with conn:
+        conn.execute(
+            """UPDATE attention_items
+               SET status = ?, resolution_json = ?, resolved_by = ?,
+                   resolved_at = ?, updated_at = ?
+               WHERE uid = ?""",
+            (
+                clean_status,
+                json.dumps(res_obj, ensure_ascii=False),
+                _norm_actor(actor) or "ben",
+                ts,
+                ts,
+                row["uid"],
+            ),
+        )
+    return get_item(conn, row["uid"])
+
+
+def list_items(
+    conn: sqlite3.Connection,
+    *,
+    status: str | None = "open",
+    kind: str | None = None,
+    source_system: str | None = None,
+    owner: str | None = None,
+    subject_key: str | None = None,
+    limit: int = 200,
+) -> list[dict]:
+    clauses: list[str] = []
+    params: list = []
+    if status and status != "all":
+        clauses.append("status = ?")
+        params.append(_norm_status(status))
+    if kind:
+        clauses.append("kind = ?")
+        params.append(_norm_kind(kind))
+    if source_system:
+        clauses.append("source_system = ?")
+        params.append(_norm_source(source_system))
+    if owner:
+        clauses.append("LOWER(owner) = LOWER(?)")
+        params.append(_norm_actor(owner))
+    if subject_key:
+        clauses.append("subject_key = ?")
+        params.append(str(subject_key).strip())
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"""
+        SELECT * FROM attention_items
+        {where}
+        ORDER BY
+            CASE status WHEN 'open' THEN 0 ELSE 1 END ASC,
+            CASE priority WHEN 'urgent' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC,
+            CASE WHEN due_at != '' THEN 0 ELSE 1 END ASC,
+            due_at ASC,
+            updated_at DESC
+        LIMIT ?
+    """
+    params.append(max(1, min(int(limit), 1000)))
+    return [decode_row(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def _age_label(iso_ts: str) -> str:
+    if not iso_ts:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        delta = max(0, int((datetime.now(timezone.utc) - dt).total_seconds()))
+    except ValueError:
+        return ""
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return f"{delta // 60}m"
+    if delta < 86400:
+        return f"{delta // 3600}h"
+    return f"{delta // 86400}d"
+
+
+def format_plate(conn: sqlite3.Connection, *, compact: bool = False, limit: int = 30) -> str:
+    items = list_items(conn, status="open", limit=limit)
+    if not items:
+        return "On Ben's plate: nothing open right now."
+    by_src: dict[str, int] = {}
+    for it in items:
+        by_src[it["source_system"]] = by_src.get(it["source_system"], 0) + 1
+    src_summary = ", ".join(f"{k}:{v}" for k, v in sorted(by_src.items()))
+    lines = [f"On Ben's plate ({len(items)} open — {src_summary}):"]
+    for it in items:
+        pri = "!" if it["priority"] == "urgent" else ("·" if it["priority"] == "low" else "-")
+        due = f" due:{it['due_at'][:16]}" if it.get("due_at") else ""
+        age = _age_label(it.get("updated_at") or it.get("created_at") or "")
+        age_str = f" ({age})" if age else ""
+        if compact:
+            lines.append(
+                f"  {pri} [{it['source_system']}/{it['kind']}] {it['title'][:90]}{due}{age_str} "
+                f"(owner:{it['owner']}, uid:{it['uid']})"
+            )
+        else:
+            ref = f" ref:{it['source_ref']}" if it.get("source_ref") else ""
+            subj = f" key:{it['subject_key']}" if it.get("subject_key") else ""
+            lines.append(
+                f"  {pri} {it['uid']} [{it['source_system']}/{it['kind']}] {it['title']}{due}{age_str} "
+                f"(owner:{it['owner']}{subj}{ref})"
+            )
+            if it.get("summary"):
+                snip = " ".join(str(it["summary"]).split())[:140]
+                lines.append(f"      {snip}")
+    return "\n".join(lines)
+
+
+def format_session_plate_hook(conn: sqlite3.Connection, *, max_items: int = 8) -> str:
+    """Compact SessionStart context line so Tournee, venture managers, overlord,
+    and workers see Ben's open plate without bloating context.
+    """
+    items = list_items(conn, status="open", limit=max_items + 1)
+    if not items:
+        return ""
+    total_row = conn.execute("SELECT COUNT(*) FROM attention_items WHERE status = 'open'").fetchone()
+    total = int(total_row[0]) if total_row else len(items)
+    shown = items[:max_items]
+    by_src: dict[str, int] = {}
+    for r in conn.execute("SELECT source_system, COUNT(*) FROM attention_items WHERE status = 'open' GROUP BY source_system"):
+        by_src[str(r[0])] = int(r[1])
+    src_bits = ", ".join(f"{k}:{v}" for k, v in sorted(by_src.items()))
+    lines = [f"[PLATE] {total} open item(s) on Ben's plate ({src_bits}) — `board attention ls` for details; never withdraw another agent's live item:"]
+    for it in shown:
+        pri = "[URGENT] " if it["priority"] == "urgent" else ""
+        due = f" due {it['due_at'][:10]}" if it.get("due_at") else ""
+        title = " ".join(str(it["title"] or "").split())[:72]
+        lines.append(f"  - {pri}[{it['source_system']}/{it['kind']}] {title}{due} ({it['owner']})")
+    if total > len(shown):
+        lines.append(f"  - ...and {total - len(shown)} more (`board attention plate`)")
+    return "\n".join(lines)
+
+
+# ---- Integration with board posts (zero-friction projection)
+
+def _clean_post_title(post: sqlite3.Row | dict) -> str:
+    title = str(post["title"] or "").strip()
+    if title:
+        return title[:180]
+    body = str(post["body"] or "").strip()
+    for line in body.splitlines():
+        s = re.sub(r"(?:^|\s)@[A-Za-z0-9._/-]+", " ", line).strip()
+        s = re.sub(r"[*`#_]+", "", s).strip()
+        if s:
+            return s[:140]
+    return f"Post #{post['id']}"
+
+
+def _clean_post_summary(post: sqlite3.Row | dict) -> str:
+    body = str(post["body"] or "").strip()
+    body = re.sub(r"(?:^|\s)@[A-Za-z0-9._/-]+", " ", body)
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    return " ".join(lines)[:400]
+
+
+def _post_kind(tags: set[str], has_audio: bool) -> str:
+    if has_audio:
+        return "audio_review"
+    if "plan" in tags:
+        return "approval"
+    if "share" in tags or "review" in tags:
+        return "share_review"
+    return "question"
+
+
+def _post_asks_ben(post: sqlite3.Row | dict, by_id: dict[int, dict] | None = None) -> bool:
+    author = str(post["author"] or "").strip().lower()
+    if author == "ben":
+        return False
+    tags = {t.strip().lower() for t in str(post["tags"] or "").split(",") if t.strip()}
+    if tags & {"fyi", "no-reply", "withdrawn", "chat", "forward"}:
+        return False
+    if not (tags & {"needs-reply", "plan", "review", "share"}):
+        return False
+    to_set = {x.strip().lower() for x in str(post["to_agent"] or "").split(",") if x.strip()}
+    if "ben" in to_set:
+        return True
+    pid = post["parent_id"]
+    if pid and by_id is not None:
+        par = by_id.get(int(pid))
+        if par and str(par.get("author") or "").lower() == "ben":
+            return True
+    return False
+
+
+def open_from_post(
+    conn: sqlite3.Connection,
+    post: sqlite3.Row | dict,
+    *,
+    attachments: list[dict] | None = None,
+    subject_key: str = "",
+    priority: str = "normal",
+    due_at: str = "",
+    choices: list[str] | None = None,
+) -> dict | None:
+    """Project a board post asking Ben for input into `attention_items`.
+
+    Auto-supersedes any earlier open ask by the SAME author in the SAME thread
+    via `subject_key = thread:<thread_id>:<author>` unless an explicit
+    `subject_key` is provided.
+    """
+    author = str(post["author"] or "").strip()
+    if author.lower() == "ben":
+        return None
+    tags = {t.strip().lower() for t in str(post["tags"] or "").split(",") if t.strip()}
+    if tags & {"fyi", "no-reply", "withdrawn", "chat", "forward"}:
+        return None
+    if not (tags & {"needs-reply", "plan", "review", "share"}):
+        return None
+    to_set = {x.strip().lower() for x in str(post["to_agent"] or "").split(",") if x.strip()}
+    if "ben" not in to_set:
+        par_id = post["parent_id"]
+        if not par_id:
+            return None
+        par = conn.execute("SELECT author FROM posts WHERE id = ?", (int(par_id),)).fetchone()
+        if not par or str(par["author"] or "").lower() != "ben":
+            return None
+
+    atts = attachments
+    if atts is None:
+        atts = [
+            dict(r)
+            for r in conn.execute("SELECT id, slug, label, rel_path, kind, files_json FROM attachments WHERE post_id = ?", (int(post["id"]),)).fetchall()
+        ]
+    has_audio = False
+    for a in atts:
+        files = a.get("files")
+        if files is None and a.get("files_json"):
+            with contextlib.suppress(ValueError):
+                files = json.loads(a["files_json"])
+        for f in (files or []):
+            name = str(f.get("name") or "").lower()
+            if f.get("kind") == "audio" or Path(name).suffix in {".wav", ".flac", ".mp3", ".m4a", ".aif", ".aiff", ".aac", ".ogg", ".opus"}:
+                has_audio = True
+                break
+
+    tid = int(post["thread_id"] or post["id"])
+    eff_subject = str(subject_key or "").strip() or f"thread:{tid}:{author.lower()}"
+    payload = {
+        "post_id": int(post["id"]),
+        "thread_id": tid,
+        "channel": str(post["channel"] or ""),
+        "tags": sorted(tags),
+        "has_audio": has_audio,
+    }
+    if choices:
+        payload["choices"] = [str(c).strip() for c in choices if str(c).strip()][:6]
+
+    return open_item(
+        conn,
+        title=_clean_post_title(post),
+        kind=_post_kind(tags, has_audio),
+        subject_key=eff_subject,
+        owner=author,
+        source_system="jolly",
+        source_ref=f"post:{int(post['id'])}",
+        priority=priority,
+        due_at=due_at,
+        summary=_clean_post_summary(post),
+        payload=payload,
+        actor=author,
+        created_at=str(post["created_at"] or ""),
+    )
+
+
+def resolve_for_ben_reply(
+    conn: sqlite3.Connection,
+    *,
+    parent_id: int | None = None,
+    thread_id: int | None = None,
+    reply_post_id: int | None = None,
+    body: str = "",
+) -> list[dict]:
+    """When Ben replies on the board, resolve the directly answered item AND any
+    earlier open `jolly` items in the same thread so old thread prompts never
+    linger as zombies.
+    """
+    ts = now_utc()
+    targets: list[sqlite3.Row] = []
+    seen_uids: set[str] = set()
+    if parent_id:
+        for r in conn.execute(
+            "SELECT * FROM attention_items WHERE status = 'open' AND source_ref = ?",
+            (f"post:{int(parent_id)}",),
+        ).fetchall():
+            if r["uid"] not in seen_uids:
+                seen_uids.add(r["uid"])
+                targets.append(r)
+    if thread_id:
+        for r in conn.execute(
+            "SELECT * FROM attention_items WHERE status = 'open' AND source_system = 'jolly'"
+        ).fetchall():
+            if r["uid"] in seen_uids:
+                continue
+            p = _parse_json_obj(r["payload_json"])
+            if p.get("thread_id") == int(thread_id):
+                p_pid = int(p.get("post_id") or 0)
+                if not reply_post_id or p_pid < int(reply_post_id):
+                    seen_uids.add(r["uid"])
+                    targets.append(r)
+    resolved: list[dict] = []
+    res_obj = {"answer": str(body or "").strip()[:2000]}
+    if reply_post_id:
+        res_obj["reply_post_id"] = int(reply_post_id)
+    with conn:
+        for r in targets:
+            conn.execute(
+                """UPDATE attention_items
+                   SET status = 'answered', resolution_json = ?, resolved_by = 'ben',
+                       resolved_at = ?, updated_at = ?
+                   WHERE uid = ?""",
+                (json.dumps(res_obj, ensure_ascii=False), ts, ts, r["uid"]),
+            )
+            resolved.append(get_item(conn, r["uid"]))
+    return resolved
+
+
+def withdraw_for_post(conn: sqlite3.Connection, post_id: int, *, actor: str, reason: str = "") -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM attention_items WHERE status = 'open' AND source_system = 'jolly' AND source_ref = ?",
+        (f"post:{int(post_id)}",),
+    ).fetchall()
+    out: list[dict] = []
+    for r in rows:
+        out.append(withdraw_item(conn, r["uid"], actor=actor, reason=reason or "withdrawn on board", allow_same_source=False))
+    return out
+
+
+def resolve_for_thread(conn: sqlite3.Connection, thread_id: int, *, actor: str = "ben", reason: str = "") -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM attention_items WHERE status = 'open' AND source_system = 'jolly'"
+    ).fetchall()
+    out: list[dict] = []
+    ts = now_utc()
+    res_obj = {"reason": str(reason or "thread resolved").strip()[:500]}
+    with conn:
+        for r in rows:
+            p = _parse_json_obj(r["payload_json"])
+            if p.get("thread_id") == int(thread_id):
+                conn.execute(
+                    """UPDATE attention_items
+                       SET status = 'answered', resolution_json = ?, resolved_by = ?,
+                           resolved_at = ?, updated_at = ?
+                       WHERE uid = ?""",
+                    (json.dumps(res_obj, ensure_ascii=False), _norm_actor(actor) or "ben", ts, ts, r["uid"]),
+                )
+                out.append(get_item(conn, r["uid"]))
+    return out
+
+
+def backfill_from_posts(
+    conn: sqlite3.Connection,
+    *,
+    stale_before: str = "2026-12-25T00:00:00Z",
+    actor: str = "w-attention-system-6592",
+    dry_run: bool = False,
+) -> dict:
+    """Idempotently migrate existing `Needs reply` board posts into `attention_items`.
+
+    - Pre-cutoff zombie posts (Dec 23-24 and earlier) are recorded in
+      `attention_items` as `superseded` (if Ben already answered later in the
+      same thread) or `expired` (if un-answered and stale), AND standalone stale
+      threads with no recent activity are marked `resolved`.
+    - Live recent posts (`created_at >= stale_before`) are opened as `status='open'`
+      so `Needs reply` stays accurate without losing any active ask.
+    """
+    posts = [dict(r) for r in conn.execute("SELECT * FROM posts WHERE status != 'archived' ORDER BY id ASC").fetchall()]
+    by_id = {int(p["id"]): p for p in posts}
+    answered = {int(p["parent_id"]) for p in posts if str(p["author"] or "").lower() == "ben" and p["parent_id"]}
+    withdrawn = {
+        int(p["parent_id"])
+        for p in posts
+        if p["parent_id"] and "withdrawn" in {t.strip().lower() for t in str(p["tags"] or "").split(",")}
+    }
+
+    pending = [
+        p for p in posts
+        if _post_asks_ben(p, by_id) and int(p["id"]) not in answered and int(p["id"]) not in withdrawn
+    ]
+
+    cleaned_stale: list[dict] = []
+    opened_live: list[dict] = []
+    already_tracked: list[int] = []
+    ts = now_utc()
+
+    for p in pending:
+        pid = int(p["id"])
+        tid = int(p["thread_id"] or pid)
+        ref = f"post:{pid}"
+        existing = conn.execute(
+            "SELECT uid, status FROM attention_items WHERE source_system = 'jolly' AND source_ref = ?",
+            (ref,),
+        ).fetchone()
+        if existing:
+            already_tracked.append(pid)
+            continue
+
+        is_stale = str(p["created_at"] or "") < stale_before
+        later_ben = [
+            int(q["id"])
+            for q in posts
+            if int(q["thread_id"] or q["id"]) == tid and int(q["id"]) > pid and str(q["author"] or "").lower() == "ben"
+        ]
+        if is_stale or later_ben:
+            final_status = "superseded" if later_ben else "expired"
+            reason = (
+                f"answered later in thread #{tid} (Ben post #{later_ben[0]})"
+                if later_ben
+                else f"retired legacy Dec 23-24 Needs reply backlog (< {stale_before[:10]})"
+            )
+            cleaned_stale.append({
+                "post_id": pid,
+                "thread_id": tid,
+                "created_at": p["created_at"],
+                "status": final_status,
+                "reason": reason,
+            })
+            if not dry_run:
+                uid = f"att-post-{pid}"
+                tags = {t.strip().lower() for t in str(p["tags"] or "").split(",") if t.strip()}
+                has_att = conn.execute("SELECT 1 FROM attachments WHERE post_id = ? LIMIT 1", (pid,)).fetchone() is not None
+                payload = {
+                    "post_id": pid,
+                    "thread_id": tid,
+                    "channel": str(p["channel"] or ""),
+                    "tags": sorted(tags),
+                    "has_audio": has_att,
+                }
+                res = {"reason": reason}
+                if later_ben:
+                    res["reply_post_id"] = later_ben[0]
+                with conn:
+                    conn.execute(
+                        """INSERT OR IGNORE INTO attention_items (
+                            uid, kind, subject_key, status, owner, source_system, source_ref,
+                            priority, due_at, title, summary, payload_json, resolution_json,
+                            resolved_by, superseded_by, created_at, updated_at, resolved_at
+                        ) VALUES (?, ?, ?, ?, ?, 'jolly', ?, 'normal', '', ?, ?, ?, ?, ?, '', ?, ?, ?)""",
+                        (
+                            uid,
+                            _post_kind(tags, has_att),
+                            f"thread:{tid}:{str(p['author'] or '').lower()}",
+                            final_status,
+                            str(p["author"] or "agent"),
+                            ref,
+                            _clean_post_title(p),
+                            _clean_post_summary(p),
+                            json.dumps(payload, ensure_ascii=False),
+                            json.dumps(res, ensure_ascii=False),
+                            actor,
+                            str(p["created_at"] or ts),
+                            ts,
+                            ts,
+                        ),
+                    )
+                    # Also resolve standalone stale threads that have zero posts after stale_before.
+                    latest_in_thread = conn.execute(
+                        "SELECT MAX(created_at) FROM posts WHERE thread_id = ?",
+                        (tid,),
+                    ).fetchone()[0]
+                    if latest_in_thread and str(latest_in_thread) < stale_before:
+                        conn.execute(
+                            "UPDATE posts SET status = 'resolved', updated_at = ? WHERE thread_id = ? AND status = 'open'",
+                            (ts, tid),
+                        )
+        else:
+            if not dry_run:
+                item = open_from_post(conn, p)
+                if item:
+                    opened_live.append({"post_id": pid, "uid": item["uid"], "title": item["title"]})
+            else:
+                opened_live.append({"post_id": pid, "title": _clean_post_title(p)})
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "cleaned_stale": cleaned_stale,
+        "cleaned_count": len(cleaned_stale),
+        "opened_live": opened_live,
+        "opened_count": len(opened_live),
+        "already_tracked": already_tracked,
+    }
+
+
+# ---- External source sync & pub-sub (continuo.fm, Tournee, Manager)
+
+def sync_source(
+    conn: sqlite3.Connection,
+    *,
+    source_system: str,
+    items: list[dict],
+    default_owner: str = "",
+    prune_missing: bool = False,
+) -> dict:
+    """Deterministically sync open items from an external source (e.g. `tournee`,
+    `manager`, `continuo.fm`, `github`) into `attention_items`.
+
+    Strictly scoped to `source_system`: can NEVER touch or withdraw items owned
+    by any other source_system.
+    """
+    src = _norm_source(source_system)
+    actor = _norm_actor(default_owner) or src
+    opened: list[dict] = []
+    updated: list[dict] = []
+    withdrawn: list[str] = []
+    seen_subjects: set[str] = set()
+    seen_refs: set[str] = set()
+
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        title = str(raw.get("title") or "").strip()
+        if not title:
+            continue
+        subj = str(raw.get("subject_key") or "").strip()
+        ref = str(raw.get("source_ref") or "").strip()
+        if subj:
+            seen_subjects.add(subj)
+        if ref:
+            seen_refs.add(ref)
+        res = open_item(
+            conn,
+            title=title,
+            kind=str(raw.get("kind") or ("travel" if src == "tournee" else "venture" if src == "manager" else "question")),
+            subject_key=subj,
+            owner=_norm_actor(raw.get("owner")) or actor,
+            source_system=src,
+            source_ref=ref,
+            priority=str(raw.get("priority") or "normal"),
+            due_at=str(raw.get("due_at") or ""),
+            summary=str(raw.get("summary") or ""),
+            payload=raw.get("payload") if isinstance(raw.get("payload"), dict) else {},
+            uid=str(raw.get("uid") or ""),
+            actor=actor,
+            allow_same_source_supersede=True,
+            upsert_same_ref=True,
+            created_at=str(raw.get("created_at") or ""),
+        )
+        if res.get("created"):
+            opened.append(res)
+        else:
+            updated.append(res)
+
+    if prune_missing:
+        open_rows = conn.execute(
+            "SELECT * FROM attention_items WHERE source_system = ? AND status = 'open'",
+            (src,),
+        ).fetchall()
+        for r in open_rows:
+            in_subj = bool(r["subject_key"]) and r["subject_key"] in seen_subjects
+            in_ref = bool(r["source_ref"]) and r["source_ref"] in seen_refs
+            if not (in_subj or in_ref):
+                withdraw_item(
+                    conn,
+                    r["uid"],
+                    actor=actor,
+                    actor_source=src,
+                    allow_same_source=True,
+                    reason=f"no longer open in {src}",
+                )
+                withdrawn.append(str(r["uid"]))
+
+    return {
+        "ok": True,
+        "source_system": src,
+        "opened": len(opened),
+        "updated": len(updated),
+        "withdrawn": len(withdrawn),
+        "withdrawn_uids": withdrawn,
+    }
+
+
+def verify_continuo_signature(raw_body: bytes, signature_header: str, secret: str) -> bool:
+    if not secret or not signature_header:
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(signature_header.strip(), expected)
+
+
+def apply_continuo_event(
+    conn: sqlite3.Connection,
+    *,
+    event_type: str,
+    item: dict,
+    resolution: dict | None = None,
+) -> dict:
+    """Apply a signed pub-sub event from `continuo.fm` into local `attention_items`.
+
+    Supported event types: `item.opened`, `item.superseded`, `item.resolved`, `item.withdrawn`.
+    """
+    ev = str(event_type or "").strip().lower()
+    if not isinstance(item, dict):
+        raise ValueError("item object is required")
+    ext_uid = str(item.get("uid") or "").strip()
+    if not ext_uid:
+        raise ValueError("item.uid is required")
+    local_uid = ext_uid if ext_uid.startswith("cnt-") or ext_uid.startswith("cnt_") else f"cnt-{ext_uid}"
+    src_ref = str(item.get("source_ref") or f"continuo:{ext_uid}").strip()
+    kind = str(item.get("kind") or "audio_review").strip().lower()
+    if kind not in VALID_KINDS:
+        kind = "audio_review"
+    subject_key = str(item.get("subject_key") or f"continuo:{ext_uid}").strip()
+    owner = _norm_actor(item.get("owner")) or "continuo.fm"
+    priority = str(item.get("priority") or "normal").strip().lower()
+    if priority not in VALID_PRIORITIES:
+        priority = "normal"
+    payload = dict(item.get("payload") or {}) if isinstance(item.get("payload"), dict) else {}
+    payload["continuo_uid"] = ext_uid
+    if item.get("url") and not payload.get("url"):
+        payload["url"] = item["url"]
+
+    if ev == "item.opened":
+        res = open_item(
+            conn,
+            uid=local_uid,
+            title=str(item.get("title") or "Continuo review").strip(),
+            kind=kind,
+            subject_key=subject_key,
+            owner=owner,
+            source_system="continuo.fm",
+            source_ref=src_ref,
+            priority=priority,
+            due_at=str(item.get("due_at") or ""),
+            summary=str(item.get("summary") or ""),
+            payload=payload,
+            actor="continuo.fm",
+            allow_same_source_supersede=True,
+            upsert_same_ref=True,
+            created_at=str(item.get("created_at") or ""),
+        )
+        return {"ok": True, "event": ev, "item": res}
+
+    existing = conn.execute(
+        "SELECT * FROM attention_items WHERE uid = ? OR (source_system = 'continuo.fm' AND source_ref = ?) LIMIT 1",
+        (local_uid, src_ref),
+    ).fetchone()
+    if not existing:
+        if ev in ("item.resolved", "item.superseded", "item.withdrawn"):
+            # Record closed tombstone so out-of-order replays don't resurrect it.
+            ts = now_utc()
+            st = "answered" if ev == "item.resolved" else ("superseded" if ev == "item.superseded" else "withdrawn")
+            with conn:
+                conn.execute(
+                    """INSERT OR IGNORE INTO attention_items (
+                        uid, kind, subject_key, status, owner, source_system, source_ref,
+                        priority, due_at, title, summary, payload_json, resolution_json,
+                        resolved_by, superseded_by, created_at, updated_at, resolved_at
+                    ) VALUES (?, ?, ?, ?, ?, 'continuo.fm', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        local_uid,
+                        kind,
+                        subject_key,
+                        st,
+                        owner,
+                        src_ref,
+                        priority,
+                        str(item.get("due_at") or ""),
+                        str(item.get("title") or "Continuo review"),
+                        str(item.get("summary") or ""),
+                        json.dumps(payload, ensure_ascii=False),
+                        json.dumps(resolution or item.get("resolution") or {}, ensure_ascii=False),
+                        str(item.get("resolved_by") or "ben"),
+                        str(item.get("superseded_by") or ""),
+                        str(item.get("created_at") or ts),
+                        ts,
+                        str(item.get("resolved_at") or ts),
+                    ),
+                )
+            return {"ok": True, "event": ev, "item": get_item(conn, local_uid)}
+        raise ValueError(f"unsupported event_type {ev!r}")
+
+    if ev == "item.resolved":
+        res_obj = resolution if isinstance(resolution, dict) else (item.get("resolution") if isinstance(item.get("resolution"), dict) else {})
+        out = resolve_item(
+            conn,
+            existing["uid"],
+            actor=str(item.get("resolved_by") or "ben"),
+            answer=str(res_obj.get("answer") or ""),
+            choice=str(res_obj.get("choice") or ""),
+            resolution=res_obj,
+            status="answered",
+            actor_source="continuo.fm",
+            allow_same_source=True,
+        )
+        return {"ok": True, "event": ev, "item": out}
+    if ev == "item.superseded":
+        ts = now_utc()
+        sup_by = str(item.get("superseded_by") or "")
+        with conn:
+            conn.execute(
+                """UPDATE attention_items
+                   SET status = 'superseded', superseded_by = ?, resolved_by = 'continuo.fm',
+                       resolved_at = ?, updated_at = ?
+                   WHERE uid = ?""",
+                (sup_by, ts, ts, existing["uid"]),
+            )
+        return {"ok": True, "event": ev, "item": get_item(conn, existing["uid"])}
+    if ev == "item.withdrawn":
+        out = withdraw_item(
+            conn,
+            existing["uid"],
+            actor="continuo.fm",
+            actor_source="continuo.fm",
+            allow_same_source=True,
+            reason=str((resolution or {}).get("reason") or "withdrawn on continuo.fm"),
+        )
+        return {"ok": True, "event": ev, "item": out}
+    raise ValueError(f"unsupported event_type {ev!r}")
+
+
+def _http_json(method: str, url: str, *, token: str = "", payload: dict | None = None, timeout: float = 20.0) -> tuple[int, dict | str]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json", "User-Agent": "jolly-attention/1"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(raw)
+            except ValueError:
+                return resp.status, raw
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, raw
+    except Exception as e:
+        return 0, str(e)
+
+
+def push_resolution_to_continuo(
+    item: dict,
+    *,
+    answer: str = "",
+    choice: str = "",
+    action: str = "resolve",
+    cfg: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> dict:
+    """Propagate a resolution/dismissal made in Jolly back to `continuo.fm`."""
+    if item.get("source_system") != "continuo.fm":
+        return {"ok": True, "skipped": "not_continuo"}
+    import continuo_review
+
+    c = cfg if cfg is not None else continuo_review.load_config()
+    if not continuo_review.is_enabled(c):
+        return {"ok": False, "skipped": "disabled"}
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+    ext_uid = str(payload.get("continuo_uid") or item["uid"]).strip()
+    if action == "withdraw":
+        st, resp = _http_json(
+            "POST",
+            f"{c['url']}/api/v1/attention/items/{urllib.parse.quote(ext_uid, safe='')}/withdraw",
+            token=c["token"],
+            payload={"reason": answer or "dismissed from jolly", "actor": "ben"},
+            timeout=timeout,
+        )
+    else:
+        st, resp = _http_json(
+            "POST",
+            f"{c['url']}/api/v1/attention/items/{urllib.parse.quote(ext_uid, safe='')}/resolve",
+            token=c["token"],
+            payload={"answer": answer, "choice": choice, "resolved_by": "ben", "source": "jolly"},
+            timeout=timeout,
+        )
+    return {"ok": 200 <= st < 300, "status": st, "response": resp}
+
+
+def sync_from_continuo(
+    conn: sqlite3.Connection,
+    *,
+    cfg: dict[str, str] | None = None,
+    timeout: float = 20.0,
+) -> dict:
+    """Pull open attention items + undelivered attention events from `continuo.fm`
+    into local `attention_items` and ack drained events.
+    """
+    import continuo_review
+
+    c = cfg if cfg is not None else continuo_review.load_config()
+    if not continuo_review.is_enabled(c):
+        return {"ok": False, "skipped": "disabled"}
+
+    # 1. Drain undelivered pub-sub events first.
+    drained = 0
+    errors: list[dict] = []
+    st_ev, ev_resp = _http_json(
+        "GET",
+        f"{c['url']}/api/v1/attention/events?undelivered=1",
+        token=c["token"],
+        timeout=timeout,
+    )
+    if 200 <= st_ev < 300 and isinstance(ev_resp, dict):
+        for ev in ev_resp.get("events") or []:
+            try:
+                ev_payload = ev.get("payload") or {}
+                item_obj = ev_payload.get("item") if isinstance(ev_payload, dict) else None
+                if isinstance(item_obj, dict) and item_obj.get("uid"):
+                    apply_continuo_event(
+                        conn,
+                        event_type=str(ev.get("event_type") or ""),
+                        item=item_obj,
+                        resolution=ev_payload.get("resolution") if isinstance(ev_payload, dict) else None,
+                    )
+                    _http_json(
+                        "POST",
+                        f"{c['url']}/api/v1/attention/events/{ev['id']}/ack",
+                        token=c["token"],
+                        payload={"consumer": "jolly"},
+                        timeout=min(timeout, 10.0),
+                    )
+                    drained += 1
+            except Exception as exc:
+                errors.append({"event_id": ev.get("id"), "error": str(exc)})
+
+    # 2. Reconcile open items snapshot from continuo.fm.
+    st_it, it_resp = _http_json(
+        "GET",
+        f"{c['url']}/api/v1/attention/items?status=open",
+        token=c["token"],
+        timeout=timeout,
+    )
+    if not (200 <= st_it < 300) or not isinstance(it_resp, dict):
+        return {"ok": False, "status": st_it, "drained_events": drained, "error": it_resp, "errors": errors}
+
+    incoming: list[dict] = []
+    for it in it_resp.get("items") or []:
+        ext_uid = str(it.get("uid") or "").strip()
+        if not ext_uid:
+            continue
+        p = dict(it.get("payload") or {}) if isinstance(it.get("payload"), dict) else {}
+        p["continuo_uid"] = ext_uid
+        if it.get("url"):
+            p["url"] = it["url"]
+        incoming.append({
+            "uid": ext_uid if ext_uid.startswith(("cnt-", "cnt_")) else f"cnt-{ext_uid}",
+            "kind": it.get("kind") or "audio_review",
+            "subject_key": it.get("subject_key") or f"continuo:{ext_uid}",
+            "owner": it.get("owner") or "continuo.fm",
+            "source_ref": it.get("source_ref") or f"continuo:{ext_uid}",
+            "priority": it.get("priority") or "normal",
+            "due_at": it.get("due_at") or "",
+            "title": it.get("title") or "Continuo review",
+            "summary": it.get("summary") or "",
+            "payload": p,
+            "created_at": it.get("created_at") or "",
+        })
+    synced = sync_source(conn, source_system="continuo.fm", items=incoming, default_owner="continuo.fm", prune_missing=True)
+    return {"ok": len(errors) == 0, "drained_events": drained, **synced, "errors": errors}
+
+
+def sync_manager(conn: sqlite3.Connection, *, repo: str = "bkazez/manager", timeout: float = 15.0) -> dict:
+    """Pull open `for-ben` tickets from `bkazez/manager` into `attention_items`."""
+    try:
+        proc = subprocess.run(
+            [
+                "gh", "issue", "list", "-R", repo,
+                "--label", "for-ben", "--state", "open", "--limit", "50",
+                "--json", "number,title,url,labels,updatedAt,createdAt",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc)}
+    if proc.returncode != 0:
+        return {"ok": False, "error": (proc.stderr or proc.stdout or f"gh exit {proc.returncode}").strip()}
+    try:
+        issues = json.loads(proc.stdout or "[]")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    items: list[dict] = []
+    for iss in issues:
+        num = iss.get("number")
+        if not num:
+            continue
+        labels = [str(lb.get("name") or "") for lb in (iss.get("labels") or []) if isinstance(lb, dict)]
+        priority = "urgent" if any(l.upper() in ("P0", "P1", "URGENT") for l in labels) else (
+            "low" if any(l.upper() == "P3" for l in labels) else "normal"
+        )
+        items.append({
+            "kind": "venture",
+            "subject_key": f"manager:issue:{num}",
+            "owner": "manager",
+            "source_ref": str(iss.get("url") or f"https://github.com/{repo}/issues/{num}"),
+            "priority": priority,
+            "title": str(iss.get("title") or f"Manager #{num}"),
+            "summary": f"{repo}#{num}" + (f" ({', '.join(labels)})" if labels else ""),
+            "payload": {"url": iss.get("url") or "", "issue_number": num, "repo": repo, "labels": labels},
+            "created_at": str(iss.get("createdAt") or ""),
+        })
+    return sync_source(conn, source_system="manager", items=items, default_owner="manager", prune_missing=True)
+
+
+def sync_tournee(conn: sqlite3.Connection, *, timeout: float = 12.0) -> dict:
+    """Pull open Tournee DUE LIST / pending decisions into `attention_items`."""
+    tournee_bin = Path(os.environ.get("TOURNEE_ITIN_BIN", "~/Projects/tournee/bin/itin")).expanduser()
+    if not tournee_bin.is_file():
+        return {"ok": False, "skipped": "tournee_not_installed"}
+    try:
+        proc = subprocess.run(
+            [str(tournee_bin), "brief", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc)}
+    if proc.returncode != 0:
+        return {"ok": False, "error": (proc.stderr or proc.stdout or f"itin exit {proc.returncode}").strip()}
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    items: list[dict] = []
+    # Collect open due items / decisions from `itin brief --json`
+    for entry in (data.get("due") or data.get("due_list") or []):
+        if not isinstance(entry, dict):
+            continue
+        eid = str(entry.get("id") or entry.get("slug") or entry.get("what") or "").strip()
+        title = str(entry.get("what") or entry.get("title") or eid).strip()
+        if not title:
+            continue
+        due_at = str(entry.get("cancel_by") or entry.get("due_at") or entry.get("date") or "").strip()
+        items.append({
+            "kind": "travel",
+            "subject_key": f"travel:due:{eid}",
+            "owner": "tournee",
+            "source_ref": str(entry.get("url") or f"tournee:due:{eid}"),
+            "priority": "urgent" if entry.get("urgent") or entry.get("overdue") else "normal",
+            "due_at": due_at,
+            "title": title,
+            "summary": str(entry.get("note") or entry.get("summary") or "").strip(),
+            "payload": {"url": entry.get("url") or "https://tournee.impulsearc.com/", "entry": entry},
+        })
+    for dec in (data.get("decisions") or []):
+        if not isinstance(dec, dict):
+            continue
+        if str(dec.get("status") or "open").lower() not in ("open", "pending"):
+            continue
+        did = str(dec.get("id") or dec.get("slug") or "").strip()
+        title = str(dec.get("title") or dec.get("question") or did).strip()
+        if not title:
+            continue
+        items.append({
+            "kind": "travel",
+            "subject_key": f"travel:decision:{did or title.lower()[:40]}",
+            "owner": "tournee",
+            "source_ref": f"https://tournee.impulsearc.com/#decision-{did}" if did else "https://tournee.impulsearc.com/",
+            "priority": "normal",
+            "due_at": str(dec.get("by") or dec.get("due_at") or ""),
+            "title": title,
+            "summary": str(dec.get("summary") or dec.get("note") or "").strip(),
+            "payload": {"url": "https://tournee.impulsearc.com/", "decision_id": did},
+        })
+    return sync_source(conn, source_system="tournee", items=items, default_owner="tournee", prune_missing=True)
+
+
+# ---- Cross-host JSONL sync helpers
+
+def export_attention_rows(conn: sqlite3.Connection) -> list[dict]:
+    with contextlib.suppress(sqlite3.OperationalError):
+        return [
+            {"kind": "attention_item", "item_kind": r["kind"], **{k: r[k] for k in r.keys() if k != "kind"}}
+            for r in conn.execute("SELECT * FROM attention_items ORDER BY updated_at ASC")
+        ]
+    return []
+
+
+def import_attention_rows(conn: sqlite3.Connection, rows: list[dict]) -> tuple[int, int]:
+    added = updated = 0
+    for rec in rows:
+        uid = str(rec.get("uid") or "").strip()
+        if not uid:
+            continue
+        inc_upd = str(rec.get("updated_at") or rec.get("created_at") or now_utc())
+        existing = conn.execute("SELECT updated_at FROM attention_items WHERE uid = ?", (uid,)).fetchone()
+        item_kind = str(rec.get("item_kind") or "question")
+        if item_kind not in VALID_KINDS:
+            item_kind = "question"
+        status = str(rec.get("status") or "open")
+        if status not in VALID_STATUSES:
+            status = "open"
+        priority = str(rec.get("priority") or "normal")
+        if priority not in VALID_PRIORITIES:
+            priority = "normal"
+        vals = (
+            item_kind,
+            str(rec.get("subject_key") or ""),
+            status,
+            str(rec.get("owner") or ""),
+            str(rec.get("source_system") or "jolly"),
+            str(rec.get("source_ref") or ""),
+            priority,
+            str(rec.get("due_at") or ""),
+            str(rec.get("title") or ""),
+            str(rec.get("summary") or ""),
+            str(rec.get("payload_json") or "{}"),
+            str(rec.get("resolution_json") or "{}"),
+            str(rec.get("resolved_by") or ""),
+            str(rec.get("superseded_by") or ""),
+            str(rec.get("created_at") or inc_upd),
+            inc_upd,
+            str(rec.get("resolved_at") or ""),
+        )
+        if existing is None:
+            conn.execute(
+                """INSERT INTO attention_items (
+                    uid, kind, subject_key, status, owner, source_system, source_ref,
+                    priority, due_at, title, summary, payload_json, resolution_json,
+                    resolved_by, superseded_by, created_at, updated_at, resolved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (uid, *vals),
+            )
+            added += 1
+        elif inc_upd > str(existing["updated_at"] or ""):
+            conn.execute(
+                """UPDATE attention_items
+                   SET kind=?, subject_key=?, status=?, owner=?, source_system=?, source_ref=?,
+                       priority=?, due_at=?, title=?, summary=?, payload_json=?, resolution_json=?,
+                       resolved_by=?, superseded_by=?, created_at=?, updated_at=?, resolved_at=?
+                   WHERE uid=?""",
+                (*vals, uid),
+            )
+            updated += 1
+    return added, updated

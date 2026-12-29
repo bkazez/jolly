@@ -89,6 +89,7 @@ sys.path.insert(0, str(TEMPLATE_PATH.parent))
 import jolly_config
 jolly_config.load_local_env()
 import agy_tokens
+import attention
 import continuo_review
 import deadlines
 import disk_hygiene
@@ -462,6 +463,18 @@ TABLE worker_net_resumes (Per-worker transient network-disconnect auto-resume co
 TABLE worker_net_resume_events (Structured audit log of automatic network-disconnect worker resumes):
   id, ts, host, worker, order_id, action, error_sig, error_kind, attempt_no, detail
 
+TABLE attention_items (Canonical unified queue of everything on Ben's plate across jolly, continuo.fm, tournee, manager, github — synced by uid):
+  uid             TEXT PK   stable global ID
+  kind            TEXT      decision | audio_review | mix_sentinel | share_review | approval | question | travel | venture
+  subject_key     TEXT      idempotency / auto-supersede key (e.g. mix:tommy:voice-guitar, travel:af081)
+  status          TEXT      open | answered | superseded | withdrawn | expired
+  owner           TEXT      owning agent / order / venture / app (write-scoped; global read)
+  source_system   TEXT      jolly | continuo.fm | tournee | manager | github
+  source_ref      TEXT      post:<id>, URL, sentinel UID, order:<id>
+  priority        TEXT      urgent | normal | low
+  due_at          TEXT      optional UTC ISO-8601 deadline
+  title, summary, payload_json, resolution_json, resolved_by, superseded_by, created_at, updated_at, resolved_at
+
 VIRTUAL TABLE posts_fts (FTS5 porter unicode61, synced via triggers):
   columns: title, body, channel, author, to_agent, tags, project (rowid = posts.id)
 """
@@ -705,12 +718,13 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     mix_ci.ensure_ci_schema(conn)
     watchdog.ensure_watchdog_schema(conn)
     net_resume.ensure_net_resume_schema(conn)
+    attention.ensure_attention_schema(conn)
 
 
 def connect(readonly: bool = False) -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "ci_projects", "ci_runs", "ci_stage_results", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "ci_projects", "ci_runs", "ci_stage_results", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items"}
     if readonly:
         if not path.exists():
             connect(readonly=False).close()
@@ -8858,6 +8872,27 @@ def cmd_post(args) -> int:
                 d = row_to_dict(insert_attachment(conn, row["id"], st))
                 d["files"] = json.loads(d.pop("files_json", "[]") or "[]")
                 atts.append(d)
+    if getattr(args, "withdraw", False) and args.reply:
+        with contextlib.suppress(PermissionError, KeyError, ValueError):
+            attention.withdraw_for_post(conn, args.reply, actor=author, reason=body)
+    elif author.lower() == "ben":
+        attention.resolve_for_ben_reply(
+            conn,
+            parent_id=args.reply,
+            thread_id=row["thread_id"],
+            reply_post_id=row["id"],
+            body=body,
+        )
+    else:
+        with contextlib.suppress(PermissionError, ValueError):
+            attention.open_from_post(
+                conn,
+                row,
+                attachments=atts,
+                subject_key=str(getattr(args, "subject_key", "") or ""),
+                priority=str(getattr(args, "priority", "normal") or "normal"),
+                due_at=str(getattr(args, "due_at", "") or ""),
+            )
     refresh_html_snapshot(conn)
     trigger_bg_sync()
     if args.json:
@@ -9018,6 +9053,260 @@ def _resolve_ci_audio_for_review(conn: sqlite3.Connection, run_uid: str) -> Path
     return wav
 
 
+def cmd_attention(args) -> int:
+    action = getattr(args, "attention_action", None) or "ls"
+    conn = connect(readonly=(action in ("ls", "list", "plate", "show")))
+    try:
+        if action in ("ls", "list"):
+            status_f = "all" if getattr(args, "all", False) else (getattr(args, "status", None) or "open")
+            owner_f = getattr(args, "owner", None)
+            if getattr(args, "mine", False) and not owner_f:
+                owner_f, _, _, _ = detect_meta(getattr(args, "actor", None))
+            items = attention.list_items(
+                conn,
+                status=status_f,
+                kind=getattr(args, "kind", None),
+                source_system=getattr(args, "source", None),
+                owner=owner_f,
+                subject_key=getattr(args, "subject_key", None),
+                limit=int(getattr(args, "limit", 100) or 100),
+            )
+            if getattr(args, "json", False):
+                print(json.dumps({"items": items, "count": len(items)}))
+            else:
+                if not items:
+                    print("attention: no matching items")
+                else:
+                    for it in items:
+                        pri = "!" if it["priority"] == "urgent" else ("·" if it["priority"] == "low" else "-")
+                        due = f" due:{it['due_at'][:16]}" if it.get("due_at") else ""
+                        st = f" ({it['status']})" if it["status"] != "open" else ""
+                        subj = f" [{it['subject_key']}]" if it.get("subject_key") else ""
+                        print(f"{pri} {it['uid']} [{it['source_system']}/{it['kind']}]{st} {it['title']}{due} (owner:{it['owner']}{subj})")
+                        if it.get("summary"):
+                            print(f"    {' '.join(str(it['summary']).split())[:160]}")
+            return 0
+
+        if action == "plate":
+            items = attention.list_items(conn, status="open", limit=int(getattr(args, "limit", 50) or 50))
+            if getattr(args, "json", False):
+                by_src: dict[str, int] = {}
+                for it in items:
+                    by_src[it["source_system"]] = by_src.get(it["source_system"], 0) + 1
+                print(json.dumps({"open_count": len(items), "by_source": by_src, "items": items}))
+            else:
+                print(attention.format_plate(conn, compact=bool(getattr(args, "compact", False)), limit=int(getattr(args, "limit", 50) or 50)))
+            return 0
+
+        if action == "show":
+            item = attention.get_item(conn, args.uid)
+            if not item:
+                sys.exit(f"board attention: {args.uid} not found")
+            if getattr(args, "json", False):
+                print(json.dumps(item))
+            else:
+                print(f"{item['uid']}  status={item['status']}  kind={item['kind']}  source={item['source_system']}  owner={item['owner']}  priority={item['priority']}")
+                if item.get("subject_key"):
+                    print(f"subject_key: {item['subject_key']}")
+                if item.get("source_ref"):
+                    print(f"source_ref:  {item['source_ref']}")
+                if item.get("due_at"):
+                    print(f"due_at:      {item['due_at']}")
+                print(f"title:       {item['title']}")
+                if item.get("summary"):
+                    print(f"summary:     {item['summary']}")
+                if item.get("payload"):
+                    print(f"payload:     {json.dumps(item['payload'], ensure_ascii=False)}")
+                if item.get("resolution"):
+                    print(f"resolution:  {json.dumps(item['resolution'], ensure_ascii=False)} (by {item.get('resolved_by') or '-'})")
+                if item.get("superseded_by"):
+                    print(f"superseded_by: {item['superseded_by']}")
+            return 0
+
+        if action == "open":
+            owner_val = getattr(args, "owner", None)
+            if not owner_val:
+                owner_val, _, _, _ = detect_meta(getattr(args, "actor", None))
+            actor_val = getattr(args, "actor", None) or owner_val
+            payload_obj = {}
+            if getattr(args, "payload", None):
+                try:
+                    payload_obj = json.loads(args.payload)
+                except ValueError as exc:
+                    sys.exit(f"board attention open: invalid --payload JSON: {exc}")
+            if getattr(args, "url", None):
+                payload_obj["url"] = args.url
+            if getattr(args, "choices", None):
+                payload_obj["choices"] = [c.strip() for c in str(args.choices).split(",") if c.strip()]
+            try:
+                item = attention.open_item(
+                    conn,
+                    title=args.title,
+                    kind=getattr(args, "kind", "question") or "question",
+                    subject_key=getattr(args, "subject_key", "") or "",
+                    owner=owner_val,
+                    source_system=getattr(args, "source", "jolly") or "jolly",
+                    source_ref=getattr(args, "source_ref", "") or "",
+                    priority=getattr(args, "priority", "normal") or "normal",
+                    due_at=getattr(args, "due_at", "") or "",
+                    summary=getattr(args, "summary", "") or "",
+                    payload=payload_obj,
+                    uid=getattr(args, "uid", "") or "",
+                    actor=actor_val,
+                )
+            except (PermissionError, ValueError) as exc:
+                sys.exit(f"board attention open: {exc}")
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            if getattr(args, "json", False):
+                print(json.dumps(item))
+            else:
+                sup = f" (superseded {len(item.get('superseded') or [])})" if item.get("superseded") else ""
+                verb = "opened" if item.get("created") else "updated"
+                print(f"attention {verb}: {item['uid']} [{item['source_system']}/{item['kind']}] {item['title']}{sup}")
+            return 0
+
+        if action == "update":
+            actor_val = getattr(args, "actor", None)
+            if not actor_val:
+                actor_val, _, _, _ = detect_meta(None)
+            payload_val = None
+            if getattr(args, "payload", None) is not None:
+                try:
+                    payload_val = json.loads(args.payload)
+                except ValueError as exc:
+                    sys.exit(f"board attention update: invalid --payload JSON: {exc}")
+            try:
+                item = attention.update_item(
+                    conn,
+                    args.uid,
+                    actor=actor_val,
+                    title=getattr(args, "title", None),
+                    summary=getattr(args, "summary", None),
+                    priority=getattr(args, "priority", None),
+                    due_at=getattr(args, "due_at", None),
+                    kind=getattr(args, "kind", None),
+                    payload=payload_val,
+                )
+            except (PermissionError, KeyError, ValueError) as exc:
+                sys.exit(f"board attention update: {exc}")
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            print(json.dumps(item) if getattr(args, "json", False) else f"attention updated: {item['uid']} {item['title']}")
+            return 0
+
+        if action == "withdraw":
+            actor_val = getattr(args, "actor", None)
+            if not actor_val:
+                actor_val, _, _, _ = detect_meta(None)
+            try:
+                item = attention.withdraw_item(
+                    conn,
+                    args.uid,
+                    actor=actor_val,
+                    reason=getattr(args, "reason", "") or "",
+                )
+            except (PermissionError, KeyError, ValueError) as exc:
+                sys.exit(f"board attention withdraw: {exc}")
+            if item.get("source_system") == "continuo.fm":
+                with contextlib.suppress(Exception):
+                    attention.push_resolution_to_continuo(item, answer=getattr(args, "reason", "") or "", action="withdraw")
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            print(json.dumps(item) if getattr(args, "json", False) else f"attention withdrawn: {item['uid']}")
+            return 0
+
+        if action == "resolve":
+            actor_val = getattr(args, "actor", None) or "ben"
+            answer_val = getattr(args, "answer", "") or ""
+            choice_val = getattr(args, "choice", "") or ""
+            try:
+                item = attention.resolve_item(
+                    conn,
+                    args.uid,
+                    actor=actor_val,
+                    answer=answer_val,
+                    choice=choice_val,
+                )
+            except (PermissionError, KeyError, ValueError) as exc:
+                sys.exit(f"board attention resolve: {exc}")
+            if item.get("source_system") == "continuo.fm":
+                with contextlib.suppress(Exception):
+                    attention.push_resolution_to_continuo(item, answer=answer_val, choice=choice_val, action="resolve")
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            print(json.dumps(item) if getattr(args, "json", False) else f"attention answered: {item['uid']}")
+            return 0
+
+        if action == "sync-source":
+            raw_in = Path(args.file).read_text(encoding="utf-8") if getattr(args, "file", None) else sys.stdin.read()
+            try:
+                parsed = json.loads(raw_in or "[]")
+            except ValueError as exc:
+                sys.exit(f"board attention sync-source: invalid JSON input: {exc}")
+            items_in = parsed.get("items", []) if isinstance(parsed, dict) else parsed
+            if not isinstance(items_in, list):
+                sys.exit("board attention sync-source: expected JSON array or {items: [...]}")
+            res = attention.sync_source(
+                conn,
+                source_system=args.source,
+                items=items_in,
+                default_owner=getattr(args, "owner", "") or args.source,
+                prune_missing=bool(getattr(args, "prune_missing", False)),
+            )
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            print(json.dumps(res) if getattr(args, "json", False) else f"sync-source [{res['source_system']}]: opened={res['opened']} updated={res['updated']} withdrawn={res['withdrawn']}")
+            return 0
+
+        if action == "sync-external":
+            want_all = bool(getattr(args, "all", False)) or not any((
+                getattr(args, "continuo", False),
+                getattr(args, "tournee", False),
+                getattr(args, "manager", False),
+            ))
+            out: dict = {"ok": True}
+            if want_all or getattr(args, "continuo", False):
+                out["continuo.fm"] = attention.sync_from_continuo(conn)
+            if want_all or getattr(args, "tournee", False):
+                out["tournee"] = attention.sync_tournee(conn)
+            if want_all or getattr(args, "manager", False):
+                out["manager"] = attention.sync_manager(conn)
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            if getattr(args, "json", False):
+                print(json.dumps(out))
+            else:
+                for k, v in out.items():
+                    if k == "ok":
+                        continue
+                    if isinstance(v, dict) and v.get("ok"):
+                        print(f"sync-external [{k}]: opened={v.get('opened', 0)} updated={v.get('updated', 0)} withdrawn={v.get('withdrawn', 0)}")
+                    else:
+                        print(f"sync-external [{k}]: {v}")
+            return 0
+
+        if action == "backfill-posts":
+            res = attention.backfill_from_posts(
+                conn,
+                stale_before=getattr(args, "stale_before", "2026-12-25T00:00:00Z") or "2026-12-25T00:00:00Z",
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+            if not getattr(args, "dry_run", False):
+                refresh_html_snapshot(conn)
+                trigger_bg_sync()
+            if getattr(args, "json", False):
+                print(json.dumps(res))
+            else:
+                verb = "would clean" if res["dry_run"] else "cleaned"
+                print(f"backfill-posts: {verb} {res['cleaned_count']} stale, opened {res['opened_count']} live, {len(res['already_tracked'])} already tracked")
+            return 0
+
+        sys.exit(f"board attention: unknown action {action!r}")
+    finally:
+        conn.close()
+
+
 def cmd_review_sync(args) -> int:
     conn = connect()
     try:
@@ -9131,6 +9420,15 @@ def cmd_share(args) -> int:
         ar = insert_attachment(conn, row["id"], staged)
     att = row_to_dict(ar)
     att["files"] = json.loads(att.pop("files_json", "[]") or "[]")
+    with contextlib.suppress(PermissionError, ValueError):
+        attention.open_from_post(
+            conn,
+            row,
+            attachments=[att],
+            subject_key=str(getattr(args, "subject_key", "") or ""),
+            priority=str(getattr(args, "priority", "normal") or "normal"),
+            due_at=str(getattr(args, "due_at", "") or ""),
+        )
     html_out = refresh_html_snapshot(conn, force=True)
     trigger_bg_sync()
     has_audio_att = any(
@@ -9845,6 +10143,9 @@ def cmd_set_status(args, new_status: str) -> int:
         reply_id = row["id"]
     with conn:
         conn.execute("UPDATE posts SET status = ?, updated_at = ? WHERE thread_id = ?", (new_status, now_utc(), tid))
+    if new_status in ("resolved", "archived"):
+        res_actor = getattr(args, "author", None) or "ben"
+        attention.resolve_for_thread(conn, tid, actor=res_actor, reason=note or new_status)
     refresh_html_snapshot(conn)
     trigger_bg_sync()
     print(json.dumps({"thread_id": tid, "status": new_status, "reply_id": reply_id}) if args.json else f"thread #{tid} -> {new_status}" + (f" (note #{reply_id})" if reply_id else ""))
@@ -10181,6 +10482,10 @@ def cmd_hook(args) -> int:
             if event == "SessionStart" and session_id:
                 if (parent_ben := format_parent_ben_sot(conn, session_id)):
                     notices.insert(0, parent_ben)
+            if event == "SessionStart":
+                with contextlib.suppress(sqlite3.Error):
+                    if (plate_notice := attention.format_session_plate_hook(conn)):
+                        notices.append(plate_notice)
             max_id = (conn.execute("SELECT MAX(arrived) FROM posts").fetchone()[0] or 0)
             last_seen = int(seen.get("last_checked_id") or 0)
             if max_id > last_seen:
@@ -10398,6 +10703,8 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
             lines.append(json.dumps({"kind": "watchdog_run", **row_to_dict(r)}))
         for r in conn.execute("SELECT * FROM worker_net_resumes ORDER BY updated_at DESC LIMIT 200"):
             lines.append(json.dumps({"kind": "worker_net_resume", **row_to_dict(r)}))
+    for rec in attention.export_attention_rows(conn):
+        lines.append(json.dumps(rec))
     bpath = broadcast_path()
     if bpath.exists():
         with contextlib.suppress(OSError, ValueError):
@@ -10409,7 +10716,7 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
 
 def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
     me, remote_host, req_since = local_host(), None, None
-    buckets: dict[str, list[dict]] = {k: [] for k in ("board", "post", "attachment", "presence", "name", "setting", "order", "host_state", "remote_action", "ci_project", "ci_run", "ci_stage_result", "watchdog_run", "worker_net_resume")}
+    buckets: dict[str, list[dict]] = {k: [] for k in ("board", "post", "attachment", "presence", "name", "setting", "order", "host_state", "remote_action", "ci_project", "ci_run", "ci_stage_result", "watchdog_run", "worker_net_resume", "attention_item")}
     bcast_in = None
     for line in text.splitlines():
         if not line.strip():
@@ -10830,6 +11137,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             str(wnr.get("updated_at") or now_utc()),
                         ),
                     )
+                if buckets["attention_item"]:
+                    attention.import_attention_rows(conn, buckets["attention_item"])
 
                 if remote_host and not _is_local_host(remote_host):
                     conn.execute("DELETE FROM presence WHERE host = ?", (remote_host,))
@@ -11188,6 +11497,7 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
         "limits": {k: {"value": limit(conn, k), "original": o, "min": lo, "max": hi} for k, (o, lo, hi) in LIMITS.items()},
         "computers": computer_names(conn),
         "waiting": [r["id"] for r in waiting_for_ben(conn)],
+        "attention": attention.list_items(conn, status="open", limit=200),
     }
 
 
@@ -11739,6 +12049,21 @@ def cmd_serve(args) -> int:
                     workers = merged_workers(c, local_workers=local_w)
                     self.send_bytes(200, "application/json", json.dumps({"orders": enrich_orders_with_est_eta(c, list_orders(c, include_all="all=1" in u.query, reconcile=True), workers=workers)}).encode())
                 return
+            if path_only == "/api/attention":
+                from urllib.parse import parse_qs
+                qs = parse_qs(u.query)
+                st_f = (qs.get("status") or ["open"])[0]
+                kind_f = (qs.get("kind") or [None])[0]
+                src_f = (qs.get("source") or [None])[0]
+                own_f = (qs.get("owner") or [None])[0]
+                with contextlib.closing(connect(readonly=True)) as c:
+                    items = attention.list_items(c, status=st_f, kind=kind_f, source_system=src_f, owner=own_f, limit=200)
+                by_src: dict[str, int] = {}
+                for it in items:
+                    if it.get("status") == "open":
+                        by_src[it["source_system"]] = by_src.get(it["source_system"], 0) + 1
+                self.send_bytes(200, "application/json", json.dumps({"items": items, "count": len(items), "by_source": by_src}).encode())
+                return
             if path_only == "/api/ci":
                 with contextlib.closing(connect(readonly=True)) as c:
                     self.send_bytes(200, "application/json", json.dumps(_build_ci_state(c, include_live=True)).encode())
@@ -11779,11 +12104,50 @@ def cmd_serve(args) -> int:
                     self.send_bytes(404, "text/plain", b"not found")
 
         def do_POST(self):
+            path_only = urlsplit(self.path).path
+            if path_only == "/api/attention/events":
+                raw_bytes = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                sig = (self.headers.get("X-Continuo-Signature") or "").strip()
+                cfg = continuo_review.load_config()
+                secret = str(cfg.get("webhook_secret") or "").strip()
+                is_front_bridge = (self.headers.get("User-Agent") == "board" and self.client_ip() in ("127.0.0.1", "::1", "::ffff:127.0.0.1"))
+                if sig:
+                    if not secret or not attention.verify_continuo_signature(raw_bytes, sig, secret):
+                        self.send_bytes(403, "application/json", b'{"error":"invalid signature"}')
+                        return
+                elif secret and not is_front_bridge:
+                    self.send_bytes(403, "application/json", b'{"error":"missing signature"}')
+                    return
+                try:
+                    ev_data = json.loads(raw_bytes.decode("utf-8") or "{}")
+                except ValueError:
+                    self.send_bytes(400, "application/json", b'{"error":"invalid json"}')
+                    return
+                if not isinstance(ev_data, dict):
+                    self.send_bytes(400, "application/json", b'{"error":"invalid payload"}')
+                    return
+                ev_type = str(ev_data.get("event_type") or self.headers.get("X-Continuo-Event") or "").strip()
+                item_obj = ev_data.get("item")
+                if not ev_type or not isinstance(item_obj, dict):
+                    self.send_bytes(400, "application/json", b'{"error":"event_type and item are required"}')
+                    return
+                try:
+                    with contextlib.closing(connect()) as c:
+                        res = attention.apply_continuo_event(
+                            c,
+                            event_type=ev_type,
+                            item=item_obj,
+                            resolution=ev_data.get("resolution") if isinstance(ev_data.get("resolution"), dict) else None,
+                        )
+                        threading.Thread(target=lambda: (refresh_html_snapshot(connect()), trigger_bg_sync()), daemon=True).start()
+                    self.send_bytes(200, "application/json", json.dumps(res).encode())
+                except (PermissionError, ValueError) as exc:
+                    self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
+                return
             if not self.known_name() or not from_own_page(self):
                 self.close_connection = True
                 self.send_bytes(403, "application/json", b'{"error":"not from this page"}')
                 return
-            path_only = urlsplit(self.path).path
             self.note_activity(path_only, force_interactive=True)
             if (m := re.fullmatch(r"/api/simq/(priority|due|rm|slots)", path_only)):
                 try:
@@ -12090,8 +12454,111 @@ def cmd_serve(args) -> int:
                                 "INSERT OR IGNORE INTO external_replies (external_id, post_id, source, created_at) VALUES (?, ?, ?, ?)",
                                 (ext_reply_id, int(row["id"]), source_in or "continuo", now_utc()),
                             )
+                    if author_in.lower() == "ben":
+                        attention.resolve_for_ben_reply(
+                            conn,
+                            parent_id=data.get("reply"),
+                            thread_id=row["thread_id"],
+                            reply_post_id=row["id"],
+                            body=body_in,
+                        )
+                    else:
+                        with contextlib.suppress(PermissionError, ValueError):
+                            attention.open_from_post(conn, row)
                     self.send_bytes(200, "application/json", json.dumps(row_to_dict(row)).encode())
                     threading.Thread(target=lambda: (refresh_html_snapshot(connect()), trigger_bg_sync()), daemon=True).start()
+                elif path_only == "/api/attention":
+                    try:
+                        item = attention.open_item(
+                            conn,
+                            title=str(data.get("title") or ""),
+                            kind=str(data.get("kind") or "question"),
+                            subject_key=str(data.get("subject_key") or ""),
+                            owner=str(data.get("owner") or data.get("actor") or "jolly"),
+                            source_system=str(data.get("source_system") or "jolly"),
+                            source_ref=str(data.get("source_ref") or ""),
+                            priority=str(data.get("priority") or "normal"),
+                            due_at=str(data.get("due_at") or ""),
+                            summary=str(data.get("summary") or ""),
+                            payload=data.get("payload") if isinstance(data.get("payload"), dict) else {},
+                            uid=str(data.get("uid") or ""),
+                            actor=str(data.get("actor") or data.get("owner") or "jolly"),
+                        )
+                    except PermissionError as exc:
+                        self.send_bytes(403, "application/json", json.dumps({"error": str(exc)}).encode())
+                        return
+                    except ValueError as exc:
+                        self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
+                        return
+                    threading.Thread(target=lambda: (refresh_html_snapshot(connect()), trigger_bg_sync()), daemon=True).start()
+                    self.send_bytes(200, "application/json", json.dumps({"ok": True, "item": item}).encode())
+                elif (am := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/resolve", path_only)):
+                    auid = am.group(1)
+                    answer_txt = str(data.get("answer") or data.get("body") or "").strip()
+                    choice_txt = str(data.get("choice") or "").strip()
+                    actor_in = str(data.get("actor") or "ben").strip() or "ben"
+                    if not answer_txt and not choice_txt:
+                        answer_txt = "Done"
+                    try:
+                        existing_item = attention.get_item(conn, auid)
+                        if not existing_item:
+                            self.send_bytes(404, "application/json", b'{"error":"attention item not found"}')
+                            return
+                        reply_row = None
+                        payload_obj = existing_item.get("payload") or {}
+                        post_id_ref = payload_obj.get("post_id")
+                        if not post_id_ref and str(existing_item.get("source_ref") or "").startswith("post:"):
+                            with contextlib.suppress(ValueError):
+                                post_id_ref = int(str(existing_item["source_ref"]).split(":", 1)[1])
+                        if post_id_ref and (answer_txt or choice_txt) and data.get("post_reply", True):
+                            reply_body = f"[{choice_txt}] {answer_txt}".strip() if (choice_txt and answer_txt and answer_txt.lower() != choice_txt.lower()) else (answer_txt or choice_txt)
+                            with contextlib.suppress(KeyError):
+                                reply_row = create_post_record(
+                                    conn, board=None, title="", body=reply_body, author="ben",
+                                    to=None, tags=None, reply_id=int(post_id_ref), project="web", host=host, session_id="",
+                                )
+                        res_meta = {}
+                        if reply_row:
+                            res_meta["reply_post_id"] = int(reply_row["id"])
+                        item = attention.resolve_item(
+                            conn, auid, actor=actor_in, answer=answer_txt, choice=choice_txt, resolution=res_meta,
+                        )
+                        if reply_row:
+                            attention.resolve_for_ben_reply(
+                                conn, parent_id=int(post_id_ref), thread_id=reply_row["thread_id"], reply_post_id=reply_row["id"], body=reply_row["body"],
+                            )
+                        if item.get("source_system") == "continuo.fm":
+                            threading.Thread(
+                                target=lambda it=item, ans=answer_txt, ch=choice_txt: attention.push_resolution_to_continuo(it, answer=ans, choice=ch, action="resolve"),
+                                daemon=True,
+                            ).start()
+                    except PermissionError as exc:
+                        self.send_bytes(403, "application/json", json.dumps({"error": str(exc)}).encode())
+                        return
+                    except (KeyError, ValueError) as exc:
+                        self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
+                        return
+                    threading.Thread(target=lambda: (refresh_html_snapshot(connect()), trigger_bg_sync()), daemon=True).start()
+                    self.send_bytes(200, "application/json", json.dumps({"ok": True, "item": item, "reply_post": row_to_dict(reply_row) if reply_row else None}).encode())
+                elif (am := re.fullmatch(r"/api/attention/([A-Za-z0-9._-]+)/dismiss", path_only)):
+                    auid = am.group(1)
+                    actor_in = str(data.get("actor") or "ben").strip() or "ben"
+                    reason_in = str(data.get("reason") or "dismissed").strip()
+                    try:
+                        item = attention.withdraw_item(conn, auid, actor=actor_in, reason=reason_in)
+                        if item.get("source_system") == "continuo.fm":
+                            threading.Thread(
+                                target=lambda it=item, rsn=reason_in: attention.push_resolution_to_continuo(it, answer=rsn, action="withdraw"),
+                                daemon=True,
+                            ).start()
+                    except PermissionError as exc:
+                        self.send_bytes(403, "application/json", json.dumps({"error": str(exc)}).encode())
+                        return
+                    except KeyError as exc:
+                        self.send_bytes(404, "application/json", json.dumps({"error": str(exc)}).encode())
+                        return
+                    threading.Thread(target=lambda: (refresh_html_snapshot(connect()), trigger_bg_sync()), daemon=True).start()
+                    self.send_bytes(200, "application/json", json.dumps({"ok": True, "item": item}).encode())
                 elif path_only == "/api/status":
                     pid, st = int(data["id"]), data.get("status", "resolved")
                     if st not in ("open", "resolved", "archived"):
@@ -12104,6 +12571,8 @@ def cmd_serve(args) -> int:
                     tid = target["thread_id"] or target["id"]
                     with conn:
                         conn.execute("UPDATE posts SET status = ?, updated_at = ? WHERE thread_id = ?", (st, now_utc(), tid))
+                    if st in ("resolved", "archived"):
+                        attention.resolve_for_thread(conn, tid, actor="ben", reason=st)
                     refresh_html_snapshot(conn)
                     trigger_bg_sync()
                     self.send_bytes(200, "application/json", json.dumps({"ok": True, "thread_id": tid, "status": st}).encode())
@@ -12413,6 +12882,11 @@ def cmd_serve(args) -> int:
                                 continuo_review.sync_mix_ci_projects(
                                     c2, resolve_audio_fn=_resolve_ci_audio_for_review,
                                 )
+                                with contextlib.suppress(Exception):
+                                    att_res = attention.sync_from_continuo(c2)
+                                    if att_res.get("opened") or att_res.get("updated") or att_res.get("withdrawn") or att_res.get("drained_events"):
+                                        refresh_html_snapshot(c2)
+                                        trigger_bg_sync()
                                 if mix_showcase.has_pending_updates(c2):
                                     trigger_bg_continuo_showcase_sync()
                     tick += 1
@@ -12504,6 +12978,9 @@ def build_parser() -> argparse.ArgumentParser:
         reply_need = p.add_mutually_exclusive_group()
         reply_need.add_argument("--needs-reply", action="store_true", help="mark post as needing Ben's reply")
         reply_need.add_argument("--no-reply", action="store_true", help="mark post as FYI (no reply needed)")
+        p.add_argument("--subject-key", default="", help="attention_items auto-supersede key (e.g. mix:tommy:voice-guitar)")
+        p.add_argument("--priority", choices=attention.VALID_PRIORITIES, default="normal")
+        p.add_argument("--due", dest="due_at", default="", help="optional ISO-8601 deadline")
         p.add_argument("body", nargs="*")
 
     p_share = sub.add_parser("share", aliases=["deliver", "drop"], help="stage into ~/Desktop/From Agents/ and post")
@@ -12522,6 +12999,9 @@ def build_parser() -> argparse.ArgumentParser:
     share_reply_need = p_share.add_mutually_exclusive_group()
     share_reply_need.add_argument("--needs-reply", action="store_true", help="mark share as needing Ben's reply")
     share_reply_need.add_argument("--no-reply", action="store_true", help="mark share as FYI (no reply needed)")
+    p_share.add_argument("--subject-key", default="", help="attention_items auto-supersede key")
+    p_share.add_argument("--priority", choices=attention.VALID_PRIORITIES, default="normal")
+    p_share.add_argument("--due", dest="due_at", default="", help="optional ISO-8601 deadline")
     p_share.add_argument("--json", action="store_true")
 
     p_shares = sub.add_parser("shares", aliases=["files"], help="list recent shared deliverables")
@@ -12963,6 +13443,89 @@ def build_parser() -> argparse.ArgumentParser:
     p_rs.add_argument("--backfill", action="store_true", help="sync all pending chat shares + Mix CI renders and mark answered items done")
     p_rs.add_argument("--pull-replies", action="store_true", help="pull undelivered answers from continuo.fm onto board threads / Mix CI")
     p_rs.add_argument("--json", action="store_true")
+
+    p_att = sub.add_parser("attention", aliases=["plate"], help="canonical attention_items state machine — everything on Ben's plate")
+    asub = p_att.add_subparsers(dest="attention_action")
+    att_ls = asub.add_parser("ls", aliases=["list"], help="list attention items (defaults to all open items on Ben's plate)")
+    att_ls.add_argument("--all", action="store_true", help="include closed/superseded/withdrawn items")
+    att_ls.add_argument("--status", choices=("open", "answered", "superseded", "withdrawn", "expired", "all"), default="open")
+    att_ls.add_argument("--mine", action="store_true", help="filter to items owned by current agent")
+    att_ls.add_argument("--owner", help="filter by owner")
+    att_ls.add_argument("--as", dest="actor", help="actor handle for --mine")
+    att_ls.add_argument("--kind", choices=attention.VALID_KINDS, help="filter by kind")
+    att_ls.add_argument("--source", help="filter by source_system")
+    att_ls.add_argument("--subject-key", help="filter by subject_key")
+    att_ls.add_argument("-n", "--limit", type=int, default=100)
+    att_ls.add_argument("--json", action="store_true")
+
+    att_pl = asub.add_parser("plate", help="one-call compact summary of everything on Ben's plate across all agents/systems")
+    att_pl.add_argument("--compact", action="store_true")
+    att_pl.add_argument("-n", "--limit", type=int, default=50)
+    att_pl.add_argument("--json", action="store_true")
+
+    att_sh = asub.add_parser("show", help="show full details of one attention item")
+    att_sh.add_argument("uid")
+    att_sh.add_argument("--json", action="store_true")
+
+    att_op = asub.add_parser("open", help="open (or supersede by subject_key) an attention item")
+    att_op.add_argument("--title", required=True)
+    att_op.add_argument("--kind", choices=attention.VALID_KINDS, default="question")
+    att_op.add_argument("--subject-key", default="")
+    att_op.add_argument("--summary", default="")
+    att_op.add_argument("--owner", default="")
+    att_op.add_argument("--as", dest="actor", default="")
+    att_op.add_argument("--source", default="jolly")
+    att_op.add_argument("--source-ref", default="")
+    att_op.add_argument("--priority", choices=attention.VALID_PRIORITIES, default="normal")
+    att_op.add_argument("--due", dest="due_at", default="")
+    att_op.add_argument("--url", default="")
+    att_op.add_argument("--choices", default="", help="comma-separated quick choices")
+    att_op.add_argument("--payload", default="", help="JSON object payload")
+    att_op.add_argument("--uid", default="")
+    att_op.add_argument("--json", action="store_true")
+
+    att_up = asub.add_parser("update", help="update an attention item (owner-guarded)")
+    att_up.add_argument("uid")
+    att_up.add_argument("--title", default=None)
+    att_up.add_argument("--summary", default=None)
+    att_up.add_argument("--kind", choices=attention.VALID_KINDS, default=None)
+    att_up.add_argument("--priority", choices=attention.VALID_PRIORITIES, default=None)
+    att_up.add_argument("--due", dest="due_at", default=None)
+    att_up.add_argument("--payload", default=None)
+    att_up.add_argument("--as", dest="actor", default="")
+    att_up.add_argument("--json", action="store_true")
+
+    att_wd = asub.add_parser("withdraw", help="withdraw an attention item (owner-guarded; cannot withdraw another agent's live ask)")
+    att_wd.add_argument("uid")
+    att_wd.add_argument("--reason", default="")
+    att_wd.add_argument("--as", dest="actor", default="")
+    att_wd.add_argument("--json", action="store_true")
+
+    att_rs = asub.add_parser("resolve", help="mark an attention item answered/resolved")
+    att_rs.add_argument("uid")
+    att_rs.add_argument("--answer", default="")
+    att_rs.add_argument("--choice", default="")
+    att_rs.add_argument("--as", dest="actor", default="ben")
+    att_rs.add_argument("--json", action="store_true")
+
+    att_ss = asub.add_parser("sync-source", help="bulk upsert + source-scoped prune for an external source (tournee, manager, continuo.fm, github)")
+    att_ss.add_argument("--source", required=True)
+    att_ss.add_argument("--owner", default="")
+    att_ss.add_argument("--file", default=None, help="JSON file path (defaults to stdin)")
+    att_ss.add_argument("--prune-missing", action="store_true", help="withdraw open items of THIS source absent from the input")
+    att_ss.add_argument("--json", action="store_true")
+
+    att_se = asub.add_parser("sync-external", help="pull open items from continuo.fm, Tournee, and bkazez/manager into attention_items")
+    att_se.add_argument("--continuo", action="store_true")
+    att_se.add_argument("--tournee", action="store_true")
+    att_se.add_argument("--manager", action="store_true")
+    att_se.add_argument("--all", action="store_true")
+    att_se.add_argument("--json", action="store_true")
+
+    att_bf = asub.add_parser("backfill-posts", help="migrate legacy Needs reply posts into attention_items and retire stale Dec 23-24 zombies")
+    att_bf.add_argument("--stale-before", default="2026-12-25T00:00:00Z")
+    att_bf.add_argument("--dry-run", action="store_true")
+    att_bf.add_argument("--json", action="store_true")
     return parser
 
 
@@ -12992,6 +13555,7 @@ def main(argv: list[str] | None = None) -> int:
         "rename": cmd_rename, "sync": cmd_sync, "export": cmd_export, "import": cmd_import,
         "_sync-exchange": cmd_sync_exchange, "_drain-actions": cmd_drain_actions, "_moved": cmd_moved,
         "status": cmd_status, "channels": cmd_status, "sql": cmd_sql, "review-sync": cmd_review_sync, "repair-videos": cmd_repair_videos,
+        "attention": cmd_attention, "plate": lambda a: (setattr(a, "attention_action", getattr(a, "attention_action", None) or "plate") or cmd_attention(a)),
     }
     if args.cmd in dispatch:
         return dispatch[args.cmd](args)
