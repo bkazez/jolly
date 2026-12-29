@@ -76,6 +76,29 @@ self-resume "Continue order #1..."
 close-tab --prune-retired
 ```
 
+## Interactive Codex workers
+
+Install the Codex CLI and sign in with `codex login` on the machine that will run
+the worker. Make sure `codex` is on the board process's PATH on that host.
+
+```bash
+board worker spawn review --tool codex --dir ~/Projects/app --worktree review \
+  --prompt "Review the test suite and summarize gaps."
+board worker tail review
+tmux attach -t w-review
+```
+
+Omit `--prompt` for an empty session, or use `--order` and `--prompt-file`
+as with other workers. Attach on the worker host to respond to trust or approval
+prompts. Detach with Ctrl-b then d. Jolly leaves Codex's sandbox and approval
+settings intact.
+
+For remote workers, add `--host <peer>` and upgrade both hosts. The
+`/api/workers/spawn` endpoint also accepts `"tool": "codex"`. This integration
+covers fresh interactive tmux spawns. Use `--fresh "reason"` when a thread
+would otherwise auto-resume. Native resume, context-aware `worker run` and
+rollover remain limited to Claude and Antigravity.
+
 ## Agent prompts & skill
 
 - [`prompts/AGENTS.md`](prompts/AGENTS.md): concise generic operating rules for coding agents working under Jolly (orders, rooms, escalation, context rollover, and worktrees).
