@@ -67,7 +67,7 @@ import zipfile
 import zlib
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
 
 DEFAULT_DB = Path("~/.local/state/board/board.db").expanduser()
@@ -312,6 +312,12 @@ CREATE TABLE IF NOT EXISTS external_replies (
     created_at   TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS local_share_state (
+    slug         TEXT PRIMARY KEY,
+    status       TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_posts_thread ON posts(thread_id, id);
 CREATE INDEX IF NOT EXISTS idx_posts_channel ON posts(channel, id DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_to ON posts(to_agent, id DESC);
@@ -516,6 +522,80 @@ def teams_host() -> str:
     with contextlib.suppress(OSError):
         return (state_dir() / "teams-on").read_text().strip()
     return ""
+
+
+def is_keeper_host() -> bool:
+    """True when this host is the canonical share keeper (or no remote keeper is configured)."""
+    keeper = teams_host()
+    if not keeper:
+        return True
+    return keeper.lower() == local_host().lower()
+
+
+def should_pull_remote_shares() -> bool:
+    """True when this host pulls missing remote shares during `board sync`.
+    The keeper (`homebase`) always holds canonical copies; non-keeper hosts (laptop)
+    stream `/files/...` on demand from the keeper unless `BOARD_PULL_SHARES=1` is set."""
+    if os.environ.get("BOARD_PULL_SHARES") == "1":
+        return True
+    if os.environ.get("BOARD_PULL_SHARES") == "0":
+        return False
+    return is_keeper_host()
+
+
+def continuo_review_base_url() -> str:
+    """Public continuo.fm review playlist URL for deep links in board.html and CLI output."""
+    cfg = continuo_review.load_config()
+    if not continuo_review.is_enabled(cfg):
+        return ""
+    base = (cfg.get("url") or continuo_review.DEFAULT_CONTINUO_URL).rstrip("/")
+    user = (os.environ.get("BOARD_CONTINUO_USER") or "").strip().strip("/")
+    return f"{base}/{quote(user)}/review" if user else f"{base}/review"
+
+
+def record_local_share_state(conn: sqlite3.Connection, slug: str, status: str) -> None:
+    clean = str(slug or "").strip()
+    if not clean or "/" in clean or clean in (".", ".."):
+        return
+    conn.execute(
+        """INSERT INTO local_share_state (slug, status, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(slug) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at""",
+        (clean, status, now_utc()),
+    )
+
+
+def sync_local_share_state_from_disk(conn: sqlite3.Connection, root_res: Path | None = None) -> dict[str, str]:
+    """Reconcile `local_share_state` with what is actually on disk so any locally deleted
+    share folder becomes a permanent tombstone and is never resurrected by `board sync`."""
+    root = root_res if root_res is not None else share_root()
+    on_disk: set[str] = set()
+    if root.is_dir():
+        with contextlib.suppress(OSError):
+            for entry in root.iterdir():
+                if entry.name in SKIP_NAMES or entry.name.startswith("."):
+                    continue
+                on_disk.add(entry.name)
+    state: dict[str, str] = {
+        str(r["slug"]): str(r["status"])
+        for r in conn.execute("SELECT slug, status FROM local_share_state").fetchall()
+    }
+    ts = now_utc()
+    for slug in on_disk:
+        if state.get(slug) != "present":
+            conn.execute(
+                """INSERT INTO local_share_state (slug, status, updated_at) VALUES (?, 'present', ?)
+                   ON CONFLICT(slug) DO UPDATE SET status = 'present', updated_at = excluded.updated_at""",
+                (slug, ts),
+            )
+            state[slug] = "present"
+    for slug, st in list(state.items()):
+        if st == "present" and slug not in on_disk:
+            conn.execute(
+                "UPDATE local_share_state SET status = 'deleted', updated_at = ? WHERE slug = ?",
+                (ts, slug),
+            )
+            state[slug] = "deleted"
+    return state
 
 
 def atomic_write_json(path: Path, obj: dict) -> None:
@@ -724,7 +804,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
 def connect(readonly: bool = False) -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "ci_projects", "ci_runs", "ci_stage_results", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items"}
     if readonly:
         if not path.exists():
             connect(readonly=False).close()
@@ -1277,6 +1357,8 @@ def insert_attachment(conn: sqlite3.Connection, post_id: int, staged: dict) -> s
         (post_id, staged["slug"], staged["label"], staged["rel_path"], staged["abs_path"],
          staged["kind"], staged["size_bytes"], staged["file_count"], json.dumps(staged["files"]), now_utc()),
     )
+    if (share_root() / staged["slug"]).exists():
+        record_local_share_state(conn, staged["slug"], "present")
     return conn.execute("SELECT * FROM attachments WHERE id = ?", (cur.lastrowid,)).fetchone()
 
 
@@ -1319,7 +1401,17 @@ def open_in_finder(target: Path, reveal: bool = False, *, auto: bool = False) ->
     return True, ""
 
 
+def _is_safe_rel_path(rel_path: str) -> bool:
+    cleaned = unquote(rel_path).lstrip("/")
+    if not cleaned:
+        return True
+    parts = PurePosixPath(cleaned).parts
+    return not any(p in ("..", "") or "\\" in p for p in parts)
+
+
 def resolve_shared_path(rel_path: str) -> Path | None:
+    if not _is_safe_rel_path(rel_path):
+        return None
     root = share_root().resolve()
     cleaned = unquote(rel_path).lstrip("/")
     if not cleaned:
@@ -1341,15 +1433,31 @@ def resolve_shared_path(rel_path: str) -> Path | None:
     return None
 
 
+_KEEPER_PAGE_CACHE: tuple[str, float, str] = ("", 0.0, "")
+
+
 def keeper_page() -> str:
+    global _KEEPER_PAGE_CACHE
     keeper = teams_host()
-    if not keeper or keeper == local_host():
+    if not keeper or _is_local_host(keeper):
         return ""
-    if os.environ.get("BOARD_KEEPER_PAGE"):
-        return os.environ["BOARD_KEEPER_PAGE"]
-    with contextlib.suppress(OSError, ValueError, KeyError, subprocess.SubprocessError):
-        net = json.loads(subprocess.run([shutil.which("tailscale") or "/usr/local/bin/tailscale", "status", "--json"], capture_output=True, timeout=5).stdout)
-        return f"https://{keeper}.{net['MagicDNSSuffix']}"
+    if env_page := os.environ.get("BOARD_KEEPER_PAGE"):
+        return env_page.rstrip("/")
+    now = time.monotonic()
+    if _KEEPER_PAGE_CACHE[0] == keeper and (now - _KEEPER_PAGE_CACHE[1]) < 60.0 and _KEEPER_PAGE_CACHE[2]:
+        return _KEEPER_PAGE_CACHE[2]
+    ts_bin = next(
+        (p for p in (shutil.which("tailscale"), "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale") if p and os.path.isfile(p)),
+        "",
+    )
+    if ts_bin:
+        with contextlib.suppress(OSError, ValueError, KeyError, subprocess.SubprocessError):
+            net = json.loads(subprocess.run([ts_bin, "status", "--json"], capture_output=True, timeout=5).stdout)
+            suffix = (net.get("MagicDNSSuffix") or "").strip().rstrip(".")
+            if suffix:
+                page = f"https://{keeper}.{suffix}"
+                _KEEPER_PAGE_CACHE = (keeper, now, page)
+                return page
     return ""
 
 
@@ -4170,6 +4278,7 @@ def _ci_share_ab(conn: sqlite3.Connection, folder: Path, *, slug: str, room: str
     insert_attachment(conn, int(row["id"]), staged)
     refresh_html_snapshot(conn)
     trigger_bg_sync()
+    trigger_bg_continuo_review_sync(int(row["id"]))
     return int(row["id"])
 
 
@@ -8968,6 +9077,13 @@ def cmd_post(args) -> int:
             )
     refresh_html_snapshot(conn)
     trigger_bg_sync()
+    has_audio_att = any(
+        f.get("kind") == "audio" or Path(str(f.get("name") or "")).suffix.lower() in AUDIO_EXTS
+        for att in atts
+        for f in (att.get("files") or [])
+    )
+    if has_audio_att and continuo_review.should_sync_share(row["to_agent"], row["tags"]):
+        trigger_bg_continuo_review_sync(row["id"])
     if args.json:
         out = row_to_dict(row)
         if atts:
@@ -9514,13 +9630,20 @@ def cmd_share(args) -> int:
     )
     if has_audio_att and continuo_review.should_sync_share(row["to_agent"], row["tags"]):
         trigger_bg_continuo_review_sync(row["id"])
-    if not args.no_open:
+    if getattr(args, "open", False) and not args.no_open:
         open_in_finder(Path(att["abs_path"]), reveal=(att["kind"] != "dir"), auto=True)
+    review_base = continuo_review_base_url() if (has_audio_att and continuo_review.should_sync_share(row["to_agent"], row["tags"])) else ""
+    post_id_val = row["id"]
+    review_link = f"{review_base}?source={quote(f'board:post:{post_id_val}', safe=':')}" if review_base else ""
     if args.json:
-        print(json.dumps({**row_to_dict(row), "attachment": att, "html": str(html_out) if html_out else ""}))
+        out = {**row_to_dict(row), "attachment": att, "html": str(html_out) if html_out else ""}
+        if review_link:
+            out["review_url"] = review_link
+        print(json.dumps(out))
     else:
         meta = f"{att['file_count']} {'file' if att['file_count'] == 1 else 'files'}, {human_size(att['size_bytes'])}"
-        print(f"shared #{row['id']} [#{row['channel']}] -> From Agents/{att['rel_path']} ({meta})")
+        suffix = f" | review: {review_link}" if review_link else ""
+        print(f"shared #{row['id']} [#{row['channel']}] -> From Agents/{att['rel_path']} ({meta}){suffix}")
     return 0
 
 
@@ -9804,15 +9927,16 @@ def cmd_drain_actions(args) -> int:
 
 def cmd_tidy(args) -> int:
     keeper = teams_host()
-    if not keeper or keeper == local_host():
+    if not keeper or _is_local_host(keeper):
         print("board: the files are kept on this Mac")
         return 0
     if not peer_reachable(keeper):
         print(f"board: {keeper} cannot be reached, so nothing is removed")
         return 0
-    conn = connect(readonly=True)
+    conn = connect(readonly=bool(args.dry_run))
     kept_at = os.environ.get("BOARD_PEER_SHARE") or f"{keeper}:Desktop/From Agents/"
     rsync = ["rsync", "-rs", "-e", "ssh -o ConnectTimeout=5 -o BatchMode=yes"]
+    clean_all = bool(getattr(args, "all", False))
     for item in sorted(share_root().iterdir()) if share_root().is_dir() else ():
         if item.name in SKIP_NAMES or item.name.startswith("."):
             continue
@@ -9822,9 +9946,9 @@ def cmd_tidy(args) -> int:
         ).fetchall()
         age = min((post_age_seconds(p["shared"]) for p in posts), default=time.time() - item.stat().st_mtime)
         done = bool(posts) and all(p["status"] != "open" or ((p["his"] or "") > p["shared"] and post_age_seconds(p["his"]) > SHARE_DONE_SECONDS) for p in posts)
-        if not done and age < SHARE_OLD_SECONDS:
+        if not clean_all and not done and age < SHARE_OLD_SECONDS:
             continue
-        why = "he has answered it" if done else "it is old"
+        why = "verified on " + keeper if clean_all else ("he has answered it" if done else "it is old")
         if args.dry_run:
             print(f"would remove {item.name}: {why}")
             continue
@@ -9834,7 +9958,12 @@ def cmd_tidy(args) -> int:
             print(f"kept {item.name}: {keeper} does not hold the same files")
             continue
         binned = subprocess.run(["trash", str(item)], capture_output=True, text=True)
-        print(f"in the Trash: {item.name} ({why})" if not binned.returncode else f"kept {item.name}: {binned.stderr.strip()}")
+        if not binned.returncode:
+            with conn:
+                record_local_share_state(conn, item.name, "deleted")
+            print(f"in the Trash: {item.name} ({why})")
+        else:
+            print(f"kept {item.name}: {binned.stderr.strip()}")
     return 0
 
 
@@ -10157,6 +10286,13 @@ def cmd_forward(args) -> int:
     )
     refresh_html_snapshot(conn)
     trigger_bg_sync()
+    has_audio_att = any(
+        f.get("kind") == "audio" or Path(str(f.get("name") or "")).suffix.lower() in AUDIO_EXTS
+        for att in atts
+        for f in (att.get("files") or [])
+    )
+    if has_audio_att and continuo_review.should_sync_share(row["to_agent"], row["tags"]):
+        trigger_bg_continuo_review_sync(row["id"])
     if args.json:
         print(json.dumps({**row_to_dict(posted), "forwarded_ids": [int(r["id"]) for r in rows], "forwarded_chat_ids": [int(m["id"]) for m in chat_msgs if m.get("id")], "forwarded_chat_count": len(chat_msgs)}))
     else:
@@ -10882,6 +11018,9 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                     added_posts += 1
 
                 root_res = share_root()
+                local_share_map = sync_local_share_state_from_disk(conn, root_res)
+                pull_shares = should_pull_remote_shares()
+                respect_tombstones = not is_keeper_host()
                 for a in buckets["attachment"]:
                     pid, rel = uid_to_id.get(a.get("post_uid") or ""), a.get("rel_path") or ""
                     if not pid or not rel:
@@ -10918,8 +11057,19 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                     has_all = (root_res / slug).exists() and all(
                         (root_res / f["rel"]).exists() for f in files if isinstance(f, dict) and f.get("rel")
                     )
-                    if slug and not has_all and slug not in missing_slugs:
-                        missing_slugs.append(slug)
+                    if slug and has_all:
+                        if local_share_map.get(slug) != "present":
+                            record_local_share_state(conn, slug, "present")
+                            local_share_map[slug] = "present"
+                    elif slug:
+                        # Non-keeper hosts (laptop) stream /files/... from homebase instead of mirroring;
+                        # even when BOARD_PULL_SHARES=1 is enabled on a non-keeper, tombstoned deletions never resurrect.
+                        if respect_tombstones and local_share_map.get(slug) in ("deleted", "present"):
+                            if local_share_map.get(slug) != "deleted" and not (root_res / slug).exists():
+                                record_local_share_state(conn, slug, "deleted")
+                                local_share_map[slug] = "deleted"
+                        elif pull_shares and slug not in missing_slugs:
+                            missing_slugs.append(slug)
 
                 for o in buckets["order"]:
                     o_host = str(o.get("host") or remote_host or "").strip()
@@ -11286,6 +11436,50 @@ def _try_rsync_lock():
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+def _offload_verified_audio_shares(conn: sqlite3.Connection, peer: str, peer_share: str, root: Path, *, min_age_seconds: float = 180.0) -> list[str]:
+    """On non-keeper hosts (laptop), remove redundant local audio share folders once the keeper
+    holds byte-identical files and background continuo.fm upload has had time to finish."""
+    if is_keeper_host() or not root.is_dir():
+        return []
+    rsync_check = ["rsync", "-rs", "-cn", "--itemize-changes"]
+    if ":" in peer_share:
+        rsync_check += ["-e", "ssh -o ConnectTimeout=3 -o BatchMode=yes"]
+    removed: list[str] = []
+    for item in sorted(root.iterdir()):
+        if item.name in SKIP_NAMES or item.name.startswith("."):
+            continue
+        rows = conn.execute(
+            "SELECT files_json, created_at FROM attachments WHERE slug = ?",
+            (item.name,),
+        ).fetchall()
+        if not rows:
+            continue
+        # Only auto-offload audio-only shares (keep non-audio deliverables unless tidied manually).
+        files_all: list[dict] = []
+        for r in rows:
+            with contextlib.suppress(ValueError, TypeError):
+                files_all.extend(json.loads(r["files_json"] or "[]"))
+        if not files_all or not all(
+            isinstance(f, dict) and (f.get("kind") == "audio" or Path(str(f.get("name") or "")).suffix.lower() in AUDIO_EXTS)
+            for f in files_all
+        ):
+            continue
+        age = min((post_age_seconds(r["created_at"]) for r in rows), default=0.0)
+        if age < min_age_seconds:
+            continue
+        with contextlib.suppress(subprocess.SubprocessError, OSError):
+            differs = subprocess.run([*rsync_check, str(item), f"{peer_share}/"], capture_output=True, text=True, timeout=15.0)
+            if differs.returncode == 0 and not differs.stdout.strip():
+                if item.is_dir():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink(missing_ok=True)
+                with conn:
+                    record_local_share_state(conn, item.name, "deleted")
+                removed.append(item.name)
+    return removed
+
+
 def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = None) -> dict | None:
     if not peer_reachable(peer):
         return None
@@ -11330,7 +11524,7 @@ def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = No
         last = res.stdout.strip().splitlines()[-1:]
         wanted = json.loads(last[0]).get("slugs", []) if last and '"missing"' in last[0][:20] else []
         ours = [str(root / slug) for slug in wanted if "/" not in slug and slug not in (".", "..") and (root / slug).exists()]
-        missing = stats.get("missing_slugs") or []
+        missing = (stats.get("missing_slugs") or []) if should_pull_remote_shares() else []
         if ours or missing:
             with _try_rsync_lock() as got_lock:
                 if got_lock:
@@ -11338,10 +11532,30 @@ def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = No
                         subprocess.run([*rsync_base, *ours, f"{peer_share}/"], capture_output=True, timeout=max(timeout, 120.0))
                     if missing:
                         root.mkdir(parents=True, exist_ok=True)
+                        tombstoned = (
+                            {
+                                str(r["slug"])
+                                for r in conn.execute("SELECT slug FROM local_share_state WHERE status = 'deleted'").fetchall()
+                            }
+                            if not is_keeper_host()
+                            else set()
+                        )
+                        pulled_any = False
                         for slug in missing:
-                            if "/" not in slug and slug not in (".", ".."):
-                                subprocess.run([*rsync_base, f"{peer_share}/{slug}", str(root) + "/"], capture_output=True, timeout=max(timeout, 30.0))
-                        refresh_html_snapshot(conn)
+                            if "/" not in slug and slug not in (".", "..") and slug not in tombstoned:
+                                r_pull = subprocess.run([*rsync_base, f"{peer_share}/{slug}", str(root) + "/"], capture_output=True, timeout=max(timeout, 30.0))
+                                if r_pull.returncode == 0 and (root / slug).exists():
+                                    with conn:
+                                        record_local_share_state(conn, slug, "present")
+                                    pulled_any = True
+                        if pulled_any:
+                            refresh_html_snapshot(conn)
+                    if not is_keeper_host():
+                        _offload_verified_audio_shares(conn, peer, peer_share, root)
+        elif not is_keeper_host():
+            with _try_rsync_lock() as got_lock:
+                if got_lock:
+                    _offload_verified_audio_shares(conn, peer, peer_share, root)
         return stats
 
 
@@ -11559,6 +11773,8 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
         "version": db_version_token(),
         "page": format(zlib.crc32(b"".join(p.read_bytes() for p in (TEMPLATE_PATH, *PAGE_SCRIPTS.values()))), "x"),
         "share_dir": str(share_root()),
+        "is_keeper": is_keeper_host(),
+        "continuo_review_url": continuo_review_base_url(),
         "projects": list_project_repos(),
         "boards": boards,
         "removed": [r["name"] for r in conn.execute("SELECT name FROM boards WHERE archived = 1 ORDER BY name")],
@@ -12019,14 +12235,46 @@ def cmd_serve(args) -> int:
             send_file(self, aud, {"Cache-Control": "private, max-age=86400"}, head_only=head_only)
 
         def send_shared_file(self, rel_path: str, query: str = "", *, head_only: bool = False):
+            if not _is_safe_rel_path(rel_path):
+                self.send_bytes(404, "text/plain", b"" if head_only else b"not found")
+                return
             target = resolve_shared_path(rel_path)
             if not target and (page := keeper_page()):
-                self.send_response(302)
                 qs = f"?{query}" if query else ""
-                self.send_header("Location", f"{page}/files{rel_path}{qs}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
+                upstream = f"{page}/files{rel_path}{qs}"
+                fwd_headers = {"User-Agent": "board-proxy"}
+                for hdr in ("Range", "If-Range", "If-None-Match", "If-Modified-Since"):
+                    if val := self.headers.get(hdr):
+                        fwd_headers[hdr] = val
+                req = urllib.request.Request(upstream, headers=fwd_headers, method="HEAD" if head_only else "GET")
+                try:
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        self.send_response(resp.status)
+                        for hdr in ("Content-Type", "Content-Length", "Accept-Ranges", "Content-Range", "Cache-Control", "ETag", "Last-Modified", "Content-Disposition"):
+                            val = resp.headers.get(hdr)
+                            if val is not None:
+                                self.send_header(hdr, val)
+                        self.end_headers()
+                        if not head_only:
+                            while chunk := resp.read(65536):
+                                self.wfile.write(chunk)
+                        return
+                except urllib.error.HTTPError as err:
+                    body = b"" if head_only else err.read()
+                    ctype = err.headers.get("Content-Type", "text/plain")
+                    extra = {}
+                    for hdr in ("Content-Range", "Accept-Ranges", "Cache-Control"):
+                        val = err.headers.get(hdr)
+                        if val is not None:
+                            extra[hdr] = val
+                    self.send_bytes(err.code, ctype, body, extra)
+                    return
+                except (urllib.error.URLError, OSError, TimeoutError):
+                    self.send_response(302)
+                    self.send_header("Location", upstream)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
             if not target:
                 self.send_bytes(404, "text/plain", b"" if head_only else b"not found")
                 return
@@ -13098,7 +13346,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_share.add_argument("--to")
     p_share.add_argument("--tags")
     p_share.add_argument("-r", "--reply", type=int)
-    p_share.add_argument("--no-open", action="store_true")
+    p_share.add_argument("--open", action="store_true", help="reveal staged files in Finder")
+    p_share.add_argument("--no-open", action="store_true", help="do not open in Finder (default)")
     p_share.add_argument("--no-wake", action="store_true")
     share_reply_need = p_share.add_mutually_exclusive_group()
     share_reply_need.add_argument("--needs-reply", action="store_true", help="mark share as needing Ben's reply")
@@ -13337,8 +13586,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_setting.add_argument("value", nargs="?")
     p_setting.add_argument("--json", action="store_true")
 
-    p_tidy = sub.add_parser("tidy", help="clean old shared files on non-keeper Macs")
+    p_tidy = sub.add_parser("tidy", help="clean shared files already verified on the keeper Mac")
     p_tidy.add_argument("--dry-run", action="store_true")
+    p_tidy.add_argument("--all", action="store_true", help="remove all local copies verified on the keeper Mac")
 
     p_tt = sub.add_parser("tidy-tabs", help="inspect or prune stray retired iTerm2 agent tabs (locally or on --host)")
     p_tt.add_argument("--list", action="store_true", help="list all open iTerm2 tabs with verdict, idle state, path, and screen tail")

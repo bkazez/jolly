@@ -3456,12 +3456,20 @@ function renderAttachmentFiles(files, asked = [], postId = 0) {
 
 function renderAttachments(atts, asked, postId) {
   if (!atts || !atts.length) return '';
-  const showFinder = canUseFinder();
+  const showFinder = canUseFinder() && DATA.is_keeper !== false;
+  const reviewBase = String(DATA.continuo_review_url || '').trim();
   return `<div class="att-list">${atts.map((a) => {
     const href = fileHref(a.rel_path);
     const meta = `${a.file_count} ${a.file_count === 1 ? 'file' : 'files'} · ${humanSize(a.size_bytes)}`;
     const displayPath = `~/Desktop/From Agents/${a.rel_path}`;
     const files = a.files || [];
+    const hasAudio = files.some((f) => f.kind === 'audio' || /\.(wav|flac|aiff?|mp3|m4a|aac|ogg|opus)$/i.test(f.name || ''));
+    const reviewHref = (hasAudio && reviewBase && postId)
+      ? `${reviewBase}?source=${encodeURIComponent(`board:post:${postId}`)}`
+      : '';
+    const reviewBtn = reviewHref
+      ? `<a class="btn" href="${esc(reviewHref)}" target="_blank" rel="noopener noreferrer">Review on Continuo ↗</a>`
+      : '';
     const primaryFile = a.kind !== 'dir'
       ? { rel: a.rel_path, name: String(a.rel_path || '').split('/').pop() || 'download' }
       : (files.find((f) => !f.web_preview_for && !/\.web\.mp4$/i.test(f.name || '')) || files[0] || null);
@@ -3474,13 +3482,14 @@ function renderAttachments(atts, asked, postId) {
     return `<div class="att-block">
       <div class="att-head">
         <div class="att-info">
-          <a class="att-path" href="${href}" target="_blank">From Agents/${esc(a.rel_path)}</a>
+          <a class="att-path" href="${href}" target="_blank">${esc(a.label || a.rel_path)}</a>
           <span class="dim">${esc(meta)}</span>
         </div>
         <div class="att-actions">
+          ${reviewBtn}
           <a class="btn" href="${href}" target="_blank">Open</a>
           ${locBtn}
-          <button type="button" class="btn" data-copy-path="${esc(displayPath)}">Copy path</button>
+          ${showFinder ? `<button type="button" class="btn" data-copy-path="${esc(displayPath)}">Copy path</button>` : ''}
         </div>
       </div>
       ${inner}
@@ -6143,8 +6152,13 @@ function renderCi() {
           : ((!isPending && st === 'fail' && owner && owner.order_id)
             ? `<button type="button" class="simq-btn" data-ci-owner="${esc(slug)}" data-ci-open-order="${esc(owner.order_id)}">Order #${esc(owner.order_id)} →</button>`
             : '');
+        const reviewBase = String(DATA.continuo_review_url || '').trim();
+        const reviewCiBtn = (reviewBase && audioUrl)
+          ? `<a class="simq-btn" href="${esc(`${reviewBase}?source=${encodeURIComponent(`mix-ci:${slug}`)}`)}" target="_blank" rel="noopener noreferrer">Review on Continuo ↗</a>`
+          : '';
         const actionsInner = `<button type="button" class="simq-btn" data-ci-run="${esc(slug)}" data-ci-stage="${esc(p.stage)}"${ciUi.busy || isPending || st === 'running' ? ' disabled' : ''}>Run stage ${esc(p.stage)}</button>`
           + (nextStage ? `<button type="button" class="simq-btn" data-ci-advance="${esc(slug)}" data-ci-to="${esc(nextStage)}"${ciUi.busy || !canAdvance ? ' disabled' : ''}>Promote → ${esc(nextStage)}</button>` : '')
+          + reviewCiBtn
           + (p.stage === 'c' && hasDeliver ? `<button type="button" class="simq-btn simq-primary" data-ci-deliver="${esc(slug)}"${ciUi.busy || !canDeliver ? ' disabled' : ''}>Deliver → continuo.fm</button>` : '')
           + ownerBtnHtml
           + (canFix && !latestRun?.fix_order_id ? `<button type="button" class="simq-btn simq-danger" data-ci-fix="${esc(p.last_run_uid)}"${ciUi.busy ? ' disabled' : ''}>Dispatch fix</button>` : '');

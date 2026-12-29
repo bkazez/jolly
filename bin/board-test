@@ -6544,4 +6544,222 @@ with tempfile.TemporaryDirectory() as ci_guard_tmp:
           and r_ok_override.returncode == 0 and "[ci-override: Includes manual non-CI follow-up]" in ov_obj.get("note", ""),
           {"ov": ov_obj})
 
+# 33. Stop state/board/shared resurrection on non-keeper laptop, tombstones, transparent /files proxy & attach continuo sync (#7034)
+with tempfile.TemporaryDirectory() as s7034_tmp:
+    s7034_root = Path(s7034_tmp)
+    hb_dir = s7034_root / "homebase"
+    lap_dir = s7034_root / "laptop"
+    hb_share = hb_dir / "shared"
+    lap_share = lap_dir / "shared"
+    hb_share.mkdir(parents=True)
+    lap_share.mkdir(parents=True)
+    (hb_dir / "teams-on").write_text("homebase\n")
+    (lap_dir / "teams-on").write_text("homebase\n")
+
+    hb_env = {
+        **os.environ,
+        "BOARD_DB": str(hb_dir / "board.db"),
+        "BOARD_SHARE_DIR": str(hb_share),
+        "BOARD_HOST": "homebase",
+        "BOARD_NO_SYNC": "1",
+        "BOARD_NO_TMUX": "1",
+        "BOARD_NO_AUTO_CI": "1",
+        "BOARD_NO_CONTINUO": "1",
+        "JOLLY_NO_CONFIG": "1",
+    }
+    lap_env = {
+        **os.environ,
+        "BOARD_DB": str(lap_dir / "board.db"),
+        "BOARD_SHARE_DIR": str(lap_share),
+        "BOARD_HOST": "laptop",
+        "BOARD_NO_SYNC": "1",
+        "BOARD_NO_TMUX": "1",
+        "BOARD_NO_AUTO_CI": "1",
+        "BOARD_NO_CONTINUO": "1",
+        "JOLLY_NO_CONFIG": "1",
+    }
+
+    def _mk_wav(p: Path, payload_byte: bytes = b"\x22") -> None:
+        p.write_bytes(b"RIFF" + (4096).to_bytes(4, "little") + b"WAVEfmt " + payload_byte * 4088)
+
+    wav_a = s7034_root / "01-warm-hall.wav"
+    _mk_wav(wav_a, b"\x33")
+    sh_hb = json.loads(run(
+        hb_env, "share", str(wav_a), "-b", "continuo", "--from", "mix-bot", "--to", "ben",
+        "--not-a-mix", "test audio clip", "--json", "-m", "@ben Listen at 0:00.1",
+    ).stdout)
+    hb_slug = sh_hb["attachment"]["slug"]
+    hb_rel = sh_hb["attachment"]["rel_path"]
+    hb_exp = run(hb_env, "export").stdout
+
+    # 33a. Non-keeper laptop import MUST NOT report missing_slugs or create local folder
+    lap_imp = json.loads(subprocess.run(
+        [str(BOARD), "import", "--json"], input=hb_exp, text=True, capture_output=True, env=lap_env, check=True,
+    ).stdout)
+    check("non-keeper laptop import does not request homebase shares via missing_slugs (#7034)",
+          (lap_imp.get("missing_slugs") or []) == [] and not (lap_share / hb_slug).exists(),
+          {"lap_imp": lap_imp, "lap_files": [p.name for p in lap_share.iterdir()]})
+
+    # 33b. Deleting a previously synced folder on laptop creates a tombstone so re-import NEVER resurrects it (even with BOARD_PULL_SHARES=1)
+    shutil.copytree(hb_share / hb_slug, lap_share / hb_slug)
+    subprocess.run([str(BOARD), "import", "--json"], input=hb_exp, text=True, capture_output=True, env=lap_env, check=True)
+    shutil.rmtree(lap_share / hb_slug)
+    lap_pull_env = {**lap_env, "BOARD_PULL_SHARES": "1"}
+    lap_imp_after_del = json.loads(subprocess.run(
+        [str(BOARD), "import", "--json"], input=hb_exp, text=True, capture_output=True, env=lap_pull_env, check=True,
+    ).stdout)
+    with contextlib.closing(sqlite3.connect(lap_dir / "board.db")) as lc:
+        tomb_row = lc.execute("SELECT status FROM local_share_state WHERE slug = ?", (hb_slug,)).fetchone()
+    check("deleting a previously present folder on laptop tombstones it and never resurrects on sync even with BOARD_PULL_SHARES=1 (#7034)",
+          (lap_imp_after_del.get("missing_slugs") or []) == []
+          and not (lap_share / hb_slug).exists()
+          and tomb_row is not None and tomb_row[0] == "deleted",
+          {"lap_imp_after_del": lap_imp_after_del, "tomb_row": tomb_row})
+
+    wav_proxy = s7034_root / "02-clear-voice.wav"
+    _mk_wav(wav_proxy, b"\x44")
+    sh_proxy = json.loads(run(
+        hb_env, "share", str(wav_proxy), "-b", "continuo", "--from", "mix-bot", "--to", "ben",
+        "--not-a-mix", "proxy stream test", "--json",
+    ).stdout)
+    proxy_rel = sh_proxy["attachment"]["rel_path"]
+    proxy_bytes = (hb_share / proxy_rel).read_bytes()
+
+    # 33c. Reverse direction (bidirectional): a brand-new share created on laptop IS requested by homebase (keeper)
+    wav_lap = s7034_root / "03-from-laptop.wav"
+    _mk_wav(wav_lap, b"\x55")
+    sh_lap = json.loads(run(
+        lap_env, "share", str(wav_lap), "-b", "continuo", "--from", "lap-bot", "--to", "ben",
+        "--not-a-mix", "laptop share", "--json",
+    ).stdout)
+    lap_slug = sh_lap["attachment"]["slug"]
+    lap_exp = run(lap_env, "export").stdout
+    hb_imp_from_lap = json.loads(subprocess.run(
+        [str(BOARD), "import", "--json"], input=lap_exp, text=True, capture_output=True, env=hb_env, check=True,
+    ).stdout)
+    check("bidirectional: keeper homebase still flags missing_slugs for brand-new shares created on laptop (#7034)",
+          lap_slug in (hb_imp_from_lap.get("missing_slugs") or []),
+          hb_imp_from_lap)
+
+    # 33d. Laptop `board serve` transparently streams /files/<rel> from keeper (GET, Range 206, HEAD, 404, traversal) without writing to laptop disk
+    with socket.socket() as s1:
+        s1.bind(("127.0.0.1", 0))
+        hb_port = s1.getsockname()[1]
+    with socket.socket() as s2:
+        s2.bind(("127.0.0.1", 0))
+        lap_port = s2.getsockname()[1]
+    lap_srv_env = {**lap_env, "BOARD_KEEPER_PAGE": f"http://127.0.0.1:{hb_port}"}
+    hb_proc = subprocess.Popen([str(BOARD), "serve", "--port", str(hb_port), "--no-open"], env=hb_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    lap_proc = subprocess.Popen([str(BOARD), "serve", "--port", str(lap_port), "--no-open"], env=lap_srv_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for p_wait in (hb_port, lap_port):
+            for _ in range(50):
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{p_wait}/api/version", timeout=0.5).read()
+                    break
+                except Exception:
+                    time.sleep(0.1)
+        # Full GET via laptop proxies exact bytes from homebase without saving to laptop disk
+        with urllib.request.urlopen(f"http://127.0.0.1:{lap_port}/files/{proxy_rel}", timeout=3) as resp:
+            got_full = resp.read()
+            check("laptop /files/ transparently streams full audio from keeper with zero local disk writes (#7034)",
+                  resp.status == 200 and got_full == proxy_bytes and not (lap_share / sh_proxy["attachment"]["slug"]).exists(),
+                  {"status": resp.status, "len": len(got_full), "want": len(proxy_bytes)})
+        # Range 206 via laptop
+        req_r = urllib.request.Request(f"http://127.0.0.1:{lap_port}/files/{proxy_rel}", headers={"Range": "bytes=0-3"})
+        with urllib.request.urlopen(req_r, timeout=3) as resp:
+            check("laptop /files/ proxy preserves HTTP 206 Range requests (#7034)",
+                  resp.status == 206 and resp.read() == b"RIFF" and bool(resp.headers.get("Content-Range")),
+                  {"status": resp.status, "cr": resp.headers.get("Content-Range")})
+        # HEAD via laptop
+        req_h = urllib.request.Request(f"http://127.0.0.1:{lap_port}/files/{proxy_rel}", method="HEAD")
+        with urllib.request.urlopen(req_h, timeout=3) as resp:
+            check("laptop /files/ proxy supports HEAD with Accept-Ranges and Content-Length (#7034)",
+                  resp.status == 200 and resp.headers.get("Accept-Ranges") == "bytes"
+                  and int(resp.headers.get("Content-Length") or 0) == len(proxy_bytes) and resp.read() == b"",
+                  {"status": resp.status, "cl": resp.headers.get("Content-Length")})
+        # 404 for nonexistent and traversal blocked before reaching keeper
+        bad_404 = []
+        for bad_path in ("/files/does-not-exist/foo.wav", "/files/../../etc/passwd"):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{lap_port}{bad_path}", timeout=2)
+                bad_404.append(200)
+            except urllib.error.HTTPError as e:
+                bad_404.append(e.code)
+        check("laptop /files/ proxy returns 404 for missing files and blocks path traversal (#7034)",
+              bad_404 == [404, 404], bad_404)
+        # /api/state exposes is_keeper=False on laptop
+        with urllib.request.urlopen(f"http://127.0.0.1:{lap_port}/api/state", timeout=3) as resp:
+            lap_state = json.loads(resp.read().decode())
+            check("laptop /api/state reports is_keeper=False (#7034)", lap_state.get("is_keeper") is False, lap_state.get("is_keeper"))
+    finally:
+        hb_proc.terminate()
+        lap_proc.terminate()
+        hb_proc.wait(timeout=5)
+        lap_proc.wait(timeout=5)
+
+    # 33e. `board post --attach` with audio auto-syncs to continuo.fm review API just like `board share`
+    import http.server as _http_srv
+    import threading as _threading
+    import urllib.parse as _urlparse
+
+    att_received: list[dict] = []
+
+    class _AttStubHandler(_http_srv.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def _send_json(self, code: int, obj: dict):
+            raw = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_PUT(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(ln) if ln else b""
+            if self.path == "/api/v1/review/webhook":
+                return self._send_json(200, {"ok": True})
+            m_up = re.match(r"^/api/v1/review/items/(\d+)/files/([^?]+)", self.path)
+            if m_up:
+                att_received.append({"kind": "upload", "item_id": int(m_up.group(1)), "file": _urlparse.unquote(m_up.group(2)), "size": len(body)})
+                return self._send_json(201, {"ok": True, "track": {"id": len(att_received), "filename": _urlparse.unquote(m_up.group(2)), "size": len(body)}})
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(ln).decode() or "{}")
+            if self.path == "/api/v1/review/items":
+                att_received.append({"kind": "item", "source_id": data.get("source_id"), "title": data.get("title")})
+                return self._send_json(201, {"ok": True, "review_url": "http://stub/ben/review", "item": {"id": 99, "tracks": []}})
+            self._send_json(404, {"error": "not found"})
+
+    att_srv = _http_srv.ThreadingHTTPServer(("127.0.0.1", 0), _AttStubHandler)
+    att_port = att_srv.server_address[1]
+    _threading.Thread(target=att_srv.serve_forever, daemon=True).start()
+    try:
+        att_env = {
+            **hb_env,
+            "BOARD_NO_CONTINUO": "0",
+            "BOARD_CONTINUO_URL": f"http://127.0.0.1:{att_port}",
+            "BOARD_CONTINUO_TOKEN": "tok-7034",
+            "BOARD_CONTINUO_USER": "ben",
+        }
+        post_att = json.loads(run(
+            att_env, "post", "-b", "continuo", "--from", "mix-bot", "--to", "ben",
+            "--needs-reply", "--attach", str(wav_a), "--not-a-mix", "attach test", "--json",
+            "Does this intro sound balanced?",
+        ).stdout)
+        deadline = time.time() + 10.0
+        while time.time() < deadline and not any(x["kind"] == "upload" for x in att_received):
+            time.sleep(0.1)
+        check("board post --attach with audio auto-syncs to continuo.fm review API (#7034)",
+              any(x["kind"] == "item" and x["source_id"] == f"board:post:{post_att['id']}" for x in att_received)
+              and any(x["kind"] == "upload" for x in att_received),
+              att_received)
+    finally:
+        att_srv.shutdown()
+
 sys.exit(1 if failures else 0)
