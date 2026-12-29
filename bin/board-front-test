@@ -405,6 +405,61 @@ with tempfile.TemporaryDirectory() as tmp:
               and r_tr_empty.status == 200 and b_tr_empty == b"" and r_tr_empty.headers.get("X-Dictation-Status") == "too-short",
               (r_tr.status, b_tr[:80], dict(r_tr.headers), r_tr_empty.status, dict(r_tr_empty.headers)))
 
+        # /api/* error & auth paths MUST return structured JSON (never <!doctype html> or default BaseHTTPRequestHandler HTML) (#7186)
+        r_unauth_api, b_unauth_api = ask(there, "POST", "/api/transcribe", b"abc", {"Content-Type": "audio/mp4"})
+        r_unauth_page, b_unauth_page = ask(there, "GET", "/", None, {})
+        r_put_front, b_put_front = ask(there, "PUT", "/api/transcribe", b"abc", {**me, "Content-Type": "audio/mp4"})
+        r_404_front, b_404_front = ask(there, "GET", "/api/does-not-exist", None, me)
+        r_put_home, b_put_home = ask(here, "PUT", "/api/transcribe", b"abc", {"Content-Type": "audio/mp4"})
+        r_404_home, b_404_home = ask(here, "POST", "/api/does-not-exist", b"{}", {"Content-Type": "application/json"})
+        def _is_json_err(r_obj, b_obj):
+            ct = (r_obj.headers.get("Content-Type") or "").lower()
+            if "json" not in ct or b"<!doctype" in b_obj.lower() or b"<html" in b_obj.lower():
+                return False
+            try:
+                parsed = json.loads(b_obj.decode("utf-8"))
+                return isinstance(parsed, dict) and bool(parsed.get("error"))
+            except Exception:
+                return False
+        check("front.py and board serve never return HTML on /api/* auth/method/404 errors (while GET / still serves HTML)",
+              r_unauth_api.status == 403 and _is_json_err(r_unauth_api, b_unauth_api)
+              and r_unauth_page.status == 403 and "text/html" in (r_unauth_page.headers.get("Content-Type") or "").lower()
+              and r_put_front.status == 501 and _is_json_err(r_put_front, b_put_front)
+              and r_404_front.status == 404 and _is_json_err(r_404_front, b_404_front)
+              and r_put_home.status == 501 and _is_json_err(r_put_home, b_put_home)
+              and r_404_home.status == 404 and _is_json_err(r_404_home, b_404_home),
+              {
+                  "unauth_api": (r_unauth_api.status, r_unauth_api.headers.get("Content-Type"), b_unauth_api[:120]),
+                  "unauth_page": (r_unauth_page.status, r_unauth_page.headers.get("Content-Type")),
+                  "put_front": (r_put_front.status, r_put_front.headers.get("Content-Type"), b_put_front[:120]),
+                  "404_front": (r_404_front.status, r_404_front.headers.get("Content-Type"), b_404_front[:120]),
+                  "put_home": (r_put_home.status, r_put_home.headers.get("Content-Type"), b_put_home[:120]),
+                  "404_home": (r_404_home.status, r_404_home.headers.get("Content-Type"), b_404_home[:120]),
+              })
+
+        # front.py pass_on normalizes any upstream HTML error page on /api/* to JSON (#7186)
+        # Direct unit check via Board + Handler on a throwaway port with an HTML error answer
+        import front as _fmod
+        html_board = Board(Path(tmp) / "html_up_board")
+        html_port = port()
+        html_srv = _fmod._FrontServer(("127.0.0.1", html_port), _fmod.handler(html_board, key))
+        threading.Thread(target=html_srv.serve_forever, daemon=True).start()
+        try:
+            def _answer_with_html():
+                offered = html_board.offer(5)
+                if offered:
+                    html_board.answer(offered[0]["id"], 502, "text/html; charset=utf-8", b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>")
+            th_h = threading.Thread(target=_answer_with_html, daemon=True)
+            th_h.start()
+            r_up, b_up = ask(html_port, "POST", "/api/transcribe", b"abc", {**me, "Host": f"127.0.0.1:{html_port}", "Origin": f"http://127.0.0.1:{html_port}", "Content-Type": "audio/mp4"})
+            th_h.join(timeout=5)
+            check("front.py pass_on replaces upstream HTML error pages on /api/* with structured JSON",
+                  r_up.status == 502 and _is_json_err(r_up, b_up),
+                  (r_up.status, r_up.headers.get("Content-Type"), b_up[:160]))
+        finally:
+            html_srv.shutdown()
+            html_srv.server_close()
+
         # Unit check on Board.answer: preserves X-Dictation-Status header (e.g. silent-mic)
         unit_tr = Board(Path(tmp) / "unit_tr")
         ans_holder = []

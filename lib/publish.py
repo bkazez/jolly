@@ -1,6 +1,7 @@
 """Keeps the board's page on its server (front/front.py) current from the Mac that holds the board, and does here what Ben does there."""
 import base64
 import gzip
+import http.client
 import json
 import re
 import sys
@@ -204,7 +205,27 @@ class Publisher:
                 hdrs_in = {"X-Board-Proxied": "1"}
                 if data:
                     hdrs_in["Content-Type"] = job["type"]
-                code, ctype, body, hdrs = _fetch_full(self.here + job["path"], data, hdrs_in, 90)
+                path_only = job["path"].split("?", 1)[0]
+                is_transcribe = path_only == "/api/transcribe"
+                local_timeout = 50 if is_transcribe else 90
+                try:
+                    try:
+                        code, ctype, body, hdrs = _fetch_full(self.here + job["path"], data, hdrs_in, local_timeout)
+                    except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected, urllib.error.URLError) as first_exc:
+                        if job["method"] == "GET" or is_transcribe:
+                            time.sleep(0.5)
+                            code, ctype, body, hdrs = _fetch_full(self.here + job["path"], data, hdrs_in, local_timeout)
+                        else:
+                            raise first_exc
+                except TimeoutError:
+                    if path_only == "/api/posts":
+                        raise
+                    code, ctype, body, hdrs = 504, "application/json", b'{"error":"Whisper timed out on homebase."}' if is_transcribe else b'{"error":"homebase request timed out"}', {}
+                except (OSError, http.client.HTTPException) as exc:
+                    if path_only == "/api/posts":
+                        raise
+                    err_msg = "Board server restarting on homebase — try again." if is_transcribe else f"homebase unreachable: {exc}"
+                    code, ctype, body, hdrs = 502, "application/json", json.dumps({"error": err_msg}).encode("utf-8"), {}
                 for k, v in hdrs.items():
                     if k.lower() == "x-dictation-status":
                         extra_headers["X-Dictation-Status"] = v

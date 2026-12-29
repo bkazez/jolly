@@ -66,6 +66,7 @@ import uuid
 import zipfile
 import zlib
 from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
@@ -12362,6 +12363,21 @@ def cmd_serve(args) -> int:
         def send_bytes(self, code: int, ctype: str, data: bytes, headers: dict | None = None):
             send_bytes(self, code, ctype, data, headers)
 
+        def is_api_path(self) -> bool:
+            p = urlsplit(getattr(self, "path", "") or "").path
+            return p == "/api" or p.startswith("/api/")
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None):
+            if self.is_api_path():
+                try:
+                    phrase = HTTPStatus(code).phrase
+                except ValueError:
+                    phrase = f"HTTP {code}"
+                self.close_connection = True
+                self.send_bytes(code, "application/json", json.dumps({"error": message or phrase}).encode())
+                return
+            super().send_error(code, message, explain)
+
         def send_ci_audio(self, raw_uid: str, *, head_only: bool = False):
             uid = unquote(raw_uid)
             with contextlib.closing(connect(readonly=True)) as c:
@@ -12475,10 +12491,29 @@ def cmd_serve(args) -> int:
             record_web_activity(client_ip=self.client_ip(), path=path_only, interactive=is_interactive, source="local")
 
         def do_GET(self):
+            try:
+                self._do_GET()
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except sqlite3.OperationalError as exc:
+                if self.is_api_path():
+                    self.send_bytes(503, "application/json", json.dumps({"error": f"board database busy: {exc}"}).encode())
+                else:
+                    self.send_bytes(503, "text/plain", b"board database busy")
+            except Exception as exc:
+                if self.is_api_path():
+                    self.send_bytes(500, "application/json", json.dumps({"error": str(exc) or "internal server error"}).encode())
+                else:
+                    raise
+
+        def _do_GET(self):
             u = urlsplit(self.path)
             path_only = u.path
             if not self.known_name():
-                self.send_bytes(403, "text/plain", b"not by that name")
+                if self.is_api_path():
+                    self.send_bytes(403, "application/json", b'{"error":"not by that name"}')
+                else:
+                    self.send_bytes(403, "text/plain", b"not by that name")
                 return
             self.note_activity(path_only, u.query)
             if path_only == "/api/version":
@@ -12600,6 +12635,8 @@ def cmd_serve(args) -> int:
                     self.send_bytes(200, "text/html; charset=utf-8", render_html(build_web_state(conn)).encode())
                 elif path_only == "/api/state":
                     self.send_bytes(200, "application/json", json.dumps(build_web_state(conn, **dict(zip(("after", "since"), changes_wanted(u.query) or ())))).encode())
+                elif self.is_api_path():
+                    self.send_bytes(404, "application/json", b'{"error":"not found"}')
                 else:
                     self.send_bytes(404, "text/plain", b"not found")
 
@@ -12897,15 +12934,28 @@ def cmd_serve(args) -> int:
                 except (ValueError, RuntimeError) as exc:
                     self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
                 return
-            conn = connect()
-            try:
-                if path_only == "/api/transcribe":
+            if path_only == "/api/transcribe":
+                try:
                     from dictation import dictated_detail
-                    rooms = ", ".join(r["name"] for r in conn.execute("SELECT name FROM boards WHERE archived = 0 ORDER BY updated_at DESC LIMIT 40"))
+                    rooms = ""
+                    with contextlib.suppress(Exception):
+                        with contextlib.closing(connect(readonly=True)) as rc:
+                            rooms = ", ".join(r["name"] for r in rc.execute("SELECT name FROM boards WHERE archived = 0 ORDER BY updated_at DESC LIMIT 40"))
                     audio = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                    words, status = dictated_detail(audio, self.headers.get("Content-Type", ""), f"Projects: {rooms}, Antigravity, cno mix.")
+                    prompt = f"Projects: {rooms}, Antigravity, cno mix." if rooms else "Projects: Antigravity, cno mix."
+                    words, status = dictated_detail(audio, self.headers.get("Content-Type", ""), prompt)
                     self.send_bytes(200, "text/plain; charset=utf-8", words.encode(), {"X-Dictation-Status": status})
-                    return
+                except TimeoutError as exc:
+                    self.send_bytes(504, "application/json", json.dumps({"error": str(exc) or "Whisper timed out."}).encode())
+                except ValueError as exc:
+                    self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
+                except Exception as exc:
+                    code = 504 if "timed out" in str(exc).lower() else 500
+                    self.send_bytes(code, "application/json", json.dumps({"error": str(exc) or "Whisper transcription failed."}).encode())
+                return
+            conn = None
+            try:
+                conn = connect()
                 data = self.read_json()
                 host = local_host()
                 if path_only == "/api/boards":
@@ -13224,14 +13274,21 @@ def cmd_serve(args) -> int:
                                 trigger_bg_sync()
                         threading.Thread(target=_bg_ci_tick, daemon=True).start()
                         self.send_bytes(202, "application/json", json.dumps({"ok": True, "started": True, "ci": _build_ci_state(conn)}).encode())
+                elif self.is_api_path():
+                    self.send_bytes(404, "application/json", b'{"error":"not found"}')
                 else:
                     self.send_bytes(404, "text/plain", b"not found")
             except RuntimeError as exc:
                 self.send_bytes(500, "application/json", json.dumps({"error": str(exc)}).encode())
             except (KeyError, ValueError) as exc:
                 self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
+            except sqlite3.OperationalError as exc:
+                self.send_bytes(503, "application/json", json.dumps({"error": f"board database busy: {exc}"}).encode())
+            except Exception as exc:
+                self.send_bytes(500, "application/json", json.dumps({"error": str(exc) or "internal server error"}).encode())
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     front = publisher(args.port)

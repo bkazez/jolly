@@ -2056,6 +2056,12 @@ with tempfile.TemporaryDirectory() as dtmp:
         if orig_env_cmd is not None:
             os.environ["TRANSCRIBE_CMD"] = orig_env_cmd
 
+    check("dictation._sanitize_error_text strips raw HTML pages while preserving plain errors",
+          dmod._sanitize_error_text("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>") == ""
+          and dmod._sanitize_error_text("  <!doctype html><title>Board</title>") == ""
+          and dmod._sanitize_error_text("whisper-cli: invalid wav header") == "whisper-cli: invalid wav header",
+          dmod._sanitize_error_text("<!DOCTYPE html><html></html>"))
+
     # Bidirectional VAD fallback: short clip (<=30s) falls back to vad=False; long clip (>30s) uses low-threshold VAD instead of unguarded no-VAD
     orig_infer = dmod._SERVER.infer
     orig_cli = dmod._run_cli

@@ -292,6 +292,28 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         if (window.__mode === 'error-500') {
           return new Response(JSON.stringify({ error: 'ffmpeg decode failed' }), { status: 500, headers: { 'Content-Type': 'application/json' } });
         }
+        if (window.__mode === 'error-500-plain') {
+          return new Response('Silent mic', { status: 500, headers: { 'Content-Type': 'text/plain' } });
+        }
+        if (window.__mode === 'html-502') {
+          return new Response('<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>', { status: 502, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+        }
+        if (window.__mode === 'html-502-then-ok') {
+          window.__retryCount = (window.__retryCount || 0) + 1;
+          if (window.__retryCount === 1) {
+            return new Response('<!DOCTYPE html><html><title>502 Bad Gateway</title></html>', { status: 502, headers: { 'Content-Type': 'text/html' } });
+          }
+          return new Response('recovered after reconnect', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Dictation-Status': 'ok' } });
+        }
+        if (window.__mode === 'html-403') {
+          return new Response("<!doctype html><meta name=viewport content='width=device-width'><title>Board</title><p>Open the board once</p>", { status: 403, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+        }
+        if (window.__mode === 'html-413') {
+          return new Response('<html><body>413 Request Entity Too Large</body></html>', { status: 413, headers: { 'Content-Type': 'text/html' } });
+        }
+        if (window.__mode === 'html-200') {
+          return new Response('<!DOCTYPE html><html><head><title>Sign in</title></head><body>Portal</body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+        }
         return new Response('', { status: 200 });
       };
       const ta = document.querySelector('#msg-input');
@@ -347,6 +369,81 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     const e500Look = await look();
     check('HTTP 500 JSON error surfaces server error detail',
       /ffmpeg decode failed/.test(e500Look.said), e500Look);
+
+    // 500 plain-text (non-HTML) error still surfaces clean text (bidirectional control)
+    await page.evaluate(() => { window.__mode = 'error-500-plain'; });
+    await page.click('#mic');
+    await page.waitForFunction(() => document.querySelector('#mic').classList.contains('rec'));
+    await page.click('#mic-stop');
+    await page.waitForFunction(() => !dictation.on);
+    const e500PlainLook = await look();
+    check('HTTP 500 plain-text error still surfaces clean non-HTML message',
+      /Silent mic/.test(e500PlainLook.said) && !/doctype|<html/i.test(e500PlainLook.said), e500PlainLook);
+
+    // 502 HTML error (Cloudflare/proxy) retries once and never shows raw <!DOCTYPE html> (#7186)
+    await page.evaluate(() => { window.__mode = 'html-502'; window.__seenPosts = []; });
+    await page.click('#mic');
+    await page.waitForFunction(() => document.querySelector('#mic').classList.contains('rec'));
+    await page.click('#mic-stop');
+    await page.waitForFunction(() => !dictation.on);
+    const h502Look = await look();
+    const h502Posts = await page.evaluate(() => window.__seenPosts.length);
+    check('HTTP 502 raw HTML retries once and shows plain-English reconnect message (never <!DOCTYPE html>)',
+      /reconnecting/i.test(h502Look.said) && !/doctype|<html|<title/i.test(h502Look.said) && h502Posts >= 2,
+      { h502Look, h502Posts });
+
+    // Transient 502 HTML on attempt 1 -> 200 on automatic retry recovers Ben's spoken audio seamlessly (#7186)
+    await page.evaluate(() => {
+      window.__mode = 'html-502-then-ok';
+      window.__retryCount = 0;
+      const ta = document.querySelector('#msg-input');
+      ta.value = ''; ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.click('#mic');
+    await page.waitForFunction(() => document.querySelector('#mic').classList.contains('rec'));
+    await page.click('#mic-stop');
+    await page.waitForFunction(() => !dictation.on);
+    const retryOkLook = await look();
+    check('transient 502 HTML recovers automatically on 1-time retry without losing recorded audio',
+      retryOkLook.text === 'recovered after reconnect' && !retryOkLook.said, retryOkLook);
+
+    // 403 HTML (front.py refuse / proxy) shows plain-English reload message without <!doctype html>
+    await page.evaluate(() => {
+      window.__mode = 'html-403';
+      const ta = document.querySelector('#msg-input');
+      ta.value = ''; ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.click('#mic');
+    await page.waitForFunction(() => document.querySelector('#mic').classList.contains('rec'));
+    await page.click('#mic-stop');
+    await page.waitForFunction(() => !dictation.on);
+    const h403Look = await look();
+    check('HTTP 403 raw HTML shows session-expired guidance without raw HTML',
+      /session expired|reload/i.test(h403Look.said) && !/doctype|<meta|<title/i.test(h403Look.said), h403Look);
+
+    // 413 HTML shows recording-too-long guidance without raw HTML
+    await page.evaluate(() => { window.__mode = 'html-413'; });
+    await page.click('#mic');
+    await page.waitForFunction(() => document.querySelector('#mic').classList.contains('rec'));
+    await page.click('#mic-stop');
+    await page.waitForFunction(() => !dictation.on);
+    const h413Look = await look();
+    check('HTTP 413 raw HTML shows recording-too-long guidance without raw HTML',
+      /too long|shorter clip/i.test(h413Look.said) && !/<html|<body/i.test(h413Look.said), h413Look);
+
+    // 200 HTML (captive portal/proxy glitch) never dumps HTML into textarea
+    await page.evaluate(() => {
+      window.__mode = 'html-200';
+      const ta = document.querySelector('#msg-input');
+      ta.value = ''; ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.click('#mic');
+    await page.waitForFunction(() => document.querySelector('#mic').classList.contains('rec'));
+    await page.click('#mic-stop');
+    await page.waitForFunction(() => !dictation.on);
+    const h200Look = await look();
+    check('HTTP 200 HTML response never inserts HTML into #msg-input and shows clean reconnect error',
+      h200Look.text === '' && /reconnecting/i.test(h200Look.said) && !/doctype|<html/i.test(h200Look.said), h200Look);
 
     await page.evaluate(() => { window.__restoreAll(); });
 

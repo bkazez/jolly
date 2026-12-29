@@ -134,6 +134,15 @@ def _wav_levels_and_boost(wav: Path, boosted: Path) -> tuple[float, float, float
     return duration_s, peak_dbfs, rms_dbfs, wav
 
 
+def _sanitize_error_text(raw: str) -> str:
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    if txt.lstrip().lower().startswith(("<!doctype", "<html", "<head", "<body")):
+        return ""
+    return txt[-200:]
+
+
 class _WhisperServer:
     """Lazy persistent whisper-server keeping the Metal GPU model warm in memory across 1s dictation passes."""
 
@@ -246,7 +255,7 @@ class _WhisperServer:
             self._last_used = time.monotonic()
             self._schedule_reap_locked()
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=45)
                 try:
                     conn.request(
                         "POST",
@@ -259,7 +268,8 @@ class _WhisperServer:
                 finally:
                     conn.close()
                 if resp.status != 200:
-                    raise RuntimeError(f"whisper-server HTTP {resp.status}: {out.strip()[-200:]}")
+                    detail = _sanitize_error_text(out)
+                    raise RuntimeError(f"whisper-server HTTP {resp.status}: {detail}" if detail else f"whisper-server HTTP {resp.status}")
                 return _clean_words(out)
             except Exception:
                 self._stop_locked()
@@ -281,9 +291,10 @@ def _run_cli(wav: Path, prompt: str, *, use_vad: bool = True, vad_threshold: flo
     ]
     if use_vad:
         command += ["--vad", "-vm", str(model(VAD_MODEL)), "-vt", f"{vad_threshold:.2f}"]
-    run = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    run = subprocess.run(command, capture_output=True, text=True, timeout=45)
     if run.returncode != 0:
-        raise RuntimeError(run.stderr.strip()[-300:] or f"{command[0]} failed")
+        detail = _sanitize_error_text(run.stderr)
+        raise RuntimeError(detail or f"{command[0]} failed")
     return _clean_words(run.stdout)
 
 

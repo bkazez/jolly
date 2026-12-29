@@ -18,6 +18,7 @@ import threading
 import time
 import unicodedata
 from datetime import datetime, timedelta
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -787,8 +788,26 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
                 return xff.split(",", 1)[0].strip()
             return str(self.client_address[0]) if self.client_address else ""
 
+        def is_api_path(self) -> bool:
+            p = urlsplit(getattr(self, "path", "") or "").path
+            return p == "/api" or p.startswith("/api/") or p == "/sync" or p.startswith("/sync/")
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            if self.is_api_path():
+                try:
+                    phrase = HTTPStatus(code).phrase
+                except ValueError:
+                    phrase = f"HTTP {code}"
+                self.close_connection = True
+                self.reply(code, {"error": message or phrase})
+                return
+            super().send_error(code, message, explain)
+
         def refuse(self) -> None:
             self.close_connection = True  # what it was sending is left unread
+            if self.is_api_path():
+                self.reply(403, {"error": "Session expired — reload the board."})
+                return
             self.reply(403, "<!doctype html><meta name=viewport content='width=device-width'><title>Board</title>"
                             "<p>Open the board once from its usual address on this device, and it brings you here.</p>", "text/html; charset=utf-8")
 
@@ -907,11 +926,21 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
                 if target.is_file():
                     return send_file(self, target, {"Cache-Control": "private, max-age=86400"})
                 return self.pass_on(got)
+            if self.is_api_path():
+                return self.reply(404, {"error": "not found"})
             self.reply(404, "not found", "text/plain")
 
         def pass_on(self, got: dict | None) -> None:
             if got:
-                return self.reply(got["code"], got["body"], got["type"], got.get("headers") or None)
+                code = int(got["code"])
+                body = got["body"]
+                ctype = got.get("type") or ""
+                if self.is_api_path() and code >= 400:
+                    raw = body if isinstance(body, bytes) else str(body).encode("utf-8", "replace")
+                    head = raw.lstrip()[:32].lower()
+                    if "html" in ctype.lower() or head.startswith((b"<!doctype", b"<html")):
+                        return self.reply(code, {"error": f"Upstream error ({code})."})
+                return self.reply(code, body, ctype, got.get("headers") or None)
             self.reply(504, {"error": "homebase has not answered"})
 
         def do_POST(self):
@@ -1008,7 +1037,10 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
             if not self.ben() or not from_own_page(self) or not self.headers.get("Origin"):
                 return self.refuse()
             board.record_activity(client_ip=self.client_ip(), path=u.path, interactive=True)
-            data = self.body()
+            try:
+                data = self.body()
+            except (ValueError, OSError, gzip.BadGzipFile):
+                return self.reply(400, {"error": "invalid request body"})
             # Stay strictly under OFFER_AGAIN (60s) so a slow transcribe never double-dispatches.
             got = board.ask("POST", self.path, self.headers.get("Content-Type", ""), data, wait=55 if u.path == "/api/transcribe" else 25)
             if u.path == "/api/attention" or u.path.startswith("/api/attention/"):
