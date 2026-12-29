@@ -67,6 +67,17 @@ DEFAULT_SIMQ_STALE_MIN = 45.0
 DEFAULT_HOMEBASE_MIN_DISK_GB = 22.0
 DEFAULT_CNO_DRIFT_MIN = 30.0
 DEFAULT_ALERT_DEDUP_HOURS = 4.0
+DEFAULT_BEN_UNANSWERED_MIN = 5.0
+DEFAULT_BEN_RELAUNCH_MIN = 10.0
+DEFAULT_OVERLORD_RELAUNCH_COOLDOWN_S = 180.0
+DEFAULT_BEN_LOOKBACK_HOURS = 24.0
+DEFAULT_OVERLORD_BOOTSTRAP_PROMPT = (
+    "<!-- resume-prompt -->\n"
+    "You are **overlord**, running as tmux worker `w-overlord` on homebase. Post as `--from overlord`.\n\n"
+    "1. Answer every unanswered `@ben` post immediately.\n"
+    "2. Arm background `board wait --as overlord --orders --ben --workers --hosts --interval 5 --timeout 3600`.\n"
+    "3. Coordinate active orders and respect homebase worker capacity."
+)
 
 _SEV_RANK = {"ok": 0, "warn": 1, "degraded": 2}
 _PROFILE_IGNORE_KEYS = frozenset({"total_s", "wall_s", "elapsed_s", "span_s", "audio_s", "rtf"})
@@ -569,6 +580,336 @@ def _get_origin_commit_ts(continuo_dir: Path | None, ops_worker: dict[str, Any] 
     return None
 
 
+def _default_board_state_dir() -> Path:
+    env_dir = (os.environ.get("BOARD_STATE_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    env_db = (os.environ.get("BOARD_DB") or "").strip()
+    if env_db:
+        return Path(env_db).expanduser().parent
+    return Path.home() / ".local" / "state" / "board"
+
+
+def overlord_handoff_path(state_dir: Path | None = None) -> Path:
+    override = (os.environ.get("BOARD_OVERLORD_HANDOFF") or "").strip()
+    if override and state_dir is None:
+        return Path(override).expanduser()
+    base = state_dir if state_dir is not None else _default_board_state_dir()
+    return base / "overlord-handoff.md"
+
+
+def overlord_watchdog_state_path(state_dir: Path | None = None) -> Path:
+    base = state_dir if state_dir is not None else _default_board_state_dir()
+    return base / "overlord-watchdog-state.json"
+
+
+def save_overlord_handoff(prompt: str, path: Path | None = None) -> Path | None:
+    text = (prompt or "").strip()
+    if not text:
+        return None
+    dest = path if path is not None else overlord_handoff_path()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(text + "\n", encoding="utf-8")
+    os.replace(tmp, dest)
+    return dest
+
+
+def load_overlord_handoff(
+    path: Path | None = None,
+    *,
+    unanswered_posts: list[dict[str, Any]] | None = None,
+    reason: str = "",
+) -> str:
+    src = path if path is not None else overlord_handoff_path()
+    base = ""
+    with contextlib.suppress(OSError):
+        if src.is_file():
+            base = src.read_text(encoding="utf-8").strip()
+    if not base:
+        base = DEFAULT_OVERLORD_BOOTSTRAP_PROMPT
+    if not base.startswith("<!-- resume-prompt -->"):
+        base = "<!-- resume-prompt -->\n" + base
+    if not unanswered_posts and not reason:
+        return base
+    lines = ["<!-- resume-prompt -->"]
+    why = reason or "watchdog recovery"
+    lines.append(f"[WATCHDOG AUTO-RELAUNCH: {why}]")
+    if unanswered_posts:
+        ids = ", ".join(f"#{p['id']} ({p['age_min']:.0f}m)" for p in unanswered_posts[:12])
+        lines.append(f"Answer these unanswered @ben post(s) FIRST: {ids}")
+    body_without_marker = base[len("<!-- resume-prompt -->"):].lstrip("\n")
+    lines.append("")
+    lines.append(body_without_marker)
+    return "\n".join(lines)
+
+
+def is_overlord_live(workers: list[dict[str, Any]] | None) -> bool:
+    for w in workers or []:
+        if not isinstance(w, dict):
+            continue
+        sess = str(w.get("session") or "").strip().lower()
+        name = str(w.get("name") or "").strip().lower()
+        if sess != "w-overlord" and name != "overlord":
+            continue
+        if w.get("parked"):
+            continue
+        if w.get("alive") is False:
+            continue
+        state = str(w.get("state") or "").strip().lower()
+        if state in ("parked", "exited", "dead"):
+            continue
+        return True
+    return False
+
+
+def find_unanswered_ben_posts(
+    conn: sqlite3.Connection,
+    *,
+    now_dt: datetime,
+    grace_min: float = DEFAULT_BEN_UNANSWERED_MIN,
+    lookback_hours: float = DEFAULT_BEN_LOOKBACK_HOURS,
+    ben_author: str = "ben",
+) -> list[dict[str, Any]]:
+    """Return open @ben posts older than `grace_min` (within `lookback_hours`) that have no non-ben reply."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(posts)").fetchall()}
+    if not cols or "author" not in cols or "created_at" not in cols:
+        return []
+    lo_iso = (now_dt - timedelta(hours=lookback_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    hi_iso = (now_dt - timedelta(minutes=max(0.0, float(grace_min)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    has_status = "status" in cols
+    has_parent = "parent_id" in cols
+    has_channel = "channel" in cols
+    status_clause = " AND COALESCE(status, 'open') != 'resolved'" if has_status else ""
+    sel_parent = "parent_id" if has_parent else "NULL AS parent_id"
+    sel_channel = "channel" if has_channel else "'' AS channel"
+
+    ben_rows = conn.execute(
+        f"SELECT id, {sel_parent}, {sel_channel}, body, created_at FROM posts "
+        f"WHERE LOWER(author) = LOWER(?) AND created_at >= ? AND created_at <= ?{status_clause} "
+        f"ORDER BY id ASC",
+        (ben_author, lo_iso, hi_iso),
+    ).fetchall()
+    if not ben_rows:
+        return []
+
+    min_ben_id = int(ben_rows[0]["id"])
+    reply_rows = conn.execute(
+        f"SELECT id, {sel_parent}, author, body FROM posts "
+        f"WHERE id > ? AND LOWER(author) != LOWER(?) ORDER BY id ASC",
+        (min_ben_id, ben_author),
+    ).fetchall()
+
+    # Map thread root -> max non-ben reply id, and also keep overlord bodies for cross-post `#ID` answers.
+    max_reply_by_parent: dict[int, int] = {}
+    overlord_posts: list[tuple[int, str]] = []
+    for rr in reply_rows:
+        rid = int(rr["id"])
+        pid = rr["parent_id"]
+        if pid is not None:
+            pid_i = int(pid)
+            if rid > max_reply_by_parent.get(pid_i, 0):
+                max_reply_by_parent[pid_i] = rid
+        if str(rr["author"] or "").strip().lower() == "overlord":
+            overlord_posts.append((rid, str(rr["body"] or "")))
+
+    unanswered: list[dict[str, Any]] = []
+    for br in ben_rows:
+        bid = int(br["id"])
+        bparent = int(br["parent_id"]) if br["parent_id"] is not None else None
+        answered = False
+        if max_reply_by_parent.get(bid, 0) > bid:
+            answered = True
+        elif bparent is not None and max_reply_by_parent.get(bparent, 0) > bid:
+            answered = True
+        else:
+            ref_pat = re.compile(rf"(?<!\d)#{bid}(?!\d)")
+            for oid, obody in overlord_posts:
+                if oid > bid and ref_pat.search(obody):
+                    answered = True
+                    break
+        if answered:
+            continue
+        created_dt = _parse_iso(br["created_at"])
+        age_min = round(max(0.0, (now_dt - created_dt).total_seconds() / 60.0), 1) if created_dt else float(grace_min)
+        snippet = re.sub(r"\s+", " ", str(br["body"] or "")).strip()[:120]
+        unanswered.append({
+            "id": bid,
+            "parent_id": bparent,
+            "channel": str(br["channel"] or ""),
+            "created_at": str(br["created_at"] or ""),
+            "age_min": age_min,
+            "snippet": snippet,
+        })
+    return unanswered
+
+
+def _load_overlord_wd_state(path: Path) -> dict[str, Any]:
+    with contextlib.suppress(OSError, ValueError):
+        if path.is_file():
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                return obj
+    return {}
+
+
+def _save_overlord_wd_state(path: Path, state: dict[str, Any]) -> None:
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def check_overlord_health(
+    conn: sqlite3.Connection,
+    *,
+    now_dt: datetime | None = None,
+    local_host: str = "homebase",
+    workers: list[dict[str, Any]] | None = None,
+    overlord_live: bool | None = None,
+    unanswered_grace_min: float = DEFAULT_BEN_UNANSWERED_MIN,
+    relaunch_after_min: float = DEFAULT_BEN_RELAUNCH_MIN,
+    cooldown_s: float = DEFAULT_OVERLORD_RELAUNCH_COOLDOWN_S,
+    ben_author: str = "ben",
+    act: bool = False,
+    handoff_path: Path | None = None,
+    state_path: Path | None = None,
+    relaunch_fn: Callable[[str, str, list[dict[str, Any]]], dict[str, Any]] | None = None,
+    nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Deterministic check (zero LLM calls) that overlord is live and answering @ben posts."""
+    now = now_dt or datetime.now(timezone.utc)
+    now_ts = now.timestamp()
+    live = bool(overlord_live) if overlord_live is not None else is_overlord_live(workers)
+    unanswered = find_unanswered_ben_posts(
+        conn, now_dt=now, grace_min=unanswered_grace_min, ben_author=ben_author,
+    )
+
+    findings: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
+    st_path = state_path if state_path is not None else overlord_watchdog_state_path()
+    wd_state = _load_overlord_wd_state(st_path)
+
+    if not live:
+        findings.append({
+            "code": "overlord_missing",
+            "severity": "degraded",
+            "summary": f"no live w-overlord worker on {local_host}" + (
+                f" ({len(unanswered)} @ben post(s) unanswered)" if unanswered else ""
+            ),
+            "details": {"host": local_host, "unanswered_ids": [p["id"] for p in unanswered]},
+        })
+    if unanswered:
+        oldest = max(p["age_min"] for p in unanswered)
+        ids_s = ", ".join(f"#{p['id']} ({p['age_min']:.0f}m)" for p in unanswered[:6])
+        findings.append({
+            "code": "ben_posts_unanswered",
+            "severity": "degraded",
+            "summary": f"{len(unanswered)} @ben post(s) unanswered >={unanswered_grace_min:.0f}m (oldest {oldest:.0f}m): {ids_s}",
+            "details": {"posts": unanswered[:10], "oldest_min": oldest},
+        })
+
+    if act:
+        last_relaunch_ts = float(wd_state.get("last_relaunch_ts") or 0.0)
+        since_relaunch = now_ts - last_relaunch_ts
+        should_relaunch = False
+        relaunch_reason = ""
+        if not live:
+            should_relaunch = True
+            relaunch_reason = "overlord_missing"
+        elif unanswered:
+            oldest_id = unanswered[0]["id"]
+            oldest_age = max(p["age_min"] for p in unanswered)
+            prev_nudged_id = wd_state.get("last_nudged_oldest_id")
+            if oldest_age >= relaunch_after_min or (prev_nudged_id == oldest_id):
+                should_relaunch = True
+                relaunch_reason = "ben_posts_unanswered_stalled"
+            else:
+                if nudge_fn is not None:
+                    nres = nudge_fn(unanswered)
+                    actions.append({"action": "nudge_overlord", "post_ids": [p["id"] for p in unanswered], **nres})
+                else:
+                    actions.append({"action": "nudge_overlord_skipped", "reason": "no_nudge_fn"})
+                wd_state["last_nudged_oldest_id"] = oldest_id
+                wd_state["last_nudged_ts"] = now_ts
+                _save_overlord_wd_state(st_path, wd_state)
+        else:
+            if wd_state.get("last_nudged_oldest_id") is not None:
+                wd_state.pop("last_nudged_oldest_id", None)
+                wd_state.pop("last_nudged_ts", None)
+                _save_overlord_wd_state(st_path, wd_state)
+
+        if should_relaunch:
+            if last_relaunch_ts > 0 and since_relaunch < cooldown_s:
+                actions.append({
+                    "action": "relaunch_overlord_cooldown",
+                    "reason": relaunch_reason,
+                    "wait_s": round(cooldown_s - since_relaunch, 1),
+                })
+            else:
+                prompt = load_overlord_handoff(
+                    handoff_path, unanswered_posts=unanswered, reason=relaunch_reason,
+                )
+                if relaunch_fn is not None:
+                    rres = relaunch_fn(prompt, relaunch_reason, unanswered)
+                else:
+                    rres = _default_relaunch_overlord(prompt)
+                actions.append({
+                    "action": "relaunch_overlord",
+                    "reason": relaunch_reason,
+                    "unanswered_ids": [p["id"] for p in unanswered],
+                    **rres,
+                })
+                if rres.get("ok", True):
+                    wd_state["last_relaunch_ts"] = now_ts
+                    wd_state["last_relaunch_reason"] = relaunch_reason
+                    wd_state.pop("last_nudged_oldest_id", None)
+                    _save_overlord_wd_state(st_path, wd_state)
+
+    status = "degraded" if findings else "ok"
+    return {
+        "host": local_host,
+        "status": status,
+        "ok": status == "ok",
+        "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "overlord_live": live,
+        "unanswered_ben_posts": unanswered,
+        "findings": findings,
+        "actions": actions,
+    }
+
+
+def _default_relaunch_overlord(prompt: str) -> dict[str, Any]:
+    board_bin = shutil.which("board") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board")
+    projects_dir = str(Path.home() / "Projects")
+    tmp_path = ""
+    try:
+        # Clear any wedged/dead w-overlord tmux session before respawning cleanly.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["tmux", "kill-session", "-t", "w-overlord"], capture_output=True, text=True, timeout=5)
+        tmp_dir = _default_board_state_dir()
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        pf = tmp_dir / f"overlord-relaunch-{os.getpid()}-{uuid.uuid4().hex[:6]}.md"
+        pf.write_text(prompt, encoding="utf-8")
+        tmp_path = str(pf)
+        res = subprocess.run(
+            [board_bin, "worker", "spawn", "overlord", "--dir", projects_dir, "--prompt-file", tmp_path, "--json"],
+            capture_output=True, text=True, timeout=30,
+        )
+        return {
+            "ok": res.returncode == 0,
+            "returncode": res.returncode,
+            "detail": (res.stdout or res.stderr or "").strip()[:240],
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        if tmp_path:
+            with contextlib.suppress(OSError):
+                Path(tmp_path).unlink(missing_ok=True)
+
+
 def run_watchdog(
     conn: sqlite3.Connection,
     *,
@@ -592,6 +933,11 @@ def run_watchdog(
     trigger_ops_sync_fn: Callable[[], dict[str, Any]] | None = None,
     trigger_ci_run_fn: Callable[[], dict[str, Any]] | None = None,
     auto_resume_fn: Callable[[], dict[str, Any]] | None = None,
+    overlord_live: bool | None = None,
+    overlord_handoff: Path | None = None,
+    overlord_state_path: Path | None = None,
+    overlord_relaunch_fn: Callable[[str, str, list[dict[str, Any]]], dict[str, Any]] | None = None,
+    overlord_nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run all deterministic fleet & performance checks, persist snapshot, optionally remediate & alert."""
     ensure_watchdog_schema(conn)
@@ -608,6 +954,28 @@ def run_watchdog(
 
     findings: list[dict[str, Any]] = []
     actions: list[dict[str, Any]] = []
+
+    # 0. Overlord availability & unanswered @ben SLA check (when worker state is observable on homebase)
+    overlord_health: dict[str, Any] | None = None
+    if overlord_live is not None or (
+        "workers" in aw
+        and os.environ.get("BOARD_NO_TMUX") != "1"
+        and local_host.lower().startswith("homebase")
+    ):
+        overlord_health = check_overlord_health(
+            conn,
+            now_dt=now,
+            local_host=local_host,
+            workers=aw.get("workers") if isinstance(aw.get("workers"), list) else None,
+            overlord_live=overlord_live,
+            act=act,
+            handoff_path=overlord_handoff,
+            state_path=overlord_state_path,
+            relaunch_fn=overlord_relaunch_fn,
+            nudge_fn=overlord_nudge_fn,
+        )
+        findings.extend(overlord_health["findings"])
+        actions.extend(overlord_health["actions"])
 
     # 1. Throughput & Performance: Mix CI + Orders
     ci_metrics, ci_findings = analyze_ci_performance(conn, now_dt=now, budget_s=ci_budget_s)
@@ -977,6 +1345,7 @@ def run_watchdog(
         "simq": {"stale_heavy_count": len(stale_simq), "stale_heavy": stale_simq},
         "disk": {"homebase_free_gb": hb_disk_gb},
         "cno": {"origin_sha": origin_sha[:7], "homebase_sha": hb_sha[:7], "ops_sha": ops_sha[:7], "drift_min": drift_min},
+        "overlord": overlord_health,
         "alert_fingerprint": fp,
         "alert_deduped": alert_deduped,
     }

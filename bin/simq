@@ -128,6 +128,8 @@ MEM_CRIT_SCALE = 0.25
 THERM_THROTTLE_THRESHOLD = 95
 MIN_COMBINED_SCALE = 0.20
 BASE_CPU_CAP_PCT = 90.0       # sustainable efficient-max real CPU busy % on unattended AC (10% headroom, #5634)
+OVERLORD_RESERVED_CPU_PCT = 10.0  # dedicated homebase CPU share reserved for overlord responsiveness (#7732)
+OVERLORD_RESERVED_EFF_CORES = 1.0 # dedicated homebase effective core reserved for overlord (#7732)
 MIN_CPU_CAP_PCT = 20.0        # floor for non-paused CPU busy cap
 LOAD_HARD_MULTIPLIER = 3.0    # extreme load_1m safety ceiling (blocks even if CPU appears idle)
 CPU_TICKS_CACHE_MIN_AGE = 0.5
@@ -660,12 +662,18 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
     cpus = info["cpus"]
     p_cores = info["p_cores"]
     e_cores = info["e_cores"]
+    is_hb = bool(info.get("is_homebase"))
+    overlord_reserved_cores = OVERLORD_RESERVED_EFF_CORES if is_hb else 0.0
+    overlord_reserved_cpu_pct = OVERLORD_RESERVED_CPU_PCT if is_hb else 0.0
     if p_cores is not None and p_cores > 0:
         eff_cores = p_cores * P_CORE_WEIGHT + (e_cores or 0) * E_CORE_WEIGHT
-        base_cap = round(max(MIN_AUTO_CAP, eff_cores * LOAD_PER_EFF_CORE), 1)
+        avail_eff_cores = max(1.0, eff_cores - overlord_reserved_cores)
+        base_cap = round(max(MIN_AUTO_CAP, avail_eff_cores * LOAD_PER_EFF_CORE), 1)
     else:
         eff_cores = float(cpus)
-        base_cap = round(max(MIN_AUTO_CAP, cpus * FALLBACK_LOAD_PER_CORE), 1)
+        avail_eff_cores = max(1.0, eff_cores - overlord_reserved_cores)
+        base_cap = round(max(MIN_AUTO_CAP, avail_eff_cores * FALLBACK_LOAD_PER_CORE), 1)
+    base_cpu_cap = max(MIN_CPU_CAP_PCT, BASE_CPU_CAP_PCT - overlord_reserved_cpu_pct)
 
     mem_p = info["memory_pressure"]
     mem_factor = MEM_CRIT_SCALE if mem_p >= 4 else (MEM_WARN_SCALE if mem_p >= 2 else 1.0)
@@ -683,7 +691,6 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
     info["not_charging"] = not_charging_eff
     low_battery = bool(info["has_battery"] and bp is not None and bp <= LOW_BATTERY_PCT)
     battery_throttled = bool(info["on_battery"] or not_charging_eff)
-    is_hb = bool(info.get("is_homebase"))
     raw_user_active, user_factor = _user_active_factor(
         info["has_battery"], info["display_awake"], info["hid_idle_sec"], is_homebase=is_hb,
     )
@@ -696,17 +703,17 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
     else:
         if battery_throttled:
             power_factor = BATTERY_SCALE if info["on_battery"] else weak_charger_factor(bp)
-            cpu_base = BASE_CPU_CAP_PCT * power_factor
+            cpu_base = base_cpu_cap * power_factor
         elif user_active:
             power_factor = user_factor
             ramp = max(0.0, min(1.0, (user_factor - USER_ACTIVE_SCALE) / max(1e-6, 1.0 - USER_ACTIVE_SCALE)))
-            cpu_base = USER_ACTIVE_CPU_CAP_PCT + (BASE_CPU_CAP_PCT - USER_ACTIVE_CPU_CAP_PCT) * ramp
+            cpu_base = USER_ACTIVE_CPU_CAP_PCT + (base_cpu_cap - USER_ACTIVE_CPU_CAP_PCT) * ramp
         elif raw_user_active:
             power_factor = user_factor
-            cpu_base = BASE_CPU_CAP_PCT * power_factor
+            cpu_base = base_cpu_cap * power_factor
         else:
             power_factor = 1.0
-            cpu_base = BASE_CPU_CAP_PCT
+            cpu_base = base_cpu_cap
         scale = max(MIN_COMBINED_SCALE, min(1.0, power_factor * mem_factor * therm_factor))
         effective_cap = round(max(MIN_AUTO_CAP, base_cap * scale), 1)
         cpu_cap_pct = round(max(MIN_CPU_CAP_PCT, cpu_base * mem_factor * therm_factor), 1)
@@ -773,6 +780,8 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
         "load_hard_cap": load_hard_cap,
         "cpu_busy_pct": cpu_busy,
         "cpu_cap_pct": cpu_cap_pct,
+        "overlord_reserved_cpu_pct": overlord_reserved_cpu_pct,
+        "overlord_reserved_cores": overlord_reserved_cores,
         "headroom_pct": headroom_pct,
         "at_cap": at_cap,
         "scale": round(scale, 3),

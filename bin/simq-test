@@ -150,12 +150,23 @@ with tempfile.TemporaryDirectory(prefix="simq-cap-unit-") as cap_tmp:
               and simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=24.0, disk_free_gb=100.0, hw=hw_laptop_idle)[0]
               and not simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=24.0, disk_free_gb=100.0, hw=hw_laptop_active)[0]
               and simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=10.0, disk_free_gb=100.0, hw=hw_laptop_active)[0])
-        # Homebase stays at ~90% capacity even when touched briefly (#5634)
+        # Homebase reserves 10% CPU + 1 effective core for overlord (#7732) and stays in full mode even when touched (#5634)
+        hw_hb_idle = {**hw_homebase, "is_homebase": True}
+        p_hb_idle = simq.hardware_load_policy(hw_hb_idle, load_1m=10.0, cpu_idle_pct=18.0)
+        p_gen_idle = simq.hardware_load_policy(hw_homebase, load_1m=10.0, cpu_idle_pct=18.0)
+        ok_hb_82, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=10.0, cpu_idle_pct=18.0, disk_free_gb=100.0, hw=hw_hb_idle)
+        ok_hb_70, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=10.0, cpu_idle_pct=30.0, disk_free_gb=100.0, hw=hw_hb_idle)
+        ok_gen_82, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=10.0, cpu_idle_pct=18.0, disk_free_gb=100.0, hw=hw_homebase)
+        check("homebase reserves 10% CPU share and 1 core for overlord (80%/16.0 vs 90%/18.0 on non-homebase; blocks heavy at 82% CPU, admits at 70%)",
+              p_hb_idle["overlord_reserved_cpu_pct"] == 10.0 and p_hb_idle["overlord_reserved_cores"] == 1.0
+              and p_hb_idle["cpu_cap_pct"] == 80.0 and p_hb_idle["load_cap"] == 16.0
+              and p_gen_idle["overlord_reserved_cpu_pct"] == 0.0 and p_gen_idle["cpu_cap_pct"] == 90.0 and p_gen_idle["load_cap"] == 18.0
+              and not ok_hb_82 and ok_hb_70 and ok_gen_82)
         hw_hb_touched = {**hw_homebase, "is_homebase": True, "hid_idle_sec": 10.0}
         p_hb_t = simq.hardware_load_policy(hw_hb_touched, load_1m=10.0, cpu_idle_pct=50.0)
-        check("homebase stays in full mode at 90% capacity even with recent HID activity (#5634)",
+        check("homebase stays in full mode at 90% of post-reservation capacity even with recent HID activity (#5634, #7732)",
               p_hb_t["mode"] == "full" and p_hb_t["user_active"] is False
-              and p_hb_t["load_cap"] == 16.2 and p_hb_t["cpu_cap_pct"] == 81.0)
+              and p_hb_t["load_cap"] == 14.4 and p_hb_t["cpu_cap_pct"] == 72.0)
         # CPU-headroom-aware admission (bidirectional: I/O-inflated load avg admitted on AC even while user active up to 50% CPU cap; saturated CPU blocked; RAM/thermal/battery/extreme-load rails preserved)
         p_io = simq.hardware_load_policy(hw_homebase, load_1m=24.0, cpu_idle_pct=52.0)
         p_sat = simq.hardware_load_policy(hw_homebase, load_1m=6.0, cpu_idle_pct=5.0)

@@ -2707,13 +2707,48 @@ def test_scripts(stmp):
         host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": False, "local_hour": 11, "load_1m": 2.0, "load_cap": 28.0, "cpu_idle_pct": 90.0, "cpu_cap_pct": 90.0, "at_cap": False},
         active_workers=0, parked_workers=0, disk_free_gb=200.0,
     )
-    check("host capacity ignores parked workers, blocks battery laptop (#5321), blocks daytime AC laptop 07:00-22:00 (#7472), and allows overnight AC laptop",
-          cap_hb_parked["has_headroom"] is True and cap_hb_parked["free_worker_slots"] == 6
+    check("host capacity reserves 1 overlord slot on homebase, ignores parked workers, blocks battery laptop (#5321), blocks daytime AC laptop 07:00-22:00 (#7472), and allows overnight AC laptop",
+          cap_hb_parked["has_headroom"] is True and cap_hb_parked["worker_cap"] == 8
+          and cap_hb_parked["total_worker_cap"] == 9 and cap_hb_parked["overlord_reserved_slots"] == 1
+          and cap_hb_parked["free_worker_slots"] == 5 and cap_hb_parked["overlord_has_slot"] is True
           and cap_lap_batt["eligible"] is False and "battery" in cap_lap_batt["ineligible_reason"]
           and cap_lap_daytime["eligible"] is False and "daytime" in cap_lap_daytime["ineligible_reason"] and cap_lap_daytime["worker_cap"] == 0
           and cap_lap_ac_act["eligible"] is True and cap_lap_ac_act["has_headroom"] is True
+          and cap_lap_ac_act["overlord_reserved_slots"] == 0
           and cap_lap_ac_act["worker_cap"] < cap_lap_ac_idle["worker_cap"],
           json.dumps({"hb": cap_hb_parked, "batt": cap_lap_batt, "day": cap_lap_daytime, "act": cap_lap_ac_act, "idle": cap_lap_ac_idle}))
+
+    # Overlord reserved worker slot bidirectional check (#7732):
+    # 8 general workers fill general headroom (free_slots=0) while overlord_has_slot stays True;
+    # when overlord itself is active (8 total = 7 general + 1 overlord), 1 general slot remains free.
+    cap_hb_full_gen = bmod.evaluate_host_capacity(
+        "homebase",
+        host_load={"cpus": 10, "p_cores": 8, "e_cores": 2, "load_1m": 10.0, "load_cap": 16.0, "cpu_idle_pct": 40.0, "cpu_cap_pct": 80.0, "overlord_reserved_cpu_pct": 10.0, "at_cap": False},
+        active_workers=8, parked_workers=0, disk_free_gb=80.0, is_local=True, overlord_active=False,
+    )
+    cap_hb_with_ol = bmod.evaluate_host_capacity(
+        "homebase",
+        host_load={"cpus": 10, "p_cores": 8, "e_cores": 2, "load_1m": 10.0, "load_cap": 16.0, "cpu_idle_pct": 40.0, "cpu_cap_pct": 80.0, "overlord_reserved_cpu_pct": 10.0, "at_cap": False},
+        active_workers=8, parked_workers=0, disk_free_gb=80.0, is_local=True, overlord_active=True,
+    )
+    _prev_bw = os.environ.get("BOARD_WORKER")
+    try:
+        os.environ.pop("BOARD_WORKER", None)
+        blk_worker = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 120.0, "disk_free_gb": 50.0, "disk_min_gb": 20.0})
+        os.environ["BOARD_WORKER"] = "w-overlord"
+        blk_ol_load = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 120.0, "disk_free_gb": 50.0, "disk_min_gb": 20.0})
+        blk_ol_disk = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 120.0, "disk_free_gb": 5.0, "disk_min_gb": 20.0})
+    finally:
+        if _prev_bw is None:
+            os.environ.pop("BOARD_WORKER", None)
+        else:
+            os.environ["BOARD_WORKER"] = _prev_bw
+    check("overlord reserved slot keeps 1 slot off-limits to general workers, excludes live overlord from general count, and exempts overlord from load stalls (#7732)",
+          cap_hb_full_gen["has_headroom"] is False and cap_hb_full_gen["free_worker_slots"] == 0 and cap_hb_full_gen["overlord_has_slot"] is True
+          and cap_hb_with_ol["has_headroom"] is True and cap_hb_with_ol["general_active_workers"] == 7 and cap_hb_with_ol["free_worker_slots"] == 1
+          and cap_hb_with_ol["overlord_reserved_cpu_pct"] == 10.0
+          and "load" in blk_worker and blk_ol_load == "" and "disk" in blk_ol_disk,
+          json.dumps({"full": cap_hb_full_gen, "with_ol": cap_hb_with_ol, "blk_w": blk_worker, "blk_ol": blk_ol_load, "blk_disk": blk_ol_disk}))
 
     # PreToolUse low-disk Catch-22 fix (bidirectional): df/du/ls always allowed; rm/cleanup allowed when disk-blocked; heavy build still blocked
     mk_bash = lambda cmd: {"tool_name": "Bash", "tool_input": {"command": cmd}}
@@ -6272,6 +6307,122 @@ def test_watchdog(_wd_tmp_s):
         and len(_wd_hist) >= 4
         and any(r["status"] == "degraded" for r in _wd_hist),
         f"rc_deg={_wd_deg_cli.returncode} rc_ez={_wd_ez_cli.returncode} hist={len(_wd_hist)}",
+    )
+
+    # (d) Deterministic overlord liveness & unanswered @ben SLA watchdog (#7732) — bidirectional
+    _ol_handoff = _wd_tmp / "overlord-handoff.md"
+    _ol_state = _wd_tmp / "overlord-wd-state.json"
+    _wd29.save_overlord_handoff("Resume overlord latest snapshot X42", path=_ol_handoff)
+    with contextlib.closing(sqlite3.connect(str(_wd_db))) as _oc:
+        _oc.row_factory = sqlite3.Row
+        _oc.execute("DELETE FROM posts")
+        # 1) Healthy: live overlord + recent @ben post (2m < 5m grace) + older @ben posts answered (thread reply + consolidated #ID citation)
+        _oc.execute(
+            "INSERT INTO posts (id, channel, author, body, status, created_at) VALUES "
+            "(100, 'agent-ops', 'ben', 'old question 1', 'open', '2026-12-28T22:00:00Z'),"
+            "(101, 'agent-ops', 'ben', 'old question 2', 'open', '2026-12-28T22:01:00Z'),"
+            "(102, 'agent-ops', 'overlord', 'Answered #100 and #101 together', 'open', '2026-12-28T22:03:00Z'),"
+            "(103, 'agent-ops', 'ben', 'just asked 2 min ago', 'open', '2026-12-28T23:28:00Z')"
+        )
+        _oc.commit()
+        _relaunch_calls: list[tuple[str, str, list]] = []
+        _nudge_calls: list[list] = []
+        _ol_ok = _wd29.check_overlord_health(
+            _oc,
+            now_dt=_now_wd,
+            workers=[{"session": "w-overlord", "name": "overlord", "parked": False, "state": "active"}],
+            act=True,
+            handoff_path=_ol_handoff,
+            state_path=_ol_state,
+            relaunch_fn=lambda p, r, u: (_relaunch_calls.append((p, r, u)), {"ok": True})[1],
+            nudge_fn=lambda u: (_nudge_calls.append(u), {"ok": True})[1],
+        )
+        check(
+            "overlord watchdog returns ok with zero actions when overlord is live and all older @ben posts are answered",
+            _ol_ok["status"] == "ok" and _ol_ok["overlord_live"] is True
+            and _ol_ok["unanswered_ben_posts"] == [] and _ol_ok["findings"] == []
+            and len(_relaunch_calls) == 0 and len(_nudge_calls) == 0,
+            json.dumps(_ol_ok),
+        )
+
+        # 2) Missing overlord -> relaunches immediately from latest handoff, then enforces cooldown on immediate repeat
+        _ol_miss = _wd29.check_overlord_health(
+            _oc,
+            now_dt=_now_wd,
+            workers=[{"session": "w-overlord", "name": "overlord", "parked": True, "state": "parked"}],
+            act=True,
+            handoff_path=_ol_handoff,
+            state_path=_ol_state,
+            relaunch_fn=lambda p, r, u: (_relaunch_calls.append((p, r, u)), {"ok": True})[1],
+            nudge_fn=lambda u: (_nudge_calls.append(u), {"ok": True})[1],
+        )
+        _ol_miss_cd = _wd29.check_overlord_health(
+            _oc,
+            now_dt=_now_wd + _td29(seconds=30),
+            workers=[],
+            act=True,
+            handoff_path=_ol_handoff,
+            state_path=_ol_state,
+            relaunch_fn=lambda p, r, u: (_relaunch_calls.append((p, r, u)), {"ok": True})[1],
+            nudge_fn=lambda u: (_nudge_calls.append(u), {"ok": True})[1],
+        )
+        check(
+            "overlord watchdog detects missing/parked overlord, relaunches from latest handoff, and respects cooldown",
+            _ol_miss["status"] == "degraded"
+            and any(f["code"] == "overlord_missing" for f in _ol_miss["findings"])
+            and len(_relaunch_calls) == 1
+            and "Resume overlord latest snapshot X42" in _relaunch_calls[0][0]
+            and _relaunch_calls[0][1] == "overlord_missing"
+            and any(a["action"] == "relaunch_overlord_cooldown" for a in _ol_miss_cd["actions"]),
+            json.dumps({"miss": _ol_miss, "cd": _ol_miss_cd}),
+        )
+
+        # 3) Live overlord with unanswered @ben post >5m -> nudges first, then relaunches if still unanswered on next check
+        _oc.execute(
+            "INSERT INTO posts (id, channel, author, body, status, created_at) VALUES "
+            "(104, 'agent-ops', 'ben', 'anyone home?', 'open', '2026-12-28T23:23:00Z')"
+        )
+        _oc.commit()
+        _later = _now_wd + _td29(minutes=5)  # beyond cooldown; #104 is 12m old, test 6m first
+        _ol_nudge = _wd29.check_overlord_health(
+            _oc,
+            now_dt=_now_wd,  # #104 is 7m old (>5m grace, <10m relaunch)
+            workers=[{"session": "w-overlord", "name": "overlord", "parked": False, "state": "active"}],
+            act=True,
+            handoff_path=_ol_handoff,
+            state_path=_ol_state,
+            relaunch_fn=lambda p, r, u: (_relaunch_calls.append((p, r, u)), {"ok": True})[1],
+            nudge_fn=lambda u: (_nudge_calls.append(u), {"ok": True})[1],
+        )
+        _ol_stalled = _wd29.check_overlord_health(
+            _oc,
+            now_dt=_later,
+            workers=[{"session": "w-overlord", "name": "overlord", "parked": False, "state": "active"}],
+            act=True,
+            handoff_path=_ol_handoff,
+            state_path=_ol_state,
+            relaunch_fn=lambda p, r, u: (_relaunch_calls.append((p, r, u)), {"ok": True})[1],
+            nudge_fn=lambda u: (_nudge_calls.append(u), {"ok": True})[1],
+        )
+        check(
+            "unanswered @ben post (>5m) nudges live overlord first, then relaunches with #ID prepended if still unanswered",
+            _ol_nudge["status"] == "degraded"
+            and any(f["code"] == "ben_posts_unanswered" for f in _ol_nudge["findings"])
+            and len(_nudge_calls) == 1 and _nudge_calls[0][0]["id"] == 104
+            and len(_relaunch_calls) == 2
+            and "#104" in _relaunch_calls[1][0]
+            and "Resume overlord latest snapshot X42" in _relaunch_calls[1][0]
+            and _relaunch_calls[1][1] == "ben_posts_unanswered_stalled",
+            json.dumps({"nudge": _ol_nudge, "stalled": _ol_stalled}),
+        )
+
+    _ol_cli = run(_wd_env, "watchdog", "--overlord", "--json", expect_ok=False)
+    _ol_cli_ez = run(_wd_env, "watchdog", "--overlord", "--json", "--exit-zero")
+    check(
+        "CLI `board watchdog --overlord` exits 2 when overlord missing and 0 with --exit-zero",
+        _ol_cli.returncode == 2 and _ol_cli_ez.returncode == 0
+        and json.loads(_ol_cli.stdout)["overlord_live"] is False,
+        f"rc={_ol_cli.returncode} ez={_ol_cli_ez.returncode} out={_ol_cli.stdout[:200]}",
     )
 
 # 30. Order queue reordering (SQLite sort_order, CLI `board order reorder`, POST /api/orders/reorder, sync LWW, and removal of 'Move to homebase on handoff' UI) (#6518)

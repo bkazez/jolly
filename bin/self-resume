@@ -43,6 +43,7 @@ if str(LIB_DIR) not in sys.path:
 import agy_tokens  # noqa: E402
 import iterm_tab_title  # noqa: E402
 import trust  # noqa: E402
+import watchdog  # noqa: E402
 
 RESUME_MARKER = "<!-- resume-prompt -->"
 DEFAULT_TIMEOUT = 60
@@ -967,6 +968,16 @@ def main(argv: list[str] | None = None) -> int:
     board_agent, board_room, board_task = read_board_identity()
     migration = decide_migration(local_only=args.local)
     handoff_prompt = apply_migration_prompt(prompt, migration)
+
+    # Persist the latest overlord handoff so the deterministic watchdog can relaunch from it (#7732).
+    is_overlord_session = (
+        title.strip().lower() == "overlord"
+        or board_agent.strip().lower() == "overlord"
+        or os.environ.get("BOARD_WORKER", "").strip().lower() in ("overlord", "w-overlord")
+    )
+    if is_overlord_session and not args.dry_run:
+        with contextlib.suppress(Exception):
+            watchdog.save_overlord_handoff(handoff_prompt)
 
     if args.dry_run:
         will_handoff = bool(migration and migration.get("reachable"))

@@ -608,6 +608,83 @@ def has_pending_updates(
     return False
 
 
+def _safe_lock_token(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", str(value or "").strip()) or "default"
+
+
+def _full_lock_path(cache_root: Path, share_slug: str) -> Path:
+    return cache_root / f"showcase-{_safe_lock_token(share_slug)}.full.lock"
+
+
+def _project_lock_path(cache_root: Path, share_slug: str, slug: str) -> Path:
+    return cache_root / f"showcase-{_safe_lock_token(share_slug)}-proj-{_safe_lock_token(slug)}.lock"
+
+
+def _state_lock_path(cache_root: Path, share_slug: str) -> Path:
+    return cache_root / f"showcase-{_safe_lock_token(share_slug)}.state.lock"
+
+
+def _try_acquire_nonblocking_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = path.open("a+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        with contextlib.suppress(OSError):
+            fh.close()
+        return None
+
+
+def _release_lock(fh) -> None:
+    if fh is None:
+        return
+    with contextlib.suppress(OSError):
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    with contextlib.suppress(OSError):
+        fh.close()
+
+
+def _is_lock_held(path: Path) -> bool:
+    if not path.exists():
+        return False
+    fh = _try_acquire_nonblocking_lock(path)
+    if fh is None:
+        return True
+    _release_lock(fh)
+    return False
+
+
+def is_showcase_sync_running(
+    *,
+    share_slug: str = DEFAULT_SHOWCASE_SLUG,
+    slug: str | None = None,
+    cache_root: Path | None = None,
+) -> bool:
+    """Non-blocking probe whether a showcase-sync covering `slug` (or full share) is already running."""
+    croot = cache_root or mix_ci.default_cache_root()
+    if _is_lock_held(_full_lock_path(croot, share_slug)):
+        return True
+    if slug and _is_lock_held(_project_lock_path(croot, share_slug, slug)):
+        return True
+    return False
+
+
+def _save_state_entry(cache_root: Path, share_slug: str, slug: str, entry: dict[str, Any]) -> None:
+    slock_path = _state_lock_path(cache_root, share_slug)
+    slock_path.parent.mkdir(parents=True, exist_ok=True)
+    with slock_path.open("a+") as sfh:
+        fcntl.flock(sfh.fileno(), fcntl.LOCK_EX)
+        try:
+            st_path = _state_path(cache_root)
+            all_state = _load_state(st_path)
+            all_state.setdefault(share_slug, {})[slug] = entry
+            _save_state(st_path, all_state)
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(sfh.fileno(), fcntl.LOCK_UN)
+
+
 def sync_mix_ci_showcase(
     conn: sqlite3.Connection,
     *,
@@ -655,10 +732,49 @@ def sync_mix_ci_showcase(
             timeout=timeout,
         )
     croot.mkdir(parents=True, exist_ok=True)
-    lock_path = croot / f"showcase-{re.sub(r'[^a-zA-Z0-9._-]+', '_', share_slug)}.lock"
-    lock_fh = lock_path.open("a+")
+    held_locks: list[Any] = []
+    prelocked_slugs: set[str] = set()
     try:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        if not slugs:
+            full_fh = _try_acquire_nonblocking_lock(_full_lock_path(croot, share_slug))
+            if full_fh is None:
+                return {
+                    "ok": True,
+                    "skipped": "already_running",
+                    "share_slug": share_slug,
+                    "synced": [],
+                    "unchanged": [],
+                    "pending_red": [],
+                    "errors": [],
+                }
+            held_locks.append(full_fh)
+        else:
+            if _is_lock_held(_full_lock_path(croot, share_slug)):
+                return {
+                    "ok": True,
+                    "skipped": "already_running",
+                    "share_slug": share_slug,
+                    "slugs": list(slugs),
+                    "synced": [],
+                    "unchanged": [],
+                    "pending_red": [],
+                    "errors": [],
+                }
+            for s in sorted({str(x).strip() for x in slugs if str(x).strip()}):
+                pfh = _try_acquire_nonblocking_lock(_project_lock_path(croot, share_slug, s))
+                if pfh is None:
+                    return {
+                        "ok": True,
+                        "skipped": "already_running",
+                        "share_slug": share_slug,
+                        "slugs": list(slugs),
+                        "synced": [],
+                        "unchanged": [],
+                        "pending_red": [],
+                        "errors": [],
+                    }
+                held_locks.append(pfh)
+                prelocked_slugs.add(s)
         return _sync_mix_ci_showcase_locked(
             conn,
             share_slug=share_slug,
@@ -673,11 +789,11 @@ def sync_mix_ci_showcase(
             force=force,
             dry_run=dry_run,
             timeout=timeout,
+            prelocked_slugs=prelocked_slugs,
         )
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-        lock_fh.close()
+        for fh in reversed(held_locks):
+            _release_lock(fh)
 
 
 def _sync_mix_ci_showcase_locked(
@@ -695,6 +811,7 @@ def _sync_mix_ci_showcase_locked(
     force: bool,
     dry_run: bool,
     timeout: float,
+    prelocked_slugs: set[str] | None = None,
 ) -> dict[str, Any]:
     c = cfg
     croot = cache_root
@@ -780,6 +897,7 @@ def _sync_mix_ci_showcase_locked(
     unchanged: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
+    already_locked = prelocked_slugs or set()
     for proj in passing:
         slug = proj["slug"]
         track_title = proj["_showcase_title"]
@@ -788,31 +906,38 @@ def _sync_mix_ci_showcase_locked(
         before_fname = f"{track_title} T1 (Before).flac"
         after_fname = f"{track_title} T2 (After).flac"
 
-        prev = share_state.get(slug) if isinstance(share_state.get(slug), dict) else {}
-        remote_group = remote_tracks.get(track_title) or {}
-        remote_labels = {
-            str(tk.get("label") or ""): tk
-            for tk in (remote_group.get("takes") or [])
-        }
-        has_remote_before = "Before" in remote_labels
-        has_remote_after = "After" in remote_labels
-
-        proj_path, proj_sha = _resolve_existing_project_file(proj, croot)
-        if not proj_path or not proj_path.is_file():
-            errors.append({"slug": slug, "title": track_title, "error": "cached project file missing"})
-            continue
-
-        if (
-            not force
-            and has_remote_before
-            and has_remote_after
-            and prev.get("after_run_uid") == run_uid
-            and (not proj_sha or prev.get("project_sha") == proj_sha)
-        ):
-            unchanged.append({"slug": slug, "title": track_title, "run_uid": run_uid})
-            continue
+        proj_lock_fh = None
+        if slug not in already_locked:
+            proj_lock_fh = _try_acquire_nonblocking_lock(_project_lock_path(croot, share_slug, slug))
+            if proj_lock_fh is None:
+                skipped.append({"slug": slug, "reason": "already_running"})
+                continue
 
         try:
+            prev = share_state.get(slug) if isinstance(share_state.get(slug), dict) else {}
+            remote_group = remote_tracks.get(track_title) or {}
+            remote_labels = {
+                str(tk.get("label") or ""): tk
+                for tk in (remote_group.get("takes") or [])
+            }
+            has_remote_before = "Before" in remote_labels
+            has_remote_after = "After" in remote_labels
+
+            proj_path, proj_sha = _resolve_existing_project_file(proj, croot)
+            if not proj_path or not proj_path.is_file():
+                errors.append({"slug": slug, "title": track_title, "error": "cached project file missing"})
+                continue
+
+            if (
+                not force
+                and has_remote_before
+                and has_remote_after
+                and prev.get("after_run_uid") == run_uid
+                and (not proj_sha or prev.get("project_sha") == proj_sha)
+            ):
+                unchanged.append({"slug": slug, "title": track_title, "run_uid": run_uid})
+                continue
+
             after_stats = measure_loudness(after_wav)
             prev_target = float(prev["target_lufs"]) if prev.get("target_lufs") is not None else None
             reuse_trim = (prev_target - after_stats["lufs"]) if prev_target is not None else 0.0
@@ -891,10 +1016,12 @@ def _sync_mix_ci_showcase_locked(
                 "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
             share_state[slug] = entry
-            _save_state(st_path, all_state)
+            _save_state_entry(croot, share_slug, slug, entry)
             synced.append(entry)
         except Exception as exc:
             errors.append({"slug": slug, "title": track_title, "error": str(exc)})
+        finally:
+            _release_lock(proj_lock_fh)
 
     # Keep playlist order deterministic (alphabetical by clean musical track title).
     desired_order = [p["_showcase_title"] for p in passing]

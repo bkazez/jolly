@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -401,6 +402,64 @@ with wave.open(str(out), "wb") as wf:
                 "CLI `board ci showcase-sync --dry-run --json` lists passing and pending red projects",
                 cli.returncode == 0 and len(cli_out.get("passing") or []) == 1 and len(cli_out.get("pending_red") or []) == 1,
                 f"rc={cli.returncode} out={cli.stdout[:200]} err={cli.stderr[:200]}",
+            )
+
+            # Single-flight non-blocking lock tests (bidirectional):
+            # 1) Full lock held -> second full sync & same-share per-project sync exit immediately with already_running
+            full_lock = mix_showcase._try_acquire_nonblocking_lock(
+                mix_showcase._full_lock_path(cache_root, mix_showcase.DEFAULT_SHOWCASE_SLUG)
+            )
+            try:
+                t0 = time.monotonic()
+                dup_full = mix_showcase.sync_mix_ci_showcase(
+                    conn, cfg=cfg, cache_root=cache_root, cno_bin=str(fake_cno), use_simq=False,
+                )
+                dup_proj = mix_showcase.sync_mix_ci_showcase(
+                    conn, slugs=["polyphemus"], cfg=cfg, cache_root=cache_root, cno_bin=str(fake_cno), use_simq=False,
+                )
+                cli_dup = subprocess.run(
+                    [sys.executable, str(BOARD), "ci", "showcase-sync", "--json"],
+                    capture_output=True, text=True, env=env, timeout=10,
+                )
+                cli_dup_out = json.loads(cli_dup.stdout) if cli_dup.returncode == 0 and cli_dup.stdout.strip() else {}
+                dt_full = time.monotonic() - t0
+                running_probe = mix_showcase.is_showcase_sync_running(cache_root=cache_root)
+            finally:
+                mix_showcase._release_lock(full_lock)
+            released_probe = mix_showcase.is_showcase_sync_running(cache_root=cache_root)
+            check(
+                "concurrent full & per-project showcase-sync exit immediately with already_running while full lock is held",
+                running_probe is True
+                and released_probe is False
+                and dt_full < 5.0
+                and dup_full.get("ok") is True and dup_full.get("skipped") == "already_running"
+                and dup_proj.get("ok") is True and dup_proj.get("skipped") == "already_running"
+                and cli_dup.returncode == 0 and cli_dup_out.get("skipped") == "already_running",
+                json.dumps({"running": running_probe, "released": released_probe, "dt": dt_full, "full": dup_full, "proj": dup_proj, "cli": cli_dup_out}),
+            )
+
+            # 2) Per-project lock held -> same project exits immediately, DIFFERENT project proceeds
+            proj_lock = mix_showcase._try_acquire_nonblocking_lock(
+                mix_showcase._project_lock_path(cache_root, mix_showcase.DEFAULT_SHOWCASE_SLUG, "polyphemus")
+            )
+            try:
+                same_proj_running = mix_showcase.is_showcase_sync_running(slug="polyphemus", cache_root=cache_root)
+                other_proj_running = mix_showcase.is_showcase_sync_running(slug="other-proj", cache_root=cache_root)
+                dup_same = mix_showcase.sync_mix_ci_showcase(
+                    conn, slugs=["polyphemus"], cfg=cfg, cache_root=cache_root, cno_bin=str(fake_cno), use_simq=False,
+                )
+                diff_other = mix_showcase.sync_mix_ci_showcase(
+                    conn, slugs=["other-proj"], cfg=cfg, cache_root=cache_root, cno_bin=str(fake_cno), use_simq=False,
+                )
+            finally:
+                mix_showcase._release_lock(proj_lock)
+            check(
+                "per-project lock blocks duplicate same-project sync immediately without blocking a different project",
+                same_proj_running is True
+                and other_proj_running is False
+                and dup_same.get("ok") is True and dup_same.get("skipped") == "already_running"
+                and diff_other.get("ok") is True and diff_other.get("skipped") != "already_running",
+                json.dumps({"same": dup_same, "other": diff_other}),
             )
             conn.close()
         finally:

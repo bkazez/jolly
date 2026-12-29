@@ -2716,6 +2716,13 @@ def _is_lightweight_tool_call(payload: dict | None, *, disk_blocked: bool = Fals
     return False
 
 
+def _is_overlord_process() -> bool:
+    return (
+        os.environ.get("BOARD_AGENT", "").strip().lower() == "overlord"
+        or os.environ.get("BOARD_WORKER", "").strip().lower() in ("overlord", "w-overlord")
+    )
+
+
 def _turn_host_blocked_reason(res: dict) -> str:
     if os.environ.get("DISPATCH_IGNORE_LOAD") == "1":
         return ""
@@ -2723,7 +2730,7 @@ def _turn_host_blocked_reason(res: dict) -> str:
     explicit_cap = os.environ.get("BOARD_TURN_LOAD_CAP") or os.environ.get("DISPATCH_LOAD_CAP")
     turn_cap = float(explicit_cap) if explicit_cap is not None else float(cpus * 10.0)
     reasons = []
-    if float(res.get("load_1m", 0.0)) > turn_cap:
+    if not _is_overlord_process() and float(res.get("load_1m", 0.0)) > turn_cap:
         reasons.append(f"load {res['load_1m']} > {turn_cap:g}")
     if float(res.get("disk_free_gb", 999.0)) < float(res.get("disk_min_gb", 20.0)):
         reasons.append(f"free disk {res['disk_free_gb']} GB < {res['disk_min_gb']:g} GB")
@@ -4375,6 +4382,42 @@ def cmd_watchdog(args) -> int:
                 )
             return 0
 
+        def _nudge_overlord(unanswered: list[dict]) -> dict:
+            ids = ", ".join(f"#{p['id']} ({p['age_min']:.0f}m)" for p in unanswered[:8])
+            msg = f"[WATCHDOG] Unanswered @ben post(s) waiting: {ids}. Answer immediately."
+            try:
+                send_to_tmux_worker("overlord", msg)
+                return {"ok": True}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        if getattr(args, "overlord", False):
+            workers_live = merged_workers(conn)
+            me = local_host()
+            ores = watchdog.check_overlord_health(
+                conn,
+                local_host=me,
+                workers=workers_live,
+                unanswered_grace_min=float(getattr(args, "ben_grace_min", watchdog.DEFAULT_BEN_UNANSWERED_MIN)),
+                act=bool(getattr(args, "act", False)),
+                nudge_fn=_nudge_overlord,
+            )
+            if args.json:
+                print(json.dumps(ores))
+            elif not getattr(args, "quiet", False) or ores["status"] != "ok":
+                print(
+                    f"watchdog overlord [{ores['status']}] ({ores['host']} @ {ores['checked_at']}): "
+                    f"live={ores['overlord_live']} | unanswered_ben={len(ores['unanswered_ben_posts'])} | "
+                    f"findings={len(ores['findings'])}"
+                )
+                for f in ores["findings"]:
+                    print(f"  [{f['severity'].upper()}] {f['code']}: {f['summary']}")
+                for a in ores["actions"]:
+                    print(f"  [ACTION] {a.get('action')}: {json.dumps({k: v for k, v in a.items() if k != 'action'})}")
+            if getattr(args, "exit_zero", False):
+                return 0
+            return 0 if ores["status"] == "ok" else 2
+
         aw = merged_active_work(conn, include_live=True)
         me = local_host()
 
@@ -4404,6 +4447,7 @@ def cmd_watchdog(args) -> int:
             record=not bool(getattr(args, "no_record", False)),
             post_alert_fn=None if getattr(args, "no_alert", False) else _post_alert,
             auto_resume_fn=(lambda: run_network_auto_resume(conn, trigger_sync=False)) if getattr(args, "act", False) else None,
+            overlord_nudge_fn=_nudge_overlord,
         )
         if res.get("alert_post_id"):
             refresh_html_snapshot(conn)
@@ -6454,6 +6498,8 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
         "cpu_idle_pct": cpu_idle_pct,
         "cpu_busy_pct": cpu_busy_pct,
         "cpu_cap_pct": cpu_cap_pct,
+        "overlord_reserved_cpu_pct": round(float(src.get("overlord_reserved_cpu_pct") or 0.0), 1),
+        "overlord_reserved_cores": round(float(src.get("overlord_reserved_cores") or 0.0), 1),
         "headroom_pct": headroom_pct,
         "at_cap": at_cap,
         "scale": scale_val,
@@ -6920,6 +6966,12 @@ def merged_active_work(
     hosts_load: dict[str, dict] = {me: local_hl}
     local_active_w = sum(1 for w in local_w if not w.get("parked"))
     local_parked_w = sum(1 for w in local_w if w.get("parked"))
+    local_overlord_active = any(
+        (str(w.get("session") or "").lower() == "w-overlord" or str(w.get("name") or "").lower() == "overlord")
+        and not w.get("parked")
+        and str(w.get("state") or "").lower() not in ("parked", "exited", "dead")
+        for w in local_w
+    )
     local_disk_gb = local_disk_free_gb()
     hosts_summary: list[dict] = [{
         "host": me,
@@ -6935,6 +6987,7 @@ def merged_active_work(
         "workers": len(local_w),
         "active_workers": local_active_w,
         "parked_workers": local_parked_w,
+        "overlord_active": local_overlord_active,
         "subagents": len(aw["subagents"]),
         "simq": len(aw["simq"]),
     }]
@@ -6951,6 +7004,12 @@ def merged_active_work(
             )
         )
         r_active_w = max(0, len(r_workers) - r_parked_w)
+        r_overlord_active = any(
+            (str(w.get("session") or "").lower() == "w-overlord" or str(w.get("name") or "").lower() == "overlord")
+            and not w.get("parked")
+            and str(w.get("state") or "").lower() not in ("parked", "exited", "dead")
+            for w in r_workers
+        )
         r_subs = [a for a in (hs.get("active_work") or hs.get("subagents") or []) if isinstance(a, dict)]
         r_simq = [j for j in (hs.get("simq") or []) if isinstance(j, dict)]
         r_slots = max(SIMQ_MIN_SLOTS, min(SIMQ_MAX_SLOTS, int(hs.get("simq_slots") or 2)))
@@ -6986,6 +7045,7 @@ def merged_active_work(
             "workers": len(r_workers),
             "active_workers": r_active_w,
             "parked_workers": r_parked_w,
+            "overlord_active": r_overlord_active,
             "subagents": len(r_subs),
             "simq": len(r_simq),
         })
@@ -7011,6 +7071,7 @@ def merged_active_work(
         "hosts_load": hosts_load,
         "local_host": me,
         "hosts": hosts_summary,
+        "workers": workers_for_eta,
         "ops_worker": ops_worker,
         "next_eta": next_eta,
     }
@@ -7399,6 +7460,9 @@ def _prepare_direnv_prefix(work_dir: Path, direnv_bin: str | None = None) -> tup
         return "", "direnv probe error; bypassed"
 
 
+OVERLORD_RESERVED_SLOTS = 1
+
+
 def evaluate_host_capacity(
     host_name: str,
     *,
@@ -7408,10 +7472,12 @@ def evaluate_host_capacity(
     disk_free_gb: float | None = None,
     is_local: bool = False,
     updated_at: str = "",
+    overlord_active: bool = False,
 ) -> dict:
     """Compute deterministic spawn eligibility and headroom for a compute host.
 
     - Parked workers NEVER count against active compute capacity (`active_workers` only).
+    - Homebase reserves 1 worker slot and dedicated CPU share exclusively for overlord (#7732).
     - Non-homebase laptops on battery / not-charging / low-battery are strictly ineligible (#5321).
     - Awake AC laptops reserve extra interactive CPU & worker headroom while Ben is active (#5612).
     """
@@ -7445,31 +7511,38 @@ def evaluate_host_capacity(
     if eligible and disk_free_gb is not None and float(disk_free_gb) < 20.0:
         eligible, ineligible_reason = False, f"low disk ({float(disk_free_gb):.1f} GB < 20 GB)"
 
+    reserved_slots = OVERLORD_RESERVED_SLOTS if is_homebase else 0
     if not eligible:
+        total_worker_cap = reserved_slots if (is_homebase and mem_p < 4) else 0
         worker_cap = 0
     elif is_homebase:
         if mem_p >= 2 or therm < 95:
-            worker_cap = max(1, int(round(eff_cores * 0.4)))
+            total_worker_cap = max(2, int(round(eff_cores * 0.4)))
         else:
-            worker_cap = max(2, int(round(eff_cores)))
+            total_worker_cap = max(2, int(round(eff_cores)))
+        worker_cap = max(1, total_worker_cap - reserved_slots)
     else:
         # AC laptop: 50% capacity while Ben is active on power, up to 85% when idle.
         if mem_p >= 2 or therm < 95:
-            worker_cap = max(1, int(eff_cores * 0.30))
+            total_worker_cap = max(1, int(eff_cores * 0.30))
         elif user_active:
-            worker_cap = max(2, int(round(eff_cores * 0.50)))
+            total_worker_cap = max(2, int(round(eff_cores * 0.50)))
         else:
-            worker_cap = max(2, int(round(eff_cores * 0.85)))
+            total_worker_cap = max(2, int(round(eff_cores * 0.85)))
+        worker_cap = total_worker_cap
 
     act_n = max(0, int(active_workers))
     park_n = max(0, int(parked_workers))
-    free_slots = max(0, worker_cap - act_n)
+    ol_act = bool(overlord_active) and act_n > 0
+    general_active = max(0, act_n - (1 if (is_homebase and ol_act) else 0))
+    free_slots = max(0, worker_cap - general_active)
     has_headroom = bool(
         eligible
         and free_slots > 0
         and not at_cap
         and (is_homebase or mem_p < 2)
     )
+    overlord_has_slot = bool(is_homebase and mem_p < 4 and total_worker_cap >= reserved_slots)
     return {
         "host": host_name,
         "is_homebase": is_homebase,
@@ -7478,12 +7551,18 @@ def evaluate_host_capacity(
         "has_headroom": has_headroom,
         "ineligible_reason": ineligible_reason,
         "active_workers": act_n,
+        "general_active_workers": general_active,
         "parked_workers": park_n,
         "worker_cap": worker_cap,
+        "total_worker_cap": total_worker_cap,
+        "overlord_reserved_slots": reserved_slots,
+        "overlord_active": ol_act,
+        "overlord_has_slot": overlord_has_slot,
         "free_worker_slots": free_slots,
         "cpu_busy_pct": hl.get("cpu_busy_pct"),
         "cpu_idle_pct": hl.get("cpu_idle_pct"),
         "cpu_cap_pct": hl.get("cpu_cap_pct"),
+        "overlord_reserved_cpu_pct": hl.get("overlord_reserved_cpu_pct", 0.0),
         "headroom_pct": hl.get("headroom_pct"),
         "load_1m": hl.get("load_1m"),
         "load_cap": hl.get("load_cap"),
@@ -7520,6 +7599,7 @@ def select_spawn_host(conn: sqlite3.Connection, *, local_workers: list[dict] | N
             disk_free_gb=h.get("disk_free_gb"),
             is_local=bool(h.get("local")),
             updated_at=str(h.get("updated_at") or ""),
+            overlord_active=bool(h.get("overlord_active")),
         )
         for h in (aw.get("hosts") or [])
         if h.get("host")
@@ -7807,6 +7887,7 @@ def run_network_auto_resume(
             disk_free_gb=h.get("disk_free_gb"),
             is_local=bool(h.get("local")),
             updated_at=str(h.get("updated_at") or ""),
+            overlord_active=bool(h.get("overlord_active")),
         )
         host_caps[hname.lower()] = cap
 
@@ -8181,6 +8262,9 @@ def spawn_tmux_worker(
                 fallback_note = f"Prior context ({ref_lbl}): no saved conversation/session ID found; spawned fresh."
 
     full_prompt = _build_full_prompt(fallback_note=fallback_note)
+    if short == "overlord" and full_prompt:
+        with contextlib.suppress(Exception):
+            watchdog.save_overlord_handoff(full_prompt)
 
     pf_path = ""
     if full_prompt:
@@ -8654,7 +8738,9 @@ def cmd_worker(args) -> int:
             elif h.get("user_active"):
                 flags.append("user-active")
             flag_s = f" [{', '.join(flags)}]" if flags else ""
-            print(f"  {h['host']}: {state_s} | workers {h['active_workers']}/{h['worker_cap']} active ({h['parked_workers']} parked) | {cpu_s}{disk_s}{flag_s}")
+            res_s = f" (+{h['overlord_reserved_slots']} overlord reserved)" if h.get("overlord_reserved_slots") else ""
+            w_act = h.get("general_active_workers", h["active_workers"]) if h.get("overlord_reserved_slots") else h["active_workers"]
+            print(f"  {h['host']}: {state_s} | workers {w_act}/{h['worker_cap']} active{res_s} ({h['parked_workers']} parked) | {cpu_s}{disk_s}{flag_s}")
         return 0
     if action == "tail":
         try:
@@ -9493,6 +9579,8 @@ def trigger_bg_continuo_showcase_sync(slug: str | None = None) -> None:
     if os.environ.get("BOARD_NO_CONTINUO") == "1":
         return
     if not continuo_review.is_enabled():
+        return
+    if mix_showcase.is_showcase_sync_running(slug=slug):
         return
     cmd = [sys.executable, str(Path(__file__).resolve()), "ci", "showcase-sync"]
     if slug:
@@ -14458,6 +14546,8 @@ def build_parser() -> argparse.ArgumentParser:
     ci_sh.add_argument("--json", action="store_true")
     p_ci.add_argument("--json", action="store_true")
     p_wd = sub.add_parser("watchdog", help="deterministic hourly fleet & performance watchdog (zero LLM tokens when healthy)")
+    p_wd.add_argument("--overlord", action="store_true", help="fast deterministic overlord liveness & unanswered @ben SLA check only")
+    p_wd.add_argument("--ben-grace-min", dest="ben_grace_min", type=float, default=watchdog.DEFAULT_BEN_UNANSWERED_MIN, help="minutes before an unanswered @ben post trips the watchdog (default 5)")
     p_wd.add_argument("--act", action="store_true", help="run safe deterministic remediations and post deduplicated @overlord alert if degraded")
     p_wd.add_argument("--history", type=int, default=None, help="show the last N recorded watchdog runs")
     p_wd.add_argument("--budget-s", dest="budget_s", type=float, default=watchdog.DEFAULT_CI_STAGE_A_BUDGET_S, help="Stage A Mix CI wall-time budget in seconds (default 120)")
