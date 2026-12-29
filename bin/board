@@ -104,6 +104,12 @@ import tmux_reaper
 import trust
 import watchdog
 import worker_rollover
+from worker_launch import (
+    SPAWN_TOOLS,
+    build_command as _build_worker_run_line,
+    combine_prompt as _combine_prompt,
+    validate_tool,
+)
 from publish import Publisher
 
 sys.path.insert(0, str(TEMPLATE_PATH.parent.parent / "front"))
@@ -7116,12 +7122,6 @@ def send_to_tmux_worker(name: str, text: str) -> str:
     return sess
 
 
-def _is_guarded_path(path: Path) -> bool:
-    guarded = trust._guarded_names()
-    parts = [p.lower() for p in path.resolve().parts]
-    return any(part == g.lower() or part.startswith(g.lower() + "-") for part in parts for g in guarded)
-
-
 def _worker_scrub_shell(sess: str) -> str:
     """Scrub inherited session env vars inside the tmux pane (including tmux global env) and disable Ben chat capture."""
     prefix_pat = "|".join(re.escape(p) for p in SCRUB_ENV_PREFIXES)
@@ -7447,38 +7447,6 @@ def _find_thread_prior_order(
     return None
 
 
-SPAWN_TOOLS = ("agy", "claude", "codex")
-
-
-def _build_worker_run_line(
-    tool: str,
-    work_dir: Path,
-    *,
-    direnv_prefix: str = "",
-    has_prompt: bool = False,
-    resume_session_id: str = "",
-    custom_cmd: str = "",
-    codex_bin: str = "",
-) -> str:
-    """Build the shell invocation line for a spawned or resumed tmux worker."""
-    if custom_cmd:
-        return f"{direnv_prefix}{custom_cmd}"
-    if tool == "codex":
-        return direnv_prefix + shlex.quote(codex_bin or "codex") + (' -- "$PROMPT"' if has_prompt else "")
-    rsid = (resume_session_id or "").strip()
-    if tool == "claude":
-        cli = ["claude", "--permission-mode", "auto"]
-        if rsid:
-            cli.extend(["--resume", shlex.quote(rsid)])
-        return f'{direnv_prefix}{" ".join(cli)}' + (' "$PROMPT"' if has_prompt else "")
-    cli = ["agy", "--mode", "auto"]
-    if not _is_guarded_path(work_dir):
-        cli.append("--dangerously-skip-permissions")
-    if rsid:
-        cli.extend(["--resume", shlex.quote(rsid)])
-    return f'{direnv_prefix}{" ".join(cli)}' + (' -i "$PROMPT"' if has_prompt else "")
-
-
 def build_worker_iterm_shell_command(
     short: str,
     work_dir: Path | str,
@@ -7747,9 +7715,7 @@ def spawn_tmux_worker(
     short = _worker_short_name(name)
     sess = f"w-{short}"
     raw_dir = (directory or "").strip()
-    clean_tool = (tool or "agy").strip().lower()
-    if clean_tool not in SPAWN_TOOLS:
-        raise ValueError(f"invalid tool: {tool!r} (expected agy, claude or codex)")
+    clean_tool = validate_tool(tool, allowed=SPAWN_TOOLS)
     eff_tool = clean_tool
     worktree_branch = _validate_worktree_branch(worktree_branch)
 
@@ -8108,9 +8074,7 @@ def spawn_worker(
             raw_dir = str(auto_prev["worktree"]).strip()
     if not raw_dir:
         raise ValueError("directory is required")
-    clean_tool = (tool or "agy").strip().lower()
-    if clean_tool not in SPAWN_TOOLS:
-        raise ValueError(f"invalid tool: {tool!r} (expected agy, claude or codex)")
+    clean_tool = validate_tool(tool, allowed=SPAWN_TOOLS)
     wt = _validate_worktree_branch(worktree_branch)
     auto_plan: dict | None = None
     if (host or "").strip().lower() == "auto":
@@ -8124,15 +8088,7 @@ def spawn_worker(
             if not orow:
                 raise KeyError(f"order #{order_id} not found")
             order_uid = str(orow["uid"] or "")
-        prompt_parts = []
-        if prompt_file:
-            pfile = Path(prompt_file).expanduser()
-            if not pfile.is_file():
-                raise ValueError(f"prompt file not found: {pfile}")
-            prompt_parts.append(pfile.read_text())
-        if prompt:
-            prompt_parts.append(prompt)
-        combined_prompt = "\n\n".join(p.strip() for p in prompt_parts if p and p.strip())
+        combined_prompt = _combine_prompt(prompt, prompt_file)
         payload: dict = {"name": short, "dir": raw_dir, "tool": clean_tool, "tool_explicit": bool(tool_explicit)}
         if auto_plan and auto_plan.get("overflow"):
             payload["overflow"] = True
@@ -8249,18 +8205,6 @@ def kill_worker(conn: sqlite3.Connection, name: str, *, host: str = "") -> dict:
     raise KeyError(f"worker {sess} not running")
 
 
-def _combine_prompt(prompt: str = "", prompt_file: str = "") -> str:
-    parts = []
-    if prompt_file:
-        pfile = Path(prompt_file).expanduser()
-        if not pfile.is_file():
-            raise ValueError(f"prompt file not found: {pfile}")
-        parts.append(pfile.read_text())
-    if prompt:
-        parts.append(prompt)
-    return "\n\n".join(p.strip() for p in parts if p and p.strip())
-
-
 def run_worker(
     conn: sqlite3.Connection,
     *,
@@ -8290,9 +8234,7 @@ def run_worker(
     work_dir = Path(raw_dir).expanduser().resolve()
     if not work_dir.is_dir():
         raise ValueError(f"directory not found: {work_dir}")
-    clean_tool = (tool or "agy").strip().lower()
-    if clean_tool not in ("agy", "claude"):
-        raise ValueError(f"invalid tool: {tool!r} (expected agy or claude)")
+    clean_tool = validate_tool(tool)
 
     fresh_text = _combine_prompt(prompt, prompt_file)
     reuse_text = _combine_prompt(reuse_prompt, reuse_prompt_file) or fresh_text

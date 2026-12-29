@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Worker preparation tests without tmux, agent binaries or credentials."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import worker_launch as launch
+
+
+class WorkerLaunchTests(unittest.TestCase):
+    def test_validation(self):
+        self.assertEqual(launch.validate_tool(""), "agy")
+        self.assertEqual(launch.validate_tool(" Claude "), "claude")
+        self.assertEqual(launch.validate_tool(" Codex ", allowed=launch.SPAWN_TOOLS), "codex")
+        with self.assertRaises(ValueError):
+            launch.validate_tool("codex")
+        with self.assertRaises(ValueError):
+            launch.validate_tool("unknown")
+        with self.assertRaises(ValueError):
+            launch.validate_tool("unknown", allowed=launch.SPAWN_TOOLS)
+
+    def test_prompt_file_is_read_on_sender(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "instructions"
+            source.write_text("  file\ntext  ")
+            wire = launch.combine_prompt(" extra ", str(source))
+            source.unlink()
+            self.assertEqual(wire, "file\ntext\n\nextra")
+            with self.assertRaisesRegex(ValueError, "prompt file not found"):
+                launch.combine_prompt("", str(source))
+
+    def test_native_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "demo-fix"
+            guard = Path(tmp) / "guarded-repos"
+            guard.write_text("# protected\ndemo\n")
+            with patch.dict(os.environ, JOLLY_GUARDED_REPOS_FILE=str(guard)):
+                self.assertEqual(launch.build_command("claude", repo, has_prompt=True, resume_session_id="a b"),
+                                 "claude --permission-mode auto --resume 'a b' \"$PROMPT\"")
+                self.assertEqual(launch.build_command("agy", repo), "agy --mode auto")
+                guard.write_text("")
+                self.assertEqual(launch.build_command("agy", repo, has_prompt=True),
+                                 'agy --mode auto --dangerously-skip-permissions -i "$PROMPT"')
+                self.assertEqual(launch.build_command("codex", repo), "codex")
+                self.assertEqual(launch.build_command("codex", repo, has_prompt=True, codex_bin="/opt/my tools/codex"),
+                                 "'/opt/my tools/codex' -- \"$PROMPT\"")
+
+    def test_custom_command_preserves_direnv(self):
+        self.assertEqual(launch.build_command("agy", Path("."), direnv_prefix="direnv exec . ",
+                                              custom_cmd="my-worker", resume_session_id="abc"),
+                         "direnv exec . my-worker")
+
+
+if __name__ == "__main__":
+    unittest.main()
