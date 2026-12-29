@@ -118,6 +118,16 @@ SQLite FTS5 Board + Orders Ledger + Cross-Host Action Queue
                        └── ctx > cap → self-resume fresh rollover
 ```
 
+## Online SQLite backups
+
+Run `board backup ~/Backups/jolly.db` with an existing parent directory and
+a new filename. This includes committed WAL changes and verifies the snapshot
+before publishing it. Existing destinations are never replaced. The database
+can contain private messages. Attachments and local configuration are separate.
+
+Run `board backup --check ~/Backups/jolly.db` to verify a saved file or
+`board backup --check` for the live database. Neither runs schema migrations.
+
 ## Tests
 
 Every test script runs standalone with isolated temp state and zero external services:
@@ -125,6 +135,8 @@ Every test script runs standalone with isolated temp state and zero external ser
 ```bash
 ./bin/board-test
 ./bin/board-front-test
+./bin/backup-test
+./bin/worker-launch-test
 ./bin/simq-test
 ./bin/self-resume-test
 ./bin/to-homebase-test
@@ -140,13 +152,3 @@ directory. With no arguments, `board-test` runs all groups.
 ## License
 
 MIT
-
-## Online SQLite backups
-
-Run `board backup ~/Backups/jolly.db` with an existing parent directory and
-a new filename. This includes committed WAL changes and verifies the snapshot
-before publishing it. Existing destinations are never replaced. The database
-can contain private messages. Attachments and local configuration are separate.
-
-Run `board backup --check ~/Backups/jolly.db` to verify a saved file or
-`board backup --check` for the live database. Neither runs schema migrations.

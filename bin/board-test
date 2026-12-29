@@ -7937,6 +7937,7 @@ sys.exit(0)
 
 # ---- Option C Mix CI Fixer Architecture: Parametrizable Warm Slots + Wave Debounce + Clustering + Triage (#6784, #6796, #6800) ----
 def test_ci_slots(_copt_tmp_s):
+    env = board_env(_copt_tmp_s)
     if str(BOARD.parent.parent / "lib") not in sys.path:
         sys.path.insert(0, str(BOARD.parent.parent / "lib"))
     from datetime import datetime, timezone
