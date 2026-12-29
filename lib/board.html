@@ -813,6 +813,162 @@ h1 {
   gap: 6px;
 }
 .msg:last-child { border-bottom: 0; }
+.att-item {
+  padding: 16px 12px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.att-item:last-child { border-bottom: 0; }
+.att-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.att-head-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.att-head-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+.att-src {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--hover);
+  color: var(--body);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.att-kind, .att-owner, .att-age {
+  font-size: var(--font-size-sm);
+  color: var(--dim);
+  white-space: nowrap;
+}
+.att-due {
+  font-size: var(--font-size-sm);
+  color: var(--dim);
+  font-variant-numeric: lining-nums tabular-nums;
+  white-space: nowrap;
+}
+.att-due.is-urgent { color: var(--bad); font-weight: 600; }
+.att-due.is-soon { color: var(--warn); font-weight: 500; }
+.att-title {
+  margin: 0;
+  color: var(--fg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.att-summary {
+  color: var(--body);
+  overflow-wrap: anywhere;
+}
+.att-summary > :first-child { margin-top: 0; }
+.att-summary > :last-child { margin-bottom: 0; }
+.att-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.att-choice-btn {
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 5px 12px;
+  min-height: 32px;
+  color: var(--fg);
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.att-choice-btn:hover { background: var(--acc-bg); border-color: var(--acc); color: var(--acc); }
+.att-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.att-btn {
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 5px 12px;
+  min-height: 32px;
+  color: var(--fg);
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+.att-btn:hover { background: var(--hover); }
+.att-btn-primary {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: #fff;
+}
+.att-btn-primary:hover { opacity: .92; background: var(--acc); }
+.att-btn-quiet {
+  border-color: transparent;
+  color: var(--dim);
+  font-weight: 400;
+}
+.att-btn-quiet:hover { color: var(--fg); background: var(--hover); }
+.att-ext-link {
+  color: var(--acc);
+  text-decoration: none;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 4px;
+}
+.att-ext-link:hover { text-decoration: underline; }
+.att-reply-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+.att-reply-form[hidden] { display: none; }
+.att-reply-input {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  resize: vertical;
+  outline: none;
+}
+.att-reply-input:focus { border-color: var(--acc); }
+.att-reply-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .msg.is-delivered {
   background: color-mix(in srgb, var(--ok) 4.5%, transparent);
 }
@@ -2771,6 +2927,10 @@ button.act-row:hover { background: var(--hover); }
   .search-scope button { min-height: 44px; }
   .ben-filter { padding: 4px 16px; gap: 16px; }
   .waiting-strip { min-height: 44px; padding: 8px 16px; margin-bottom: 4px; }
+  .att-item { padding: 16px 12px; }
+  .att-choices, .att-actions, .att-reply-row { gap: 16px; }
+  .att-choice-btn, .att-btn, .att-ext-link { min-height: 44px; min-width: 44px; padding: 8px 14px; }
+  .att-reply-input { min-height: 44px; }
   .order-note-inline { max-width: 36%; }
   .ben-filter-btn {
     min-height: 44px;
@@ -4394,16 +4554,137 @@ function isMessageUnread(p, byId, answered) {
   return (p.arrived || 0) > seen;
 }
 
+const ATT_SOURCE_LABELS = {
+  'continuo.fm': 'Continuo',
+  tournee: 'Tournee',
+  manager: 'Manager',
+  jolly: 'Board',
+  github: 'GitHub',
+};
+const ATT_KIND_LABELS = {
+  audio_review: 'Audio review',
+  mix_sentinel: 'Mix CI',
+  share_review: 'Review',
+  decision: 'Decision',
+  approval: 'Approval',
+  question: 'Question',
+  travel: 'Travel',
+  venture: 'Venture',
+};
+
+function openAttentionItems() {
+  return (Array.isArray(DATA.attention) ? DATA.attention : []).filter((it) => it && it.status === 'open');
+}
+
+function fmtAttentionDue(it) {
+  const due = String(it?.due_at || '').trim();
+  const urgent = it?.priority === 'urgent';
+  if (!due) return urgent ? { text: 'Urgent', cls: 'is-urgent' } : null;
+  const iso = /[Zz]|[+-]\d\d:?\d\d$/.test(due) ? due : `${due.replace(' ', 'T')}Z`;
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return { text: `Due ${due.slice(0, 10)}`, cls: urgent ? 'is-urgent' : '' };
+  const diffH = (ms - Date.now()) / 3600000;
+  if (diffH < 0) return { text: `Overdue · ${due.slice(0, 10)}`, cls: 'is-urgent' };
+  if (diffH <= 48) {
+    const h = Math.max(1, Math.round(diffH));
+    return { text: `Due in ${h}h`, cls: urgent ? 'is-urgent' : 'is-soon' };
+  }
+  return { text: `Due ${due.slice(0, 10)}`, cls: urgent ? 'is-urgent' : '' };
+}
+
+function attentionItemHtml(it, byId) {
+  const payload = (it && typeof it.payload === 'object' && it.payload) ? it.payload : {};
+  const srcRaw = String(it.source_system || 'jolly').toLowerCase();
+  const srcLabel = ATT_SOURCE_LABELS[srcRaw] || srcRaw;
+  const kindLabel = ATT_KIND_LABELS[String(it.kind || 'question').toLowerCase()] || String(it.kind || 'question');
+  const postId = Number(payload.post_id || 0);
+  const linkedPost = postId > 0 ? byId.get(postId) : null;
+  const channel = String(payload.channel || linkedPost?.channel || '').trim();
+  const roomJump = (postId > 0 && channel)
+    ? `<button type="button" class="msg-room" data-go="${postId}" title="Open in #${esc(channel)}">#${esc(channel)}</button>`
+    : '';
+  const ownerBit = it.owner && it.owner !== srcRaw && it.owner !== 'jolly'
+    ? `<span class="att-owner">${shortName(it.owner)}</span>`
+    : '';
+  const due = fmtAttentionDue(it);
+  const dueHtml = due ? `<span class="att-due${due.cls ? ` ${due.cls}` : ''}">${esc(due.text)}</span>` : '';
+  const ageStr = fmtAgo(it.updated_at || it.created_at || '');
+  const titleText = String(it.title || '').trim();
+  const rawSummary = String(it.summary || '').trim();
+  const normCmp = (s) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+  const showSummary = rawSummary && normCmp(rawSummary) !== normCmp(titleText);
+
+  let attachmentsHtml = '';
+  if (linkedPost && Array.isArray(linkedPost.attachments) && linkedPost.attachments.length) {
+    const { asked } = takeQuestions(linkedPost.body || '', linkedPost.attachments.flatMap((a) => a.files || []));
+    attachmentsHtml = renderAttachments(linkedPost.attachments, asked, linkedPost.id);
+  }
+
+  const choices = Array.isArray(payload.choices) ? payload.choices.filter((c) => String(c || '').trim()) : [];
+  const choicesHtml = (LIVE && choices.length)
+    ? `<div class="att-choices">${choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${esc(c)}</button>`).join('')}</div>`
+    : '';
+
+  const extUrl = String(payload.url || '').trim();
+  const safeExtUrl = /^https?:\/\//i.test(extUrl) ? extUrl : '';
+  const extLabel = srcRaw === 'continuo.fm' ? 'Open on Continuo ↗'
+    : (srcRaw === 'tournee' ? 'Open on Tournee ↗'
+      : (srcRaw === 'manager' || srcRaw === 'github' ? 'Open issue ↗' : 'Open ↗'));
+  const extLinkHtml = safeExtUrl
+    ? `<a class="att-ext-link" href="${esc(safeExtUrl)}" target="_blank" rel="noopener noreferrer">${esc(extLabel)}</a>`
+    : '';
+
+  const actionsHtml = LIVE
+    ? `<div class="att-actions">
+        <button type="button" class="att-btn" data-att-reply-toggle="${esc(it.uid)}">Reply</button>
+        <button type="button" class="att-btn att-btn-quiet" data-att-dismiss="${esc(it.uid)}">Dismiss</button>
+        ${extLinkHtml}
+      </div>
+      <form class="att-reply-form" data-att-reply-form="${esc(it.uid)}" hidden>
+        <textarea class="att-reply-input" rows="2" placeholder="Reply…" aria-label="Reply to ${esc(titleText)}"></textarea>
+        <div class="att-reply-row">
+          <button type="submit" class="att-btn att-btn-primary">Send</button>
+          <button type="button" class="att-btn att-btn-quiet" data-att-reply-cancel="${esc(it.uid)}">Cancel</button>
+        </div>
+      </form>`
+    : (extLinkHtml ? `<div class="att-actions">${extLinkHtml}</div>` : '');
+
+  return `<li class="att-item" data-id="att:${esc(it.uid)}" data-att-uid="${esc(it.uid)}">
+    <div class="att-head">
+      <span class="att-head-left">
+        <span class="att-src">${esc(srcLabel)}</span>
+        <span class="att-kind">${esc(kindLabel)}</span>
+        ${ownerBit}
+        ${roomJump}
+      </span>
+      <span class="att-head-right">
+        ${dueHtml}
+        ${ageStr ? `<span class="att-age">${esc(ageStr)}</span>` : ''}
+      </span>
+    </div>
+    <div class="att-title">${esc(titleText)}</div>
+    ${showSummary ? `<div class="att-summary">${renderMarkdown(rawSummary)}</div>` : ''}
+    ${attachmentsHtml}
+    ${choicesHtml}
+    ${actionsHtml}
+  </li>`;
+}
+
 function roomMessages(posts, room, person, latest = Infinity) {
-  const byId = new Map(posts.map((p) => [p.id, p])), answered = benAnsweredIds(posts), withdrawn = benWithdrawnIds(posts);
+  const byId = new Map(posts.map((p) => [p.id, p])), answered = benAnsweredIds(posts);
   const onlyNeedsReply = room === FOR_YOU && !state.query && state.benFilter === 'needs-reply';
+  if (onlyNeedsReply) {
+    let items = openAttentionItems();
+    if (person) {
+      const needle = person.toLowerCase();
+      items = items.filter((it) => String(it.owner || '').toLowerCase() === needle || String(it.source_system || '').toLowerCase() === needle);
+    }
+    earlier = false;
+    return items.map((it) => attentionItemHtml(it, byId));
+  }
   const found = posts.filter((p) => {
     if (!(state.query && state.everywhere)) {
-      if (onlyNeedsReply) {
-        if (!needsBenReply(p, byId, answered, withdrawn)) return false;
-      } else if (!inRoom(p, room, byId)) {
-        return false;
-      }
+      if (!inRoom(p, room, byId)) return false;
     }
     if (person && !matchesPerson(p, person)) return false;
     if (state.query && !matchesQuery(p, state.query)) return false;
@@ -4432,10 +4713,8 @@ const FOUND_SHOWN = 200;  // drawn at once while searching; the counts are of ev
 function renderBenFilter(posts) {
   const el = $('ben-filter');
   const strip = $('ben-waiting-strip');
-  const byId = new Map(posts.map((p) => [p.id, p])), answered = benAnsweredIds(posts), withdrawn = benWithdrawnIds(posts);
-  const pendingPosts = [];
-  for (const p of posts) if (needsBenReply(p, byId, answered, withdrawn)) pendingPosts.push(p);
-  const pending = pendingPosts.length;
+  const openItems = openAttentionItems();
+  const pending = openItems.length;
   const showFilter = state.room === FOR_YOU && !state.query;
   if (el) {
     el.hidden = !showFilter;
@@ -4457,8 +4736,8 @@ function renderBenFilter(posts) {
     const showStrip = pending > 0 && !state.query && !state.worker && state.room !== FOR_YOU;
     strip.hidden = !showStrip;
     if (showStrip) {
-      const latest = pendingPosts[pendingPosts.length - 1];
-      const snippet = shortTitle(String(latest?.title || latest?.body || '').replace(/@ben\b/ig, '').replace(/[*`#_]/g, '').trim(), 9);
+      const top = openItems[0];
+      const snippet = shortTitle(String(top?.title || top?.summary || '').replace(/@ben\b/ig, '').replace(/[*`#_]/g, '').trim(), 9);
       const lbl = `Waiting on you (${pending})`;
       const lblEl = $('ben-waiting-lbl');
       const prevEl = $('ben-waiting-preview');
@@ -4564,6 +4843,10 @@ function renderChat(posts, scrollToBottom) {
   syncReplyingHighlight();
   highlightFound();
 
+  if (state.room === FOR_YOU && state.benFilter === 'needs-reply' && !state.query) {
+    if (scrollToBottom) stream.scrollTop = 0;
+    return;
+  }
   if (scrollToBottom || (nearBottom && !scrolling() && !isMediaPlaying() && !(state.replyTo && !state.replyTo.auto))) {
     goingToEnd = true;
     requestAnimationFrame(() => { stream.scrollTop = stream.scrollHeight; notePlace(); requestAnimationFrame(() => { goingToEnd = false; }); });
@@ -4583,7 +4866,8 @@ function patchMessages(list, htmls) {
     const li = make.content.firstElementChild;
     const old = kept.get(li.dataset.id);
     const playing = old && [...old.querySelectorAll('audio, video')].some((el) => !el.paused);
-    if (old && (old._html === html || playing)) return old;
+    const editing = old && !!old.querySelector('.att-reply-form:not([hidden])');
+    if (old && (old._html === html || playing || editing)) return old;
     li._html = html;
     return li;
   });
@@ -7324,6 +7608,59 @@ $('ben-filter').addEventListener('click', (e) => {
   state.benFilter = next;
   renderChat(activePosts(), true);
 });
+async function resolveAttentionItem(uid, { answer = '', choice = '' } = {}) {
+  if (!LIVE || !uid) return;
+  const prev = Array.isArray(DATA.attention) ? [...DATA.attention] : [];
+  DATA.attention = prev.filter((it) => it.uid !== uid);
+  render(false);
+  try {
+    const r = await fetch(`/api/attention/${encodeURIComponent(uid)}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answer, choice }),
+    });
+    if (!r.ok) throw new Error('resolve failed');
+    const res = await r.json().catch(() => null);
+    if (res?.reply_post) {
+      DATA.posts = mergePosts(DATA.posts || [], [res.reply_post]);
+      render(false);
+    }
+    refresh(false);
+  } catch {
+    DATA.attention = prev;
+    render(false);
+    const said = $('said');
+    if (said) {
+      said.textContent = 'Could not save reply';
+      setTimeout(() => { if (said.textContent === 'Could not save reply') said.textContent = ''; }, 4000);
+    }
+  }
+}
+
+async function dismissAttentionItem(uid) {
+  if (!LIVE || !uid) return;
+  const prev = Array.isArray(DATA.attention) ? [...DATA.attention] : [];
+  DATA.attention = prev.filter((it) => it.uid !== uid);
+  render(false);
+  try {
+    const r = await fetch(`/api/attention/${encodeURIComponent(uid)}/dismiss`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'dismissed' }),
+    });
+    if (!r.ok) throw new Error('dismiss failed');
+    refresh(false);
+  } catch {
+    DATA.attention = prev;
+    render(false);
+    const said = $('said');
+    if (said) {
+      said.textContent = 'Could not dismiss item';
+      setTimeout(() => { if (said.textContent === 'Could not dismiss item') said.textContent = ''; }, 4000);
+    }
+  }
+}
+
 $('msgs').addEventListener('click', (e) => {
   if (e.target.closest('a[href="#waiting"]')) {
     e.preventDefault();
@@ -7331,11 +7668,55 @@ $('msgs').addEventListener('click', (e) => {
     openRoom(FOR_YOU, { type: false });
     return;
   }
+  const choiceBtn = e.target.closest('[data-att-choice]');
+  if (choiceBtn) {
+    e.preventDefault();
+    resolveAttentionItem(choiceBtn.dataset.attUid, { choice: choiceBtn.dataset.attChoice });
+    return;
+  }
+  const toggleBtn = e.target.closest('[data-att-reply-toggle]');
+  if (toggleBtn) {
+    e.preventDefault();
+    const uid = toggleBtn.dataset.attReplyToggle;
+    const form = $('msgs').querySelector(`.att-reply-form[data-att-reply-form="${CSS.escape(uid)}"]`);
+    if (form) {
+      form.hidden = !form.hidden;
+      if (!form.hidden) form.querySelector('.att-reply-input')?.focus();
+    }
+    return;
+  }
+  const cancelBtn = e.target.closest('[data-att-reply-cancel]');
+  if (cancelBtn) {
+    e.preventDefault();
+    const uid = cancelBtn.dataset.attReplyCancel;
+    const form = $('msgs').querySelector(`.att-reply-form[data-att-reply-form="${CSS.escape(uid)}"]`);
+    if (form) form.hidden = true;
+    return;
+  }
+  const dismissBtn = e.target.closest('[data-att-dismiss]');
+  if (dismissBtn) {
+    e.preventDefault();
+    dismissAttentionItem(dismissBtn.dataset.attDismiss);
+    return;
+  }
   const id = e.target.closest('[data-go]')?.dataset.go, room = e.target.closest('[data-room-link]')?.dataset.roomLink;
   if (!id && !room) return;
   e.preventDefault();
   if (room) return openRoom(room, { type: false });
   goTo(Number(id));
+});
+$('msgs').addEventListener('submit', (e) => {
+  const form = e.target.closest('.att-reply-form');
+  if (!form) return;
+  e.preventDefault();
+  const uid = form.dataset.attReplyForm;
+  const input = form.querySelector('.att-reply-input');
+  const answer = (input?.value || '').trim();
+  if (!answer) {
+    input?.focus();
+    return;
+  }
+  resolveAttentionItem(uid, { answer });
 });
 function goTo(id) {
   const posts = activePosts(), post = posts.find((p) => p.id === id);
@@ -7907,6 +8288,18 @@ if (LIVE) {
       status: 'open',
     };
     DATA.posts = [...(DATA.posts || []), optimistic];
+    const prevAttention = Array.isArray(DATA.attention) ? [...DATA.attention] : [];
+    if (replyId && Array.isArray(DATA.attention) && DATA.attention.length) {
+      const repliedPost = activePosts().find((p) => p.id === replyId);
+      const tid = Number(repliedPost?.thread_id || replyId);
+      DATA.attention = DATA.attention.filter((it) => {
+        if (!it || it.source_system !== 'jolly') return true;
+        const p = it.payload || {};
+        if (Number(p.post_id || 0) === Number(replyId)) return false;
+        if (tid > 0 && Number(p.thread_id || 0) === tid) return false;
+        return true;
+      });
+    }
     if (inForYou) state.forYouSent.add(tempId);
     markRoomRead(state.room, activePosts());
     viewReadSnap = { ...state.read };
@@ -7933,6 +8326,7 @@ if (LIVE) {
       } else render(false);
     } catch {
       DATA.posts = DATA.posts.filter((p) => p.id !== tempId);
+      DATA.attention = prevAttention;
       state.forYouSent.delete(tempId);
       ta.value = [body, ta.value].filter(Boolean).join('\n');
       syncComposeAction();
@@ -7957,6 +8351,7 @@ if (LIVE) {
   }, 5000);
   if (DATA.partial) fetch('/api/state').then((r) => r.json()).then((all) => {
     DATA.posts = mergePosts(all.posts, DATA.posts);
+    if (Array.isArray(all.attention)) DATA.attention = all.attention;
     render(false);
   }).catch(() => {});
   setInterval(() => { if (document.visibilityState === 'visible') refresh(false); }, 60000);
