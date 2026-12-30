@@ -10537,6 +10537,121 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
         except Exception:
             srv.kill()
 
+def test_ui_ci_audio_317(tmp):
+    """#317: CI audio players are hidden by default behind a quiet Listen pill; opening shows the player inside the row (desktop + 375px)."""
+    import re
+    import shutil
+    import socket as _sock
+    import urllib.request as _ureq
+    html = (BOARD.parent.parent / "lib" / "board.html").read_text()
+    check("CI row has a Listen disclosure that starts closed and hides the player",
+          "data-ci-listen" in html and 'aria-expanded="${isOpen ' in html and ".ci-sentinel-player[hidden] { display: none; }" in html
+          and "playerEl.hidden = Boolean(embedSrc) && !isOpen;" in html)
+    check("closed rows drop the iframe so nothing loads or plays by default",
+          "if (embedSrc && !isOpen)" in html and "playerEl.innerHTML = ''" in html)
+    vtt_root = Path.home() / "Projects/visual-test-tools"
+    vtt_chrome = vtt_root / "lib/chrome.mjs"
+    vtt_mods = vtt_root / "node_modules"
+    node_bin = shutil.which("node")
+    if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
+        check("headless Chrome available for #317 layout check", False, "visual-test-tools puppeteer missing")
+        return
+    env = board_env(tmp)
+    env["BOARD_NO_SYNC"] = "1"
+    run(env, "create", "team", "Team room")
+    with _sock.create_server(("127.0.0.1", 0)) as cs:
+        port = cs.getsockname()[1]
+    srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
+                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            if srv.poll() is not None:
+                break
+            try:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+        js = f"""
+const puppeteer = require("puppeteer");
+const base = {json.dumps(f"http://127.0.0.1:{port}")};
+(async () => {{
+  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
+  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  try {{
+    const page = await browser.newPage();
+    page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
+    await page.setRequestInterception(true);
+    page.on("request", (rq) => rq.url().includes("continuo.fm") ? rq.respond({{ status: 200, contentType: "text/html", body: "<html></html>" }}) : rq.continue());
+    const inspect = async (vp) => {{
+      await page.setViewport(vp);
+      await page.goto(base + "/", {{ waitUntil: "networkidle0" }});
+      return await page.evaluate(() => {{
+        const host = document.createElement("div");
+        host.className = "ci-view";
+        host.style.cssText = "position:absolute;top:0;left:0;width:" + (window.innerWidth - 32) + "px;padding:0 16px";
+        document.body.appendChild(host);
+        const slot = document.createElement("div");
+        slot.className = "ci-sentinels";
+        host.appendChild(slot);
+        const proj = {{ slug: "t317", status: "active", sentinels: [
+          {{ mix_key: "a", mix_label: "Mix A", status: "pass", has_audio: true, continuo_embed_url: "https://continuo.fm/embed/ben/aaa" }},
+          {{ mix_key: "b", mix_label: "Mix B", status: "pass", has_audio: true, continuo_embed_url: "https://continuo.fm/embed/ben/bbb" }} ] }};
+        renderCiSentinelsSlot(slot, proj);
+        const rows = () => [...slot.querySelectorAll(".ci-sentinel-row")];
+        const snap = () => rows().map((r) => {{
+          const pl = r.querySelector(".ci-sentinel-player"), rr = r.getBoundingClientRect(), pr = pl.getBoundingClientRect();
+          return {{ playerH: Math.round(pr.height), iframes: pl.querySelectorAll("iframe").length,
+                   inside: pr.height === 0 || (pr.left >= rr.left && pr.right <= rr.right + 0.5 && pr.bottom <= rr.bottom + 0.5),
+                   rowH: Math.round(rr.height), fs: getComputedStyle(r.querySelector(".ci-sentinel-name")).fontSize,
+                   expanded: r.querySelector(".ci-sentinel-listen")?.getAttribute("aria-expanded") }};
+        }});
+        const closed = snap();
+        const btn = slot.querySelector(".ci-sentinel-listen");
+        const btnH = Math.round(btn.getBoundingClientRect().height);
+        const bodyFs = getComputedStyle(btn).fontSize, nameFs = closed[0].fs;
+        btn.click();
+        const open = snap();
+        const iframeSrc = slot.querySelector("iframe")?.getAttribute("src") || "";
+        slot.querySelector(".ci-sentinel-listen").click();
+        const reclosed = snap();
+        return {{ closed, open, reclosed, btnH, bodyFs, nameFs, iframeSrc,
+                  overflow: document.documentElement.scrollWidth > window.innerWidth + 1 }};
+      }});
+    }};
+    const desktop = await inspect({{ width: 1440, height: 900 }});
+    const mobile = await inspect({{ width: 375, height: 812, isMobile: true, hasTouch: true }});
+    console.log(JSON.stringify({{ desktop, mobile }}));
+  }} finally {{
+    await browser.close();
+  }}
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+        script = Path(tmp) / "ui_ci_audio_317.cjs"
+        script.write_text(js, encoding="utf-8")
+        cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
+        cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+        out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
+        d, m = out.get("desktop", {}), out.get("mobile", {})
+        detail = {"rc": cp.returncode, "stderr": cp.stderr[:500], "out": out}
+        vps = (d, m)
+        check("desktop + 375px: every CI player is hidden by default (no height, no iframe, collapsed)",
+              cp.returncode == 0 and all(len(x.get("closed", [])) == 2 and all(r["playerH"] == 0 and r["iframes"] == 0 and r["expanded"] == "false" for r in x["closed"]) for x in vps), detail)
+        check("desktop + 375px: Listen opens only that row's player inside the row, pointed at native html5 continuo.fm",
+              cp.returncode == 0 and all(x["open"][0]["playerH"] > 0 and x["open"][0]["iframes"] == 1 and x["open"][0]["inside"] and x["open"][0]["expanded"] == "true"
+                                         and x["open"][1]["playerH"] == 0 and "html5=1" in x["iframeSrc"] and x["overflow"] is False for x in vps), detail)
+        check("desktop + 375px: second click collapses back to the hidden state",
+              cp.returncode == 0 and all(r["playerH"] == 0 and r["iframes"] == 0 and r["expanded"] == "false" for x in vps for r in x["reclosed"]), detail)
+        check("Listen pill keeps the single CI font size; >=44px tall on 375px, compact on desktop",
+              cp.returncode == 0 and all(x["bodyFs"] == x["nameFs"] for x in vps) and m.get("btnH", 0) >= 44 and 0 < d.get("btnH", 99) <= 36, detail)
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except Exception:
+            srv.kill()
+
 def test_ui_mobile_328(tmp):
     """#328: task list hides order numbers and never truncates on mobile, inline reply in expanded task, icon-only reply/message actions."""
     import re
@@ -10824,6 +10939,7 @@ GROUPS = {
     "ops_dark_sentinels": test_ops_dark_sentinels,
     "ui_audio_331": test_ui_audio_331,
     "ui_audio_319": test_ui_audio_319,
+    "ui_ci_audio_317": test_ui_ci_audio_317,
     "ui_mobile_328": test_ui_mobile_328,
     "ui_readmore_327": test_ui_readmore_327,
 }

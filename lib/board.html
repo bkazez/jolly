@@ -2263,6 +2263,30 @@ button.media-ctx-pill:hover { color: var(--fg); }
 }
 .ci-sentinel-pending { color: var(--dim); }
 .ci-sentinel-player { min-width: 0; }
+.ci-sentinel-player[hidden] { display: none; }
+/* #317: the player is hidden until asked for; one quiet pill (same family as Approve) opens it inside the row. */
+.ci-sentinel-listen {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--dim);
+  font: inherit;
+  font-weight: 500;
+  line-height: 1;
+  padding: 5px 10px;
+  min-height: 26px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ci-sentinel-listen:hover { color: var(--fg); border-color: var(--dim); }
+.ci-sentinel-listen svg { width: 9px; height: 9px; fill: currentColor; flex: none; transition: transform .15s ease; }
+.ci-sentinel-listen[aria-expanded="true"] { color: var(--fg); }
+.ci-sentinel-listen[aria-expanded="true"] svg { transform: rotate(90deg); }
+.ci-sentinel-row.is-open .ci-sentinel-player { padding-top: 2px; }
 .ci-sentinel-embed {
   display: block;
   width: 100%;
@@ -3296,7 +3320,7 @@ button.act-row:hover { background: var(--hover); }
     gap: 1px;
   }
   .ci-sentinel-labels .ci-sentinel-sep { display: none; }
-  .ci-sentinel-approve {
+  .ci-sentinel-approve, .ci-sentinel-listen {
     min-height: 44px;
     padding: 0 14px;
   }
@@ -7270,6 +7294,7 @@ function openActive({ push = true, order = '' } = {}) {
 
 const ciUi = {
   expanded: new Set(),
+  playerOpen: new Set(), // #317: sentinel rows whose continuo.fm player is shown (hidden by default)
   busy: false,
   notice: '',
   error: '',
@@ -7409,6 +7434,7 @@ function ciEmbedHeight(stemCount) {
 }
 
 function renderCiSentinelsSlot(slot, p) {
+  slot._ciProj = p;
   const sentinels = Array.isArray(p.sentinels) ? p.sentinels : [];
   if (!sentinels.length || p.status === 'pending-remote') {
     slot.hidden = true;
@@ -7435,6 +7461,10 @@ function renderCiSentinelsSlot(slot, p) {
       : '';
 
     const embedSrc = ciEmbedSrc(s.continuo_embed_url);
+    const isOpen = ciUi.playerOpen.has(sKey);
+    const listenHtml = embedSrc
+      ? `<button type="button" class="ci-sentinel-listen" data-ci-listen="${esc(sKey)}" aria-expanded="${isOpen ? 'true' : 'false'}" aria-label="${isOpen ? 'Hide' : 'Listen to'} ${esc(primary)}"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 0.5 L9 5 L2 9.5 Z"/></svg>${isOpen ? 'Hide' : 'Listen'}</button>`
+      : '';
     const stemCount = (s.has_lead_stem ? 1 : 0) + (s.has_residual_stem ? 1 : 0);
     const embedH = ciEmbedHeight(stemCount);
 
@@ -7450,11 +7480,17 @@ function renderCiSentinelsSlot(slot, p) {
 
     const headEl = row.querySelector(':scope > .ci-sentinel-head');
     const headHtml = `<span class="ci-sentinel-labels"><span class="ci-sentinel-name" title="${esc(primary)}">${esc(primary)}</span>${secondary ? `<span class="ci-sentinel-sep" aria-hidden="true">·</span><span class="ci-sentinel-excerpt" title="${esc(secondary)}">${esc(secondary)}</span>` : ''}</span>`
-      + `<span class="ci-sentinel-right">${statusHtml}${ageTxt ? `<span class="ci-sentinel-age" title="${esc(ageTip)}">${esc(ageTxt)}</span>` : ''}${approveHtml}</span>`;
+      + `<span class="ci-sentinel-right">${statusHtml}${ageTxt ? `<span class="ci-sentinel-age" title="${esc(ageTip)}">${esc(ageTxt)}</span>` : ''}${listenHtml}${approveHtml}</span>`;
     setHtmlIfChanged(headEl, headHtml);
 
     const playerEl = row.querySelector(':scope > .ci-sentinel-player');
-    if (embedSrc) {
+    playerEl.hidden = Boolean(embedSrc) && !isOpen;
+    row.classList.toggle('is-open', Boolean(embedSrc && isOpen));
+    if (embedSrc && !isOpen) {
+      // Closed: nothing loads. Stop the audio by dropping the iframe.
+      delete playerEl.dataset.ciEmbed;
+      if (playerEl.firstElementChild) { playerEl._html = null; playerEl.innerHTML = ''; }
+    } else if (embedSrc) {
       // Real continuo.fm embed player (R2-backed). Keep the iframe untouched while it plays/loads.
       if (playerEl.dataset.ciEmbed !== embedSrc) {
         playerEl.dataset.ciEmbed = embedSrc;
@@ -8465,6 +8501,15 @@ document.addEventListener('click', async (e) => {
   if (ciDelBtn) {
     const slug = ciDelBtn.dataset.ciDeliver;
     ciPost('deliver', { slug }, `Started continuo.fm delivery for ${slug}`);
+    return;
+  }
+  const ciListenBtn = e.target.closest('[data-ci-listen]');
+  if (ciListenBtn) {
+    const k = ciListenBtn.dataset.ciListen;
+    if (ciUi.playerOpen.has(k)) ciUi.playerOpen.delete(k); else ciUi.playerOpen.add(k);
+    const rowEl = ciListenBtn.closest('.ci-sentinel-row');
+    const slotEl = rowEl && rowEl.parentElement;
+    if (slotEl && slotEl._ciProj) renderCiSentinelsSlot(slotEl, slotEl._ciProj);
     return;
   }
   const ciApproveBtn = e.target.closest('[data-ci-approve-slug]');
