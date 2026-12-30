@@ -387,6 +387,50 @@ final class JollyDriveTests: XCTestCase {
     }
 
     @MainActor
+    func testSkippedAndHeardItemsPersistDurablyAcrossRestartsAndMarkServerHeard() async throws {
+        let testKey = "jolly-drive-test-persist-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: testKey) }
+
+        let brief = makeTextItem(id: "jolly:att-old-8014", sender: "Overlord", body: "Already heard message.")
+        let audio1 = MockAudioSession()
+        let speech1 = MockSpeech()
+        let rec1 = MockRecognizer(results: [.transcript("skip")])
+        let play1 = MockPlayer(audioSession: audio1)
+        let prov1 = MockProvider(batches: [[brief], [brief]])
+
+        var cfg = DriveController.Configuration()
+        cfg.pollIntervalSeconds = 0.08
+        cfg.playbackPollIntervalSeconds = 0.01
+        cfg.backgroundKeepaliveDelaySeconds = 0
+        cfg.calmBeatSeconds = 0
+        cfg.optionBeatSeconds = 0
+        cfg.managesIdleTimer = false
+        cfg.persistenceKey = testKey
+
+        let c1 = DriveController(audioSession: audio1, speech: speech1, recognizer: rec1, playback: play1, provider: prov1, configuration: cfg)
+        c1.start(scope: .fullJolly)
+        await waitUntil { prov1.resolutions.count == 1 && audio1.events.last == .deactivateNotifyOthers }
+        XCTAssertEqual(prov1.resolutions.first?.itemId, "jolly:att-old-8014")
+        c1.stop()
+
+        // Restart a brand-new DriveController instance with the same persistence key:
+        // even if the server still returns that same revision, it MUST NEVER be re-read (#8014, #8016)!
+        let audio2 = MockAudioSession()
+        let speech2 = MockSpeech()
+        let rec2 = MockRecognizer(results: [])
+        let play2 = MockPlayer(audioSession: audio2)
+        let prov2 = MockProvider(batches: [[brief]])
+
+        let c2 = DriveController(audioSession: audio2, speech: speech2, recognizer: rec2, playback: play2, provider: prov2, configuration: cfg)
+        c2.start(scope: .fullJolly)
+        await waitUntil { c2.state == .waiting }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        XCTAssertFalse(speech2.spoken.contains("Already heard message."), "Previously heard/skipped item must NEVER be re-read across restarts (#8014, #8016)")
+        c2.stop()
+    }
+
+    @MainActor
     func testDefaultBackgroundKeepaliveDelayIsAtLeast3Point5Seconds() {
         let cfg = DriveController.Configuration()
         XCTAssertGreaterThanOrEqual(cfg.backgroundKeepaliveDelaySeconds, 3.5)
@@ -410,6 +454,7 @@ final class JollyDriveTests: XCTestCase {
         cfg.calmBeatSeconds = 0
         cfg.optionBeatSeconds = 0
         cfg.managesIdleTimer = false
+        cfg.persistenceKey = nil
         return DriveController(
             audioSession: audio,
             speech: speech,

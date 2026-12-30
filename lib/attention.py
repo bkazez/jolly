@@ -719,11 +719,62 @@ def list_items(
             items = deduped
     # Enrich jolly post summaries with full post body (older rows were capped at 400 chars, #7798).
     _enrich_jolly_full_bodies(conn, items)
+    if not status or status == "open":
+        items = _filter_stale_jolly_thread_items(conn, items)
     if include_fyi and (not status or status == "open") and (not source_system or _norm_source(source_system) == "jolly") and not kind and not subject_key:
         fyi_items = _list_unread_fyi_replies(conn, existing_items=items, owner=owner, limit=50)
         if fyi_items:
             items = items + fyi_items
     return items
+
+
+def _filter_stale_jolly_thread_items(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
+    """Drop older open `jolly` items when a newer post by the same author (or Ben)
+    already exists in the same thread (#8014, #8016)."""
+    jolly_pids = [linked_post_id(it) for it in items if it.get("source_system") == "jolly" and linked_post_id(it) > 0]
+    if not jolly_pids:
+        return items
+    try:
+        placeholders = ",".join("?" for _ in jolly_pids)
+        post_rows = conn.execute(
+            f"SELECT id, COALESCE(thread_id, id) AS tid, LOWER(author) AS author FROM posts WHERE id IN ({placeholders})",
+            jolly_pids,
+        ).fetchall()
+        thread_by_pid = {int(r["id"]): (int(r["tid"]), str(r["author"])) for r in post_rows}
+        tids = sorted({tid for tid, _ in thread_by_pid.values()})
+        if not tids:
+            return items
+        t_ph = ",".join("?" for _ in tids)
+        latest_by_thread_author: dict[tuple[int, str], int] = {}
+        for r in conn.execute(
+            f"""SELECT COALESCE(thread_id, id) AS tid, LOWER(author) AS author, MAX(id) AS max_id
+                FROM posts
+                WHERE COALESCE(thread_id, id) IN ({t_ph})
+                  AND status != 'archived'
+                  AND ',' || COALESCE(tags, '') || ',' NOT LIKE '%,withdrawn,%'
+                GROUP BY COALESCE(thread_id, id), LOWER(author)""",
+            tids,
+        ).fetchall():
+            latest_by_thread_author[(int(r["tid"]), str(r["author"]))] = int(r["max_id"])
+    except sqlite3.OperationalError:
+        return items
+
+    kept: list[dict] = []
+    for it in items:
+        if it.get("source_system") != "jolly":
+            kept.append(it)
+            continue
+        pid = linked_post_id(it)
+        if pid <= 0 or pid not in thread_by_pid:
+            kept.append(it)
+            continue
+        tid, author = thread_by_pid[pid]
+        if latest_by_thread_author.get((tid, USER), 0) > pid:
+            continue
+        if latest_by_thread_author.get((tid, author), 0) > pid:
+            continue
+        kept.append(it)
+    return kept
 
 
 def _enrich_jolly_full_bodies(conn: sqlite3.Connection, items: list[dict]) -> None:
@@ -878,9 +929,16 @@ def _list_unread_fyi_replies(
             "updated_at": str(r["updated_at"] or r["created_at"] or ""),
             "resolved_at": "",
         })
-        if len(out) >= limit:
+        if len(out) >= limit * 2:
             break
-    return out
+    # Keep only the latest unread FYI reply per (thread_id, author) so older thread activity
+    # never replays behind a newer update (#8014, #8016).
+    latest_by_thread_author: dict[tuple[int, str], dict] = {}
+    for item in out:
+        pl = item.get("payload") or {}
+        key = (int(pl.get("thread_id") or 0), str(item.get("owner") or "").lower())
+        latest_by_thread_author[key] = item
+    return list(latest_by_thread_author.values())[:limit]
 
 
 def materialize_fyi_item(conn: sqlite3.Connection, uid: str) -> dict | None:
@@ -1081,7 +1139,23 @@ def open_from_post(
     if author.lower() == USER:
         return None
     tags = {t.strip().lower() for t in str(post["tags"] or "").split(",") if t.strip()}
+    pid = int(post["id"])
+    tid = int(post["thread_id"] or pid)
     if tags & {"fyi", "no-reply", "withdrawn", "chat", "forward"}:
+        # Even a `--no-reply` / `fyi` follow-up by the same author in the same thread supersedes
+        # any older open ask from that author so Driving Mode never re-reads stale thread messages (#8014, #8016).
+        if not (tags & {"withdrawn", "chat", "forward"}):
+            with contextlib.suppress(PermissionError, ValueError, sqlite3.OperationalError):
+                with conn:
+                    _supersede_open_by_subject(
+                        conn,
+                        f"thread:{tid}:{author.lower()}",
+                        new_uid=f"fyi-post-{pid}",
+                        actor=author,
+                        actor_source="jolly",
+                        allow_same_source=False,
+                        ts=now_utc(),
+                    )
         return None
     if not (tags & {"needs-reply", "plan", "review", "share"}):
         return None

@@ -2755,10 +2755,10 @@ def test_scripts(stmp):
     _prev_bw = os.environ.get("BOARD_WORKER")
     try:
         os.environ.pop("BOARD_WORKER", None)
-        blk_worker = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 120.0, "disk_free_gb": 50.0, "disk_min_gb": 20.0})
+        blk_worker = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 160.0, "cpu_busy_pct": 98.0, "disk_free_gb": 50.0, "disk_min_gb": 20.0})
         os.environ["BOARD_WORKER"] = "w-overlord"
-        blk_ol_load = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 120.0, "disk_free_gb": 50.0, "disk_min_gb": 20.0})
-        blk_ol_disk = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 120.0, "disk_free_gb": 5.0, "disk_min_gb": 20.0})
+        blk_ol_load = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 160.0, "cpu_busy_pct": 98.0, "disk_free_gb": 50.0, "disk_min_gb": 20.0})
+        blk_ol_disk = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 160.0, "cpu_busy_pct": 98.0, "disk_free_gb": 5.0, "disk_min_gb": 20.0})
     finally:
         if _prev_bw is None:
             os.environ.pop("BOARD_WORKER", None)
@@ -7745,6 +7745,23 @@ const sharePostId = {share_post_id};
             "Mix CI review filter skips failed latest run and selects passing run (#7626)",
             r_fail is None and w_fail is None and r_pass is not None and r_pass["uid"] == "run-pass-1" and w_pass == fake_wav,
             {"fail": r_fail, "pass": r_pass},
+        )
+        # Newer reply by same author in the same thread supersedes older open item (#8014, #8016).
+        t_root = json.loads(run(a_env, "post", "-b", "agent-ops", "--from", "ben", "Thread supersession check", "--json").stdout)
+        old_ov = json.loads(run(
+            a_env, "reply", str(t_root["id"]), "--from", "overlord", "--to", "ben", "--needs-reply",
+            "Old overlord question from earlier.", "--json",
+        ).stdout)
+        new_ov = json.loads(run(
+            a_env, "reply", str(t_root["id"]), "--from", "overlord", "--to", "ben", "--no-reply",
+            "Newer overlord answer superseding old one.", "--json",
+        ).stdout)
+        open_after_new = _att_z.list_items(conn_z, status="open", source_system="jolly", include_fyi=True)
+        check(
+            "newer overlord reply in same thread supersedes older open item (#8014, #8016)",
+            all(_att_z.linked_post_id(it) != int(old_ov["id"]) for it in open_after_new)
+            and any(_att_z.linked_post_id(it) == int(new_ov["id"]) for it in open_after_new),
+            [(_att_z.linked_post_id(it), it["uid"]) for it in open_after_new],
         )
     finally:
         conn_z.close()

@@ -38,6 +38,9 @@ public final class DriveController: ObservableObject {
         public var playbackPollIntervalSeconds: Double = 0.1
         public var managesIdleTimer: Bool = true
         public var defaultScope: DriveModeScope = .fullJolly
+        /// Durable UserDefaults key persisting heard/skipped item signatures across restarts (#8014, #8016).
+        /// Set to `nil` in isolated unit tests.
+        public var persistenceKey: String? = "jolly-drive-handled-signatures-v1"
 
         public init() {}
     }
@@ -111,6 +114,34 @@ public final class DriveController: ObservableObject {
         self.config = configuration
         self.scope = configuration.defaultScope
         self.onActivateChange = onActivateChange
+        self.handledSignatures = Self.loadHandledSignatures(key: configuration.persistenceKey)
+    }
+
+    private static func loadHandledSignatures(key: String?) -> [String: String] {
+        guard let key, !key.isEmpty,
+              let stored = UserDefaults.standard.dictionary(forKey: key) as? [String: String] else {
+            return [:]
+        }
+        return stored
+    }
+
+    private func markHandled(_ item: DriveItem) {
+        handledSignatures[item.id] = item.revisionSignature
+        persistHandledSignatures()
+    }
+
+    private func unmarkHandled(_ itemId: String) {
+        handledSignatures.removeValue(forKey: itemId)
+        persistHandledSignatures()
+    }
+
+    private func persistHandledSignatures() {
+        guard let key = config.persistenceKey, !key.isEmpty else { return }
+        if handledSignatures.count > 500 {
+            let trimmed = Dictionary(uniqueKeysWithValues: Array(handledSignatures.suffix(400)))
+            handledSignatures = trimmed
+        }
+        UserDefaults.standard.set(handledSignatures, forKey: key)
     }
 
     public func configure(playback: DriveAudioPlayer, provider: DriveItemProvider) {
@@ -905,7 +936,7 @@ public final class DriveController: ObservableObject {
                         return false
 
                     case .skip:
-                        handledSignatures[item.id] = item.revisionSignature
+                        await markSkippedItem(item)
                         try? audioSession.activateForHighFidelityMusic()
                         await speech.playSoftChime(.dismissed)
                         return true
@@ -936,9 +967,18 @@ public final class DriveController: ObservableObject {
     }
 
     private func markFYIHearSilently(item: DriveItem) async {
-        handledSignatures[item.id] = item.revisionSignature
+        markHandled(item)
         if let provider {
             try? await provider.resolve(item: item, resolution: .dismiss(reason: "heard in driving mode"))
+        }
+    }
+
+    /// Persist skipped item durably on-device AND mark Jolly text items heard/dismissed server-side
+    /// so Driving Mode NEVER re-reads already-heard messages (#8014, #8016).
+    private func markSkippedItem(_ item: DriveItem) async {
+        markHandled(item)
+        if item.source == "jolly", let provider {
+            try? await provider.resolve(item: item, resolution: .dismiss(reason: "heard/skipped in driving mode"))
         }
     }
 
@@ -1174,7 +1214,7 @@ public final class DriveController: ObservableObject {
                             return false
 
                         case .skip, .dismiss:
-                            handledSignatures[item.id] = item.revisionSignature
+                            await markSkippedItem(item)
                             try? audioSession.activateForHighFidelityMusic()
                             await speech.playSoftChime(.dismissed)
                             return true
@@ -1366,7 +1406,7 @@ public final class DriveController: ObservableObject {
                         stop()
                         return false
                     case .skip, .dismiss:
-                        handledSignatures[item.id] = item.revisionSignature
+                        await markSkippedItem(item)
                         try? audioSession.activateForHighFidelityMusic()
                         await speech.playSoftChime(.dismissed)
                         return true
@@ -1454,7 +1494,7 @@ public final class DriveController: ObservableObject {
             stop()
             return .stopAll
         case .skip, .dismiss:
-            handledSignatures[item.id] = item.revisionSignature
+            await markSkippedItem(item)
             try? audioSession.activateForHighFidelityMusic()
             await speech.playSoftChime(.dismissed)
             return .skipItem
@@ -1484,7 +1524,7 @@ public final class DriveController: ObservableObject {
             stop()
             return .stopAll
         case .skip, .dismiss:
-            handledSignatures[item.id] = item.revisionSignature
+            await markSkippedItem(item)
             try? audioSession.activateForHighFidelityMusic()
             await speech.playSoftChime(.dismissed)
             return .done
@@ -1504,7 +1544,7 @@ public final class DriveController: ObservableObject {
             stop()
             return .stopAll
         case .skip:
-            handledSignatures[item.id] = item.revisionSignature
+            await markSkippedItem(item)
             try? audioSession.activateForHighFidelityMusic()
             await speech.playSoftChime(.dismissed)
             return .done
@@ -1562,7 +1602,7 @@ public final class DriveController: ObservableObject {
         defer { inFlightResolutionKeys.remove(resKey) }
 
         state = .submitting(itemTitle: item.title, summary: "Sending…")
-        handledSignatures[item.id] = item.revisionSignature
+        markHandled(item)
 
         do {
             try await provider.resolve(item: item, resolution: resolution)
@@ -1574,7 +1614,7 @@ public final class DriveController: ObservableObject {
             lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             try? audioSession.activateForHighFidelityMusic()
             _ = await speech.speak("Could not send that. I'll try again later.")
-            handledSignatures.removeValue(forKey: item.id)
+            unmarkHandled(item.id)
         }
     }
 
