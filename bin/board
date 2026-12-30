@@ -11620,6 +11620,10 @@ def cmd_hook(args) -> int:
                     )
             finally:
                 c_rw.close()
+    if event == "SessionStart" and cwd:
+        repo_nested_note = format_repo_instructions_directive(cwd, nested_only=True)
+        if repo_nested_note:
+            notices.insert(0, repo_nested_note)
     if dbp.exists():
         with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=1.0)) as conn:
             conn.row_factory = sqlite3.Row
@@ -11627,10 +11631,6 @@ def cmd_hook(args) -> int:
                 if (parent_ben := format_parent_ben_sot(conn, session_id)):
                     notices.insert(0, parent_ben)
             if event == "SessionStart":
-                if cwd:
-                    repo_nested_note = format_repo_instructions_directive(cwd, nested_only=True)
-                    if repo_nested_note:
-                        notices.insert(0, repo_nested_note)
                 with contextlib.suppress(sqlite3.Error):
                     if (plate_notice := attention.format_session_plate_hook(conn)):
                         notices.append(plate_notice)
