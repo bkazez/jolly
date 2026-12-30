@@ -231,15 +231,72 @@ def _same_inode(f):
         return False
 
 
+def _ps_field(pid, field):
+    """Query a single ps(1) column for PID on platforms without Linux /proc (macOS/BSD)."""
+    if Path("/proc").is_dir():
+        return None
+    try:
+        r = subprocess.run(
+            ["ps", "-ww", "-o", f"{field}=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=2,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        if r.returncode != 0:
+            return None
+        out = r.stdout.strip()
+        return out or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _is_simq_pid(pid):
-    """Whether PID is a live simq process (Linux /proc; elsewhere assume a live pid is)."""
+    """Whether PID is a live simq process (Linux /proc, macOS/BSD ps)."""
     if pid == os.getpid():
         return True
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
-        return alive(pid) and not Path("/proc").is_dir()
+        cmd = _ps_field(pid, "command")
+        if not cmd:
+            return False
+        return any(os.path.basename(tok).startswith("simq") for tok in cmd.split() if tok)
     return any(os.path.basename(a).startswith(b"simq") for a in raw.split(b"\0") if a)
+
+
+def _ps_batch(pids):
+    """Query {pid: (state_char, lstart_str)} in one ps(1) call on platforms without Linux /proc."""
+    if Path("/proc").is_dir() or not pids:
+        return None
+    pid_list = sorted({int(p) for p in pids if isinstance(p, int) and p > 0})
+    if not pid_list:
+        return None
+    try:
+        r = subprocess.run(
+            ["ps", "-o", "pid=,state=,lstart=", "-p", ",".join(str(p) for p in pid_list)],
+            capture_output=True, text=True, timeout=2,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = {}
+    for line in r.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) >= 3:
+            try:
+                out[int(parts[0])] = (parts[1][:1], parts[2].strip())
+            except ValueError:
+                pass
+    return out
+
+
+def _write_holder(pid, at):
+    tmp = DIR / f"lock.holder.{pid}"
+    try:
+        tmp.write_text(json.dumps({"pid": pid, "at": at}))
+        os.replace(tmp, LOCK_HOLDER)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def _read_holder():
@@ -256,7 +313,8 @@ def _acquire_lock():
     by a fresh file. Nothing waits on the lock forever."""
     JOBS.mkdir(parents=True, exist_ok=True)
     stale = _lock_stale_sec()
-    began = time.time()
+    stuck_since = time.time()
+    last_holder = None
     while True:
         f = open(LOCK, "a")
         try:
@@ -265,9 +323,17 @@ def _acquire_lock():
             f.close()
             hpid, hat = _read_holder()
             now = time.time()
-            held_for = now - (hat or began)
+            holder_key = (hpid, hat) if hpid and hat else None
+            if holder_key is not None and holder_key != last_holder:
+                last_holder = holder_key
+                stuck_since = now
+            held_for = (now - hat) if hat > 0 else (now - stuck_since)
             if held_for >= stale:
-                if hpid and hpid != os.getpid() and _is_simq_pid(hpid) and now - began < stale * 2:
+                if hpid and hat > 0 and hpid != os.getpid() and not alive(hpid):
+                    # Holder just died (e.g., another waiter killed it); kernel already freed its flock.
+                    time.sleep(0.02)
+                    continue
+                if hpid and hat > 0 and hpid != os.getpid() and _is_simq_pid(hpid) and now - stuck_since < stale * 2:
                     print(f"simq: queue lock held {int(held_for)}s by wedged pid {hpid}; stopping it", file=sys.stderr)
                     for sig in (signal.SIGCONT, signal.SIGKILL):
                         with contextlib.suppress(OSError):
@@ -280,16 +346,14 @@ def _acquire_lock():
                         os.replace(LOCK, DIR / f"lock.stuck.{os.getpid()}")
                     with contextlib.suppress(OSError):
                         LOCK_HOLDER.unlink()
-                    began = time.time()
+                    last_holder = None
+                    stuck_since = time.time()
             time.sleep(0.02)
             continue
         if not _same_inode(f):
             f.close()
             continue
-        try:
-            LOCK_HOLDER.write_text(json.dumps({"pid": os.getpid(), "at": time.time()}))
-        except OSError:
-            pass
+        _write_holder(os.getpid(), time.time())
         return f
 
 
@@ -300,11 +364,15 @@ def locked():
         yield
     finally:
         with contextlib.suppress(OSError):
+            hpid, _ = _read_holder()
+            if hpid == os.getpid():
+                LOCK_HOLDER.unlink()
+        with contextlib.suppress(OSError):
             fcntl.flock(f, fcntl.LOCK_UN)
         f.close()
 
 
-def alive(pid):
+def alive(pid, *, proc_info=None):
     """Whether PID is a running process; a zombie (killed, unreaped) is not."""
     try:
         os.kill(pid, 0)
@@ -312,36 +380,43 @@ def alive(pid):
         return False
     except PermissionError:
         return True
+    if proc_info is not None:
+        info = proc_info.get(pid)
+        return info is not None and info[0] != "Z"
     return _proc_state(pid) != "Z"
 
 
 def _proc_state(pid):
-    """Linux /proc state letter for PID ('Z' zombie, 'T' stopped, ...), or None where unavailable."""
+    """Process state letter for PID ('Z' zombie, 'T' stopped, ...), via /proc on Linux or ps on macOS/BSD."""
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
         return stat[stat.rindex(")") + 2:].split()[0]
     except (OSError, ValueError, IndexError):
-        return None
+        st = _ps_field(pid, "state")
+        return st[:1] if st else None
 
 
-def pid_start(pid):
-    """A process's start time (Linux /proc clock ticks), which tells a recycled pid from the original; None elsewhere."""
+def pid_start(pid, *, proc_info=None):
+    """A process's start token (Linux /proc clock ticks, macOS/BSD ps lstart), detecting recycled pids."""
+    if proc_info is not None:
+        info = proc_info.get(pid)
+        return info[1] if info is not None else None
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
         return int(stat[stat.rindex(")") + 2:].split()[19])
     except (OSError, ValueError, IndexError):
-        return None
+        return _ps_field(pid, "lstart")
 
 
-def stale_reason(job, path=None, now=None):
+def stale_reason(job, path=None, now=None, *, proc_info=None):
     """Why JOB's queue entry is dead weight (so it can never hold up the line), or ''.
     Beyond a dead pid: a zombie, a recycled pid now running something else, a waiting job whose
     simq stopped polling, or a running job far past its own --timeout (its simq parent is wedged)."""
     now = time.time() if now is None else now
     pid = job.get("pid")
-    if not isinstance(pid, int) or not alive(pid):
+    if not isinstance(pid, int) or not alive(pid, proc_info=proc_info):
         return "process gone"
-    if job.get("pid_start") and not job.get("held") and pid_start(pid) not in (None, job["pid_start"]):
+    if job.get("pid_start") and not job.get("held") and pid_start(pid, proc_info=proc_info) not in (None, job["pid_start"]):
         return "pid reused by another process"
     if job.get("state") == "running" and not job.get("held"):
         started = float(job.get("started") or 0.0)
@@ -377,13 +452,16 @@ def evict(job, path, why):
 
 def jobs():
     """Every live job, oldest first; a stale entry (dead, zombie, recycled pid, wedged) is evicted."""
-    out = []
+    loaded = []
     for path in JOBS.glob("*.json"):
         try:
-            job = json.loads(path.read_text())
+            loaded.append((path, json.loads(path.read_text())))
         except (OSError, ValueError):
             continue
-        why = stale_reason(job, path)
+    proc_info = _ps_batch([j.get("pid") for _, j in loaded])
+    out = []
+    for path, job in loaded:
+        why = stale_reason(job, path, proc_info=proc_info)
         if why:
             evict(job, path, why)
             continue
