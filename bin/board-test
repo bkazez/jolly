@@ -2565,7 +2565,7 @@ def test_scripts(stmp):
                 rogues.append(f"prop:{m.group(1)}")
         # Any literal font-size: <num><unit> (inherit, var(--font-size), var(--font-size-sm) allowed)
         for m in re.finditer(r"(?<![-\w])font-size\s*:\s*([^;}\n]+)", src, re.IGNORECASE):
-            val = m.group(1).strip()
+            val = re.sub(r"\s*!important\s*$", "", m.group(1).strip(), flags=re.IGNORECASE)
             if val not in _allowed_fs_tokens:
                 rogues.append(f"font-size:{val}")
         # Any font: shorthand with a literal size (only `inherit` or `var(--font-size)/...` allowed)

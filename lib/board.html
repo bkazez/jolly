@@ -5837,15 +5837,17 @@ function syncLongMessages(root = $('msgs')) {
     if (foot.hidden === isLong) foot.hidden = !isLong;
   }
 }
-document.addEventListener('click', (e) => {
-  const btn = e.target.closest?.('.msg-more');
-  if (!btn) return;
-  const li = btn.closest('.msg');
-  if (!li) return;
-  const id = li.dataset.id;
-  if (expandedMsgs.has(id)) expandedMsgs.delete(id); else expandedMsgs.add(id);
-  syncLongMessages(li);
-});
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest?.('.msg-more');
+    if (!btn) return;
+    const li = btn.closest('.msg');
+    if (!li) return;
+    const id = li.dataset.id;
+    if (expandedMsgs.has(id)) expandedMsgs.delete(id); else expandedMsgs.add(id);
+    syncLongMessages(li);
+  });
+}
 
 function dedupWorkers(raw) {
   const byName = new Map();
