@@ -2950,7 +2950,12 @@ def local_disk_free_gb() -> float | None:
     if override:
         with contextlib.suppress(ValueError):
             return round(float(override), 1)
-    disk_path = Path("/System/Volumes/Data") if Path("/System/Volumes/Data").exists() else Path("/")
+    if Path("/System/Volumes/Data").exists():
+        disk_path = Path("/System/Volumes/Data")
+    elif Path("/srv").is_dir() and os.path.ismount("/srv"):
+        disk_path = Path("/srv")
+    else:
+        disk_path = Path("/")
     try:
         return round(shutil.disk_usage(disk_path).free / (1024 ** 3), 1)
     except OSError:
@@ -3310,7 +3315,7 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                             sess = send_to_tmux_worker(str(payload.get("name") or ""), str(payload.get("text") or ""))
                             result = {"ok": True, "session": sess, "host": local_host()}
                         elif kind == "worker_spawn":
-                            if payload.get("overflow"):
+                            if payload.get("overflow") and not is_cloud_compute_host(local_host()):
                                 live_hl = collect_simq_snapshot().get("host_load") or {}
                                 from laptop_policy import laptop_daytime_block_reason
                                 daytime_why = laptop_daytime_block_reason(live_hl) if not _is_local_host("homebase") else ""
@@ -6633,6 +6638,8 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
         "reason": reason,
         "utilization_pct": util_pct,
         "local_hour": int(src["local_hour"]) % 24 if isinstance(src.get("local_hour"), (int, float)) and not isinstance(src.get("local_hour"), bool) else None,
+        "os": str(src.get("os") or "").strip().lower(),
+        "role": str(src.get("role") or "").strip().lower(),
     }
     out["status"] = _format_host_load_status(out, waiting_count=waiting_count)
     return out
@@ -7536,11 +7543,19 @@ def _worker_scrub_shell(sess: str) -> str:
     """Scrub inherited session env vars inside the tmux pane (including tmux global env) and disable Ben chat capture."""
     prefix_pat = "|".join(re.escape(p) for p in SCRUB_ENV_PREFIXES)
     exact_pat = "|".join(re.escape(k) for k in sorted(SCRUB_ENV_EXACT))
-    return (
+    base_sh = (
         f"for _v in $(env | awk -F= '$1 ~ /^({prefix_pat})|^({exact_pat})$/ {{print $1}}'); "
         'do unset "$_v"; done; '
         f"export BOARD_CAPTURE_CHAT=0 BOARD_WORKER={shlex.quote(sess)}; "
     )
+    if sys.platform.startswith("linux"):
+        base_sh += (
+            'export PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/bin:/bin"; '
+            'export CCACHE_DIR="$HOME/.cache/ccache" CCACHE_MAXSIZE="5G" CCACHE_COMPRESS=1; '
+            'if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -r "$HOME/Projects/credentials/shared/claude-code-oauth-token.txt" ]; then '
+            'export CLAUDE_CODE_OAUTH_TOKEN="$(tr -d "\\r\\n" < "$HOME/Projects/credentials/shared/claude-code-oauth-token.txt")"; fi; '
+        )
+    return base_sh
 
 
 def _prepare_direnv_prefix(work_dir: Path, direnv_bin: str | None = None) -> tuple[str, str]:
@@ -7579,6 +7594,55 @@ def _prepare_direnv_prefix(work_dir: Path, direnv_bin: str | None = None) -> tup
 
 OVERLORD_RESERVED_SLOTS = 1
 
+_MAC_ONLY_REPO_RE = re.compile(r"(?:^|/)(?:arc-ios|[^/]+-ios|wavelength|facing|legato|arc-build)(?:-|/|$)", re.I)
+_MAC_ONLY_PROMPT_RE = re.compile(
+    r"\b(?:xcodebuild|xcrun|simctl|TestFlight|CoreAudio|VideoToolbox|Continuo\.app|install-app|"
+    r"DaVinci\s+Resolve|Apple\s+Silicon\s+GPU|--device\s+mps|VST3:|AU:|AAX:|iOS\s+Simulator|"
+    r"real\s+iPhone|iPhone\s+\d+|SwiftUI|iTerm2)\b",
+    re.I,
+)
+
+
+def is_cloud_compute_host(host_name: str, host_load: dict | None = None) -> bool:
+    """Return True for dedicated Linux cloud compute workers (ops, ops-burst, etc.)."""
+    h = (host_name or "").strip().lower()
+    if h == "ops" or h.startswith("ops-"):
+        return True
+    if isinstance(host_load, dict):
+        if str(host_load.get("os") or "").strip().lower() == "linux":
+            return True
+        if str(host_load.get("role") or "").strip().lower() == "cloud_worker":
+            return True
+    return False
+
+
+def requires_macos_host(
+    *,
+    needs_mac: bool = False,
+    directory: str = "",
+    prompt: str = "",
+    name: str = "",
+    iterm: bool = False,
+) -> tuple[bool, str]:
+    """Deterministically classify whether a worker requires macOS (homebase) vs Linux-eligible (ops first)."""
+    if needs_mac:
+        return True, "explicit --mac"
+    if iterm:
+        return True, "--iterm requires macOS iTerm2"
+    short = (name or "").strip().lower()
+    if short in ("overlord", "w-overlord"):
+        return True, "overlord stays on homebase"
+    d = (directory or "").strip()
+    if d:
+        if "/Music/Recordings" in d or d.endswith("/Music/Recordings"):
+            return True, "local macOS media directory"
+        if _MAC_ONLY_REPO_RE.search(d):
+            return True, f"macOS/iOS repo ({Path(d).name})"
+    m = _MAC_ONLY_PROMPT_RE.search(prompt or "")
+    if m:
+        return True, f"macOS capability ({m.group(0)})"
+    return False, ""
+
 
 def evaluate_host_capacity(
     host_name: str,
@@ -7594,12 +7658,15 @@ def evaluate_host_capacity(
     """Compute deterministic spawn eligibility and headroom for a compute host.
 
     - Parked workers NEVER count against active compute capacity (`active_workers` only).
+    - Cloud Linux compute hosts (`ops`, `ops-burst*`) are always-on servers — never subject
+      to laptop battery or daytime-window blocks (#7866, #7872).
     - Homebase reserves 1 worker slot and dedicated CPU share exclusively for overlord (#7732).
     - Non-homebase laptops on battery / not-charging / low-battery are strictly ineligible (#5321).
     - Awake AC laptops reserve extra interactive CPU & worker headroom while Ben is active (#5612).
     """
     hl = _normalize_host_load(host_load)
     is_homebase = host_name.strip().lower().startswith("homebase")
+    is_cloud = (not is_homebase) and is_cloud_compute_host(host_name, hl)
     eff_cores = max(1.0, float(hl.get("eff_cores") or hl.get("cpus") or 4))
     on_batt = bool(hl.get("on_battery"))
     not_chg = bool(hl.get("not_charging"))
@@ -7612,7 +7679,7 @@ def evaluate_host_capacity(
 
     eligible = True
     ineligible_reason = ""
-    if not is_homebase:
+    if not is_homebase and not is_cloud:
         from laptop_policy import laptop_daytime_block_reason
         daytime_why = laptop_daytime_block_reason(hl)
         if on_batt:
@@ -7625,8 +7692,9 @@ def evaluate_host_capacity(
         eligible, ineligible_reason = False, "memory critical"
     if eligible and therm < 80:
         eligible, ineligible_reason = False, f"thermal throttle ({therm}%)"
-    if eligible and disk_free_gb is not None and float(disk_free_gb) < 20.0:
-        eligible, ineligible_reason = False, f"low disk ({float(disk_free_gb):.1f} GB < 20 GB)"
+    min_disk_gb = 15.0 if is_cloud else 20.0
+    if eligible and disk_free_gb is not None and float(disk_free_gb) < min_disk_gb:
+        eligible, ineligible_reason = False, f"low disk ({float(disk_free_gb):.1f} GB < {min_disk_gb:g} GB)"
 
     reserved_slots = OVERLORD_RESERVED_SLOTS if is_homebase else 0
     if not eligible:
@@ -7638,6 +7706,12 @@ def evaluate_host_capacity(
         else:
             total_worker_cap = max(2, int(round(eff_cores)))
         worker_cap = max(1, total_worker_cap - reserved_slots)
+    elif is_cloud:
+        if mem_p >= 2 or therm < 95:
+            total_worker_cap = max(2, int(round(eff_cores * 0.4)))
+        else:
+            total_worker_cap = max(2, int(round(eff_cores)))
+        worker_cap = total_worker_cap
     else:
         # AC laptop: 50% capacity while Ben is active on power, up to 85% when idle.
         if mem_p >= 2 or therm < 95:
@@ -7658,21 +7732,26 @@ def evaluate_host_capacity(
     has_headroom = bool(
         eligible
         and not at_cap
-        and (mem_p < 3 if is_homebase else mem_p < 2)
+        and (mem_p < 3 if (is_homebase or is_cloud) else mem_p < 2)
     )
     if not has_headroom:
         free_slots = 0
     else:
         hp = hl.get("headroom_pct")
-        step = 15.0 if is_homebase else 20.0
+        step = 10.0 if is_cloud else (15.0 if is_homebase else 20.0)
         if isinstance(hp, (int, float)):
             free_slots = max(1, int(float(hp) // step))
         else:
             free_slots = max(1, worker_cap)
     overlord_has_slot = bool(is_homebase and mem_p < 4 and total_worker_cap >= reserved_slots)
+    host_os = hl.get("os") or ("linux" if is_cloud else "darwin")
+    host_role = "cloud_worker" if is_cloud else ("homebase" if is_homebase else "laptop")
     return {
         "host": host_name,
         "is_homebase": is_homebase,
+        "is_cloud": is_cloud,
+        "os": host_os,
+        "role": host_role,
         "local": bool(is_local),
         "eligible": eligible,
         "has_headroom": has_headroom,
@@ -7706,17 +7785,32 @@ def evaluate_host_capacity(
     }
 
 
-def select_spawn_host(conn: sqlite3.Connection, *, local_workers: list[dict] | None = None) -> dict:
+def select_spawn_host(
+    conn: sqlite3.Connection,
+    *,
+    local_workers: list[dict] | None = None,
+    needs_mac: bool = False,
+    directory: str = "",
+    prompt: str = "",
+    name: str = "",
+    iterm: bool = False,
+) -> dict:
     """Deterministically pick the best compute host for `--host auto`.
 
-    Policy:
-      1. Prefer homebase whenever eligible and has headroom (counting active workers only).
-      2. When homebase is saturated/ineligible, automatically overflow to an awake, synced,
-         AC-powered peer (e.g. an awake laptop) with headroom, respecting interactive
-         CPU/worker headroom when Ben is active (#5612) and never spilling onto battery (#5321).
-      3. If no eligible AC overflow peer exists, keep on homebase (never spill onto battery).
+    Policy (#7866, #7872):
+      1. For Linux-eligible work (non-macOS repos/prompts), fill dedicated Linux cloud
+         compute hosts (`ops`, `ops-burst*`) FIRST whenever reachable and with headroom,
+         keeping `homebase` free for macOS/Xcode/iOS/VideoToolbox/local-media and overlord.
+      2. For macOS-only work (`--mac`, Xcode/iOS/VideoToolbox/CoreAudio/overlord/--iterm),
+         or when cloud compute hosts are absent/saturated/unreachable, prefer `homebase`.
+      3. When `homebase` is saturated/ineligible, automatically overflow to an awake, synced,
+         overnight AC-powered Mac peer with headroom (#5612, #7472), never spilling onto battery (#5321).
+      4. If no eligible overflow peer exists, fall back to `homebase`.
     """
     aw = merged_active_work(conn, local_workers=local_workers, include_live=True)
+    mac_only, mac_reason = requires_macos_host(
+        needs_mac=needs_mac, directory=directory, prompt=prompt, name=name, iterm=iterm,
+    )
     evaluated = [
         evaluate_host_capacity(
             str(h.get("host") or ""),
@@ -7731,14 +7825,43 @@ def select_spawn_host(conn: sqlite3.Connection, *, local_workers: list[dict] | N
         for h in (aw.get("hosts") or [])
         if h.get("host")
     ]
+    cloud_hosts = [h for h in evaluated if h.get("is_cloud")]
     homebase = next((h for h in evaluated if h["is_homebase"]), None)
-    peers = [h for h in evaluated if not h["is_homebase"]]
+    peers = [h for h in evaluated if not h["is_homebase"] and not h.get("is_cloud")]
+
+    if not mac_only:
+        ready_cloud = [c for c in cloud_hosts if c["eligible"] and c["has_headroom"]]
+        if ready_cloud:
+            ready_cloud.sort(key=lambda c: (
+                -float(c.get("headroom_pct") or 0.0),
+                c["active_workers"] / max(1, c["worker_cap"]),
+                0 if c["host"].lower() == "ops" else 1,
+                c["host"].lower(),
+            ))
+            pick = ready_cloud[0]
+            return {
+                "host": pick["host"],
+                "overflow": False,
+                "mac_only": False,
+                "reason": (
+                    f"cloud compute {pick['host']} filled first "
+                    f"({pick['active_workers']} active, {pick['parked_workers']} parked)"
+                ),
+                "hosts": evaluated,
+            }
 
     if homebase and homebase["has_headroom"]:
+        if mac_only:
+            why = f"homebase selected for macOS task ({mac_reason}; {homebase['active_workers']} active, {homebase['parked_workers']} parked)"
+        elif cloud_hosts:
+            why = f"homebase fallback (cloud compute busy/ineligible; {homebase['active_workers']} active, {homebase['parked_workers']} parked)"
+        else:
+            why = f"homebase primary has load headroom ({homebase['active_workers']} active, {homebase['parked_workers']} parked)"
         return {
             "host": homebase["host"],
             "overflow": False,
-            "reason": f"homebase primary has load headroom ({homebase['active_workers']} active, {homebase['parked_workers']} parked)",
+            "mac_only": mac_only,
+            "reason": why,
             "hosts": evaluated,
         }
 
@@ -7760,6 +7883,7 @@ def select_spawn_host(conn: sqlite3.Connection, *, local_workers: list[dict] | N
         return {
             "host": pick["host"],
             "overflow": True,
+            "mac_only": mac_only,
             "reason": f"overflow to AC {pick['host']}{mode_note}" + (f"; homebase full ({hb_why})" if hb_why else ""),
             "hosts": evaluated,
         }
@@ -7768,21 +7892,24 @@ def select_spawn_host(conn: sqlite3.Connection, *, local_workers: list[dict] | N
         return {
             "host": homebase["host"],
             "overflow": False,
+            "mac_only": mac_only,
             "reason": "no eligible AC overflow peer with headroom; keeping on homebase",
             "hosts": evaluated,
         }
 
-    eligible_any = [p for p in peers if p["eligible"]]
+    eligible_any = [p for p in (cloud_hosts if not mac_only else []) + peers if p["eligible"]]
     if eligible_any:
         return {
             "host": eligible_any[0]["host"],
             "overflow": False,
+            "mac_only": mac_only,
             "reason": f"selected eligible host {eligible_any[0]['host']}",
             "hosts": evaluated,
         }
     return {
         "host": local_host(),
         "overflow": False,
+        "mac_only": mac_only,
         "reason": "fallback to local host (no eligible remote peers)",
         "hosts": evaluated,
     }
@@ -8354,7 +8481,16 @@ def spawn_tmux_worker(
         raise ValueError("directory is required")
     if sess in (tmux_worker_names() or set()):
         raise RuntimeError(f"worker {sess} is already running")
-    base_dir = Path(raw_dir).expanduser().resolve()
+    base_dir = Path(raw_dir).expanduser()
+    if not base_dir.is_dir() and sys.platform.startswith("linux"):
+        m_mac = re.match(r"^/Users/[^/]+/(.*)$", raw_dir)
+        if m_mac:
+            mapped = Path.home() / m_mac.group(1)
+            if mapped.is_dir():
+                base_dir = mapped
+            elif mapped.name in ("arc-build", "arc") and (Path.home() / "Projects/continuo").is_dir():
+                base_dir = Path.home() / "Projects/continuo"
+    base_dir = base_dir.resolve()
     if not base_dir.is_dir():
         raise ValueError(f"directory not found: {base_dir}")
     work_dir = base_dir
@@ -8363,12 +8499,19 @@ def spawn_tmux_worker(
         if top.returncode != 0:
             raise RuntimeError(f"--worktree requires a git repo: {base_dir}")
         repo_root = Path(top.stdout.strip()).resolve()
+        if sys.platform.startswith("linux"):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(["git", "-C", str(repo_root), "fetch", "-q", "origin", "main"], capture_output=True, timeout=15)
         wt_path = repo_root.parent / f"{repo_root.name}-{short}"
         ref = "origin/main" if subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", "origin/main"], capture_output=True).returncode == 0 else "HEAD"
         wt = subprocess.run(["git", "-C", str(repo_root), "worktree", "add", "-b", worktree_branch, str(wt_path), ref], capture_output=True, text=True)
         if wt.returncode != 0:
             raise RuntimeError(wt.stderr.strip() or f"git worktree add failed for {wt_path}")
         work_dir = wt_path.resolve()
+
+    if eff_tool == "agy" and sys.platform.startswith("linux") and not os.environ.get("BOARD_WORKER_CMD", "").strip():
+        if not shutil.which("agy") and shutil.which("claude"):
+            eff_tool = "claude"
 
     active_resume_sid = ""
     fallback_note = ""
@@ -8500,8 +8643,9 @@ def spawn_worker(
     max_context_k: int | None = None,
     tool_explicit: bool = False,
     iterm: bool = False,
+    needs_mac: bool = False,
 ) -> dict:
-    """Spawn a local or remote `w-*` worker (supporting `--host auto` AC-laptop overflow and thread-aware auto-resume)."""
+    """Spawn a local or remote `w-*` worker (supporting `--host auto` ops-first routing, AC-laptop overflow, and thread-aware auto-resume)."""
     short = _worker_short_name(name)
     sess = f"w-{short}"
     raw_dir = (directory or "").strip()
@@ -8523,19 +8667,29 @@ def spawn_worker(
         raise ValueError("directory is required")
     clean_tool = validate_tool(tool, allowed=SPAWN_TOOLS)
     wt = _validate_worktree_branch(worktree_branch)
+    combined_prompt_preview = _combine_prompt(prompt, prompt_file)
     auto_plan: dict | None = None
     if (host or "").strip().lower() == "auto":
-        auto_plan = select_spawn_host(conn)
+        auto_plan = select_spawn_host(
+            conn,
+            needs_mac=needs_mac,
+            directory=raw_dir,
+            prompt=combined_prompt_preview,
+            name=short,
+            iterm=iterm,
+        )
         host = str(auto_plan["host"] or "")
     target_host = _validate_remote_host(host)
     if target_host:
+        if is_cloud_compute_host(target_host) and clean_tool == "agy" and not tool_explicit:
+            clean_tool = "claude"
         order_uid = ""
         if order_id is not None:
             orow = conn.execute("SELECT id, uid FROM orders WHERE id = ?", (order_id,)).fetchone()
             if not orow:
                 raise KeyError(f"order #{order_id} not found")
             order_uid = str(orow["uid"] or "")
-        combined_prompt = _combine_prompt(prompt, prompt_file)
+        combined_prompt = combined_prompt_preview
         payload: dict = {"name": short, "dir": raw_dir, "tool": clean_tool, "tool_explicit": bool(tool_explicit)}
         if auto_plan and auto_plan.get("overflow"):
             payload["overflow"] = True
@@ -8558,7 +8712,7 @@ def spawn_worker(
         if combined_prompt:
             payload["prompt"] = combined_prompt
         queued = enqueue_remote_action(conn, target_host, "worker_spawn", payload)
-        trigger_bg_sync()
+        trigger_bg_sync(peer=target_host if is_cloud_compute_host(target_host) else None)
         res = {
             "ok": True,
             "queued": True,
@@ -8850,16 +9004,19 @@ def cmd_worker(args) -> int:
         return 0
     if action == "hosts":
         with contextlib.closing(connect(readonly=True)) as conn:
-            plan = select_spawn_host(conn)
+            plan = select_spawn_host(conn, needs_mac=bool(getattr(args, "mac", False)))
         if args.json:
             print(json.dumps(plan))
             return 0
-        print(f"auto -> {plan['host']} ({plan['reason']})")
+        lbl = "mac" if getattr(args, "mac", False) else "auto"
+        print(f"{lbl} -> {plan['host']} ({plan['reason']})")
         for h in plan["hosts"]:
             cpu_s = f"cpu {h['cpu_busy_pct']:.0f}%/{h['cpu_cap_pct']:g}%" if h.get("cpu_busy_pct") is not None else f"load {h['load_1m']:.1f}/{h['load_cap']:g}"
             disk_s = f" disk {h['disk_free_gb']:.1f}GB" if h.get("disk_free_gb") is not None else ""
             state_s = "ready" if h["has_headroom"] else (h["ineligible_reason"] or ("busy (cpu/load at cap)" if h.get("at_cap") else "busy (memory pressure)"))
             flags = []
+            if h.get("is_cloud"):
+                flags.append("linux-cloud")
             if h.get("on_battery"):
                 flags.append(f"battery {h.get('battery_pct') or '?'}%")
             elif h.get("user_active"):
@@ -8946,6 +9103,7 @@ def cmd_worker(args) -> int:
                     max_context_k=getattr(args, "max_context_k", None),
                     tool_explicit=args.tool is not None,
                     iterm=bool(getattr(args, "iterm", False)),
+                    needs_mac=bool(getattr(args, "mac", False)),
                 )
             except (KeyError, ValueError, RuntimeError) as exc:
                 sys.exit(f"board worker spawn: {exc}")
@@ -10178,8 +10336,11 @@ def _wait_for_remote_action(uid: str, *, timeout: float = 25.0) -> dict | None:
     deadline = time.monotonic() + max(1.0, float(timeout))
     peer = default_peer()
     while True:
+        target_host = ""
         with contextlib.closing(connect(readonly=True)) as conn:
-            row = conn.execute("SELECT done_at, result_json FROM remote_actions WHERE uid = ?", (uid,)).fetchone()
+            row = conn.execute("SELECT target_host, done_at, result_json FROM remote_actions WHERE uid = ?", (uid,)).fetchone()
+            if row:
+                target_host = str(row["target_host"] or "").strip()
             if row and row["done_at"]:
                 with contextlib.suppress(ValueError):
                     parsed = json.loads(row["result_json"] or "{}")
@@ -10188,9 +10349,10 @@ def _wait_for_remote_action(uid: str, *, timeout: float = 25.0) -> dict | None:
                 return {"ok": True, "raw": row["result_json"]}
         if time.monotonic() >= deadline:
             return None
-        if peer and os.environ.get("BOARD_NO_SYNC") != "1":
+        sync_target = target_host if (target_host and (is_cloud_compute_host(target_host) or target_host in sync_peers())) else peer
+        if sync_target and os.environ.get("BOARD_NO_SYNC") != "1":
             with contextlib.suppress(Exception):
-                run_sync(peer, timeout=min(10.0, max(3.0, deadline - time.monotonic())))
+                run_sync(sync_target, timeout=min(25.0 if is_cloud_compute_host(sync_target) else 10.0, max(3.0, deadline - time.monotonic())))
         with contextlib.closing(connect(readonly=True)) as conn:
             row = conn.execute("SELECT done_at, result_json FROM remote_actions WHERE uid = ?", (uid,)).fetchone()
             if row and row["done_at"]:
@@ -12012,6 +12174,60 @@ def default_peer() -> str | None:
     return "homebase" if local_host().lower() != "homebase" else None
 
 
+def sync_peers() -> list[str]:
+    """Return all configured bidirectional sync peers (upstream peer + BOARD_SYNC_PEERS + keeper-only BOARD_KEEPER_SYNC_PEERS)."""
+    peers: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | None) -> None:
+        p = (raw or "").strip()
+        if not p or _is_local_host(p) or p.lower() in seen:
+            return
+        seen.add(p.lower())
+        peers.append(p)
+
+    _add(default_peer())
+    extra = os.environ.get("BOARD_SYNC_PEERS", "").strip()
+    if extra:
+        for tok in extra.split(","):
+            _add(tok)
+    if is_keeper_host():
+        keeper_extra = os.environ.get("BOARD_KEEPER_SYNC_PEERS", "").strip()
+        if keeper_extra:
+            for tok in keeper_extra.split(","):
+                _add(tok)
+    return peers
+
+
+def _peer_ssh_cmd(peer: str, remote_cmd: str) -> list[str]:
+    """Build the SSH transport command to invoke `board _sync-exchange` on `peer`."""
+    if is_cloud_compute_host(peer) and os.environ.get("BOARD_PEER_DIRECT_SSH") != "1":
+        project = os.environ.get("BOARD_OPS_PROJECT", "impulsearc-ops").strip() or "impulsearc-ops"
+        zone = os.environ.get("BOARD_OPS_ZONE", "us-west1-a").strip() or "us-west1-a"
+        ops_user = os.environ.get("BOARD_OPS_USER", "bkazez").strip() or "bkazez"
+        ctl_path = "/tmp/bssh-%C"
+        # Run directly via sudo -H -u bkazez env (no login shell rc stdout noise on JSONL stream).
+        sudo_cmd = (
+            f"sudo -H -u {shlex.quote(ops_user)} env HOME=/srv/ops-home "
+            f"PATH=/srv/ops-home/.local/bin:/srv/ops-home/bin:/usr/local/bin:/usr/bin:/bin "
+            f"BOARD_HOST={shlex.quote(peer)} BOARD_NO_SYNC=1 {remote_cmd}"
+        )
+        gcloud_bin = os.environ.get("BOARD_GCLOUD_BIN", "").strip() or shutil.which("gcloud") or "gcloud"
+        return [
+            gcloud_bin, "compute", "ssh", peer,
+            f"--project={project}", f"--zone={zone}",
+            "--tunnel-through-iap", "--strict-host-key-checking=no", "--quiet",
+            f"--command={sudo_cmd}",
+            "--",
+            "-o", "ConnectTimeout=8",
+            "-o", "BatchMode=yes",
+            "-o", "ControlMaster=auto",
+            "-o", f"ControlPath={ctl_path}",
+            "-o", "ControlPersist=300",
+        ]
+    return ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", peer, remote_cmd]
+
+
 def peer_reachable(peer: str) -> bool:
     if peer == "homebase":
         hb = Path.home() / "bin" / "homebase-up"
@@ -12085,6 +12301,7 @@ def _offload_verified_audio_shares(conn: sqlite3.Connection, peer: str, peer_sha
 def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = None) -> dict | None:
     if not peer_reachable(peer):
         return None
+    cloud_peer = is_cloud_compute_host(peer)
     with contextlib.closing(connect()) as conn:
         payload = export_jsonl(conn, since=since, req_since=since)
         peer_share = (os.environ.get("BOARD_PEER_SHARE") or f"{peer}:Desktop/From Agents").rstrip("/")
@@ -12092,37 +12309,43 @@ def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = No
         if ":" in peer_share:
             rsync_base += ["-e", "ssh -o ConnectTimeout=3 -o BatchMode=yes"]
         root = share_root()
-        cut = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        me = local_host()
-        recent_rows = conn.execute(
-            "SELECT DISTINCT a.slug FROM attachments a JOIN posts p ON p.id = a.post_id "
-            "WHERE a.created_at >= ? AND (p.host = ? OR p.host = '')",
-            (cut, me),
-        ).fetchall()
-        pre: list[tuple[str, str, int]] = []
-        for r in recent_rows:
-            slug = r["slug"]
-            if not slug or "/" in slug or slug in (".", ".."):
-                continue
-            cand = root / slug
-            if not cand.exists():
-                continue
-            with contextlib.suppress(OSError):
-                mtime_ns = cand.stat().st_mtime_ns
-                if _PRE_RSYNCED_SLUGS.get((peer, slug)) != mtime_ns:
-                    pre.append((slug, str(cand), mtime_ns))
-        if pre:
-            with _try_rsync_lock() as got_lock:
-                if got_lock:
-                    with contextlib.suppress(subprocess.SubprocessError):
-                        r_pre = subprocess.run([*rsync_base, *(p for _, p, _ in pre), f"{peer_share}/"], capture_output=True, timeout=max(timeout, 120.0))
-                        if r_pre.returncode == 0:
-                            for slug, _, mtime_ns in pre:
-                                _PRE_RSYNCED_SLUGS[(peer, slug)] = mtime_ns
-        res = subprocess.run(["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", peer, "~/bin/board _sync-exchange"], input=payload, capture_output=True, text=True, timeout=timeout)
+        if not cloud_peer:
+            cut = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            me = local_host()
+            recent_rows = conn.execute(
+                "SELECT DISTINCT a.slug FROM attachments a JOIN posts p ON p.id = a.post_id "
+                "WHERE a.created_at >= ? AND (p.host = ? OR p.host = '')",
+                (cut, me),
+            ).fetchall()
+            pre: list[tuple[str, str, int]] = []
+            for r in recent_rows:
+                slug = r["slug"]
+                if not slug or "/" in slug or slug in (".", ".."):
+                    continue
+                cand = root / slug
+                if not cand.exists():
+                    continue
+                with contextlib.suppress(OSError):
+                    mtime_ns = cand.stat().st_mtime_ns
+                    if _PRE_RSYNCED_SLUGS.get((peer, slug)) != mtime_ns:
+                        pre.append((slug, str(cand), mtime_ns))
+            if pre:
+                with _try_rsync_lock() as got_lock:
+                    if got_lock:
+                        with contextlib.suppress(subprocess.SubprocessError):
+                            r_pre = subprocess.run([*rsync_base, *(p for _, p, _ in pre), f"{peer_share}/"], capture_output=True, timeout=max(timeout, 120.0))
+                            if r_pre.returncode == 0:
+                                for slug, _, mtime_ns in pre:
+                                    _PRE_RSYNCED_SLUGS[(peer, slug)] = mtime_ns
+        remote_cmd = "/srv/ops-home/bin/board _sync-exchange" if cloud_peer else "~/bin/board _sync-exchange"
+        ssh_cmd = _peer_ssh_cmd(peer, remote_cmd)
+        eff_timeout = max(timeout, 25.0) if cloud_peer else timeout
+        res = subprocess.run(ssh_cmd, input=payload, capture_output=True, text=True, timeout=eff_timeout)
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or f"ssh to {peer} exited {res.returncode}")
         stats = import_jsonl(conn, res.stdout)
+        if cloud_peer:
+            return stats
         last = res.stdout.strip().splitlines()[-1:]
         wanted = json.loads(last[0]).get("slugs", []) if last and '"missing"' in last[0][:20] else []
         ours = [str(root / slug) for slug in wanted if "/" not in slug and slug not in (".", "..") and (root / slug).exists()]
@@ -12161,14 +12384,15 @@ def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = No
         return stats
 
 
-def trigger_bg_sync() -> None:
+def trigger_bg_sync(*, peer: str | None = None) -> None:
     if os.environ.get("BOARD_NO_SYNC") == "1" or os.environ.get("BOARD_DB"):
         return
-    peer = default_peer()
-    if not peer or not peer_reachable(peer):
-        return
-    with contextlib.suppress(OSError):
-        subprocess.Popen([str(Path(__file__).resolve()), "sync", peer, "--quiet"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    targets = [peer] if peer else sync_peers()
+    for p in targets:
+        if not p or _is_local_host(p) or not peer_reachable(p):
+            continue
+        with contextlib.suppress(OSError):
+            subprocess.Popen([str(Path(__file__).resolve()), "sync", p, "--quiet"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def cmd_export(args) -> int:
@@ -12201,26 +12425,68 @@ def cmd_sync(args) -> int:
     maybe_reap_stale_tmux()
     maybe_reclaim_disk()
     maybe_tidy_rooms()
-    peer = args.peer or default_peer()
-    if not peer:
+    peers = [args.peer] if args.peer else sync_peers()
+    if not peers:
         if not args.quiet:
             print("board sync: no peer configured")
         return 0
-    try:
-        stats = run_sync(peer, timeout=args.timeout)
-    except (subprocess.SubprocessError, RuntimeError) as exc:
-        if args.quiet:
-            return 0
-        sys.exit(f"board sync: {exc}")
-    if stats is None:
-        if not args.quiet:
-            print(f"board sync: {peer} unreachable (skipped)")
-        return 0
+    results: dict[str, dict | None] = {}
+    for peer in peers:
+        try:
+            stats = run_sync(peer, timeout=args.timeout)
+        except (subprocess.SubprocessError, RuntimeError) as exc:
+            if args.quiet or len(peers) > 1:
+                results[peer] = {"error": str(exc)}
+                if not args.quiet and not args.json:
+                    print(f"board sync ({peer}): {exc}", file=sys.stderr)
+                continue
+            sys.exit(f"board sync: {exc}")
+        results[peer] = stats
+        if not args.json and not args.quiet:
+            if stats is None:
+                print(f"board sync: {peer} unreachable (skipped)")
+            else:
+                print(f"synced with {peer}: +{stats['posts']} posts ({stats['updated']} updated), +{stats['boards']} boards, +{stats.get('attachments', 0)} files, {stats['remote_online']} remote online")
     if args.json:
-        print(json.dumps(stats))
-    elif not args.quiet:
-        print(f"synced with {peer}: +{stats['posts']} posts ({stats['updated']} updated), +{stats['boards']} boards, +{stats.get('attachments', 0)} files, {stats['remote_online']} remote online")
+        print(json.dumps(results[peers[0]] if len(peers) == 1 else results))
     return 0
+
+
+def maybe_tick_burst_autoscale(*, min_interval_sec: float = 180.0) -> dict | None:
+    """Rate-limited elastic burst autoscaler tick on homebase (0 -> 16-32 vCPU on queue, 20m idle -> 0)."""
+    if not is_keeper_host() or os.environ.get("BOARD_DB") or os.environ.get("BOARD_NO_BURST") == "1":
+        return None
+    infra_bin = Path(os.environ.get("BOARD_INFRA_BIN", str(Path.home() / "Projects/infra/bin/infra"))).expanduser()
+    if not infra_bin.is_file():
+        return None
+    stamp = state_dir() / ".burst-tick.stamp"
+    lock_path = state_dir() / ".burst-tick.lock"
+    with contextlib.suppress(OSError):
+        state_dir().mkdir(parents=True, exist_ok=True)
+    try:
+        with open(lock_path, "a+") as lf:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            try:
+                now_ts = time.time()
+                if min_interval_sec > 0 and stamp.exists():
+                    with contextlib.suppress(OSError):
+                        if now_ts - stamp.stat().st_mtime < min_interval_sec:
+                            return None
+                r = subprocess.run([str(infra_bin), "burst", "tick", "--json"], capture_output=True, text=True, timeout=45)
+                with contextlib.suppress(OSError):
+                    stamp.write_text(f"{now_utc()} rc={r.returncode}\n")
+                if r.returncode == 0 and r.stdout.strip():
+                    with contextlib.suppress(ValueError):
+                        return json.loads(r.stdout)
+                return {"ok": False, "rc": r.returncode}
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 # ---- Web UI & live server
@@ -13996,35 +14262,43 @@ def cmd_serve(args) -> int:
                             os.execv(sys.executable, [sys.executable, *sys.argv])
 
             threading.Thread(target=_watch, daemon=True).start()
-        if (peer := default_peer()) and os.environ.get("BOARD_NO_SYNC") != "1" and (not os.environ.get("BOARD_DB") or os.environ.get("BOARD_SERVE_SYNC") == "1"):
+        if (peers := sync_peers()) and os.environ.get("BOARD_NO_SYNC") != "1" and (not os.environ.get("BOARD_DB") or os.environ.get("BOARD_SERVE_SYNC") == "1"):
             try:
                 sync_interval = max(0.1, float(os.environ.get("BOARD_SYNC_INTERVAL", str(SERVE_SYNC_INTERVAL))))
             except ValueError:
                 sync_interval = SERVE_SYNC_INTERVAL
 
             def _bg_sync():
-                tick = 0
-                backoff = sync_interval
-                max_backoff = 60.0
+                ticks = {p: 0 for p in peers}
+                backoffs = {p: (max(sync_interval, 15.0) if is_cloud_compute_host(p) else sync_interval) for p in peers}
+                next_due = {p: 0.0 for p in peers}
+                max_backoff = 90.0
                 while True:
-                    if tick > 0:
-                        time.sleep(backoff)
-                    if not _SYNC_LOCK.acquire(blocking=False):
-                        time.sleep(sync_interval)
+                    now_m = time.monotonic()
+                    due = [p for p in peers if now_m >= next_due[p]]
+                    if not due:
+                        sleep_for = max(0.1, min(next_due[p] - now_m for p in peers))
+                        time.sleep(min(sleep_for, 5.0))
                         continue
-                    try:
-                        since_arg = None if (tick % 12 == 0) else (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                        res = run_sync(peer, timeout=10.0, since=since_arg)
-                        tick += 1
-                        if res is None:
-                            backoff = min(max_backoff, max(sync_interval, backoff * 1.5))
-                        else:
-                            backoff = sync_interval
-                    except Exception:
-                        tick += 1
-                        backoff = min(max_backoff, max(sync_interval, backoff * 2.0))
-                    finally:
-                        _SYNC_LOCK.release()
+                    for p in due:
+                        base_int = max(sync_interval, 15.0) if is_cloud_compute_host(p) else sync_interval
+                        if not _SYNC_LOCK.acquire(blocking=False):
+                            next_due[p] = time.monotonic() + base_int
+                            continue
+                        try:
+                            since_arg = None if (ticks[p] % 12 == 0) else (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                            res = run_sync(p, timeout=25.0 if is_cloud_compute_host(p) else 10.0, since=since_arg)
+                            ticks[p] += 1
+                            if res is None:
+                                backoffs[p] = min(max_backoff, max(base_int, backoffs[p] * 1.5))
+                            else:
+                                backoffs[p] = base_int
+                        except Exception:
+                            ticks[p] += 1
+                            backoffs[p] = min(max_backoff, max(base_int, backoffs[p] * 2.0))
+                        finally:
+                            next_due[p] = time.monotonic() + backoffs[p]
+                            _SYNC_LOCK.release()
 
             threading.Thread(target=_bg_sync, daemon=True).start()
         if not os.environ.get("BOARD_DB") and os.environ.get("BOARD_NO_AUTO_REAP") != "1":
@@ -14044,7 +14318,9 @@ def cmd_serve(args) -> int:
                         maybe_auto_rerun_ci()
                     with contextlib.suppress(Exception):
                         maybe_auto_sweep_ci()
-                    time.sleep(min(reap_interval, 300.0))
+                    with contextlib.suppress(Exception):
+                        maybe_tick_burst_autoscale(min_interval_sec=180.0)
+                    time.sleep(min(reap_interval, 180.0))
 
             threading.Thread(target=_bg_reap, daemon=True).start()
         if os.environ.get("BOARD_NO_AUTO_RESUME") != "1" and (not os.environ.get("BOARD_DB") or os.environ.get("BOARD_SERVE_NET_RESUME") == "1"):
@@ -14374,7 +14650,8 @@ def build_parser() -> argparse.ArgumentParser:
     w_sp.add_argument("--max-context-k", type=int, default=None, help="override hard context cap in thousands for --resume-order/--resume")
     w_sp.add_argument("--prompt", default="")
     w_sp.add_argument("--prompt-file", default="")
-    w_sp.add_argument("--host", default="", help="target host to spawn on (e.g. 'auto' for AC-laptop overflow, or a peer hostname)")
+    w_sp.add_argument("--host", default="", help="target host to spawn on (e.g. 'auto' fills ops first for Linux work, or a peer hostname)")
+    w_sp.add_argument("--mac", action="store_true", help="require macOS host (homebase) for --host auto (Xcode/iOS/VideoToolbox/CoreAudio)")
     w_sp.add_argument("--iterm", action="store_true", help="also open a real graphical iTerm2 tab attached to the spawned worker (works locally and via --host)")
     w_sp.add_argument("--json", action="store_true")
     w_rn = wsub.add_parser("run", help="reuse warm `w-<name>` when cache-optimal or roll over cleanly to a fresh session")
@@ -14399,6 +14676,7 @@ def build_parser() -> argparse.ArgumentParser:
     w_ls.add_argument("--parked", action="store_true", help="only parked/idle workers")
     w_ls.add_argument("--json", action="store_true")
     w_hs = wsub.add_parser("hosts", help="show compute hosts, active-vs-parked capacity, and --host auto selection")
+    w_hs.add_argument("--mac", action="store_true", help="evaluate --host auto selection for a macOS-only task")
     w_hs.add_argument("--json", action="store_true")
     w_tl = wsub.add_parser("tail", help="capture recent lines from w-<name>")
     w_tl.add_argument("name")

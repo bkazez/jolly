@@ -6670,34 +6670,43 @@ function renderWorkers() {
       </li>`);
     }
 
-    // 2. ops-cno-worker row
+    // 2. ops-cno-worker row (merges synced `ops` tmux worker count when present)
+    const opsSynced = byKey.get('ops') || null;
     if (opsWorker) {
       const ops = opsWorker.ops || {};
       const specs = opsWorker.ops_specs || {};
-      const reachable = !!ops.reachable;
+      const reachable = !!ops.reachable || !!opsSynced;
       const runnerId = String(ops.runner_id || specs.runner_id || 'ops-cno-worker');
       const mType = String(ops.machine_type || specs.machine_type || 'c4a-standard-2');
-      const vcpus = ops.vcpus || specs.vcpus || 2;
+      const vcpus = ops.vcpus || specs.vcpus || opsSynced?.host_load?.cpus || opsSynced?.cpus || 2;
       const archRaw = String(ops.arch || specs.arch || 'linux/arm64');
       const archLbl = archRaw.includes('arm64') ? 'ARM64' : archRaw;
       const specText = `${mType} · ${vcpus} vCPU ${archLbl}`;
       const opsRunCount = opsActiveJobs.filter((j) => j.state === 'running').length;
       const opsQueueCount = opsActiveJobs.filter((j) => j.state === 'queued').length;
-      const opsDot = !reachable ? 'blocked' : (opsRunCount > 0 ? 'working' : (opsQueueCount > 0 ? 'waiting' : ''));
+      const opsWorkerCount = opsSynced ? Number(opsSynced.active_workers || 0) : 0;
+      const opsDot = !reachable ? 'blocked' : ((opsRunCount > 0 || opsWorkerCount > 0) ? 'working' : (opsQueueCount > 0 ? 'waiting' : ''));
       const ramFree = typeof ops.mem_avail_mb === 'number' && ops.mem_avail_mb > 0
         ? `${(ops.mem_avail_mb / 1024).toFixed(1)} GB RAM`
         : '';
       const diskFree = typeof ops.srv_avail_gb === 'number' && ops.srv_avail_gb >= 0
         ? `${ops.srv_avail_gb} GB free`
-        : '';
+        : (typeof opsSynced?.disk_free_gb === 'number' ? `${opsSynced.disk_free_gb.toFixed(0)} GB free` : '');
       const opsCpuPct = typeof ops.cpu_pct === 'number'
         ? Math.max(0, Math.min(100, Math.round(ops.cpu_pct)))
-        : (typeof ops.load_1m === 'number' && vcpus > 0 ? Math.max(0, Math.min(100, Math.round((ops.load_1m / vcpus) * 100))) : null);
+        : (typeof opsSynced?.host_load?.cpu_busy_pct === 'number'
+          ? Math.max(0, Math.min(100, Math.round(opsSynced.host_load.cpu_busy_pct)))
+          : (typeof ops.load_1m === 'number' && vcpus > 0 ? Math.max(0, Math.min(100, Math.round((ops.load_1m / vcpus) * 100))) : null));
       const cpuStr = opsCpuPct !== null ? `${opsCpuPct}% CPU` : '';
-      const loadStr = typeof ops.load_1m === 'number' ? `load ${ops.load_1m.toFixed(2)}` : '';
+      const loadVal = typeof ops.load_1m === 'number' ? ops.load_1m : (typeof opsSynced?.host_load?.load_1m === 'number' ? opsSynced.host_load.load_1m : null);
+      const loadStr = loadVal !== null ? `load ${loadVal.toFixed(2)}` : '';
       const activeProc = String(ops.active_proc || '').trim();
-      const jobsBrief = opsRunCount || opsQueueCount
-        ? [opsRunCount ? `${opsRunCount} running` : '', opsQueueCount ? `${opsQueueCount} queued` : ''].filter(Boolean).join(', ')
+      const jobsParts = [];
+      if (opsWorkerCount > 0) jobsParts.push(`${opsWorkerCount} worker${opsWorkerCount === 1 ? '' : 's'}`);
+      if (opsRunCount > 0) jobsParts.push(`${opsRunCount} running`);
+      if (opsQueueCount > 0) jobsParts.push(`${opsQueueCount} queued`);
+      const jobsBrief = jobsParts.length
+        ? jobsParts.join(', ')
         : (activeProc ? '1 active' : (reachable ? 'idle' : ''));
       const opsCno = reachable ? fmtCnoChip(ops, originInfo) : '';
       const opsStats = reachable
@@ -6710,7 +6719,7 @@ function renderWorkers() {
           opsCno,
         ].filter(Boolean).join('<span class="host-sep" aria-hidden="true"> · </span>')
         : `<span class="host-state-txt bad" data-ops-unreachable="1" title="${esc(ops.error || 'Could not reach ops-cno-worker')}">unreachable</span>`;
-      const opsNoteHtml = reachable && !opsActiveJobs.length && ops.idle_reason
+      const opsNoteHtml = reachable && !opsActiveJobs.length && !opsWorkerCount && ops.idle_reason
         ? `<div class="ops-idle-reason${!ops.current ? ' warn' : ''}" data-ops-idle-reason="1">${esc(ops.idle_reason)}</div>`
         : '';
       hostRows.push(`<li class="host-item" data-host-row="ops-cno-worker" data-ops-reachable="${reachable ? '1' : '0'}">
@@ -6726,9 +6735,9 @@ function renderWorkers() {
       </li>`);
     }
 
-    // 3. Other synced hosts (e.g. laptop)
+    // 3. Other synced hosts (e.g. laptop, ops-burst, or ops when opsWorker absent)
     for (const [key, h] of byKey.entries()) {
-      if (key === 'homebase' || key === 'ops-cno-worker') continue;
+      if (key === 'homebase' || key === 'ops-cno-worker' || (key === 'ops' && opsWorker)) continue;
       const hLoad = buildHostLoadBrief(h, key);
       const activeW = Number(h.active_workers || 0);
       const hDot = hLoad.cls === 'bad' ? 'blocked' : (activeW > 0 ? 'working' : '');

@@ -9488,8 +9488,141 @@ def test_sycophancy(tmp):
         check(f"substantive/quoted agent reply passes: {ok_msg[:36]}", r_ok.returncode == 0, r_ok.stderr)
 
 
+def test_ops_first(tmp):
+    """Bidirectional tests for ops-first Linux routing, macOS reservation on homebase, and IAP sync (#7866, #7872)."""
+    bmod = load_board_module()
+
+    # 1. Cloud compute host capacity: never blocked by daytime laptop window; still blocked by at_cap/mem/disk.
+    cap_ops_day = bmod.evaluate_host_capacity(
+        "ops",
+        host_load={"cpus": 16, "os": "linux", "load_1m": 1.2, "load_cap": 28.0, "cpu_idle_pct": 92.0, "cpu_cap_pct": 90.0, "local_hour": 14, "at_cap": False},
+        active_workers=0, parked_workers=0, disk_free_gb=42.0,
+    )
+    cap_ops_full = bmod.evaluate_host_capacity(
+        "ops",
+        host_load={"cpus": 16, "os": "linux", "load_1m": 26.0, "load_cap": 28.0, "cpu_idle_pct": 5.0, "cpu_cap_pct": 90.0, "local_hour": 14, "at_cap": True},
+        active_workers=8, parked_workers=0, disk_free_gb=42.0,
+    )
+    cap_ops_lowdisk = bmod.evaluate_host_capacity(
+        "ops",
+        host_load={"cpus": 16, "os": "linux", "load_1m": 0.5, "load_cap": 28.0, "cpu_idle_pct": 95.0, "cpu_cap_pct": 90.0, "local_hour": 14, "at_cap": False},
+        active_workers=0, parked_workers=0, disk_free_gb=8.0,
+    )
+    check("ops cloud compute host is eligible during daytime (not treated as laptop) and blocks on at_cap or low disk",
+          cap_ops_day["is_cloud"] is True and cap_ops_day["eligible"] is True and cap_ops_day["has_headroom"] is True
+          and cap_ops_full["has_headroom"] is False
+          and cap_ops_lowdisk["eligible"] is False and "disk" in cap_ops_lowdisk["ineligible_reason"],
+          json.dumps({"day": cap_ops_day, "full": cap_ops_full, "lowdisk": cap_ops_lowdisk}))
+
+    # 2. Deterministic macOS vs Linux task classification
+    mac_ios, why_ios = bmod.requires_macos_host(directory="/Users/bkazez/Projects/arc-ios", prompt="Fix SwiftUI layout")
+    mac_vt, why_vt = bmod.requires_macos_host(directory="/Users/bkazez/Projects/continuo", prompt="Run VideoToolbox HDR render")
+    mac_ol, why_ol = bmod.requires_macos_host(name="overlord", directory="/Users/bkazez/Projects/jolly")
+    mac_it, why_it = bmod.requires_macos_host(directory="/Users/bkazez/Projects/jolly", iterm=True)
+    lin_cpp, _ = bmod.requires_macos_host(directory="/Users/bkazez/Projects/continuo", prompt="Build C++ DSP engine and run ./bin/test")
+    lin_jolly, _ = bmod.requires_macos_host(directory="/Users/bkazez/Projects/jolly", prompt="Add board sync unit tests")
+    check("requires_macos_host separates macOS-only tasks from Linux C++/Python work",
+          mac_ios and mac_vt and mac_ol and mac_it and (not lin_cpp) and (not lin_jolly),
+          json.dumps({"ios": why_ios, "vt": why_vt, "ol": why_ol, "it": why_it, "lin_cpp": lin_cpp, "lin_jolly": lin_jolly}))
+
+    # 3. select_spawn_host fills ops FIRST for Linux-eligible work, keeps macOS work on homebase, falls back when ops busy
+    dbp = Path(tmp) / "ops-route.db"
+    old_env = {k: os.environ.get(k) for k in ("BOARD_DB", "BOARD_HOST", "BOARD_NO_SYNC", "BOARD_NO_OS_SCAN", "BOARD_NO_TMUX", "BOARD_TEST_DISK_FREE_GB", "SIMQ_TEST_CPU_IDLE_PCT", "SIMQ_TEST_CPUS", "BOARD_SYNC_PEERS", "BOARD_KEEPER_SYNC_PEERS")}
+    try:
+        os.environ["BOARD_DB"] = str(dbp)
+        os.environ["BOARD_HOST"] = "homebase"
+        os.environ["BOARD_NO_SYNC"] = "1"
+        os.environ["BOARD_NO_OS_SCAN"] = "1"
+        os.environ["BOARD_NO_TMUX"] = "1"
+        os.environ["BOARD_TEST_DISK_FREE_GB"] = "80.0"
+        os.environ["SIMQ_TEST_CPU_IDLE_PCT"] = "60.0"
+        os.environ["SIMQ_TEST_CPUS"] = "10"
+        conn = bmod.connect()
+        try:
+            now_iso = bmod.now_utc()
+            ops_ready_payload = {
+                "host": "ops",
+                "updated_at": now_iso,
+                "cpus": 16,
+                "load": [0.4, 0.3, 0.2],
+                "load_1m": 0.4,
+                "disk_free_gb": 42.0,
+                "host_load": {
+                    "cpus": 16, "os": "linux", "role": "cloud_worker",
+                    "load_1m": 0.4, "load_cap": 28.0, "cpu_idle_pct": 96.0, "cpu_busy_pct": 4.0,
+                    "cpu_cap_pct": 90.0, "headroom_pct": 86.0, "at_cap": False, "memory_pressure": 1,
+                },
+                "workers": [],
+                "simq": [],
+                "subagents": [],
+            }
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO host_state (host, payload_json, updated_at) VALUES (?, ?, ?)",
+                    ("ops", json.dumps(ops_ready_payload), now_iso),
+                )
+            p_linux = bmod.select_spawn_host(conn, directory="/Users/bkazez/Projects/continuo", prompt="Run Linux C++ build and unit tests")
+            p_mac = bmod.select_spawn_host(conn, directory="/Users/bkazez/Projects/arc-ios", prompt="Run xcodebuild for iOS")
+            p_flag = bmod.select_spawn_host(conn, needs_mac=True, directory="/Users/bkazez/Projects/continuo")
+            check("select_spawn_host routes Linux-eligible work to ops FIRST and macOS work to homebase",
+                  p_linux["host"] == "ops" and p_mac["host"] == "homebase" and p_flag["host"] == "homebase",
+                  json.dumps({"linux": p_linux["host"], "mac": p_mac["host"], "flag": p_flag["host"]}))
+
+            # Saturate ops -> Linux work falls back cleanly to homebase
+            ops_busy_payload = json.loads(json.dumps(ops_ready_payload))
+            ops_busy_payload["host_load"].update({"cpu_idle_pct": 4.0, "cpu_busy_pct": 96.0, "headroom_pct": 0.0, "at_cap": True})
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO host_state (host, payload_json, updated_at) VALUES (?, ?, ?)",
+                    ("ops", json.dumps(ops_busy_payload), now_iso),
+                )
+            p_fallback = bmod.select_spawn_host(conn, directory="/Users/bkazez/Projects/continuo", prompt="Run Linux C++ build")
+            check("select_spawn_host falls back to homebase when ops is saturated",
+                  p_fallback["host"] == "homebase", json.dumps(p_fallback))
+
+            # Restore ready ops and verify spawn_worker auto-maps agy -> claude on ops
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO host_state (host, payload_json, updated_at) VALUES (?, ?, ?)",
+                    ("ops", json.dumps(ops_ready_payload), now_iso),
+                )
+            sp = bmod.spawn_worker(
+                conn,
+                name="cpp-check",
+                directory="/Users/bkazez/Projects/continuo",
+                tool="agy",
+                tool_explicit=False,
+                host="auto",
+                prompt="Run Linux C++ tests",
+            )
+            check("spawn_worker --host auto dispatches Linux worker to ops with claude tool fallback",
+                  sp["queued"] is True and sp["host"] == "ops" and sp["tool"] == "claude",
+                  json.dumps(sp))
+
+            # Verify sync_peers / keeper-only BOARD_KEEPER_SYNC_PEERS & IAP SSH transport
+            os.environ["BOARD_KEEPER_SYNC_PEERS"] = "ops"
+            check("homebase default_peer stays None while sync_peers includes ops via BOARD_KEEPER_SYNC_PEERS",
+                  bmod.default_peer() is None and bmod.sync_peers() == ["ops"],
+                  json.dumps({"default_peer": bmod.default_peer(), "sync_peers": bmod.sync_peers()}))
+            ops_ssh = bmod._peer_ssh_cmd("ops", "/srv/ops-home/bin/board _sync-exchange")
+            hb_ssh = bmod._peer_ssh_cmd("homebase", "~/bin/board _sync-exchange")
+            check("_peer_ssh_cmd uses gcloud IAP + ControlMaster for ops and plain ssh for tailnet peers",
+                  "--tunnel-through-iap" in ops_ssh and any("ControlMaster=auto" in a for a in ops_ssh)
+                  and hb_ssh[0] == "ssh",
+                  json.dumps({"ops_ssh": ops_ssh, "hb_ssh": hb_ssh}))
+        finally:
+            conn.close()
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
+    "ops_first": test_ops_first,
     "core": test_core,
     "sync": test_sync,
     "sharing": test_sharing,

@@ -406,11 +406,75 @@ def _read_mach_cpu_ticks():
         return None
 
 
+def _read_linux_cpu_ticks():
+    """Return [user+irq+steal, system, idle+iowait, nice] cumulative CPU ticks from /proc/stat, or None."""
+    if sys.platform != "linux":
+        return None
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as fh:
+            line = fh.readline().strip()
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != "cpu":
+            return None
+        vals = [int(x) for x in parts[1:]]
+        user = vals[0]
+        nice = vals[1]
+        system = vals[2]
+        idle = vals[3]
+        iowait = vals[4] if len(vals) > 4 else 0
+        irq = vals[5] if len(vals) > 5 else 0
+        softirq = vals[6] if len(vals) > 6 else 0
+        steal = vals[7] if len(vals) > 7 else 0
+        return [user + irq + softirq + steal, system, idle + iowait, nice]
+    except (OSError, ValueError):
+        return None
+
+
+def _read_linux_memory_pressure():
+    """Map /proc/meminfo MemAvailable/MemTotal ratio to macOS-equivalent pressure levels (1..4)."""
+    if sys.platform != "linux":
+        return 1
+    try:
+        total_kb = 0
+        avail_kb = 0
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                if total_kb and avail_kb:
+                    break
+        if total_kb <= 0:
+            return 1
+        avail_pct = 100.0 * avail_kb / total_kb
+        if avail_pct < 5.0:
+            return 4
+        if avail_pct < 10.0:
+            return 3
+        if avail_pct < 20.0:
+            return 2
+        return 1
+    except (OSError, ValueError):
+        return 1
+
+
+def _read_cpu_ticks():
+    if sys.platform == "darwin":
+        return _read_mach_cpu_ticks()
+    if sys.platform == "linux":
+        return _read_linux_cpu_ticks()
+    return None
+
+
 def _cpu_idle_from_tick_delta(prev_ticks, cur_ticks):
-    """Compute idle CPU % from two 4-element Mach cpu_ticks tuples (handles uint32 wrap)."""
+    """Compute idle CPU % from two 4-element CPU ticks tuples (handles Mach uint32 wrap and 64-bit Linux)."""
     if not prev_ticks or not cur_ticks or len(prev_ticks) != 4 or len(cur_ticks) != 4:
         return None
-    deltas = [(int(b) - int(a)) & 0xFFFFFFFF for a, b in zip(prev_ticks, cur_ticks)]
+    deltas = [
+        (int(b) - int(a)) if int(b) >= int(a) else ((int(b) - int(a)) & 0xFFFFFFFF)
+        for a, b in zip(prev_ticks, cur_ticks)
+    ]
     total = sum(deltas)
     if total <= 0:
         return None
@@ -419,7 +483,7 @@ def _cpu_idle_from_tick_delta(prev_ticks, cur_ticks):
 
 def current_cpu_idle_pct(*, sample_sec=CPU_SAMPLE_FALLBACK_SEC):
     """Return real interval CPU idle % (0..100), or None if unavailable.
-    Uses cached Mach ticks (~0.1ms) when a recent sample exists, else a short delta sample."""
+    Uses cached CPU ticks (~0.1ms) when a recent sample exists, else a short delta sample."""
     env_val = _env_float("SIMQ_TEST_CPU_IDLE_PCT")
     if env_val is not None:
         return round(max(0.0, min(100.0, env_val)), 1)
@@ -427,7 +491,7 @@ def current_cpu_idle_pct(*, sample_sec=CPU_SAMPLE_FALLBACK_SEC):
     if os.environ.get("SIMQ_TEST_LOAD_1M", "").strip():
         return None
     now = time.time()
-    cur = _read_mach_cpu_ticks()
+    cur = _read_cpu_ticks()
     if cur is None:
         return None
     cache_path = DIR / "cpu_ticks.json"
@@ -447,7 +511,7 @@ def current_cpu_idle_pct(*, sample_sec=CPU_SAMPLE_FALLBACK_SEC):
                 return idle
     if sample_sec and sample_sec > 0:
         time.sleep(sample_sec)
-        cur2 = _read_mach_cpu_ticks()
+        cur2 = _read_cpu_ticks()
         if cur2 is not None:
             idle = _cpu_idle_from_tick_delta(cur, cur2)
             try:
@@ -476,8 +540,9 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
     e_val = e_cores if e_cores is not None else _env_int("SIMQ_TEST_E_CORES")
     mem_val = memory_pressure if memory_pressure is not None else _env_int("SIMQ_TEST_MEM_PRESSURE")
 
-    need_sysctl_cores = (p_val is None and e_val is None and not mocked_cpus)
-    if need_sysctl_cores or mem_val is None:
+    is_darwin = sys.platform == "darwin"
+    need_sysctl_cores = (is_darwin and p_val is None and e_val is None and not mocked_cpus)
+    if is_darwin and (need_sysctl_cores or mem_val is None):
         sys_vals = parse_sysctl_ints(_run_probe([
             "sysctl",
             "hw.perflevel0.physicalcpu",
@@ -489,10 +554,12 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
             e_val = sys_vals.get("hw.perflevel1.physicalcpu")
         if mem_val is None:
             mem_val = sys_vals.get("kern.memorystatus_vm_pressure_level", 1)
+    elif not is_darwin and mem_val is None:
+        mem_val = _read_linux_memory_pressure()
 
     therm_val = thermal_speed_limit if thermal_speed_limit is not None else _env_int("SIMQ_TEST_THERMAL_LIMIT")
     if therm_val is None:
-        therm_val = parse_thermal_speed_limit(_run_probe(["pmset", "-g", "therm"]))
+        therm_val = parse_thermal_speed_limit(_run_probe(["pmset", "-g", "therm"])) if is_darwin else 100
     therm_val = max(10, min(100, int(therm_val)))
 
     hb_val = has_battery if has_battery is not None else _env_bool("SIMQ_TEST_HAS_BATTERY")
@@ -500,7 +567,7 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
     bp_val = battery_pct if battery_pct is not None else _env_int("SIMQ_TEST_BATTERY_PCT")
     nc_val = not_charging if not_charging is not None else _env_bool("SIMQ_TEST_NOT_CHARGING")
     amp_val = instant_amperage_ma if instant_amperage_ma is not None else _env_int("SIMQ_TEST_AMPERAGE_MA")
-    if hb_val is None or ob_val is None or (hb_val is not False and (bp_val is None or nc_val is None)):
+    if is_darwin and (hb_val is None or ob_val is None or (hb_val is not False and (bp_val is None or nc_val is None))):
         binfo = parse_battery_info(_run_probe(["pmset", "-g", "batt"]))
         if hb_val is None:
             hb_val = binfo["has_battery"]
@@ -511,9 +578,14 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
                 bp_val = binfo["battery_pct"]
             if nc_val is None:
                 nc_val = binfo["not_charging"]
+    elif not is_darwin:
+        if hb_val is None:
+            hb_val = False
+        if ob_val is None:
+            ob_val = False
     if ob_val or nc_val:
         hb_val = True
-    if hb_val and not ob_val and amp_val is None and _env_bool("SIMQ_TEST_NOT_CHARGING") is None and not_charging is None:
+    if is_darwin and hb_val and not ob_val and amp_val is None and _env_bool("SIMQ_TEST_NOT_CHARGING") is None and not_charging is None:
         amp_val = parse_smart_battery_amperage(_run_probe(["ioreg", "-r", "-c", "AppleSmartBattery", "-d", "1"]))
     if not hb_val:
         bp_val = None
@@ -524,7 +596,7 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
 
     idle_val = hid_idle_sec if hid_idle_sec is not None else _env_float("SIMQ_TEST_HID_IDLE_SEC")
     disp_val = display_awake if display_awake is not None else _env_bool("SIMQ_TEST_DISPLAY_AWAKE")
-    if hb_val:
+    if is_darwin and hb_val:
         if idle_val is None:
             idle_val = parse_hid_idle_seconds(_run_probe(["ioreg", "-c", "IOHIDSystem", "-d", "4"]))
         if disp_val is None:
@@ -557,6 +629,7 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
         "display_awake": bool(disp_val),
         "cpu_idle_pct": cpu_idle_val,
         "is_homebase": bool(hb_host),
+        "os": "linux" if sys.platform.startswith("linux") else ("darwin" if sys.platform == "darwin" else sys.platform),
     }
 
 
