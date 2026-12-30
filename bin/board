@@ -2151,6 +2151,9 @@ def refuse_claimed_approval(author: str, *texts: str) -> None:
 
 
 def _no_near_miss_bin() -> str | None:
+    override = os.environ.get("NO_NEAR_MISS_BIN")
+    if override is not None:
+        return override if override and Path(override).is_file() and os.access(override, os.X_OK) else None
     found = shutil.which("no-near-miss")
     if found:
         return found

@@ -9336,8 +9336,42 @@ const pid = {pid_multi};
 
 
 def test_sycophancy(tmp):
-    env = board_env(tmp)
-    run(env, "create", "ops", "Ops test")
+    # Hermetic delegation test (runs even in isolated CI without agent-ops installed)
+    stub = Path(tmp) / "no-near-miss-stub"
+    stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "assert '--check-agreement' in sys.argv[1:]\n"
+        "text = sys.stdin.read()\n"
+        "if 'STUB_FLATTERY' in text:\n"
+        "    print('Sycophantic filler:\\n  \"...STUB_FLATTERY...\"', file=sys.stderr)\n"
+        "    sys.exit(2)\n"
+        "sys.exit(0)\n"
+    )
+    stub.chmod(0o755)
+    base_env = board_env(tmp)
+    stub_env = {**base_env, "NO_NEAR_MISS_BIN": str(stub)}
+    run(stub_env, "create", "ops", "Ops test")
+    r_ben_stub = run(stub_env, "post", "-b", "ops", "--from", "ben", "STUB_FLATTERY from ben passes")
+    check("ben posts bypass sycophancy guard (hermetic)", r_ben_stub.returncode == 0, r_ben_stub.stderr)
+    ben_stub_id = re.search(r"#(\d+)", r_ben_stub.stdout).group(1)
+    r_bad_stub = run(stub_env, "reply", ben_stub_id, "--from", "overlord", "STUB_FLATTERY from agent", expect_ok=False)
+    check("agent sycophancy refused via no-near-miss --check-agreement (hermetic)",
+          r_bad_stub.returncode != 0 and "sycophantic filler" in r_bad_stub.stderr, r_bad_stub.stderr)
+    r_ok_stub = run(stub_env, "reply", ben_stub_id, "--from", "overlord", "Substantive update.")
+    check("substantive agent reply passes (hermetic)", r_ok_stub.returncode == 0, r_ok_stub.stderr)
+
+    # Full end-to-end integration test against real agent-ops/bin/no-near-miss when installed
+    real_tool = shutil.which("no-near-miss")
+    if not real_tool:
+        for cand in (Path.home() / "bin" / "no-near-miss", Path.home() / "Projects" / "agent-ops" / "bin" / "no-near-miss"):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                real_tool = str(cand)
+                break
+    if not real_tool:
+        return
+
+    env = {**base_env, "NO_NEAR_MISS_BIN": real_tool}
     r_ben = run(env, "post", "-b", "ops", "--from", "ben", "Love that mix, you're right about the hall.")
     check("ben posts bypass sycophancy guard", r_ben.returncode == 0, r_ben.stderr)
     ben_id = re.search(r"#(\d+)", r_ben.stdout).group(1)
