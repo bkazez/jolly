@@ -2819,6 +2819,27 @@ button.act-row:hover { background: var(--hover); }
 }
 .simq-col-elapsed.running { color: var(--ok); font-weight: 500; }
 .simq-col-elapsed.blocked { color: var(--bad); font-weight: 500; }
+.order-num { color: var(--dim); font-variant-numeric: tabular-nums; }
+.order-link { white-space: nowrap; }
+.order-row.is-linked { background: var(--hover); border-radius: 8px; transition: background .4s; }
+.order-workers {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 6px 12px;
+  align-items: baseline;
+  font-size: var(--font-size-sm);
+  color: var(--dim);
+}
+.order-workers-lbl { grid-column: 1; grid-row: 1; }
+.order-worker {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.order-worker-sub { color: var(--dim); }
 .simq-detail,
 .order-detail {
   padding: 4px 8px 12px 23px;
@@ -3623,6 +3644,7 @@ function clearMediaContext() {
 const _initMedia = loadMediaContext();
 const state = {
   view: 'room',
+  focusOrder: '',
   side: 'ci',
   room: LIVE ? sessionStorage.getItem('room') || '' : '',
   worker: '',
@@ -3701,6 +3723,15 @@ function applyHashInner(rawHash) {
     state.view = 'room';
     state.worker = '';
     state.room = FOR_YOU;
+    return true;
+  }
+  const om = h.match(/^active\/(\d+)$/i);
+  if (om) {
+    state.view = 'active';
+    state.side = 'active';
+    state.worker = '';
+    simqUi.expandedOrders.add(om[1]);
+    state.focusOrder = om[1];
     return true;
   }
   if (h.toLowerCase() === 'active') {
@@ -4168,6 +4199,12 @@ function linkifyPosts(text, hold) {
   });
 }
 
+// "Order #273" becomes a link straight to that task on the Active view.
+function linkifyOrders(text, hold) {
+  return text.replace(/(^|[^\w&\/#-])(Order #(\d+))(?![\w-])/gi,
+    (m, pre, label, id) => `${pre}${hold(`<a href="#active/${id}" class="order-link" data-order-link="${id}">${label}</a>`)}`);
+}
+
 function safeHref(url) {
   const u = String(url || '').trim();
   return /^(https?:\/\/|mailto:)/i.test(u) ? u : '';
@@ -4204,6 +4241,7 @@ function renderInlineMarkdown(raw) {
   s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
   s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
   s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  s = linkifyOrders(s, hold);
   s = linkifyPosts(s, hold);
   s = linkifyMentions(s);
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[Number(i)]);
@@ -5675,7 +5713,10 @@ function partitionActiveWork(
 
 function activeCount() {
   const p = partitionActiveWork();
-  return p.workers.length + p.unownedSubs.length + p.unownedSimq.length + p.unownedOrders.length + p.opsActiveJobs.length;
+  const loose = p.workers.filter((w) => !(p.ownedByWorker.get(w)?.orders.length || (w.order && w.order.status !== 'open' && w.order.status !== 'blocked'))).length;
+  const ids = new Set(p.unownedOrders.map((o) => o && o.id));
+  const taskOrders = p.unownedOrders.length + [...p.ownedByWorker.values()].reduce((n, v) => n + v.orders.filter((o) => !ids.has(o.id)).length, 0);
+  return loose + taskOrders + p.unownedSubs.length + p.unownedSimq.length + p.opsActiveJobs.length;
 }
 
 const SIMQ_PRIOS = ['low', 'normal', 'high', 'urgent'];
@@ -6162,7 +6203,13 @@ function renderWorkers() {
   const rawOrders = DATA.orders || [];
   const opsWorker = aw.ops_worker || null;
   const part = partitionActiveWork(rawWorkers, rawSubs, rawSimq, rawOrders, opsWorker);
-  const { workers, ownedByWorker, unownedOrders: orders, unownedSimq: simq, unownedSubs: subs, opsActiveJobs } = part;
+  const { workers, ownedByWorker, unownedSimq: simq, unownedSubs: subs, opsActiveJobs } = part;
+  const orders = rawOrders.filter(Boolean);
+  const taskOf = (w) => {
+    const o = ownedByWorker.get(w)?.orders[0] || ((w.order && w.order.status !== 'open' && w.order.status !== 'blocked') ? w.order : null);
+    return o ? (rawOrders.find((x) => x && x.id === o.id) || o) : null;
+  };
+  const looseWorkers = workers.filter((w) => !taskOf(w));
   const hostsList = aw.hosts || DATA.hosts || [];
   const localHost = (aw.local_host || '').toLowerCase();
   const seenHosts = new Set([
@@ -6180,7 +6227,7 @@ function renderWorkers() {
     if (!multiHost && !isRemote) return '';
     return `<span class="host-badge" title="${esc(raw)}">${esc(hostLabel(raw))}</span>`;
   };
-  const total = workers.length + subs.length + simq.length + orders.length + opsActiveJobs.length;
+  const total = looseWorkers.length + subs.length + simq.length + orders.length + opsActiveJobs.length;
   const anyRunning = workers.length > 0
     || subs.some((s) => s.state === 'running')
     || simq.some((j) => j.state === 'running')
@@ -6273,10 +6320,10 @@ function renderWorkers() {
   };
 
   // 1. Single unified Workers list (tmux workers + standalone live subagents)
-  const workerCount = workers.length + subs.length;
+  const workerCount = looseWorkers.length + subs.length;
   if (workerCount > 0) {
     const workerItems = [
-      ...workers.map((w) => {
+      ...looseWorkers.map((w) => {
         const owned = ownedByWorker.get(w) || { orders: [], simq: [], subs: [] };
         const rawOrd = owned.orders[0] || ((w.order && w.order.status !== 'open' && w.order.status !== 'blocked') ? w.order : null);
         const linkedOrd = rawOrd ? (rawOrders.find((o) => o.id === rawOrd.id) || rawOrd) : null;
@@ -6379,7 +6426,7 @@ function renderWorkers() {
     }).join('');
     sections.push(`<section class="act-sec" id="active-workers" aria-label="Workers">
       <div class="simq-col-head" role="row">
-        ${wSortBtn('name', `Workers <span class="act-sec-count">${workerCount}</span>`, false)}
+        ${wSortBtn('name', `Other workers <span class="act-sec-count">${workerCount}</span>`, false)}
         ${wSortBtn('elapsed', 'Running', true)}
         ${wSortBtn('eta', 'ETA', true)}
       </div>
@@ -6592,6 +6639,16 @@ function renderWorkers() {
       const isExpanded = simqUi.expandedOrders.has(idStr);
       const wshort = (o.worker || '').replace(/^w-/, '');
       const liveW = wshort ? workerByName.get(wshort) : null;
+      const assigned = workers.filter((w) => taskOf(w)?.id === o.id);
+      if (liveW && !assigned.includes(liveW)) assigned.push(liveW);
+      const workerRows = assigned.map((w) => {
+        const wo = ownedByWorker.get(w) || { simq: [], subs: [] };
+        const jobs = wo.simq.map((j) => `<span class="worker-simq-lbl">${esc(j.state === 'running' ? 'running' : 'queued')} ${esc(shortTitle(j.label || j.project || 'job', 7))}</span>`).join('');
+        const tm = workerTiming(w, o, workers, nowMs);
+        return `<div class="order-worker"><span class="dot ${tm.isParked ? 'waiting' : 'working'}"></span><button type="button" class="act-link" data-worker="${esc(w.name)}" data-host="${esc(w.host || '')}">${esc(w.session || `w-${w.name}`)} →</button>${hostBadge(w.host)}<span class="order-worker-sub">${esc(tm.age)}</span>${jobs}</div>`;
+      });
+      if (!assigned.length && o.worker) workerRows.push(`<div class="order-worker"><span class="order-worker-sub">${esc(o.worker)}</span></div>`);
+      const workersHtml = `<div class="order-workers"><span class="order-workers-lbl">${assigned.length > 1 ? 'Workers' : 'Worker'}</span>${workerRows.length ? workerRows.join('') : '<div class="order-worker"><span class="order-worker-sub">None assigned yet</span></div>'}</div>`;
       const dotCls = o.status === 'blocked' ? 'blocked' : (isStarted ? (oParked ? 'waiting' : 'working') : '');
       const ownerPart = liveW
         ? `<button type="button" class="act-link" data-worker="${esc(wshort)}" data-host="${esc(liveW.host || o.host || '')}">${esc(o.worker)} →</button>`
@@ -6604,7 +6661,6 @@ function renderWorkers() {
         : '';
       const footBits = [
         o.deliverable ? `<span>${esc(o.deliverable)}</span>` : '',
-        ownerPart,
         roomPart,
         hostBadge(o.host),
         `<span class="act-status ${esc(o.status)}">${esc(o.status)}</span>`,
@@ -6627,8 +6683,9 @@ function renderWorkers() {
       const oTitleShort = shortTitle(o.title, 8);
       const detailHtml = isExpanded
         ? `<div class="order-detail" id="order-detail-${esc(o.id)}">
-            <div class="simq-detail-cmd">#${esc(o.id)} ${esc(o.title)}</div>
+            <div class="simq-detail-cmd"><span class="order-num">Order #${esc(o.id)}</span> ${esc(o.title)}</div>
             ${o.ben_words ? `<div class="act-quote" title="${esc(o.ben_words)}">${esc(o.ben_words)}</div>` : ''}
+            ${workersHtml}
             ${footBits ? `<div class="act-foot">${footBits}</div>` : ''}
           </div>`
         : `<div class="order-detail" id="order-detail-${esc(o.id)}" hidden></div>`;
@@ -6640,7 +6697,7 @@ function renderWorkers() {
               <span class="simq-grip" data-drag-handle="order" draggable="true" title="Drag to reorder queue" aria-hidden="true">${gripSvg}</span>
               <button type="button" class="order-summary-main" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
                 <span class="simq-col-job">
-                  <span class="simq-summary-title">${esc(oTitleShort)}</span>
+                  <span class="simq-summary-title"><span class="order-num">#${esc(o.id)}</span> ${esc(oTitleShort)}</span>
                   ${oNoteInline}
                   ${oMigBadge}
                 </span>
@@ -6655,7 +6712,7 @@ function renderWorkers() {
         : `<button type="button" class="order-summary" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
             <span class="simq-col-job">
               <span class="dot ${dotCls}"></span>
-              <span class="simq-summary-title">${esc(oTitleShort)}</span>
+              <span class="simq-summary-title"><span class="order-num">#${esc(o.id)}</span> ${esc(oTitleShort)}</span>
               ${oNoteInline}
               ${oMigBadge}
             </span>
@@ -6819,12 +6876,22 @@ function renderWorkers() {
     }
   }
 
+  sections.sort((a, b) => Number(a.includes('id="active-workers"')) - Number(b.includes('id="active-workers"')));
   const nextHtml = sections.length
     ? (total === 0 ? '<div class="empty">Nothing running right now.</div>' : '') + sections.join('')
     : '<div class="empty">Nothing running right now. Live workers, tasks, and hosts appear here.</div>';
   if (host._rendered !== nextHtml) {
     host._rendered = nextHtml;
     host.innerHTML = nextHtml;
+  }
+  if (state.focusOrder) {
+    const row = host.querySelector(`.order-row[data-order="${CSS.escape(String(state.focusOrder))}"]`);
+    if (row) {
+      state.focusOrder = '';
+      row.scrollIntoView({ block: 'center' });
+      row.classList.add('is-linked');
+      setTimeout(() => row.classList.remove('is-linked'), 2400);
+    }
   }
   if (state.worker) renderWorkerMeta(nowMs);
 }
@@ -6917,7 +6984,8 @@ async function refreshActive() {
   renderWorkers();
 }
 
-function openActive({ push = true } = {}) {
+function openActive({ push = true, order = '' } = {}) {
+  if (order) { simqUi.expandedOrders.add(String(order)); state.focusOrder = String(order); }
   state.view = 'active';
   state.side = 'active';
   state.worker = '';
@@ -6928,10 +6996,10 @@ function openActive({ push = true } = {}) {
     $('search').value = state.query = '';
     $('search').parentElement.classList.remove('open');
   }
-  syncHash('active', { push });
+  syncHash(order ? `active/${order}` : 'active', { push });
   render(false);
   const av = $('active-view');
-  if (av) av.scrollTop = 0;
+  if (av && !order) av.scrollTop = 0;
   refreshActive();
 }
 
@@ -7953,6 +8021,12 @@ document.addEventListener('click', async (e) => {
       simqUi.expanded.add(id);
     }
     renderWorkers();
+    return;
+  }
+  const orderLink = e.target.closest('a[data-order-link]');
+  if (orderLink) {
+    e.preventDefault();
+    openActive({ order: orderLink.dataset.orderLink });
     return;
   }
   const orderToggle = e.target.closest('[data-order-toggle]');
@@ -9148,7 +9222,7 @@ function onHistoryNav(e) {
   if (menu && menu.matches(':popover-open')) { try { menu.hidePopover(); } catch {} }
   if (!applyHash(h)) return;
   if (state.worker) openWorker(state.worker, state.workerHost || '', { push: false });
-  else if (state.view === 'active') openActive({ push: false });
+  else if (state.view === 'active') openActive({ push: false, order: state.focusOrder });
   else if (state.view === 'ci') openCi({ push: false });
   else openRoom(state.room, { type: false, push: false });
 }
