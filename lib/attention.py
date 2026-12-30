@@ -749,6 +749,7 @@ def list_items(
     # Enrich jolly post summaries with full post body (older rows were capped at 400 chars, #7798).
     _enrich_jolly_full_bodies(conn, items)
     if not status or status == "open":
+        items = _filter_superseded_mix_sentinels(conn, items)
         items = _filter_stale_jolly_thread_items(conn, items)
         if exclude_read:
             items = _filter_read_jolly_items(conn, items)
@@ -970,6 +971,152 @@ def import_read_state_rows(conn: sqlite3.Connection, watermarks_in: list[dict], 
                 "INSERT OR IGNORE INTO read_items (item_key, read_at, source) VALUES (?, ?, ?)",
                 (key, ts, src),
             )
+
+
+def _sentinel_key_from_item(it: dict) -> tuple[str, str]:
+    """Extract canonical (project_slug, mix_key) from a mix_sentinel attention item."""
+    subj = str(it.get("subject_key") or "").strip()
+    if subj.startswith("sentinel:"):
+        parts = subj.split(":", 2)
+        if len(parts) == 3 and parts[1] and parts[2]:
+            return (parts[1].strip().lower(), parts[2].strip().lower())
+    pl = it.get("payload") if isinstance(it.get("payload"), dict) else {}
+    slug = str(pl.get("project_slug") or pl.get("project") or "").strip().lower()
+    mkey = str(pl.get("mix_key") or "").strip().lower()
+    if slug and mkey:
+        return (slug, mkey)
+    if subj.startswith("mix-ci:"):
+        slug = subj.split(":", 1)[1].strip().lower()
+        if slug:
+            return (slug, "")
+    return ("", "")
+
+
+def reconcile_superseded_sentinels(
+    conn: sqlite3.Connection,
+    *,
+    project_slug: str | None = None,
+    persist: bool = True,
+) -> dict[str, str]:
+    """Auto-dismiss open `mix_sentinel` attention items that are already approved,
+    failed/pruned, superseded by a newer Mix CI run, or duplicated for the same
+    `(project_slug, mix_key)` (#8440). Returns `{uid: new_status}` for dismissed items."""
+    dismissed: dict[str, str] = {}
+    try:
+        rows = conn.execute(
+            """SELECT * FROM attention_items
+               WHERE status = 'open'
+                 AND (kind = 'mix_sentinel' OR subject_key LIKE 'sentinel:%' OR subject_key LIKE 'mix-ci:%')
+               ORDER BY updated_at DESC, created_at DESC, uid DESC"""
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return dismissed
+    if not rows:
+        return dismissed
+
+    sentinels_by_key: dict[tuple[str, str], dict] = {}
+    sentinels_by_slug: dict[str, list[dict]] = {}
+    try:
+        for sr in conn.execute(
+            "SELECT project_slug, mix_key, status, approved_at, run_uid, audio_sha256, updated_at FROM ci_mix_sentinels"
+        ).fetchall():
+            sd = dict(sr)
+            sk = (str(sd.get("project_slug") or "").strip().lower(), str(sd.get("mix_key") or "").strip().lower())
+            sentinels_by_key[sk] = sd
+            sentinels_by_slug.setdefault(sk[0], []).append(sd)
+    except sqlite3.OperationalError:
+        pass
+
+    target_slug = str(project_slug or "").strip().lower()
+    ts = now_utc()
+    seen_canonical: dict[tuple[str, str], str] = {}
+    updates: list[tuple[str, str, str, str, str]] = []
+
+    for r in rows:
+        it = decode_row(r)
+        uid = str(it.get("uid") or "")
+        slug, mkey = _sentinel_key_from_item(it)
+        if not slug:
+            continue
+        if target_slug and slug != target_slug:
+            continue
+        pl = it.get("payload") if isinstance(it.get("payload"), dict) else {}
+        item_run = str(pl.get("run_uid") or "").strip()
+        item_sha = str(pl.get("audio_sha256") or "").strip()
+
+        new_status = ""
+        sup_by = ""
+        reason = ""
+
+        # 1. Deduplicate multiple open items for the exact same sentinel key (keep newest).
+        canon = (slug, mkey)
+        if canon in seen_canonical:
+            new_status = "superseded"
+            sup_by = seen_canonical[canon]
+            reason = f"superseded by newer sentinel item {sup_by}"
+        else:
+            srow = sentinels_by_key.get(canon) if mkey else None
+            if srow is None and not mkey:
+                slist = sentinels_by_slug.get(slug) or []
+                if len(slist) == 1:
+                    srow = slist[0]
+            if srow is not None:
+                s_status = str(srow.get("status") or "").strip().lower()
+                s_approved = str(srow.get("approved_at") or "").strip()
+                s_run = str(srow.get("run_uid") or "").strip()
+                s_sha = str(srow.get("audio_sha256") or "").strip()
+                if s_approved:
+                    new_status = "answered"
+                    reason = "sentinel approved"
+                elif s_status in ("fail", "pruned"):
+                    new_status = "superseded"
+                    reason = f"sentinel {s_status}"
+                elif item_run and s_run and item_run != s_run:
+                    new_status = "superseded"
+                    reason = f"superseded by Mix CI run {s_run}"
+                elif item_sha and s_sha and item_sha != s_sha:
+                    new_status = "superseded"
+                    reason = "superseded by newer sentinel render"
+            if not new_status:
+                seen_canonical[canon] = uid
+
+        if new_status:
+            dismissed[uid] = new_status
+            updates.append((
+                new_status,
+                sup_by,
+                json.dumps({"reason": reason, **({"superseded_by": sup_by} if sup_by else {})}, ensure_ascii=False),
+                ts,
+                uid,
+            ))
+
+    if updates and persist:
+        with contextlib.suppress(sqlite3.OperationalError):
+            with conn:
+                for st, sup_by, res_json, now_s, uid in updates:
+                    conn.execute(
+                        """UPDATE attention_items
+                           SET status = ?, superseded_by = ?, resolution_json = ?,
+                               resolved_by = 'mix-ci', resolved_at = ?, updated_at = ?
+                           WHERE uid = ? AND status = 'open'""",
+                        (st, sup_by, res_json, now_s, now_s, uid),
+                    )
+    return dismissed
+
+
+def _filter_superseded_mix_sentinels(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
+    """Ensure superseded/approved/failed Mix CI sentinels never linger in open lists (#8440)."""
+    has_sentinel = any(
+        it.get("kind") == "mix_sentinel"
+        or str(it.get("subject_key") or "").startswith(("sentinel:", "mix-ci:"))
+        for it in items
+    )
+    if not has_sentinel:
+        return items
+    dismissed = reconcile_superseded_sentinels(conn, persist=True)
+    if not dismissed:
+        return items
+    return [it for it in items if str(it.get("uid") or "") not in dismissed]
 
 
 def _filter_stale_jolly_thread_items(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:

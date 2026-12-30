@@ -10257,6 +10257,138 @@ def test_read_sync(tmp: str):
             os.environ["BOARD_DB"] = old_db
 
 
+def test_ops_dark_sentinels(tmp):
+    """Verify #8446/#8402 ops probe & multi-slot routing, #8438 dark-mode color-scheme, and #8440 sentinel auto-dismiss."""
+    import importlib.util
+    import sys as _sys
+    lib_dir = str(BOARD.parent.parent / "lib")
+    if lib_dir not in _sys.path:
+        _sys.path.insert(0, lib_dir)
+    import attention as _att
+    import mix_ci as _mci
+
+    # 1. Dark-mode color-scheme meta/CSS present in board.html and front.py (#8438)
+    html_txt = (BOARD.parent.parent / "lib" / "board.html").read_text()
+    front_txt = (BOARD.parent.parent / "front" / "front.py").read_text()
+    check("board.html sets color-scheme light dark meta and root rule (#8438)",
+          '<meta name="color-scheme" content="light dark">' in html_txt and "color-scheme: light dark;" in html_txt)
+    check("front.py refuse page sets color-scheme and dark background media query (#8438)",
+          "color-scheme" in front_txt and "prefers-color-scheme:dark" in front_txt)
+
+    # 2. 16-vCPU ops gets 4 parallel Mix CI slots and absorbs majority when homebase is busy (#8402)
+    cno_info = {"installed_sha": "9a0e64b", "installed_build": "cno 4300"}
+    ops_16 = {
+        "ops": {
+            "runner_id": "ops-cno-worker", "reachable": True, "cno_build": 4300, "cno_sha": "9a0e64b",
+            "vcpus": 16, "cpu_pct": 15, "current": True, "ready": True, "manifest_current": True,
+        },
+        "jobs": {"ok": True, "running": [{"id": "j1"}], "queued": []},
+    }
+    plan = _mci.select_ci_runners(
+        cno_info=cno_info,
+        ops_worker=ops_16,
+        hosts=[{"host": "homebase", "active_workers": 6, "host_load": {"cpus": 10, "utilization_pct": 95, "at_cap": True, "mode": "full"}}],
+        local_host="homebase",
+    )
+    ops_r = [r for r in plan["runners"] if r["kind"] == "ops"][0]
+    check("16-vCPU ops gets 4 parallel slots and stays not-busy with 1 running job (#8402)",
+          ops_r["ready"] is True and ops_r["slots"] == 4 and ops_r["busy"] is False,
+          json.dumps(ops_r))
+    projs = [{"slug": f"p{i}", "stage": "a"} for i in range(6)]
+    assigns = _mci.plan_parallel_assignments(projs, plan, ops_cloud_slugs={f"p{i}" for i in range(6)})
+    ops_assigned = sum(1 for _, r in assigns if r["kind"] == "ops")
+    check("when homebase is busy, 16-vCPU ops absorbs >=5 of 6 eligible CI projects (#8402)",
+          ops_assigned >= 5, f"ops_assigned={ops_assigned}/6")
+
+    # 3. _pick_freshest_ops_worker ignores unreachable probe and prefers probe with jobs.ok (#8446)
+    board_mod = load_board_module()
+    hb_probe = {
+        "updated_at": "2026-12-30T14:55:00Z",
+        "ops": {"reachable": True, "cno_build": 4300},
+        "jobs": {"ok": True, "running": []},
+    }
+    ops_bad = {
+        "updated_at": "2026-12-30T14:55:20Z",
+        "ops": {"reachable": False, "error": "[Errno 2] No such file or directory: 'gcloud'"},
+        "jobs": {"ok": False, "error": "missing CONTINUO_URL"},
+    }
+    ops_no_jobs = {
+        "updated_at": "2026-12-30T14:55:25Z",
+        "ops": {"reachable": True, "cno_build": 4300},
+        "jobs": {"ok": False, "error": "missing CONTINUO_URL"},
+    }
+    picked1 = board_mod._pick_freshest_ops_worker(hb_probe, [{"host": "ops", "ops_worker": ops_bad}])
+    check("_pick_freshest_ops_worker refuses unreachable gcloud probe over fresh reachable probe (#8446)",
+          bool(picked1 and picked1["ops"]["reachable"] is True), repr(picked1))
+    picked2 = board_mod._pick_freshest_ops_worker(hb_probe, [{"host": "ops", "ops_worker": ops_no_jobs}])
+    check("_pick_freshest_ops_worker prefers fresh reachable probe with jobs.ok (#8446)",
+          bool(picked2 and picked2["jobs"]["ok"] is True), repr(picked2))
+
+    # 4. Superseded/approved/failed/duplicate mix_sentinel attention items auto-dismiss (#8440)
+    db_path = Path(tmp) / "sentinels_dismiss.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        _att.ensure_attention_schema(conn)
+        _mci.ensure_ci_schema(conn)
+        ts = "2026-12-30T15:00:00Z"
+        for slug in ("proj-live", "proj-approved", "proj-failed", "proj-sup"):
+            conn.execute(
+                "INSERT INTO ci_projects (slug, name, repo, project_file, sequence, stage, status, updated_at) "
+                "VALUES (?, ?, '', 'a.cno', 'Mix', 'a', 'active', ?)",
+                (slug, slug, ts),
+            )
+        conn.execute(
+            "INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, status, approved_at, run_uid, updated_at) "
+            "VALUES ('proj-live', 'mix', 'Mix', 'Mix', 'pass', '', 'run-live-2', ?)", (ts,)
+        )
+        conn.execute(
+            "INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, status, approved_at, run_uid, updated_at) "
+            "VALUES ('proj-approved', 'mix', 'Mix', 'Mix', 'pass', ?, 'run-app-1', ?)", (ts, ts)
+        )
+        conn.execute(
+            "INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, status, approved_at, run_uid, updated_at) "
+            "VALUES ('proj-failed', 'mix', 'Mix', 'Mix', 'fail', '', 'run-fail-1', ?)", (ts,)
+        )
+        conn.execute(
+            "INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, status, approved_at, run_uid, updated_at) "
+            "VALUES ('proj-sup', 'mix', 'Mix', 'Mix', 'pass', '', 'run-sup-new', ?)", (ts,)
+        )
+        # Open attention items: live (keep), duplicate older live (supersede), approved (answer), failed (supersede), old run_uid (supersede)
+        def _ins_att(uid, subj, payload, created):
+            conn.execute(
+                """INSERT INTO attention_items
+                   (uid, kind, subject_key, status, owner, source_system, source_ref, priority, due_at, title, summary, payload_json, resolution_json, resolved_by, superseded_by, created_at, updated_at, resolved_at)
+                   VALUES (?, 'mix_sentinel', ?, 'open', 'mix-ci', 'continuo.fm', ?, 'normal', '', ?, '', ?, '{}', '', '', ?, ?, '')""",
+                (uid, subj, uid, subj, json.dumps(payload), created, created),
+            )
+        _ins_att("cnt-live-new", "sentinel:proj-live:mix", {"run_uid": "run-live-2"}, "2026-12-30T15:00:02Z")
+        _ins_att("cnt-live-dup", "sentinel:proj-live:mix", {"run_uid": "run-live-2"}, "2026-12-30T15:00:01Z")
+        _ins_att("cnt-approved", "sentinel:proj-approved:mix", {"run_uid": "run-app-1"}, "2026-12-30T15:00:01Z")
+        _ins_att("cnt-failed", "sentinel:proj-failed:mix", {"run_uid": "run-fail-1"}, "2026-12-30T15:00:01Z")
+        _ins_att("cnt-old-run", "sentinel:proj-sup:mix", {"run_uid": "run-sup-old"}, "2026-12-30T15:00:01Z")
+        conn.commit()
+
+        open_items = _att.list_items(conn, status="open")
+        open_uids = [it["uid"] for it in open_items]
+        check("list_items auto-dismisses approved, failed, run-superseded, and duplicate sentinels while keeping live one (#8440)",
+              open_uids == ["cnt-live-new"], f"open_uids={open_uids}")
+        statuses = {
+            r["uid"]: r["status"]
+            for r in conn.execute("SELECT uid, status FROM attention_items").fetchall()
+        }
+        check("dismissed sentinels persisted with expected statuses in DB (#8440)",
+              statuses == {
+                  "cnt-live-new": "open",
+                  "cnt-live-dup": "superseded",
+                  "cnt-approved": "answered",
+                  "cnt-failed": "superseded",
+                  "cnt-old-run": "superseded",
+              }, json.dumps(statuses))
+    finally:
+        conn.close()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -10287,6 +10419,7 @@ GROUPS = {
     "ci_slots": test_ci_slots,
     "blind_ab": test_blind_ab,
     "ab_card": test_ab_card,
+    "ops_dark_sentinels": test_ops_dark_sentinels,
 }
 
 

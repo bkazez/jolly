@@ -832,7 +832,10 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
             if self.is_api_path():
                 self.reply(403, {"error": "Session expired — reload the board."})
                 return
-            self.reply(403, "<!doctype html><meta name=viewport content='width=device-width'><title>Board</title>"
+            self.reply(403, "<!doctype html><meta name=viewport content='width=device-width'>"
+                            "<meta name='color-scheme' content='light dark'><title>Board</title>"
+                            "<style>:root{color-scheme:light dark}html,body{background:#fff;color:#111}"
+                            "@media(prefers-color-scheme:dark){html,body{background:#111;color:#f4f4f4}}</style>"
                             "<p>Open the board once from its usual address on this device, and it brings you here.</p>", "text/html; charset=utf-8")
 
         def do_HEAD(self):

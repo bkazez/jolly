@@ -5353,6 +5353,8 @@ def select_ci_runners(
         ops_build = ops_raw.get("cno_build")
         ops_ver = f"cno {ops_build}" if ops_build else (ops_sha or "unknown")
         ops_vcpus = int(ops_raw.get("vcpus") or 2)
+        ops_parallel_slots = max(1, min(4, ops_vcpus // 4))
+        ops_max_queued = max(OPS_MAX_QUEUED_JOBS, ops_parallel_slots * 2)
         ops_cpu = ops_raw.get("cpu_pct")
         if ops_cpu is None and isinstance(ops_raw.get("load_1m"), (int, float)):
             ops_cpu = max(0, min(100, int(round((float(ops_raw["load_1m"]) / max(1, ops_vcpus)) * 100.0))))
@@ -5393,7 +5395,7 @@ def select_ci_runners(
         elif not ops_reach:
             err = str(ops_raw.get("error") or "unreachable")[:80]
             ops_ready, ops_slots, ops_reason = False, 0, f"ops-cno-worker unreachable ({err})"
-        elif ops_running >= 1 and ops_queued >= OPS_MAX_QUEUED_JOBS:
+        elif ops_running >= ops_parallel_slots and ops_queued >= ops_max_queued:
             ops_ready, ops_slots = False, 0
             ops_reason = f"ops-cno-worker queue full ({ops_running} running, {ops_queued} queued)"
         elif not sha_ok:
@@ -5423,9 +5425,9 @@ def select_ci_runners(
                             lag_eligible_slugs.append(str(p.get("slug") or ""))
             if lag_eligible_slugs or (projects is None and lag_changed_subs == []):
                 lag_partial = True
-                ops_ready, ops_slots = True, 1
+                ops_ready, ops_slots = True, ops_parallel_slots
                 if ops_running >= 1:
-                    ops_reason = f"running ({ops_running} running, {ops_queued} queued · lag-eligible {ops_ver})"
+                    ops_reason = f"running ({ops_running}/{ops_parallel_slots} running, {ops_queued} queued · lag-eligible {ops_ver})"
                 elif lag_changed_subs == []:
                     ops_reason = (
                         f"ready ({ops_ver}, {ops_vcpus} vCPU"
@@ -5445,17 +5447,17 @@ def select_ci_runners(
                     f"waiting for {wait_step} upgrade"
                 )
         elif ops_running >= 1:
-            ops_ready, ops_slots = True, 1
-            ops_reason = f"running ({ops_running} running, {ops_queued} queued · accepting next)"
+            ops_ready, ops_slots = True, ops_parallel_slots
+            ops_reason = f"running ({ops_running}/{ops_parallel_slots} running, {ops_queued} queued · accepting next)"
         else:
-            ops_ready, ops_slots = True, 1
+            ops_ready, ops_slots = True, ops_parallel_slots
             ops_reason = f"ready ({ops_ver}, {ops_vcpus} vCPU" + (f", {ops_cpu}% CPU" if ops_cpu is not None else "") + ")"
         runners.append({
             "id": ops_id,
             "kind": "ops",
             "ready": ops_ready,
             "slots": ops_slots,
-            "busy": bool(ops_running >= 1),
+            "busy": bool(ops_running >= ops_parallel_slots),
             "reachable": ops_reach,
             "cpus": ops_vcpus,
             "cpu_pct": ops_cpu,
@@ -5608,11 +5610,18 @@ def plan_parallel_assignments(
             if use_peer and eff_stage != "c":
                 candidates.extend(peer_rs)
         candidates.append(local_r)
-        # Pick candidate with lowest load ratio (assigned / slots); prefer ops when tied at 0.
+        # Pick candidate with lowest load ratio (assigned / slots); prefer ops strongly when local is busy.
+        local_is_busy = bool(runner_plan.get("local_busy"))
         def _cand_key(r: dict[str, Any]) -> tuple[float, int, str]:
             slots = max(1, int(r.get("slots") or 1))
+            if r["kind"] == "ops" and local_is_busy:
+                eff_slots = float(slots) * 2.0
+            elif r["kind"] == "local" and local_is_busy:
+                eff_slots = max(0.5, float(slots) * 0.5)
+            else:
+                eff_slots = float(slots)
             prio = 0 if r["kind"] == "ops" else (1 if r["kind"] == "peer" else 2)
-            return (counts.get(r["id"], 0) / slots, prio, r["id"])
+            return (counts.get(r["id"], 0) / eff_slots, prio, r["id"])
         pick = min(candidates, key=_cand_key)
         counts[pick["id"]] = counts.get(pick["id"], 0) + 1
         assignments.append((proj, pick))
@@ -6991,6 +7000,9 @@ def set_sentinel_approval(
                 (ts, project_slug),
             )
     conn.commit()
+    with contextlib.suppress(Exception):
+        import attention as _att
+        _att.reconcile_superseded_sentinels(conn, project_slug=project_slug, persist=True)
     updated = conn.execute(
         "SELECT * FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?",
         (project_slug, mk),
@@ -7273,6 +7285,9 @@ def record_and_render_mix_sentinels(
         if pruned:
             conn.commit()
 
+    with contextlib.suppress(Exception):
+        import attention as _att
+        _att.reconcile_superseded_sentinels(conn, project_slug=slug, persist=True)
     return saved
 
 

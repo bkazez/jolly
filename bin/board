@@ -7177,8 +7177,21 @@ def _pick_freshest_ops_worker(local_ops: dict | None, remote_states: list[dict])
             candidates.append((ts, 0, reach, ro))
     if not candidates:
         return None
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    return candidates[0][3]
+    newest_ts = max(item[0] for item in candidates)
+    # Never let an unreachable probe from a host lacking gcloud/SSH clobber a fresh reachable probe.
+    # Among fresh reachable probes, prefer one with live jobs data (jobs.ok) over one lacking CONTINUO_TOKEN.
+    fresh_reachable = [item for item in candidates if item[2] == 1 and item[0] >= newest_ts - 600]
+    pool = fresh_reachable if fresh_reachable else candidates
+    pool.sort(
+        key=lambda item: (
+            1 if isinstance((item[3] or {}).get("jobs"), dict) and bool((item[3] or {}).get("jobs", {}).get("ok")) else 0,
+            item[0],
+            item[1],
+            item[2],
+        ),
+        reverse=True,
+    )
+    return pool[0][3]
 
 
 def collect_active_work(tmux_workers: list[dict] | None = None, *, include_live: bool = True) -> dict:
@@ -13722,7 +13735,12 @@ def cmd_serve(args) -> int:
                 entries = sorted(p for p in target.iterdir() if p.name not in SKIP_NAMES and not p.name.startswith("."))
                 root_res = share_root().resolve()
                 rows_html = [f'<li><a href="/files/{quote(p.relative_to(root_res).as_posix())}">{p.name}{"/" if p.is_dir() else ""}</a></li>' for p in entries]
-                body = f"<!doctype html><meta charset=utf-8><title>{target.name}</title><h3>{target.name}</h3><ul>{''.join(rows_html)}</ul>".encode()
+                body = (
+                    f"<!doctype html><meta charset=utf-8><meta name='color-scheme' content='light dark'>"
+                    f"<style>:root{{color-scheme:light dark}}html,body{{background:#fff;color:#111}}"
+                    f"@media(prefers-color-scheme:dark){{html,body{{background:#111;color:#f4f4f4}}}}</style>"
+                    f"<title>{target.name}</title><h3>{target.name}</h3><ul>{''.join(rows_html)}</ul>"
+                ).encode()
                 self.send_bytes(200, "text/html; charset=utf-8", b"" if head_only else body)
                 return
             send_file(self, target, head_only=head_only)
