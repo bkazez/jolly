@@ -835,6 +835,22 @@ h1 {
   border-top: 0;
   padding-top: 4px;
 }
+/* Listening-test card: one hairline card, one grid, sizes from variables so Driving Mode (#281) can enlarge them. */
+.lt-card {
+  --lt-play: 30px; --lt-row-pad: 12px; --lt-font: var(--font-size-sm);
+  gap: 0; margin: 4px 0; padding: 0 14px; max-width: 560px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--bg);
+  font-size: var(--lt-font);
+}
+.lt-head { display: flex; align-items: center; justify-content: space-between; min-height: 36px; color: var(--dim); }
+.lt-head .att-ext-link { min-height: 0; padding: 0; }
+.lt-card .att-audio-list { gap: 0; }
+.lt-card .mix { padding: var(--lt-row-pad) 0; gap: 6px; }
+.lt-card .mix:first-child { padding-top: var(--lt-row-pad); }
+.lt-card .mix-ask, .lt-card .mix-title { font-size: var(--lt-font); }
+.lt-card .mix-play span { width: var(--lt-play); height: var(--lt-play); }
+.lt-card .mix-bar { gap: 10px; }
+.lt-card .att-actions { padding: 8px 0 10px; border-top: 1px solid var(--line); }
 .att-audio-label {
   font-size: var(--font-size-sm);
   color: var(--dim);
@@ -3596,6 +3612,14 @@ function saveMediaContext() {
     else sessionStorage.setItem(MEDIA_CONTEXT_KEY, JSON.stringify({ ctx: state.mediaContext, dismissed: !!state.mediaContextDismissed }));
   } catch {}
 }
+// #7816: an audio clip's "About:" context lives only until it is sent, the room changes, or an unrelated
+// reply starts. It must never ride along silently on a message about something else.
+function clearMediaContext() {
+  if (!state.mediaContext && !state.mediaContextDismissed) return;
+  state.mediaContext = null;
+  state.mediaContextDismissed = false;
+  saveMediaContext();
+}
 const _initMedia = loadMediaContext();
 const state = {
   view: 'room',
@@ -3666,6 +3690,12 @@ function syncHash(val, { push = true } = {}) {
 }
 
 function applyHash(rawHash) {
+  const prevRoom = state.room;
+  const ok = applyHashInner(rawHash);
+  if (ok && state.room !== prevRoom) clearMediaContext();
+  return ok;
+}
+function applyHashInner(rawHash) {
   const h = decodeURIComponent(String(rawHash || '').replace(/^#/, '')).trim();
   if (!h || h.replace(/^@/, '').toLowerCase() === ME_LOWER) {
     state.view = 'room';
@@ -3773,8 +3803,22 @@ function mixGroups(audios, asked) {
   if (audios.length === 2 && !asked.some((q) => q.rels.length === 1) && oneMusic(audios[0], audios[1]) !== false) {
     gather(audios[0], () => true);
   } else {
+    // Takes of one piece named "<n>-<piece>-a" / "-b" (or before / after) trade places in one player, never one player each.
+    const byPiece = new Map();
+    for (const f of audios) {
+      const m = /^\d*[\s._-]*(.+?)[\s._-]+(a|b|before|after)$/i.exec(String(f.name || '').replace(/\.[^.]+$/, ''));
+      if (!m || asked.some((q) => q.rels.includes(f.rel))) continue;
+      const k = m[1].toLowerCase();
+      if (!byPiece.has(k)) byPiece.set(k, []);
+      byPiece.get(k).push({ f, tag: m[2].toLowerCase() });
+    }
+    const pairOf = new Map();
+    for (const list of byPiece.values()) {
+      if (list.length === 2 && list[0].tag !== list[1].tag) { pairOf.set(list[0].f, list[1].f); pairOf.set(list[1].f, list[0].f); }
+    }
     for (const f of audios) {
       if (!left.has(f)) continue;
+      if (pairOf.has(f) && left.has(pairOf.get(f))) { gather(f, (o) => o === pairOf.get(f)); continue; }
       const together = asked.find((q) => q.rels.length > 1 && q.rels.includes(f.rel));
       if (together) gather(f, (o) => together.rels.includes(o.rel) && oneMusic(f, o) !== false);
       else gather(f, (o) => !asked.some((q) => q.rels.length > 1 && q.rels.includes(o.rel)) && oneMusic(f, o));
@@ -4017,7 +4061,7 @@ function renderAttachments(atts, asked, postId, opts = {}) {
     const groups = mixGroups(pooledAudios, asked);
     const hasBlind = groups.some((g) => isBlindGroup(g.files));
     const mixesHtml = groups.map((g) => renderMix(g, postId, opts)).join('');
-    let reviewRow = '';
+    let reviewRow = '', reviewLink = '';
     if (!opts.inAttention && postId > 0) {
       const openAtt = findOpenAttentionForPost(postId);
       const attPayload = (openAtt && typeof openAtt.payload === 'object' && openAtt.payload) ? openAtt.payload : {};
@@ -4030,13 +4074,17 @@ function renderAttachments(atts, asked, postId, opts = {}) {
         ? extUrl
         : (reviewBase ? `${reviewBase}?source=${encodeURIComponent(`board:post:${postId}`)}` : '');
       const extLink = reviewHref
-        ? `<a class="att-ext-link" href="${esc(reviewHref)}" target="_blank" rel="noopener noreferrer">Open on Continuo ↗</a>`
+        ? `<a class="att-ext-link" href="${esc(reviewHref)}" target="_blank" rel="noopener noreferrer">Continuo ↗</a>`
         : '';
-      if (choiceBtns || extLink) {
-        reviewRow = `<div class="att-actions">${choiceBtns}${extLink}</div>`;
-      }
+      if (choiceBtns) reviewRow = `<div class="att-actions">${choiceBtns}</div>`;
+      reviewLink = extLink;
     }
-    audioHtml = `<div class="att-audio"><div class="att-audio-list">${mixesHtml}</div>${reviewRow}</div>`;
+    // One compact card per share (like continuo.fm's): a count and one link in the head, every test a row of one grid.
+    const tests = groups.length;
+    const head = (tests > 1 || reviewLink)
+      ? `<div class="lt-head"><span class="lt-count">${tests} ${tests === 1 ? 'test' : 'tests'}</span>${reviewLink}</div>`
+      : '';
+    audioHtml = `<div class="att-audio lt-card" data-tests="${tests}">${head}<div class="att-audio-list">${mixesHtml}</div>${reviewRow}</div>`;
   }
 
   const otherHtml = nonAudioAtts.map((a) => {
@@ -4664,7 +4712,12 @@ function getActiveMediaContext(nowMs = Date.now()) {
 
 function mediaContextAppliesToCompose(ctx, replyTo) {
   if (!ctx) return false;
-  if (!replyTo) return true;
+  if (!replyTo) {
+    // Fresh post: only in the room the clip was heard in (a clip with no source post is room-agnostic).
+    if (!ctx.postId) return true;
+    const mp = activePosts().find((x) => x.id === Number(ctx.postId));
+    return !!mp && state.room !== FOR_YOU && mp.channel === state.room;
+  }
   if (ctx.postId && Number(replyTo.id) === Number(ctx.postId)) return true;
   if (ctx.threadId && replyTo.id) {
     const p = activePosts().find((x) => x.id === Number(replyTo.id));
@@ -4833,7 +4886,7 @@ function renderReplyBanner() {
     syncReplyingHighlight();
     return;
   }
-  const mediaCtx = getActiveMediaContext();
+  const mediaCtx = mediaContextAppliesToCompose(getActiveMediaContext(), state.replyTo) ? getActiveMediaContext() : null;
   if (state.replyTo) {
     const target = state.room === FOR_YOU ? activePosts().find((p) => p.id === state.replyTo.id) : null;
     const where = target ? `<span class="reply-sep" aria-hidden="true">·</span><span class="reply-room">#${esc(target.channel)}</span>` : '';
@@ -7581,6 +7634,7 @@ function startReply(id, author, { fromBottom = false } = {}) {
   notePlace();
   state.replyTo = { id: Number(id), author, auto: false };
   state.replyCleared = false;
+  if (!mediaContextAppliesToCompose(getActiveMediaContext(), state.replyTo)) clearMediaContext();
   renderReplyBanner();
   armReplyVisibility(id, fromBottom);
   $('msg-input').focus({ preventScroll: true });
@@ -7728,6 +7782,7 @@ function openRoom(name, { type = true, push = true } = {}) {
   }
   state.view = 'room';
   state.worker = '';
+  if (state.room !== name) clearMediaContext();
   state.room = name;
   state.person = '';
   state.roomQuery = '';
@@ -9241,7 +9296,10 @@ if (LIVE) {
     }
     const mRoom = inForYou ? explicitMentionRoom(body) : '';
     const rawMediaCtx = getActiveMediaContext();
+    // Only attach the clip when this message is plainly about it: a reply on its own thread, or a fresh
+    // post in the very room it was heard in. Anything else sends clean (#7816).
     const activeMedia = mediaContextAppliesToCompose(rawMediaCtx, state.replyTo) ? rawMediaCtx : null;
+    clearMediaContext();
     const replyId = state.replyTo ? state.replyTo.id : (activeMedia?.postId || null);
     const replyTo = state.replyTo;
     const target = replyId ? activePosts().find((p) => p.id === replyId) : null;

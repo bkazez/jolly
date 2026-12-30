@@ -1126,6 +1126,51 @@ def _blind_swap_order(names: list[str]) -> bool:
     return bool(secrets.randbelow(2))
 
 
+AB_MAX_DURATION_DIFF_S = 1.5
+_AB_NOISE_WORDS = {"a", "b", "before", "after", "take", "mix", "version", "v1", "v2", "old", "new", "wav", "flac", "mp3", "m4a"}
+
+
+def audio_duration_seconds(path: Path) -> float | None:
+    """Length in seconds, or None when it cannot be read (the caller then skips the length check)."""
+    import wave
+    try:
+        with contextlib.closing(wave.open(str(path), "rb")) as w:
+            return w.getnframes() / float(w.getframerate())
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True, timeout=30,
+        ).stdout.strip()
+        return float(out) if out else None
+    except Exception:
+        return None
+
+
+def _ab_name_words(name: str) -> set[str]:
+    stem = Path(name).stem.lower()
+    words = re.findall(r"[a-z\u00c0-\u024f]+", stem)
+    return {w for w in words if w not in _AB_NOISE_WORDS and len(w) > 1}
+
+
+def reject_mismatched_ab_pair(names: list[str], durations: list[float | None], mode_flag: str) -> None:
+    """An A/B test is two takes of ONE piece: refuse clips whose lengths or names say they are different pieces (#7842)."""
+    hint = "Pass --allow-mismatch only if these really are two takes of the same piece."
+    d0, d1 = durations
+    if d0 is not None and d1 is not None and abs(d0 - d1) > AB_MAX_DURATION_DIFF_S:
+        sys.exit(
+            f"board share: {mode_flag} needs two takes of the same piece, but {names[0]} is {d0:.1f}s and {names[1]} is {d1:.1f}s "
+            f"(> {AB_MAX_DURATION_DIFF_S:.1f}s apart). Share different pieces without {mode_flag}. {hint}"
+        )
+    w0, w1 = _ab_name_words(names[0]), _ab_name_words(names[1])
+    if len(w0) >= 2 and len(w1) >= 2 and not (w0 & w1):
+        sys.exit(
+            f"board share: {mode_flag} needs two takes of the same piece, but {names[0]} and {names[1]} share no words in their names. "
+            f"Share different pieces without {mode_flag}. {hint}"
+        )
+
+
 def prepare_ab_staging(
     staged: dict,
     *,
@@ -1133,6 +1178,7 @@ def prepare_ab_staging(
     strict_loudness: bool = False,
     explicit_label: bool = False,
     title_hint: str = "",
+    allow_mismatch: bool = False,
 ) -> dict:
     """Verify/enforce integrated LUFS loudness match (<= 0.15 LU) for an A/B pair and,
     when blind=True, shuffle and rename staged copies to neutral A.<ext>/B.<ext> with
@@ -1148,6 +1194,9 @@ def prepare_ab_staging(
     for p in paths:
         if not p.is_file():
             sys.exit(f"board share: staged audio file not found: {p}")
+
+    if not allow_mismatch:
+        reject_mismatched_ab_pair([str(f["name"]) for f in audios], [audio_duration_seconds(p) for p in paths], mode_flag)
 
     lufs_vals = [measure_integrated_lufs(p) for p in paths]
     if lufs_vals[0] is None or lufs_vals[1] is None:
@@ -10270,6 +10319,7 @@ def cmd_share(args) -> int:
                 strict_loudness=strict_loudness,
                 explicit_label=bool(args.name),
                 title_hint=args.title or "",
+                allow_mismatch=bool(getattr(args, "allow_mismatch", False)),
             )
         except SystemExit:
             if created_new_stage:
@@ -14497,6 +14547,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_share = sub.add_parser("share", aliases=["deliver", "drop"], help="stage into ~/Desktop/From Agents/ and post")
     p_share.add_argument("paths", nargs="+")
     p_share.add_argument("--blind", action="store_true", help="shuffle & hide identities for a blind, gain-matched A/B listening test (<= 0.15 LU)")
+    p_share.add_argument("--allow-mismatch", action="store_true", help="skip the same-piece check (length and name) for --ab/--blind pairs")
     p_share.add_argument("--ab", action="store_true", help="mark 2-clip pair as a loudness-matched A/B comparison (<= 0.15 LU)")
     p_share.add_argument("--strict-loudness", action="store_true", help="refuse instead of auto-attenuating when A/B loudness differs by > 0.15 LU")
     p_share.add_argument("--not-a-mix", metavar="WHY")

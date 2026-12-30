@@ -9006,6 +9006,58 @@ def test_ci_slots(_copt_tmp_s):
               {k: mci_opt._infer_single_region_stage_c(sc_db, k) for k in ("Encore", "Final CD", "Empty", "Missing")})
 
 
+def test_ab_card(tmp):
+    """#7842 false A/B on multi-song shares, #7724 compact listening-test card, #7816 media-context hijack (static guards)."""
+    import wave
+    sys.path.insert(0, str(BOARD.resolve().parent.parent / "lib"))
+    import continuo_review as cr
+    board_mod = load_board_module()
+
+    def wav(path, seconds, hz=220):
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+            w.writeframes(b"".join(struct.pack("<h", int(8000 * __import__("math").sin(2 * 3.14159 * hz * t / 8000))) for t in range(int(8000 * seconds))))
+
+    plain = [{"files": [{"name": "01-song-one.wav", "kind": "audio"}, {"name": "02-other-song.wav", "kind": "audio"}]}]
+    check("two plain audio files are not an A/B test", cr._extract_ab_meta(plain)["ab"] is False and cr._extract_ab_meta(plain)["blind"] is False)
+    flagged = [{"files": [{"name": "A.wav", "kind": "audio", "ab": True, "ab_slot": "A"}, {"name": "B.wav", "kind": "audio", "ab": True, "ab_slot": "B"}]}]
+    check("explicitly flagged files are still an A/B test", cr._extract_ab_meta(flagged)["ab"] is True)
+    blind = [{"files": [{"name": "A.wav", "kind": "audio", "blind": True}, {"name": "B.wav", "kind": "audio", "blind": True}]}]
+    m = cr._extract_ab_meta(blind)
+    check("blind files are blind and A/B", m["blind"] is True and m["ab"] is True)
+
+    def rejects(names, durs):
+        try:
+            board_mod.reject_mismatched_ab_pair(names, durs, "--ab")
+        except SystemExit as exc:
+            return str(exc)
+        return ""
+    check("pair 6s vs 12s is rejected", "same piece" in rejects(["01-cathedral-warm.wav", "02-cathedral-bright.wav"], [6.0, 12.0]))
+    check("pair 6.0s vs 7.4s passes", rejects(["01-cathedral-warm.wav", "02-cathedral-bright.wav"], [6.0, 7.4]) == "")
+    check("pair 6.0s vs 7.6s is rejected", rejects(["01-cathedral-warm.wav", "02-cathedral-bright.wav"], [6.0, 7.6]) != "")
+    check("different songs with equal length are rejected by name", rejects(["01-dover-beach-before.wav", "02-uithuizen-paratum-after.wav"], [6.0, 6.0]) != "")
+    check("before/after of one piece passes", rejects(["01-cathedral-before.wav", "02-cathedral-after.wav"], [6.0, 6.0]) == "")
+    check("single-word names never trip the name check", rejects(["01-warm.wav", "02-bright.wav"], [6.0, 6.0]) == "")
+    check("unknown length skips only the length check", rejects(["01-cathedral-warm.wav", "02-cathedral-bright.wav"], [None, 30.0]) == "")
+
+    env = board_env(tmp)
+    env["BOARD_SHARE_DIR"] = str(Path(tmp) / "shared"); env["BOARD_NO_SYNC"] = "1"; env["BOARD_WAKE"] = "off"
+    clips = Path(tmp) / "clips"; clips.mkdir()
+    wav(clips / "01-hall-before.wav", 2.0); wav(clips / "02-hall-after.wav", 5.0)
+    res = run(env, "share", "--ab", str(clips / "01-hall-before.wav"), str(clips / "02-hall-after.wav"), "-b", "team", "--from", "ann",
+              "--not-a-mix", "t", "-m", "x", expect_ok=False)
+    check("share --ab refuses clips 3s apart", res.returncode != 0 and "same piece" in res.stderr, res.stderr[-200:])
+    res = run(env, "share", str(clips / "01-hall-before.wav"), str(clips / "02-hall-after.wav"), "-b", "team", "--from", "ann",
+              "--not-a-mix", "t", "-m", "two files", "--json", expect_ok=False)
+    files = (json.loads(res.stdout)["attachment"]["files"] if res.returncode == 0 else [])
+    check("plain share of 2 files carries no A/B flags", res.returncode == 0 and not any(f.get("ab") or f.get("blind") for f in files), res.stderr[-200:])
+
+    html = (BOARD.resolve().parent.parent / "lib" / "board.html").read_text()
+    check("board.html clears media context on send, room switch and unrelated reply",
+          "function clearMediaContext()" in html and html.count("clearMediaContext();") >= 3 and "mp.channel === state.room" in html)
+    check("board.html renders audio as one lt-card with a single review link", 'class="att-audio lt-card"' in html and html.count("Continuo ↗</a>`") >= 1)
+
+
 def test_blind_ab(tmp):
     """Deterministic tests for board share --blind / --ab, LUFS gain matching (<= 0.15 LU),
     shuffling + hidden identities, continuo.fm blind sync + reply reveal, and board.html blind rendering."""
@@ -9664,6 +9716,7 @@ GROUPS = {
     "sentinels": test_sentinels,
     "ci_slots": test_ci_slots,
     "blind_ab": test_blind_ab,
+    "ab_card": test_ab_card,
 }
 
 

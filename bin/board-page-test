@@ -35,6 +35,10 @@ mkdir "$work/blind"
 ffmpeg -nostdin -v error -y -f lavfi -i "aevalsrc='0.42*sin(2*PI*260*t)*(0.6+0.4*sin(2*PI*0.6*t))':d=4.5:s=48000" -c:a pcm_s24le "$work/blind/01-secret-warm.wav"
 ffmpeg -nostdin -v error -y -f lavfi -i "aevalsrc='0.24*sin(2*PI*260*t)*(0.6+0.4*sin(2*PI*0.6*t))':d=4.5:s=48000" -c:a pcm_s24le "$work/blind/02-secret-bright.wav"
 BOARD_BLIND_SEED="page-test-seed" "$root/bin/board" share --blind "$work/blind/01-secret-warm.wav" "$work/blind/02-secret-bright.wav" -b blindab --from ann --to "" --not-a-mix "blind test tone" >/dev/null
+mkdir "$work/cards"
+for n in laurens-cd laurens-leuven dover-beach uithuizen; do for t in a b; do
+  ffmpeg -nostdin -v error -y -f lavfi -i "sine=f=$((200 + RANDOM % 300)):d=3" -c:a pcm_s16le "$work/cards/$(printf %02d $((++k)))-$n-$t.wav"; done; done
+"$root/bin/board" share "$work/cards" -b cards --from ann --to "" --not-a-mix "test tones" -m "Four pairs below." >/dev/null
 mkdir "$work/vid"
 ffmpeg -nostdin -v error -y -f lavfi -i "color=c=navy:s=160x90:d=2:r=25" -f lavfi -i "sine=f=440:d=2:r=48000" -c:v libx264 -pix_fmt yuv420p -c:a pcm_s24le "$work/vid/Fauré — Test.mov"
 "$root/bin/board" share "$work/vid/Fauré — Test.mov" -b vidroom --from ann --to "" --not-a-mix "test mov video" -m "Fauré video test" >/dev/null
@@ -60,6 +64,7 @@ port="$(python3 -c 'import socket; s = socket.create_server(("127.0.0.1", 0)); p
 for _ in $(seq 50); do curl -sf -o /dev/null "http://127.0.0.1:$port/" && break; sleep 0.2; done
 export NODE_PATH="${PUPPETEER_MODULES:-$HOME/Projects/visual-test-tools/node_modules}"
 node "$root/test/page/player.js" "http://127.0.0.1:$port/"
+node "$root/test/page/ltcard.js" "http://127.0.0.1:$port/" cards
 "$root/bin/board" post -b team --from bob "@ann the bridge is yours" >/dev/null
 "$root/bin/board" post -b hall --from cy --plan "@ben which hall?" >/dev/null
 "$root/bin/board" post -b hall --from cy "@ann ours to settle" >/dev/null

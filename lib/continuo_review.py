@@ -473,14 +473,12 @@ def _extract_ab_meta(attachments: list[dict]) -> dict:
     slot_by_name: dict[str, str] = {}
     lufs_diff_lu: float | None = None
     gain_matched = False
-    audio_count = 0
     for att in attachments:
         for entry in att.get("files") or []:
             name = str(entry.get("name") or "").strip()
             ext = Path(name).suffix.lower()
             if entry.get("kind") != "audio" and ext not in AUDIO_EXTS:
                 continue
-            audio_count += 1
             if entry.get("blind"):
                 blind = True
                 ab = True
@@ -500,8 +498,7 @@ def _extract_ab_meta(attachments: list[dict]) -> dict:
                     lufs_diff_lu = float(entry["lufs_diff_lu"])
                 except (TypeError, ValueError):
                     pass
-    if audio_count == 2:
-        ab = True
+    # Two audio files are NOT an A/B test by themselves (#7842): only an explicit --ab/--blind flag on the files says so.
     return {
         "blind": blind,
         "ab": ab,
