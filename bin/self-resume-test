@@ -14,6 +14,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin" / "self-resume"
 
+# Never touch live ~/.local/state/board/overlord-handoff.md when tests run inside w-overlord.
+_TEST_STATE_DIR = tempfile.TemporaryDirectory(prefix="sr-test-board-state-")
+os.environ["BOARD_STATE_DIR"] = _TEST_STATE_DIR.name
+os.environ["BOARD_OVERLORD_HANDOFF"] = str(Path(_TEST_STATE_DIR.name) / "overlord-handoff.md")
+os.environ.pop("BOARD_WORKER", None)
+os.environ.pop("BOARD_AGENT", None)
+
 loader = importlib.machinery.SourceFileLoader("self_resume", str(BIN))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 sr = importlib.util.module_from_spec(spec)
@@ -598,11 +605,13 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
 
     base_e2e_env = {
         k: v for k, v in os.environ.items()
-        if k not in ("TMUX", "TMUX_PANE", "CLAUDE_CODE_SESSION_ID")
+        if k not in ("TMUX", "TMUX_PANE", "CLAUDE_CODE_SESSION_ID", "BOARD_WORKER", "BOARD_AGENT")
     }
     base_e2e_env.update({
         "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
         "BOARD_HOST": "homebase",
+        "BOARD_STATE_DIR": str(ep / "board-state"),
+        "BOARD_OVERLORD_HANDOFF": str(ep / "board-state" / "overlord-handoff.md"),
         "ITERM_SESSION_ID": "w0t0p0:ORIG-TAB-777",
         "ITERM_TAB_TITLE_DIR": str(title_dir),
         "SELF_RESUME_CLOSE_TAB": str(fake_close),

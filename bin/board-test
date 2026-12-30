@@ -6416,6 +6416,73 @@ def test_watchdog(_wd_tmp_s):
             json.dumps({"nudge": _ol_nudge, "stalled": _ol_stalled}),
         )
 
+        # 4) Bidirectional filters: ignore #chat captures, thread_id sibling replies, and pure acks/auto-logs,
+        #    while still catching short actionable Ben posts; also never overwrite handoff with relaunch banner.
+        _oc.execute("DELETE FROM posts")
+        _oc.execute(
+            "INSERT INTO posts (id, thread_id, parent_id, channel, author, tags, body, status, created_at) VALUES "
+            "(200, 200, NULL, 'tournee', 'ben', 'chat', 'private interactive chat capture', 'open', '2026-12-28T20:00:00Z'),"
+            "(201, 201, NULL, 'continuo-mix', 'w-worker', '', 'root post', 'open', '2026-12-28T20:00:00Z'),"
+            "(202, 201, 201, 'continuo-mix', 'w-worker', '', 'agent follow-up', 'open', '2026-12-28T20:05:00Z'),"
+            "(203, 201, 202, 'continuo-mix', 'ben', '', 'reply on agent sub-post', 'open', '2026-12-28T20:10:00Z'),"
+            "(204, 201, 201, 'continuo-mix', 'overlord', '', 'answered on thread root', 'open', '2026-12-28T20:12:00Z'),"
+            "(205, 205, NULL, 'continuo-mix', 'ben', 'feedback,mix-ci', '[Sounds good] Sounds good (hugo · ci-hugo-a)', 'open', '2026-12-28T20:15:00Z'),"
+            "(206, 206, NULL, 'agent-ops', 'ben', '', 'OK', 'open', '2026-12-28T20:16:00Z'),"
+            "(207, 207, NULL, 'continuo-mix', 'ben', '', 'Blind test [gain-matched]: A won', 'open', '2026-12-28T20:17:00Z'),"
+            "(208, 208, NULL, 'agent-ops', 'ben', '', 'yes', 'open', '2026-12-28T20:20:00Z')"
+        )
+        _oc.commit()
+        _un_filtered = _wd29.find_unanswered_ben_posts(_oc, now_dt=_now_wd)
+        _wd29.save_overlord_handoff(_relaunch_calls[1][0], path=_ol_handoff)
+        _handoff_after = _ol_handoff.read_text(encoding="utf-8")
+        check(
+            "overlord watchdog ignores #chat/thread-replied/ack posts, catches actionable Ben posts, and refuses to clobber handoff with relaunch banner",
+            [p["id"] for p in _un_filtered] == [208]
+            and "Resume overlord latest snapshot X42" in _handoff_after
+            and "[WATCHDOG AUTO-RELAUNCH:" not in _handoff_after,
+            json.dumps({"unanswered": _un_filtered, "handoff": _handoff_after}),
+        )
+
+        # 5) Actively posting overlord is nudged (NEVER killed) even if an old unanswered post exists
+        _oc.execute(
+            "INSERT INTO posts (id, thread_id, parent_id, channel, author, tags, body, status, created_at) VALUES "
+            "(209, 209, NULL, 'agent-ops', 'overlord', '', 'actively answering another thread', 'open', '2026-12-28T23:29:00Z')"
+        )
+        _oc.commit()
+        _ol_state_active = _wd_tmp / "overlord-wd-state-active.json"
+        _rel_active: list = []
+        _nud_active: list = []
+        _act_1 = _wd29.check_overlord_health(
+            _oc,
+            now_dt=_now_wd,
+            workers=[{"session": "w-overlord", "name": "overlord", "parked": False, "state": "active"}],
+            act=True,
+            handoff_path=_ol_handoff,
+            state_path=_ol_state_active,
+            relaunch_fn=lambda p, r, u: (_rel_active.append((p, r, u)), {"ok": True})[1],
+            nudge_fn=lambda u: (_nud_active.append(u), {"ok": True})[1],
+        )
+        _oc.execute(
+            "INSERT INTO posts (id, thread_id, parent_id, channel, author, tags, body, status, created_at) VALUES "
+            "(210, 210, NULL, 'agent-ops', 'overlord', '', 'still actively answering', 'open', '2026-12-28T23:34:00Z')"
+        )
+        _oc.commit()
+        _act_2 = _wd29.check_overlord_health(
+            _oc,
+            now_dt=_now_wd + _td29(minutes=5),
+            workers=[{"session": "w-overlord", "name": "overlord", "parked": False, "state": "active"}],
+            act=True,
+            handoff_path=_ol_handoff,
+            state_path=_ol_state_active,
+            relaunch_fn=lambda p, r, u: (_rel_active.append((p, r, u)), {"ok": True})[1],
+            nudge_fn=lambda u: (_nud_active.append(u), {"ok": True})[1],
+        )
+        check(
+            "actively posting live overlord is nudged and NEVER killed even when an older unanswered post exists",
+            len(_rel_active) == 0 and len(_nud_active) == 2,
+            json.dumps({"rel": _rel_active, "nud": _nud_active, "a1": _act_1["actions"], "a2": _act_2["actions"]}),
+        )
+
     _ol_cli = run(_wd_env, "watchdog", "--overlord", "--json", expect_ok=False)
     _ol_cli_ez = run(_wd_env, "watchdog", "--overlord", "--json", "--exit-zero")
     check(

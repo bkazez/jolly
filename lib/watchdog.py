@@ -603,9 +603,37 @@ def overlord_watchdog_state_path(state_dir: Path | None = None) -> Path:
     return base / "overlord-watchdog-state.json"
 
 
+_RELAUNCH_BANNER_PREFIX = "[WATCHDOG AUTO-RELAUNCH:"
+_TRIVIAL_BEN_ACK_RE = re.compile(
+    r"^(?:ok|okay|great|thanks|thank you|approved|got it|sounds good)[.!\s]*$",
+    re.I,
+)
+_AUTO_LOGGED_BEN_RE = re.compile(
+    r"^(?:\[sounds good\]|blind test\s*\[)",
+    re.I,
+)
+
+
+def _strip_relaunch_header(text: str) -> str:
+    body = (text or "").strip()
+    if body.startswith("<!-- resume-prompt -->"):
+        body = body[len("<!-- resume-prompt -->"):].lstrip("\n")
+    lines = body.splitlines()
+    while lines and (
+        lines[0].startswith(_RELAUNCH_BANNER_PREFIX)
+        or lines[0].startswith("Answer these unanswered @ben post(s) FIRST:")
+        or not lines[0].strip()
+    ):
+        lines.pop(0)
+    return "\n".join(lines).strip()
+
+
 def save_overlord_handoff(prompt: str, path: Path | None = None) -> Path | None:
     text = (prompt or "").strip()
     if not text:
+        return None
+    # Never overwrite the saved handoff with a watchdog auto-relaunch wrapper.
+    if _RELAUNCH_BANNER_PREFIX in text:
         return None
     dest = path if path is not None else overlord_handoff_path()
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -625,22 +653,19 @@ def load_overlord_handoff(
     base = ""
     with contextlib.suppress(OSError):
         if src.is_file():
-            base = src.read_text(encoding="utf-8").strip()
+            base = _strip_relaunch_header(src.read_text(encoding="utf-8"))
     if not base:
-        base = DEFAULT_OVERLORD_BOOTSTRAP_PROMPT
-    if not base.startswith("<!-- resume-prompt -->"):
-        base = "<!-- resume-prompt -->\n" + base
+        base = _strip_relaunch_header(DEFAULT_OVERLORD_BOOTSTRAP_PROMPT)
     if not unanswered_posts and not reason:
-        return base
+        return "<!-- resume-prompt -->\n" + base
     lines = ["<!-- resume-prompt -->"]
     why = reason or "watchdog recovery"
-    lines.append(f"[WATCHDOG AUTO-RELAUNCH: {why}]")
+    lines.append(f"{_RELAUNCH_BANNER_PREFIX} {why}]")
     if unanswered_posts:
         ids = ", ".join(f"#{p['id']} ({p['age_min']:.0f}m)" for p in unanswered_posts[:12])
         lines.append(f"Answer these unanswered @ben post(s) FIRST: {ids}")
-    body_without_marker = base[len("<!-- resume-prompt -->"):].lstrip("\n")
     lines.append("")
-    lines.append(body_without_marker)
+    lines.append(base)
     return "\n".join(lines)
 
 
@@ -663,6 +688,32 @@ def is_overlord_live(workers: list[dict[str, Any]] | None) -> bool:
     return False
 
 
+def _is_non_question_ben_post(body: str, tags: str = "") -> bool:
+    tag_set = {t.strip().lower() for t in (tags or "").split(",") if t.strip()}
+    if "chat" in tag_set:
+        return True
+    cleaned = re.sub(r"\s+", " ", str(body or "")).strip()
+    if not cleaned:
+        return True
+    if _TRIVIAL_BEN_ACK_RE.match(cleaned):
+        return True
+    if _AUTO_LOGGED_BEN_RE.match(cleaned):
+        return True
+    return False
+
+
+def _latest_overlord_post_ts(conn: sqlite3.Connection) -> float | None:
+    with contextlib.suppress(sqlite3.Error):
+        row = conn.execute(
+            "SELECT created_at FROM posts WHERE LOWER(author) = 'overlord' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            dt = _parse_iso(row["created_at"] if isinstance(row, sqlite3.Row) else row[0])
+            if dt is not None:
+                return dt.timestamp()
+    return None
+
+
 def find_unanswered_ben_posts(
     conn: sqlite3.Connection,
     *,
@@ -671,7 +722,7 @@ def find_unanswered_ben_posts(
     lookback_hours: float = DEFAULT_BEN_LOOKBACK_HOURS,
     ben_author: str = "ben",
 ) -> list[dict[str, Any]]:
-    """Return open @ben posts older than `grace_min` (within `lookback_hours`) that have no non-ben reply."""
+    """Return open @ben board posts older than `grace_min` (within `lookback_hours`) with no non-ben reply."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(posts)").fetchall()}
     if not cols or "author" not in cols or "created_at" not in cols:
         return []
@@ -679,13 +730,17 @@ def find_unanswered_ben_posts(
     hi_iso = (now_dt - timedelta(minutes=max(0.0, float(grace_min)))).strftime("%Y-%m-%dT%H:%M:%SZ")
     has_status = "status" in cols
     has_parent = "parent_id" in cols
+    has_thread = "thread_id" in cols
     has_channel = "channel" in cols
+    has_tags = "tags" in cols
     status_clause = " AND COALESCE(status, 'open') != 'resolved'" if has_status else ""
     sel_parent = "parent_id" if has_parent else "NULL AS parent_id"
+    sel_thread = "thread_id" if has_thread else "NULL AS thread_id"
     sel_channel = "channel" if has_channel else "'' AS channel"
+    sel_tags = "tags" if has_tags else "'' AS tags"
 
     ben_rows = conn.execute(
-        f"SELECT id, {sel_parent}, {sel_channel}, body, created_at FROM posts "
+        f"SELECT id, {sel_thread}, {sel_parent}, {sel_channel}, {sel_tags}, body, created_at FROM posts "
         f"WHERE LOWER(author) = LOWER(?) AND created_at >= ? AND created_at <= ?{status_clause} "
         f"ORDER BY id ASC",
         (ben_author, lo_iso, hi_iso),
@@ -695,14 +750,15 @@ def find_unanswered_ben_posts(
 
     min_ben_id = int(ben_rows[0]["id"])
     reply_rows = conn.execute(
-        f"SELECT id, {sel_parent}, author, body FROM posts "
+        f"SELECT id, {sel_thread}, {sel_parent}, author, body FROM posts "
         f"WHERE id > ? AND LOWER(author) != LOWER(?) ORDER BY id ASC",
         (min_ben_id, ben_author),
     ).fetchall()
 
-    # Map thread root -> max non-ben reply id, and also keep overlord bodies for cross-post `#ID` answers.
+    # Map thread_id and parent_id -> max non-ben reply id, and keep non-ben bodies for cross-post `#ID` answers.
     max_reply_by_parent: dict[int, int] = {}
-    overlord_posts: list[tuple[int, str]] = []
+    max_reply_by_thread: dict[int, int] = {}
+    non_ben_posts: list[tuple[int, str]] = []
     for rr in reply_rows:
         rid = int(rr["id"])
         pid = rr["parent_id"]
@@ -710,21 +766,30 @@ def find_unanswered_ben_posts(
             pid_i = int(pid)
             if rid > max_reply_by_parent.get(pid_i, 0):
                 max_reply_by_parent[pid_i] = rid
-        if str(rr["author"] or "").strip().lower() == "overlord":
-            overlord_posts.append((rid, str(rr["body"] or "")))
+        tid = rr["thread_id"]
+        if tid is not None:
+            tid_i = int(tid)
+            if rid > max_reply_by_thread.get(tid_i, 0):
+                max_reply_by_thread[tid_i] = rid
+        non_ben_posts.append((rid, str(rr["body"] or "")))
 
     unanswered: list[dict[str, Any]] = []
     for br in ben_rows:
+        if _is_non_question_ben_post(str(br["body"] or ""), str(br["tags"] or "")):
+            continue
         bid = int(br["id"])
         bparent = int(br["parent_id"]) if br["parent_id"] is not None else None
+        bthread = int(br["thread_id"]) if br["thread_id"] is not None else None
         answered = False
         if max_reply_by_parent.get(bid, 0) > bid:
             answered = True
         elif bparent is not None and max_reply_by_parent.get(bparent, 0) > bid:
             answered = True
+        elif bthread is not None and max_reply_by_thread.get(bthread, 0) > bid:
+            answered = True
         else:
             ref_pat = re.compile(rf"(?<!\d)#{bid}(?!\d)")
-            for oid, obody in overlord_posts:
+            for oid, obody in non_ben_posts:
                 if oid > bid and ref_pat.search(obody):
                     answered = True
                     break
@@ -735,6 +800,7 @@ def find_unanswered_ben_posts(
         snippet = re.sub(r"\s+", " ", str(br["body"] or "")).strip()[:120]
         unanswered.append({
             "id": bid,
+            "thread_id": bthread,
             "parent_id": bparent,
             "channel": str(br["channel"] or ""),
             "created_at": str(br["created_at"] or ""),
@@ -819,24 +885,52 @@ def check_overlord_health(
             should_relaunch = True
             relaunch_reason = "overlord_missing"
         elif unanswered:
-            oldest_id = unanswered[0]["id"]
-            oldest_age = max(p["age_min"] for p in unanswered)
-            prev_nudged_id = wd_state.get("last_nudged_oldest_id")
-            if oldest_age >= relaunch_after_min or (prev_nudged_id == oldest_id):
+            current_ids = {int(p["id"]) for p in unanswered}
+            nudge_grace_s = max(120.0, (float(relaunch_after_min) - float(unanswered_grace_min)) * 60.0)
+            last_ol_ts = _latest_overlord_post_ts(conn)
+            overlord_active_recently = (
+                last_ol_ts is not None
+                and (now_ts - last_ol_ts) < max(60.0, float(unanswered_grace_min) * 60.0)
+            )
+            raw_prev_ids = wd_state.get("last_nudged_ids")
+            prev_nudged_ids = {int(x) for x in raw_prev_ids} if isinstance(raw_prev_ids, list) else set()
+            if not prev_nudged_ids and wd_state.get("last_nudged_oldest_id") is not None:
+                prev_nudged_ids.add(int(wd_state["last_nudged_oldest_id"]))
+            prev_nudged_ts = float(wd_state.get("last_nudged_ts") or 0.0)
+            since_nudge = (now_ts - prev_nudged_ts) if prev_nudged_ts > 0 else -1.0
+            posted_since_nudge = (
+                last_ol_ts is not None and prev_nudged_ts > 0 and last_ol_ts > prev_nudged_ts
+            )
+            still_unanswered_after_nudge = bool(prev_nudged_ids & current_ids)
+            if (
+                still_unanswered_after_nudge
+                and prev_nudged_ts > 0
+                and since_nudge >= nudge_grace_s
+                and not posted_since_nudge
+                and not overlord_active_recently
+            ):
                 should_relaunch = True
                 relaunch_reason = "ben_posts_unanswered_stalled"
-            else:
+            elif not still_unanswered_after_nudge or prev_nudged_ts <= 0 or since_nudge >= nudge_grace_s:
                 if nudge_fn is not None:
                     nres = nudge_fn(unanswered)
                     actions.append({"action": "nudge_overlord", "post_ids": [p["id"] for p in unanswered], **nres})
                 else:
                     actions.append({"action": "nudge_overlord_skipped", "reason": "no_nudge_fn"})
-                wd_state["last_nudged_oldest_id"] = oldest_id
+                wd_state["last_nudged_ids"] = sorted(current_ids)
+                wd_state["last_nudged_oldest_id"] = unanswered[0]["id"]
                 wd_state["last_nudged_ts"] = now_ts
                 _save_overlord_wd_state(st_path, wd_state)
+            else:
+                actions.append({
+                    "action": "nudge_overlord_waiting",
+                    "post_ids": [p["id"] for p in unanswered],
+                    "wait_s": round(nudge_grace_s - since_nudge, 1),
+                })
         else:
-            if wd_state.get("last_nudged_oldest_id") is not None:
+            if wd_state.get("last_nudged_oldest_id") is not None or wd_state.get("last_nudged_ids"):
                 wd_state.pop("last_nudged_oldest_id", None)
+                wd_state.pop("last_nudged_ids", None)
                 wd_state.pop("last_nudged_ts", None)
                 _save_overlord_wd_state(st_path, wd_state)
 
@@ -865,6 +959,8 @@ def check_overlord_health(
                     wd_state["last_relaunch_ts"] = now_ts
                     wd_state["last_relaunch_reason"] = relaunch_reason
                     wd_state.pop("last_nudged_oldest_id", None)
+                    wd_state.pop("last_nudged_ids", None)
+                    wd_state.pop("last_nudged_ts", None)
                     _save_overlord_wd_state(st_path, wd_state)
 
     status = "degraded" if findings else "ok"
