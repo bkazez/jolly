@@ -12784,6 +12784,8 @@ def cmd_sync(args) -> int:
     maybe_reap_stale_tmux()
     maybe_reclaim_disk()
     maybe_tidy_rooms()
+    if not args.peer and (os.environ.get("BOARD_NO_SYNC") == "1" or jolly_config.is_isolated_test_db()):
+        return 0
     peers = [args.peer] if args.peer else sync_peers()
     if not peers:
         if not args.quiet:

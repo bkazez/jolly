@@ -39,6 +39,7 @@ BOARD = Path(__file__).resolve().parent / "board"
 # These fixtures model a Mac host (battery, AC, user presence); the Linux cloud rules have their own checks (#293).
 os.environ.setdefault("SIMQ_TEST_PLATFORM", "darwin")
 os.environ.setdefault("BOARD_TEST_PLATFORM", "darwin")
+os.environ.setdefault("JOLLY_NO_CONFIG", "1")
 
 failures = []
 
@@ -71,12 +72,12 @@ def board_env(tmp):
     env = {
         k: v for k, v in os.environ.items()
         if not k.startswith(("ANTIGRAVITY_", "AGY_"))
-        and k not in ("CLAUDE_CODE_SESSION_ID", "LC_CLAUDE_SESSION_ID", "BOARD_TOOL", "BOARD_START", "BOARD_WORKER", "BOARD_CAPTURE_CHAT", "TMUX", "TMUX_PANE")
+        and k not in ("CLAUDE_CODE_SESSION_ID", "LC_CLAUDE_SESSION_ID", "BOARD_TOOL", "BOARD_START", "BOARD_WORKER", "BOARD_CAPTURE_CHAT", "BOARD_PEER", "BOARD_SYNC_PEERS", "BOARD_KEEPER_SYNC_PEERS", "TMUX", "TMUX_PANE")
     }
     env.update(
         BOARD_DB=str(db), BOARD_AGENT="tester", BOARD_HOST="testbox",
         BOARD_NO_OS_SCAN="1", BOARD_NO_OPEN="1", BOARD_NO_TMUX="1",
-        BOARD_NO_CONTINUO="1", BOARD_NO_REMOTE_PROBE="1",
+        BOARD_NO_CONTINUO="1", BOARD_NO_REMOTE_PROBE="1", JOLLY_NO_CONFIG="1",
         DISPATCH_IGNORE_LOAD="1", CLAUDE_CODE_SESSION_ID="tester-session",
         TMUX_TMPDIR=str(tmux_dir),
     )
@@ -2919,8 +2920,9 @@ def test_overflow(atmp):
     base_clean = {
         k: v for k, v in os.environ.items()
         if not k.startswith(("ANTIGRAVITY_", "AGY_", "SIMQ_TEST_"))
-        and k not in ("CLAUDE_CODE_SESSION_ID", "LC_CLAUDE_SESSION_ID", "BOARD_TOOL", "BOARD_START", "BOARD_WORKER", "BOARD_CAPTURE_CHAT", "TMUX", "TMUX_PANE", "BOARD_NO_TMUX")
+        and k not in ("CLAUDE_CODE_SESSION_ID", "LC_CLAUDE_SESSION_ID", "BOARD_TOOL", "BOARD_START", "BOARD_WORKER", "BOARD_CAPTURE_CHAT", "BOARD_PEER", "BOARD_SYNC_PEERS", "BOARD_KEEPER_SYNC_PEERS", "TMUX", "TMUX_PANE", "BOARD_NO_TMUX")
     }
+    base_clean["JOLLY_NO_CONFIG"] = "1"
     hb_env = {
         **base_clean,
         "BOARD_DB": str(hb_db), "BOARD_AGENT": "overlord", "BOARD_HOST": "homebase",
@@ -3329,15 +3331,26 @@ def test_overflow(atmp):
             rt_conn.execute("UPDATE posts SET created_at = ?, updated_at = ? WHERE channel = 'stale-ben'", (old_ts, old_ts))
             rt_conn.execute("UPDATE presence SET updated_at = ? WHERE board = 'stale-ben'", (old_ts,))
         rt_conn.close()
-        # Run via sync maintenance hook with BOARD_TEST_ROOM_TIDY=1 and verify stamp rate-limiting.
-        tidy_sync_env = {**rt_env, "BOARD_TEST_ROOM_TIDY": "1", "BOARD_ROOM_TIDY_INTERVAL_SEC": "3600"}
-        run(tidy_sync_env, "sync", "--quiet", expect_ok=False)
+        # Run via sync maintenance hook with BOARD_TEST_ROOM_TIDY=1 and verify isolated test DB never syncs to real peers.
+        canary_log = rt_dir / "peer-sync-canary.log"
+        canary_gcloud = rt_dir / "fake-gcloud"
+        canary_gcloud.write_text(f"#!/bin/sh\necho LEAKED \"$@\" >> {str(canary_log)!r}\nexit 9\n")
+        canary_gcloud.chmod(0o755)
+        tidy_sync_env = {
+            **rt_env,
+            "BOARD_TEST_ROOM_TIDY": "1",
+            "BOARD_ROOM_TIDY_INTERVAL_SEC": "3600",
+            "BOARD_KEEPER_SYNC_PEERS": "ops",
+            "BOARD_GCLOUD_BIN": str(canary_gcloud),
+        }
+        sync_tidy_res = run(tidy_sync_env, "sync", "--quiet")
         rt_conn = sqlite3.connect(rt_dir / "board.db")
         ben_archived_after = rt_conn.execute("SELECT archived FROM boards WHERE name = 'stale-ben'").fetchone()[0]
         rt_conn.close()
-        check("periodic maybe_tidy_rooms archives previously-protected room once @ben replies and ages out, writing rate-limit stamp",
-              ben_archived_after == 1 and (rt_dir / ".room-tidy.stamp").is_file(),
-              json.dumps({"ben_archived_after": ben_archived_after, "stamp": (rt_dir / ".room-tidy.stamp").is_file()}))
+        check("periodic maybe_tidy_rooms archives previously-protected room once @ben replies, writes stamp, and never syncs isolated test DB to real peers",
+              ben_archived_after == 1 and (rt_dir / ".room-tidy.stamp").is_file()
+              and sync_tidy_res.returncode == 0 and not canary_log.exists(),
+              json.dumps({"ben_archived_after": ben_archived_after, "stamp": (rt_dir / ".room-tidy.stamp").is_file(), "leaked": canary_log.exists()}))
 
         # 7) Persist worker_tool & worker_session_id on orders (migration, sync, hook/done/kill capture, backfill)
         #    + `board worker spawn --resume-order` / `--resume` (resuming vs fresh fallback vs live reuse) + agy auto-trust (#5724)
