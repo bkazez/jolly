@@ -86,6 +86,7 @@ _CI_PROC_RE = re.compile(
     r"^\s*(?:(?:\S*/)?python\d*(?:\.\d+)?\s+)?(?:\S*/)?board\s+ci\s+(?:run|tick)\b",
     re.I,
 )
+_TARGETED_CI_RUN_RE = re.compile(r"(?:^|\s)(?:--project|-p|--stage|--deliver)\b", re.I)
 
 
 def now_utc() -> str:
@@ -477,7 +478,7 @@ def find_stale_ci_daemons(
     stale: list[dict[str, Any]] = []
     for pr in procs:
         cmd = str(pr.get("command") or "")
-        if not _CI_PROC_RE.match(cmd):
+        if not _CI_PROC_RE.match(cmd) or _TARGETED_CI_RUN_RE.search(cmd):
             continue
         pid = int(pr.get("pid") or 0)
         if pid <= 0 or pid == os.getpid():
