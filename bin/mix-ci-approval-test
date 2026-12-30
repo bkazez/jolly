@@ -4,19 +4,23 @@ detection -> stage c promotion, duplicate-run guard and Stage c routing.
 
     mix-ci-approval-test    # exit 1 on any miss
 """
+import contextlib
 import importlib.machinery
 import importlib.util
 import math
 import os
 import random
+import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import wave
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
@@ -338,6 +342,94 @@ class StageCRouting(unittest.TestCase):
 
     def test_stage_c_stays_local_when_idle(self):
         self.assertEqual(self.plan(False), "homebase")
+
+    def test_stage_c_gets_at_least_180_minutes(self):
+        for phase in ("mix", "check", "deliver"):
+            self.assertGreaterEqual(mix_ci._stage_phase_timeout("c", phase), 180 * 60)
+        self.assertLessEqual(mix_ci._stage_phase_timeout("a", "mix"), 30 * 60)
+
+
+class StageCOnOps(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.db = self.tmp / "b.db"
+        self.clone = self.tmp / "repos/x/x.cno"
+        self.clone.parent.mkdir(parents=True)
+        self.project(self.clone, "unmixed")
+        with contextlib.closing(self.connect()) as c:
+            mix_ci.ensure_ci_schema(c)
+            mix_ci.register_project(c, {"slug": "x", "name": "X", "repo": "", "project_file": "x.cno",
+                                        "status": "active", "stage": "c", "sequence": "Album",
+                                        "stage_c_sequence": "Album", "stage_b_region": "Song 1",
+                                        "deliver_set": "masters", "deliver_share": "x"})
+
+    def connect(self):
+        c = sqlite3.connect(self.db)
+        c.row_factory = sqlite3.Row
+        return c
+
+    def project(self, path, state):
+        with contextlib.closing(sqlite3.connect(path)) as c:
+            c.execute("CREATE TABLE mix (state TEXT)")
+            c.execute("INSERT INTO mix VALUES (?)", (state,))
+            c.commit()
+
+    def run_c(self, ext, during=lambda: None):
+        ops = {"id": "ops-cno-worker", "kind": "ops", "ready": True, "slots": 1, "sha_matches": True}
+        local = {"id": "homebase", "kind": "local", "ready": True, "slots": 1}
+        delivered = []
+
+        def fake_deliver(conn, slug, *, proj_path, run_uid, **kw):
+            with contextlib.closing(sqlite3.connect(proj_path)) as c:
+                delivered.append(c.execute("SELECT state FROM mix").fetchone()[0])
+
+        def fake_ops(*a, **kw):
+            during()
+            return ext
+        with mock.patch.object(mix_ci, "select_ci_runners", return_value={"local_busy": True, "runners": [local, ops]}), \
+                mock.patch.object(mix_ci, "deliver_project_ci", fake_deliver):
+            runs = mix_ci.run_ci_parallel(self.connect, ["x"], stage="c", deliver=True, use_simq=False,
+                                          cache_root=self.tmp, ops_cloud_slugs={"x"}, ops_exec_fn=fake_ops)
+        return runs[0], delivered
+
+    def test_delivers_the_project_ops_mixed(self):
+        mixed = self.tmp / "dl.cno"
+        self.project(mixed, "mixed")
+        seen = []
+
+        def during():
+            with contextlib.closing(self.connect()) as c:
+                seen.append(mix_ci.active_run_for_project(c, "x"))
+        _, delivered = self.run_c({"chk_data": {"passed": 1, "failed": 0, "assertions": []},
+                                   "mixed_project_path": str(mixed)}, during)
+        self.assertEqual(delivered, ["mixed"])
+        self.assertIsNotNone(seen[0])
+        with contextlib.closing(self.connect()) as c:
+            self.assertIsNone(mix_ci.active_run_for_project(c, "x"))
+
+    def test_never_delivers_the_unmixed_clone(self):
+        run, delivered = self.run_c({"chk_data": {"passed": 1, "failed": 0, "assertions": []}})
+        self.assertEqual(delivered, [])
+        self.assertEqual(run["delivery_status"], "failed")
+
+    def test_ops_script_covers_the_whole_album(self):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append((cmd, kw))
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        with contextlib.closing(self.connect()) as c:
+            proj = mix_ci.get_project(c, "x")
+        with mock.patch.object(mix_ci.shutil, "which", return_value="/bin/sh"), \
+                mock.patch.object(mix_ci.subprocess, "run", fake_run):
+            mix_ci._run_project_on_ops(proj, "c", cno_info={}, cache_root=self.tmp)
+        cmd, kw = calls[-1]
+        script = cmd[cmd.index("--script") + 1]
+        self.assertIn("--sequence Album", script)
+        self.assertNotIn("Song 1", script)
+        self.assertEqual(cmd[cmd.index("--output") + 1], "x.cno")
+        self.assertGreaterEqual(kw["timeout"], 180 * 60)
 
 
 if __name__ == "__main__":

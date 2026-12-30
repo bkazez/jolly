@@ -5198,6 +5198,8 @@ def cmd_ci(args) -> int:
             return 0 if res.get("ok") else 1
 
         if action == "run":
+            if getattr(args, "priority", ""):
+                os.environ["BOARD_CI_PRIORITY"] = args.priority
             initial_fp = mix_ci.snapshot_code_fingerprint([Path(__file__).resolve()])
             reload_sig = []
             aw = merged_active_work(conn, include_live=True)
@@ -5224,7 +5226,7 @@ def cmd_ci(args) -> int:
                     targets = [p["slug"] for p in mix_ci.list_projects(conn) if p["status"] == "active"]
                 else:
                     sys.exit("board ci run: pass --project SLUG, --all, --changed, or --changed-since SHA")
-                if use_parallel and not args.dry_run and not args.skip_mix and len(targets) >= 1 and not bool(getattr(args, "deliver", False)):
+                if use_parallel and not args.dry_run and not args.skip_mix and targets:
                     runs = mix_ci.run_ci_parallel(
                         connect,
                         targets,
@@ -15315,6 +15317,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci_rn.add_argument("--dry-run", action="store_true")
     ci_rn.add_argument("--skip-mix", action="store_true")
     ci_rn.add_argument("--deliver", action="store_true", help="run cno deliver on green stage c")
+    ci_rn.add_argument("--priority", choices=["low", "normal", "high", "urgent"], default="", help="simq priority for every homebase phase of this run")
     ci_rn.add_argument("--no-simq", action="store_true")
     ci_rn.add_argument("--serial", action="store_true", help="disable multi-host parallel execution")
     ci_rn.add_argument("--auto-fix", action="store_true")

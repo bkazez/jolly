@@ -1533,17 +1533,19 @@ def _infer_single_region_stage_c(proj_path: Path | None, seq_name: str) -> str:
     return ""
 
 
+# A whole album re-separates and re-balances every song; 60 minutes stopped real albums mid-solve (#309).
+STAGE_C_TIMEOUT_S = 180 * 60
+
+
 def _stage_phase_timeout(stage: str, phase: str) -> int:
     """Active run-time budget (seconds) per Mix CI stage and phase."""
     s = (stage or "a").strip().lower()
+    if s == "c":
+        return STAGE_C_TIMEOUT_S
     if phase == "mix":
-        return 3600 if s == "c" else 1800
+        return 1800
     if phase == "check":
-        if s == "c":
-            return 1200
-        if s == "b":
-            return 600
-        return 300
+        return 600 if s == "b" else 300
     if phase == "deliver":
         return 2400
     return 600
@@ -1578,12 +1580,17 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
                 inner_cmd = full_cmd
             full_cmd = [
                 simq, "run", "--label", label, "--timeout", str(simq_min),
+                *(["--priority", prio] if (prio := eff_env.get("BOARD_CI_PRIORITY", "")) else []),
+                # Mix CI picks the runner itself: an offloaded mix would leave the local clone unmixed.
+                "--no-auto-offload",
                 *(["--heavy"] if heavy else []), "--", *inner_cmd,
             ]
+            # cno freshness was gated before the run; a push to continuo hours later must not refuse check/deliver.
+            eff_env = {**eff_env, "SIMQ_SKIP_CNO_CHECK": "1"}
             wall_timeout = max(timeout * 4, 3600)
     t_enqueue = time.time()
     try:
-        res = subprocess.run(full_cmd, capture_output=True, text=True, env=env, timeout=wall_timeout)
+        res = subprocess.run(full_cmd, capture_output=True, text=True, env=eff_env, timeout=wall_timeout)
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
@@ -5682,9 +5689,13 @@ def _run_project_on_ops(
     ops_cno_sha: str = "",
     ops_cno_build: str = "",
     skip_cno_check: bool = True,
-    timeout: int = 1800,
+    timeout: int | None = None,
 ) -> dict[str, Any] | None:
-    """Dispatch an eligible Stage a/b project CI run to ops-cno-worker via audio-route; return parsed result or None."""
+    """Dispatch one project CI run to ops-cno-worker via audio-route; return parsed result or None.
+
+    Stage c mixes the whole record and brings the mixed project file back, because delivery renders from it.
+    """
+    eff_timeout = timeout or (STAGE_C_TIMEOUT_S if stage == "c" else 1800)
     ar = shutil.which("audio-route") or str(Path("~/bin/audio-route").expanduser())
     if not os.path.exists(ar):
         return None
@@ -5692,7 +5703,11 @@ def _run_project_on_ops(
     eff_cloud_slug = (cloud_slug or slug).strip()
     pfile = str(proj.get("project_file") or "")
     seq = proj["stage_c_sequence"] if stage == "c" and proj.get("stage_c_sequence") else (proj.get("sequence") or "")
-    region = proj.get("stage_a_region") if stage == "a" else (proj.get("stage_b_region") or proj.get("stage_a_region") or "")
+    if stage == "c" and len(parse_csv_names(seq)) > 1:
+        return None  # several masters: the local path mixes and checks each one
+    region = ""
+    if stage != "c":
+        region = (proj.get("stage_b_region") if stage == "b" else "") or proj.get("stage_a_region") or ""
 
     # Refresh the isolated clone against origin/main so ops-cno-worker never runs a stale commit.
     proj_sha = ""
@@ -5725,6 +5740,8 @@ def _run_project_on_ops(
     if local_proj is not None:
         with contextlib.suppress(ValueError):
             pfile = str(local_proj.relative_to(work_dir))
+        if stage == "c" and seq:
+            region = _infer_single_region_stage_c(local_proj, seq)
         file_filters = _region_media_files(local_proj, seq, region)
 
     span_parts: list[str] = []
@@ -5748,13 +5765,17 @@ def _run_project_on_ops(
     script = (
         f"cno version\n"
         f"cno mix {shlex.quote(pfile)} {span}{dump_flag}\n"
-        f"cno render {shlex.quote(pfile)} {span} --no-tests --out {out_rel}\n"
-        f"cno check {shlex.quote(pfile)} --mix {span} --wav {out_rel} --json"
+        + (
+            f"cno check {shlex.quote(pfile)} --mix {span} --json"
+            if stage == "c"
+            else f"cno render {shlex.quote(pfile)} {span} --no-tests --out {out_rel}\n"
+                 f"cno check {shlex.quote(pfile)} --mix {span} --wav {out_rel} --json"
+        )
     )
     cmd = [
         ar, "run", "--slug", eff_cloud_slug,
         "--script", script,
-        "--output", out_rel,
+        "--output", pfile if stage == "c" else out_rel,
         "--download", str(dl_dir),
     ]
     if stage == "a":
@@ -5767,9 +5788,12 @@ def _run_project_on_ops(
         cmd += ["--file", fpat]
     started_at = now_utc()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=eff_timeout)
         chk_data = _extract_check_json(r.stdout)
         if not chk_data:
+            return None
+        mixed_project = next((p for p in (dl_dir / pfile, dl_dir / Path(pfile).name) if p.is_file()), None)
+        if stage == "c" and mixed_project is None:
             return None
         # Record the exact cno build/SHA ops-cno-worker actually executed (zero false provenance).
         actual_sha = str(ops_cno_sha or "").strip()
@@ -5813,6 +5837,7 @@ def _run_project_on_ops(
         return {
             "chk_data": chk_data,
             "wav_path": str(dl_wav) if dl_wav.is_file() else "",
+            "mixed_project_path": str(mixed_project) if mixed_project else "",
             "stem_lead_path": str(dl_lead) if dl_lead else "",
             "stem_residual_path": str(dl_residual) if dl_residual else "",
             "runner_host": "ops-cno-worker",
@@ -5823,6 +5848,33 @@ def _run_project_on_ops(
         }
     except Exception:
         return None
+
+
+def _deliver_ops_mix(
+    conn: sqlite3.Connection, proj: dict[str, Any], rec: dict[str, Any], ext: dict[str, Any],
+    *, cache_root: Path, use_simq: bool, cno_bin: str,
+) -> dict[str, Any]:
+    """Put the project ops mixed into the isolated clone and deliver it; a failure is recorded on the run."""
+    try:
+        mixed = Path(str(ext.get("mixed_project_path") or ""))
+        clone = _locate_existing_isolated_project(proj, cache_root)
+        if not mixed.is_file() or clone is None:
+            raise RuntimeError("ops returned no mixed project, so there is nothing new to deliver")
+        with contextlib.closing(sqlite3.connect(f"file:{mixed}?mode=ro", uri=True)) as c:
+            if c.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise RuntimeError("the mixed project from ops is damaged")
+        shutil.copy2(mixed, clone)
+        deliver_project_ci(
+            conn, proj["slug"], run_uid=rec["uid"], proj_path=clone,
+            use_simq=use_simq, cache_root=cache_root, cno_bin=cno_bin,
+        )
+    except Exception as exc:
+        conn.execute(
+            "UPDATE ci_runs SET delivery_status='failed', delivery_detail=?, updated_at=? WHERE uid=?",
+            (f"{type(exc).__name__}: {exc}"[-500:], now_utc(), rec["uid"]),
+        )
+        conn.commit()
+    return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (rec["uid"],)).fetchone())
 
 
 def _record_external_ci_result(
@@ -6080,15 +6132,32 @@ def run_ci_parallel(
                         return None  # one live run per project
             if rkind == "ops" and not dry_run:
                 c_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=eff_ops_slugs, ops_cloud_repos=detected_repos) or slug
-                ext = (
-                    ops_exec_fn(proj, eff_stage, cno_info=cno_info, cache_root=croot)
-                    if ops_exec_fn is not None
-                    else _run_project_on_ops(
-                        proj, eff_stage, cno_info=cno_info, cache_root=croot, cloud_slug=c_slug,
-                        ops_cno_sha=str(runner.get("cno_sha") or ""),
-                        ops_cno_build=str(runner.get("cno_build") or ""),
+                # A visible running row keeps the tick from starting the same project again while ops works.
+                live_uid = f"ci-{slug}-{eff_stage}-ops-{uuid.uuid4().hex[:10]}"
+                ts_live = now_utc()
+                with contextlib.closing(conn_factory()) as cl:
+                    cl.execute(
+                        """INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, cno_build,
+                               runner_host, summary, started_at, updated_at)
+                           VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 'running...', ?, ?)""",
+                        (live_uid, slug, eff_stage, trigger, str(runner.get("cno_sha") or ""),
+                         str(runner.get("cno_build") or ""), rid, ts_live, ts_live),
                     )
-                )
+                    cl.commit()
+                try:
+                    ext = (
+                        ops_exec_fn(proj, eff_stage, cno_info=cno_info, cache_root=croot)
+                        if ops_exec_fn is not None
+                        else _run_project_on_ops(
+                            proj, eff_stage, cno_info=cno_info, cache_root=croot, cloud_slug=c_slug,
+                            ops_cno_sha=str(runner.get("cno_sha") or ""),
+                            ops_cno_build=str(runner.get("cno_build") or ""),
+                        )
+                    )
+                finally:
+                    with contextlib.closing(conn_factory()) as cl:
+                        cl.execute("DELETE FROM ci_runs WHERE uid = ?", (live_uid,))
+                        cl.commit()
                 if ext:
                     with contextlib.closing(conn_factory()) as cw:
                         rec = _record_external_ci_result(
@@ -6097,9 +6166,7 @@ def run_ci_parallel(
                         )
                         if eff_stage == "c" and rec.get("status") == "pass" and (deliver or proj.get("deliver_auto")) \
                                 and (proj.get("deliver_set") or "").strip():
-                            with contextlib.suppress(Exception):
-                                deliver_project_ci(cw, slug, run_uid=rec["uid"], use_simq=use_simq, cache_root=croot, cno_bin=cno_bin)
-                            rec = _decode_run_row(cw.execute("SELECT * FROM ci_runs WHERE uid = ?", (rec["uid"],)).fetchone())
+                            rec = _deliver_ops_mix(cw, proj, rec, ext, cache_root=croot, use_simq=use_simq, cno_bin=cno_bin)
                         return rec
             elif rkind == "peer" and not dry_run and eff_stage != "c":
                 ext = (
