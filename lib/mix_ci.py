@@ -5496,11 +5496,17 @@ def select_ci_runners(
     # 3. Awake AC peer(s) (50% CPU cap while the operator is active on AC, full when idle, never on battery)
     for h in (hosts or []):
         hname = str(h.get("host") or "").strip()
-        if not hname or hname.lower() in (local_host.lower(), "ops-cno-worker"):
-            continue
         hl = h.get("host_load") if isinstance(h.get("host_load"), dict) else h
+        merged_hl = {**h, **hl}
+        if (
+            not hname
+            or hname.lower() in (local_host.lower(), "ops-cno-worker", "ops")
+            or bool(merged_hl.get("is_cloud"))
+            or str(merged_hl.get("role") or "").strip().lower() == "cloud_worker"
+        ):
+            continue
         from laptop_policy import laptop_daytime_block_reason
-        daytime_why = laptop_daytime_block_reason(hl)
+        daytime_why = laptop_daytime_block_reason(merged_hl)
         on_batt = bool(hl.get("on_battery"))
         not_chg = bool(hl.get("not_charging"))
         user_act = bool(hl.get("user_active"))

@@ -10287,9 +10287,20 @@ def test_ops_dark_sentinels(tmp):
     plan = _mci.select_ci_runners(
         cno_info=cno_info,
         ops_worker=ops_16,
-        hosts=[{"host": "homebase", "active_workers": 6, "host_load": {"cpus": 10, "utilization_pct": 95, "at_cap": True, "mode": "full"}}],
+        hosts=[
+            {"host": "homebase", "active_workers": 6, "host_load": {"cpus": 10, "utilization_pct": 95, "at_cap": True, "mode": "full"}},
+            {"host": "ops", "is_cloud": True, "os": "linux", "role": "cloud_worker", "host_load": {"cpus": 16, "local_hour": 12}},
+            {"host": "Beethovens-MacBook-Pro", "is_cloud": False, "os": "darwin", "role": "laptop", "host_load": {"cpus": 14, "local_hour": 12}},
+        ],
         local_host="homebase",
     )
+    import laptop_policy as _lp
+    check("laptop_daytime_block_reason ignores cloud/linux ops host (#8402)",
+          _lp.laptop_daytime_block_reason({"host": "ops", "is_cloud": True, "os": "linux", "role": "cloud_worker", "local_hour": 12}) == ""
+          and bool(_lp.laptop_daytime_block_reason({"host": "Beethovens-MacBook-Pro", "os": "darwin", "role": "laptop", "local_hour": 12})))
+    check("mix_ci select_ci_runners does not list cloud ops host as a daytime-blocked laptop peer (#8402)",
+          not any(r["id"] == "ops" and r["kind"] == "peer" for r in plan["runners"]),
+          json.dumps(plan["runners"]))
     ops_r = [r for r in plan["runners"] if r["kind"] == "ops"][0]
     check("16-vCPU ops gets 4 parallel slots and stays not-busy with 1 running job (#8402)",
           ops_r["ready"] is True and ops_r["slots"] == 4 and ops_r["busy"] is False,

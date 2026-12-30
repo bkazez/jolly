@@ -66,8 +66,32 @@ def is_overnight_hour(hour: int, start_hour: int | None = None, end_hour: int | 
     return s <= h < e
 
 
+NON_LAPTOP_ROLES = {"cloud_worker", "homebase", "server"}
+NON_LAPTOP_HOSTS = {"ops", "homebase", "ops-cno-worker"}
+
+
+def is_non_laptop_host(host_load: dict[str, Any] | None) -> bool:
+    """Return True when host metadata clearly marks a server/cloud VM rather than a laptop."""
+    if not isinstance(host_load, dict):
+        return False
+    if host_load.get("is_cloud") or host_load.get("is_homebase"):
+        return True
+    role = str(host_load.get("role") or "").strip().lower()
+    if role in NON_LAPTOP_ROLES:
+        return True
+    os_name = str(host_load.get("os") or "").strip().lower()
+    if os_name == "linux":
+        return True
+    host = str(host_load.get("host") or "").strip().lower()
+    if host in NON_LAPTOP_HOSTS:
+        return True
+    return False
+
+
 def laptop_daytime_block_reason(host_load: dict[str, Any] | None = None, *, now_hour: int | None = None) -> str:
-    """Return a non-empty block reason during daytime (07:00-22:00 local), else ''."""
+    """Return a non-empty block reason during daytime (07:00-22:00 local) for laptops, else ''."""
+    if is_non_laptop_host(host_load):
+        return ""
     s, e = laptop_overnight_window()
     h = resolve_local_hour(host_load, now_hour=now_hour)
     if is_overnight_hour(h, s, e):
