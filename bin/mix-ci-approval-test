@@ -7,6 +7,7 @@ detection -> stage c promotion, duplicate-run guard and Stage c routing.
 import contextlib
 import importlib.machinery
 import importlib.util
+import json
 import math
 import os
 import random
@@ -430,6 +431,89 @@ class StageCOnOps(unittest.TestCase):
         self.assertNotIn("Song 1", script)
         self.assertEqual(cmd[cmd.index("--output") + 1], "x.cno")
         self.assertGreaterEqual(kw["timeout"], 180 * 60)
+
+
+class DeliveryGates(unittest.TestCase):
+    """cno publishes a new sound only once a take of it is rendered and the listener's words are given."""
+    FAKE_CNO = """#!/usr/bin/env python3
+import json, pathlib, sys
+here = pathlib.Path(__file__).parent
+a = sys.argv[1:]
+with open(here / "calls.jsonl", "a") as f: f.write(json.dumps(a) + "\\n")
+heard = here / "heard.json"
+have = json.loads(heard.read_text()) if heard.exists() else {}
+sound = {"Song 1": "voice", "Song 2": "voice", "Nell": "piano"}
+if a[0] == "render":
+    song = a[a.index("--region") + 1]
+    if (here / "broken").exists(): sys.exit("cno: disk full")
+    if have.get(sound[song], song) != song:
+        sys.exit('cno: only "%s" has been rendered, then pass --approved "THEIR WORDS"' % have[sound[song]])
+    have[sound[song]] = song
+    heard.write_text(json.dumps(have))
+elif "--dry-run" not in a:
+    if "--approved" not in a: sys.exit('cno: render one take first (--region "Song 1"), then pass --approved "THEIR WORDS"')
+    if set(have) != {"voice", "piano"}: sys.exit("cno: --approved: no take of this sound has been rendered, so render one first")
+    print(json.dumps({"ok": True, "destinations": [{"url": "https://continuo.fm/me/x"}]}))
+"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.conn = fresh_db(self.tmp)
+        self.addCleanup(self.conn.close)
+        self.conn.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, author TEXT, body TEXT)")
+        add_project(self.conn, "x", stage="c", last_status="pass")
+        self.conn.execute("INSERT INTO ci_runs (uid, project_slug, stage, status, started_at, updated_at) VALUES ('r', 'x', 'c', 'pass', ?, ?)",
+                          (mix_ci.now_utc(),) * 2)
+        self.conn.execute("UPDATE ci_projects SET last_run_uid = 'r', approved_at = 'now' WHERE slug = 'x'")
+        self.say(1, mix_ci.USER, "[Approved] Approved (Voice) (x · ci-x-a-1)")
+        self.proj = self.tmp / "x y.cno"
+        with contextlib.closing(sqlite3.connect(self.proj)) as c:
+            c.executescript("""CREATE TABLE sequence (id TEXT, name TEXT); CREATE TABLE render_set (name TEXT, sequence TEXT);
+                CREATE TABLE region (sequence_id TEXT, ord INT, name TEXT);
+                INSERT INTO sequence VALUES ('s', 'Album'), ('o', 'Other'); INSERT INTO render_set VALUES ('set', 'Album');
+                INSERT INTO region VALUES ('s', 1, 'Song 2'), ('s', 0, 'Song 1'), ('s', 2, 'Nell'), ('o', 0, 'Elsewhere');""")
+        self.cno = self.tmp / "cno"
+        self.cno.write_text(self.FAKE_CNO)
+        self.cno.chmod(0o755)
+
+    def say(self, n, who, body):
+        self.conn.execute("INSERT INTO posts VALUES (?, ?, ?)", (n, who, body))
+        self.conn.commit()
+
+    def deliver(self, **kw):
+        return mix_ci.deliver_project_ci(self.conn, "x", proj_path=self.proj, use_simq=False, cache_root=self.tmp,
+                                         cno_bin=str(self.cno), **kw)
+
+    def calls(self):
+        return [json.loads(x) for x in (self.tmp / "calls.jsonl").read_text().splitlines()]
+
+    def test_renders_one_take_per_sound_then_delivers_with_the_owners_words(self):
+        out = self.deliver(allow=["new-versions"])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(json.loads((self.tmp / "heard.json").read_text()), {"voice": "Song 1", "piano": "Nell"})
+        last = self.calls()[-1]
+        self.assertIn("[Approved] Approved (Voice)", last[last.index("--approved") + 1])
+        self.assertIn("--allow-new-versions", last)
+        self.assertNotIn("--allow-remaster", last)
+
+    def test_never_invents_an_approval(self):
+        self.conn.execute("DELETE FROM posts")
+        self.say(2, "overlord", "[Approved] Approved (x · ci-x-a-1)")
+        self.say(3, mix_ci.USER, "[Approved] Approved (y · ci-y-a-1)")
+        out = self.deliver()
+        self.assertFalse(out["ok"])
+        self.assertFalse(any("--approved" in c for c in self.calls()))
+
+    def test_withdrawn_approval_is_not_reused(self):
+        self.conn.execute("UPDATE ci_projects SET approved_at = '' WHERE slug = 'x'")
+        self.assertEqual(mix_ci.listener_approval_words(self.conn, "x"), "")
+
+    def test_a_failed_first_take_is_reported_not_delivered(self):
+        (self.tmp / "broken").touch()
+        out = self.deliver()
+        self.assertEqual((out["ok"], out["delivery_status"]), (False, "failed"))
+        self.assertIn("disk full", out["detail"])
 
 
 if __name__ == "__main__":

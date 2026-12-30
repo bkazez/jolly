@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from jolly_identity import USER
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 CI_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS ci_projects (
@@ -1694,6 +1694,48 @@ def _locate_existing_isolated_project(proj: dict[str, Any], cache_root: Path) ->
     return None
 
 
+def listener_approval_words(conn: sqlite3.Connection, slug: str, limit: int = 3) -> str:
+    """The owner's own approvals of this project's Mix CI audio, quoted with their post ids, newest first.
+
+    `cno deliver` publishes a new sound only with the words of whoever heard it. Empty unless
+    the project's approval still stands, so words about superseded audio are never reused.
+    """
+    proj = get_project(conn, slug)
+    if not proj or not str(proj.get("approved_at") or ""):
+        return ""
+    with contextlib.suppress(sqlite3.OperationalError):
+        rows = conn.execute(
+            """SELECT id, body FROM posts WHERE author = ?
+               AND (body LIKE '[Sounds good]%' OR body LIKE '[Approved]%') AND instr(body, ?) > 0
+               ORDER BY id DESC LIMIT ?""",
+            (USER, f"({slug} · ci-", limit),
+        ).fetchall()
+        return "; ".join(f"{USER} #{r['id']}: {' '.join(str(r['body']).split())}" for r in rows)
+    return ""
+
+
+def render_set_regions(project_file: Path, set_name: str) -> list[str]:
+    """Songs of a render set in album order, read straight from the .cno."""
+    with contextlib.closing(sqlite3.connect(f"{project_file.resolve().as_uri()}?mode=ro", uri=True)) as c:
+        return [str(r[0]) for r in c.execute(
+            """SELECT r.name FROM render_set rs JOIN sequence s ON s.name = rs.sequence
+               JOIN region r ON r.sequence_id = s.id WHERE rs.name = ? ORDER BY r.ord""", (set_name,))]
+
+
+def _render_first_takes(run: Callable[[list[str]], subprocess.CompletedProcess], cno_bin: str,
+                        project_file: Path, set_name: str) -> str:
+    """Render one take of each distinct sound in a set, which `cno --approved` requires; returns an error or ''.
+
+    cno itself decides which songs share a sound: it refuses, without rendering, a second take of an unapproved one.
+    """
+    for region in render_set_regions(project_file, set_name):
+        res = run([cno_bin, "render", str(project_file), "--set", set_name, "--region", region])
+        said = f"{res.stdout or ''}\n{res.stderr or ''}"
+        if res.returncode != 0 and "then pass --approved" not in said:
+            return f"rendering first take \"{region}\": {said.strip()[-400:]}"
+    return ""
+
+
 def deliver_project_ci(
     conn: sqlite3.Connection,
     slug: str,
@@ -1704,12 +1746,14 @@ def deliver_project_ci(
     use_simq: bool = True,
     cache_root: Path | None = None,
     cno_bin: str = "cno",
+    allow: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Execute declarative Stage c `cno deliver` to continuo.fm after a green Stage c build.
 
     Refuses unless the project is active, promoted to stage c, has a configured
     `deliver_set`, and its target Stage c run is green (`pass`). Never pushes to
     the recording project's GitHub remote or modifies active user checkouts.
+    `allow` names `cno deliver --allow-*` refusals a person has decided to lift for this push.
     """
     ensure_ci_schema(conn)
     proj = get_project(conn, slug)
@@ -1761,16 +1805,29 @@ def deliver_project_ci(
     deliver_sets = parse_csv_names(deliver_set)
     del_env = os.environ.copy()
     del_env["BOARD_CI_RUN"] = "1"
+    approval = listener_approval_words(conn, slug)
+
+    def run_cno(cmd: list[str]) -> subprocess.CompletedProcess:
+        return _run_cmd(cmd, env=del_env, timeout=_stage_phase_timeout("c", "deliver"),
+                        use_simq=use_simq and not dry_run, heavy=True)
+
     combined_parts: list[str] = []
     delivered_urls: list[str] = []
     ok = True
     failed_set = ""
     last_rc = 0
     for one_set in deliver_sets:
-        cmd = [cno_bin, "deliver", str(pfile), "--set", one_set, "--only", deliver_only]
+        # --force only skips cno's five-take sample: the green Stage c check just covered every song.
+        cmd = [cno_bin, "deliver", str(pfile), "--set", one_set, "--only", deliver_only, "--force",
+               *(f"--allow-{a}" for a in allow)]
         if dry_run:
             cmd.append("--dry-run")
-        r_del = _run_cmd(cmd, env=del_env, timeout=_stage_phase_timeout("c", "deliver"), use_simq=use_simq and not dry_run, heavy=True)
+        elif approval:
+            cmd += ["--approved", approval]
+        r_del = run_cno(cmd)
+        if r_del.returncode != 0 and re.search(r"so render (one|it again) first", f"{r_del.stdout}{r_del.stderr}"):
+            why = _render_first_takes(run_cno, cno_bin, pfile, one_set)
+            r_del = run_cno(cmd) if not why else subprocess.CompletedProcess(cmd, 1, "", why)
         out_s = (r_del.stdout or "").strip()
         err_s = (r_del.stderr or "").strip()
         piece = "\n".join(x for x in (out_s, err_s) if x)

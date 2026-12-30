@@ -5183,11 +5183,14 @@ def cmd_ci(args) -> int:
             return 0 if res.get("ok") or res.get("skipped") else 1
 
         if action == "deliver":
+            if args.priority:
+                os.environ["BOARD_CI_PRIORITY"] = args.priority
             res = mix_ci.deliver_project_ci(
                 conn,
                 args.slug,
                 dry_run=bool(args.dry_run),
                 use_simq=not bool(args.no_simq),
+                allow=args.allow or [],
             )
             refresh_html_snapshot(conn)
             trigger_bg_sync()
@@ -15327,6 +15330,10 @@ def build_parser() -> argparse.ArgumentParser:
     ci_dl = cisub.add_parser("deliver", help="deliver green Stage c build to continuo.fm")
     ci_dl.add_argument("slug")
     ci_dl.add_argument("--dry-run", action="store_true")
+    ci_dl.add_argument("--allow", action="append", choices=["new-versions", "remaster"],
+                       help="lift one `cno deliver` refusal for this push: new-versions keeps the old file beside the new one, "
+                            "remaster accepts songs more than 0.5 LU from the live share (repeatable)")
+    ci_dl.add_argument("--priority", choices=["low", "normal", "high", "urgent"], default="", help="simq priority for this delivery")
     ci_dl.add_argument("--no-simq", action="store_true")
     ci_dl.add_argument("--json", action="store_true")
     ci_pm = cisub.add_parser("promote", help="promote project a -> b -> c")
