@@ -4808,7 +4808,8 @@ function renderRooms(rooms, posts) {
   }
 
   syncRoomSearch();
-  const visibleRooms = rooms.filter((r) => matchesRoomQuery(r, state.roomQuery));
+  // @ben has its own header button, so the Rooms menu lists only real rooms.
+  const visibleRooms = rooms.filter((r) => r.name !== FOR_YOU && matchesRoomQuery(r, state.roomQuery));
   patchRoomsList($('rooms-list'), visibleRooms, {
     onRoom,
     benUnread,

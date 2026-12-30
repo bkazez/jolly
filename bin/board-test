@@ -10439,6 +10439,14 @@ console.log(JSON.stringify([good, withq, ciEmbedSrc('https://evil.example/embed/
         check("non-continuo, non-https and empty URLs are refused", out[2:] == ["", "", ""], str(out))
     check("embed iframe still allows autoplay", 'allow="autoplay"' in html and 'class="ci-sentinel-embed"' in html)
 
+def test_ui_rooms_332(tmp):
+    """#332: the Rooms menu no longer lists @ben / For you; the header @ben button remains."""
+    html = (BOARD.parent.parent / "lib" / "board.html").read_text()
+    check("rooms list filters out the For-you entry",
+          "rooms.filter((r) => r.name !== FOR_YOU && matchesRoomQuery(r, state.roomQuery))" in html)
+    check("header @ben button still opens For you", 'data-open-ben' in html and "openRoom(FOR_YOU" in html)
+    check("rooms trigger and # label still present", 'id="rooms-trigger"' in html and 'class="room-hash"' in html)
+
 def test_ui_audio_319(tmp):
     """#319: audio actions (Review on Continuo, Open, Download) are one quiet pill style on one row, desktop + 375px."""
     import re
@@ -10934,6 +10942,7 @@ GROUPS = {
     "ab_card": test_ab_card,
     "ops_dark_sentinels": test_ops_dark_sentinels,
     "ui_audio_331": test_ui_audio_331,
+    "ui_rooms_332": test_ui_rooms_332,
     "ui_audio_319": test_ui_audio_319,
     "ui_ci_audio_317": test_ui_ci_audio_317,
     "ui_mobile_328": test_ui_mobile_328,
