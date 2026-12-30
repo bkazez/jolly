@@ -926,6 +926,52 @@ h1 {
   text-decoration: none;
 }
 .att-btn:hover { background: var(--hover); }
+#active-tasks .order-summary,
+#active-tasks .simq-summary,
+#active-tasks .order-summary-row,
+#active-tasks .simq-summary-wrap,
+#active-tasks .order-summary-main,
+#active-tasks .order-summary-lead {
+  height: auto;
+  min-height: 44px;
+  max-height: none;
+  overflow: visible;
+}
+#active-tasks .order-summary, #active-tasks .simq-summary, #active-tasks .order-summary-row { padding-block: 8px; }
+#active-tasks .simq-col-job { overflow: visible; }
+#active-tasks .simq-summary-title {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+.att-icon-btn { min-width: 36px; padding: 5px 9px; }
+.att-icon-btn svg { display: block; }
+.order-reply-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+  min-width: 0;
+}
+.order-reply-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 36px;
+  max-height: 140px;
+  resize: none;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  line-height: 1.35;
+  box-sizing: border-box;
+}
+.order-reply-input:focus { outline: none; border-color: var(--acc); }
+.order-reply-form .att-icon-btn { flex: none; }
+.att-reply-row .att-icon-btn { min-width: 44px; }
 .att-btn-primary {
   background: var(--acc);
   border-color: var(--acc);
@@ -3263,6 +3309,25 @@ button.act-row:hover { background: var(--hover); }
   .simq-col-eta {
     font-size: var(--font-size-sm);
   }
+  #active-tasks .order-summary,
+  #active-tasks .simq-summary,
+  #active-tasks .order-summary-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    column-gap: 12px;
+    row-gap: 0;
+  }
+  #active-tasks .order-summary > .simq-col-job,
+  #active-tasks .simq-summary > .simq-col-job { grid-row: 1 / 3; grid-column: 1; }
+  #active-tasks .order-summary > .simq-col-elapsed,
+  #active-tasks .simq-summary > .simq-col-elapsed { grid-row: 1; grid-column: 2; }
+  #active-tasks .order-summary > .simq-col-eta,
+  #active-tasks .simq-summary > .simq-col-eta { grid-row: 2; grid-column: 2; }
+  #active-tasks .order-note-inline { display: none; }
+  #active-tasks .simq-col-head { grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; }
+  .order-reply-input { min-height: 44px; }
+  .order-reply-form .att-icon-btn { min-width: 44px; min-height: 44px; }
+  .att-icon-btn { min-width: 44px; min-height: 44px; }
   .order-summary-row {
     grid-template-columns: minmax(0, 1fr) 104px;
     gap: 16px;
@@ -5018,6 +5083,9 @@ function recordMediaContext(mediaEl, { forceShow = false, playing = null } = {})
   }
 }
 
+const SEND_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>';
+const REPLY_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 3 2.5 7l4 4M2.5 7H9a4.5 4.5 0 0 1 4.5 4.5V13"/></svg>';
+const DISMISS_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5"/></svg>';
 const CLOSE_X_SVG = '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg>';
 
 function renderReplyBanner() {
@@ -5369,8 +5437,8 @@ function attentionItemHtml(it, byId) {
   const actionsHtml = LIVE
     ? `<div class="att-actions">
         ${choiceBtnsHtml}
-        <button type="button" class="att-btn" data-att-reply-toggle="${esc(it.uid)}">Reply</button>
-        <button type="button" class="att-btn att-btn-quiet" data-att-dismiss="${esc(it.uid)}">Dismiss</button>
+        <button type="button" class="att-btn att-icon-btn" data-att-reply-toggle="${esc(it.uid)}" title="Reply" aria-label="Reply">${REPLY_SVG}</button>
+        <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-dismiss="${esc(it.uid)}" title="Dismiss" aria-label="Dismiss">${DISMISS_SVG}</button>
         ${roomAction}
         ${extLinkHtml}
       </div>
@@ -5378,8 +5446,8 @@ function attentionItemHtml(it, byId) {
         <div class="att-media-ctx" hidden><span class="att-media-ctx-text"><span>About:</span><span class="att-media-ctx-clip"></span><span class="att-media-ctx-at"></span></span><button type="button" class="att-media-ctx-dismiss" data-att-media-dismiss="${esc(it.uid)}" aria-label="Clear audio context" title="Clear audio context">${CLOSE_X_SVG}</button></div>
         <textarea class="att-reply-input" rows="2" placeholder="Reply…" aria-label="Reply to ${esc(titleText)}"></textarea>
         <div class="att-reply-row">
-          <button type="submit" class="att-btn att-btn-primary">Send</button>
-          <button type="button" class="att-btn att-btn-quiet" data-att-reply-cancel="${esc(it.uid)}">Cancel</button>
+          <button type="submit" class="att-btn att-btn-primary att-icon-btn" title="Send reply" aria-label="Send reply">${SEND_SVG}</button>
+          <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-reply-cancel="${esc(it.uid)}" title="Cancel reply" aria-label="Cancel reply">${CLOSE_X_SVG}</button>
         </div>
       </form>`
     : ((roomAction || extLinkHtml) ? `<div class="att-actions">${roomAction}${extLinkHtml}</div>` : '');
@@ -5536,7 +5604,7 @@ function messageHtml(p, byId, showRoom, unread = false) {
   const replyRef = parent ? `<span class="dim msg-re">re ${shortName(parent.author)}</span>` : '';
   const fyiMark = showRoom && isPostFyi(p) ? '<span class="dim msg-re msg-fyi">FYI</span>' : '';
   const replyBtn = LIVE ? `<button type="button" class="msg-reply-btn" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}" title="Reply" aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button>` : '';
-  const bottomReply = LIVE ? `<div class="msg-foot" hidden><button type="button" class="msg-reply-btn msg-reply-bottom" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}" title="Reply" aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span><span>Reply</span></button></div>` : '';
+  const bottomReply = LIVE ? `<div class="msg-foot" hidden><button type="button" class="msg-reply-btn msg-reply-bottom" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}" title="Reply" aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button></div>` : '';
   const unreadDot = unread ? '<span class="dot unread-dot" title="Unread" aria-label="Unread"></span>' : '';
   const { text, asked } = takeQuestions(p.body, (p.attachments || []).flatMap((a) => a.files || []));
   const hasBlind = postHasBlindAttachment(p);
@@ -5830,7 +5898,7 @@ function activeCount() {
 }
 
 const SIMQ_PRIOS = ['low', 'normal', 'high', 'urgent'];
-const simqUi = { dueEditId: '', dueDraft: '', busy: false, epoch: 0, error: '', notice: '', noticeTimer: null, expanded: new Set(), expandedOrders: new Set(), taskSortCol: '', taskSortDir: 'asc', workerSortCol: '', workerSortDir: 'asc' };
+const simqUi = { dueEditId: '', dueDraft: '', busy: false, epoch: 0, error: '', notice: '', noticeTimer: null, expanded: new Set(), expandedOrders: new Set(), orderReplyDrafts: {}, taskSortCol: '', taskSortDir: 'asc', workerSortCol: '', workerSortDir: 'asc' };
 const simqDrag = { id: '', host: '' };
 const orderDrag = { id: '' };
 const ptrDrag = {
@@ -6791,13 +6859,20 @@ function renderWorkers() {
         oEtaTip = `${oEta.estimated ? 'Estimated' : 'Expected'} around ${fmtTimeTz(new Date(oEta.ms).toISOString())}`;
         oEtaAttr = ` data-eta-ms="${oEta.ms}" data-eta-est="${oEta.estimated ? '1' : '0'}"`;
       }
-      const oTitleShort = shortTitle(o.title, 8);
+      const oTitleShort = shortTitle(o.title, 40);
+      const orderReplyHtml = LIVE
+        ? `<form class="order-reply-form" data-order-reply-form="${esc(o.id)}" data-order-room="${esc(o.room || '')}" data-order-post="${esc(o.post_id || '')}">
+            <textarea class="order-reply-input" rows="1" placeholder="Reply…" aria-label="Reply about order ${esc(oTitleShort)}">${esc(simqUi.orderReplyDrafts[idStr] || '')}</textarea>
+            <button type="submit" class="att-btn att-btn-primary att-icon-btn" title="Send reply" aria-label="Send reply">${SEND_SVG}</button>
+          </form>`
+        : '';
       const detailHtml = isExpanded
         ? `<div class="order-detail" id="order-detail-${esc(o.id)}">
             <div class="simq-detail-cmd"><span class="order-num">Order #${esc(o.id)}</span> ${esc(o.title)}</div>
             ${o.ben_words ? `<div class="act-quote" title="${esc(o.ben_words)}">${esc(o.ben_words)}</div>` : ''}
             ${workersHtml}
             ${footBits ? `<div class="act-foot">${footBits}</div>` : ''}
+            ${orderReplyHtml}
           </div>`
         : `<div class="order-detail" id="order-detail-${esc(o.id)}" hidden></div>`;
       const openIdx = o.status === 'open' ? openOrderIds.indexOf(o.id) : -1;
@@ -6808,7 +6883,7 @@ function renderWorkers() {
               <span class="simq-grip" data-drag-handle="order" draggable="true" title="Drag to reorder queue" aria-hidden="true">${gripSvg}</span>
               <button type="button" class="order-summary-main" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
                 <span class="simq-col-job">
-                  <span class="simq-summary-title"><span class="order-num">#${esc(o.id)}</span> ${esc(oTitleShort)}</span>
+                  <span class="simq-summary-title">${esc(oTitleShort)}</span>
                   ${oNoteInline}
                   ${oMigBadge}
                 </span>
@@ -6823,7 +6898,7 @@ function renderWorkers() {
         : `<button type="button" class="order-summary" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
             <span class="simq-col-job">
               <span class="dot ${dotCls}"></span>
-              <span class="simq-summary-title"><span class="order-num">#${esc(o.id)}</span> ${esc(oTitleShort)}</span>
+              <span class="simq-summary-title">${esc(oTitleShort)}</span>
               ${oNoteInline}
               ${oMigBadge}
             </span>
@@ -8883,6 +8958,41 @@ $('msgs').addEventListener('submit', (e) => {
     if (!answer.toLowerCase().includes(note.toLowerCase())) answer = `${answer}\n${note}`;
   }
   resolveAttentionItem(uid, { answer });
+});
+document.addEventListener('input', (e) => {
+  const ta = e.target.closest?.('.order-reply-input');
+  if (!ta) return;
+  const form = ta.closest('.order-reply-form');
+  if (form) simqUi.orderReplyDrafts[form.dataset.orderReplyForm] = ta.value;
+});
+document.addEventListener('submit', async (e) => {
+  const form = e.target.closest?.('.order-reply-form');
+  if (!form) return;
+  e.preventDefault();
+  const id = form.dataset.orderReplyForm;
+  const ta = form.querySelector('.order-reply-input');
+  const body = (ta?.value || '').trim();
+  if (!body) { ta?.focus(); return; }
+  const postId = Number(form.dataset.orderPost || 0);
+  const known = postId ? (DATA.posts || []).find((p) => p.id === postId) : null;
+  const board = (known && known.channel) || form.dataset.orderRoom || '';
+  if (!board) { setSimqNotice('No room to reply in'); renderWorkers(); return; }
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  try {
+    const payload = { board, body, author: ME_LOWER };
+    if (postId) payload.reply = postId;
+    const r = await fetch('/api/posts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    delete simqUi.orderReplyDrafts[id];
+    if (ta) ta.value = '';
+    setSimqNotice('Reply sent'); renderWorkers();
+    if (r.status !== 202) { try { const saved = await r.json(); DATA.posts = mergePosts(DATA.posts || [], [saved]); } catch {} }
+  } catch (err) {
+    setSimqNotice(`Could not send reply${err?.message ? `: ${err.message}` : ''}`); renderWorkers();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 });
 function goTo(id) {
   const posts = activePosts(), post = posts.find((p) => p.id === id);
