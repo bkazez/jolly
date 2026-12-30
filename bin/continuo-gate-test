@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Checks that no mix starts while continuo's own tests reject main: red blocks, green runs.
+
+    continuo-gate-test    # exit 1 on any miss
+"""
+import importlib.machinery
+import importlib.util
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+os.environ["BOARD_NO_CONTINUO"] = "1"
+import continuo_gate  # noqa: E402
+import mix_ci  # noqa: E402
+
+loader = importlib.machinery.SourceFileLoader("simq", str(ROOT / "bin" / "simq"))
+simq = importlib.util.module_from_spec(importlib.util.spec_from_loader("simq", loader))
+loader.exec_module(simq)
+
+RED_LINE = "main is red at 9a0e64bf; bin/gate 9a0e64bf says why"
+
+
+def continuo_saying(tmp, code, line=""):
+    """A continuo checkout whose bin/gate answers `code`, with `line` on stderr."""
+    root = Path(tmp)
+    (root / "bin").mkdir(parents=True, exist_ok=True)
+    gate = root / "bin" / "gate"
+    gate.write_text(f"#!/bin/sh\necho '{line}' >&2\nexit {code}\n")
+    gate.chmod(gate.stat().st_mode | stat.S_IEXEC)
+    return root
+
+
+class RedMain(unittest.TestCase):
+    def setUp(self):
+        continuo_gate._cache.clear()
+        patched = mock.patch.dict(os.environ, {"BOARD_NO_CONTINUO": "0"})
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_red_gate_says_why(self):
+        root = continuo_saying(self.tmp.name, 1, RED_LINE)
+        self.assertEqual(continuo_gate.red_main(root), RED_LINE)
+
+    def test_green_gate_lets_mixing_go(self):
+        root = continuo_saying(self.tmp.name, 0)
+        self.assertEqual(continuo_gate.red_main(root), "")
+
+    def test_no_verdict_is_not_red(self):
+        root = continuo_saying(self.tmp.name, 2, "no verdict")
+        self.assertEqual(continuo_gate.red_main(root), "")
+
+    def test_a_machine_without_continuo_is_not_stopped(self):
+        self.assertEqual(continuo_gate.red_main(Path(self.tmp.name) / "absent"), "")
+
+    def test_the_override_lets_red_through(self):
+        root = continuo_saying(self.tmp.name, 1, RED_LINE)
+        with mock.patch.dict(os.environ, {"JOLLY_ALLOW_RED_MAIN": "1"}):
+            self.assertEqual(continuo_gate.red_main(root), "")
+
+    def test_a_verdict_is_asked_once_a_minute(self):
+        root = continuo_saying(self.tmp.name, 1, RED_LINE)
+        self.assertEqual(continuo_gate.red_main(root, now=1000.0), RED_LINE)
+        continuo_saying(self.tmp.name, 0)
+        self.assertEqual(continuo_gate.red_main(root, now=1030.0), RED_LINE)
+        self.assertEqual(continuo_gate.red_main(root, now=1000.0 + continuo_gate.CACHE_S + 1), "")
+
+
+class SimqRefuses(unittest.TestCase):
+    def refusal(self, argv, why):
+        with mock.patch.object(continuo_gate, "red_main", return_value=why):
+            return simq._refuse_on_red_main(argv)
+
+    def test_red_stops_cno_mix(self):
+        self.assertEqual(self.refusal(["cno", "mix", "song.cno"], RED_LINE), 4)
+
+    def test_red_stops_a_mix_inside_a_shell_script(self):
+        self.assertEqual(self.refusal(["bash", "-c", "cd x && cno mix song.cno"], RED_LINE), 4)
+
+    def test_red_stops_a_ride_pass(self):
+        self.assertEqual(self.refusal(["cno", "auto-fader-ride", "song.cno"], RED_LINE), 4)
+
+    def test_green_runs_cno_mix(self):
+        self.assertIsNone(self.refusal(["cno", "mix", "song.cno"], ""))
+
+    def test_red_leaves_reading_alone(self):
+        self.assertIsNone(self.refusal(["cno", "brief", "song.cno"], RED_LINE))
+
+    def test_red_leaves_a_dry_run_alone(self):
+        self.assertIsNone(self.refusal(["cno", "mix", "song.cno", "--dry-run"], RED_LINE))
+
+    def test_red_leaves_other_jobs_alone(self):
+        self.assertIsNone(self.refusal(["bin/test"], RED_LINE))
+
+
+class MixCiWaits(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        mix_ci.ensure_ci_schema(self.conn)
+        mix_ci.register_project(self.conn, {"slug": "brian", "name": "Brian", "status": "active",
+                                            "project_file": "brian.cno", "sequence": "Mix"})
+
+    def run_ci(self, why):
+        with mock.patch.object(continuo_gate, "red_main", return_value=why), \
+                mock.patch.object(mix_ci, "preflight_cno", return_value={"origin_sha": "a" * 40}):
+            return mix_ci.run_project_ci(self.conn, "brian", stage="a", trigger="tick", use_simq=False,
+                                         continuo_dir=Path(self.tmp.name), cache_root=Path(self.tmp.name),
+                                         skip_mix=True)
+
+    def test_red_main_skips_the_run(self):
+        run = self.run_ci(RED_LINE)
+        self.assertEqual(run["status"], "skipped")
+        self.assertIn("continuo tests red", run["skipped_reason"])
+
+    def test_green_main_is_not_skipped_for_red(self):
+        run = self.run_ci("")
+        self.assertNotIn("continuo tests red", run.get("skipped_reason") or "")
+
+
+if __name__ == "__main__":
+    unittest.main()

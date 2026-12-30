@@ -23,6 +23,7 @@ jobs:
           ./bin/worker-rollover-test
           ./bin/worker-launch-test
           ./bin/simq-test
+          ./bin/continuo-gate-test
           ./bin/mix-showcase-test
           ./bin/ci-embed-test
           ./bin/board-test

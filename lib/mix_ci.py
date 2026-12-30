@@ -26,6 +26,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import continuo_gate
 from jolly_identity import USER
 from typing import Any, Callable, Sequence
 
@@ -1997,6 +1998,19 @@ def run_project_ci(
             ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (run_uid, slug, eff_stage, trigger, str(cno_info["installed_sha"]), cno_build,
              reason, host, reason, ts_start, ts_start, ts_start),
+        )
+        conn.commit()
+        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+    red = "" if dry_run else continuo_gate.red_main(cdir)
+    if red:
+        reason = f"continuo tests red: {red}"
+        conn.execute(
+            """INSERT INTO ci_runs (
+                uid, project_slug, stage, status, trigger, cno_sha, cno_build,
+                skipped_reason, runner_host, summary, started_at, finished_at, updated_at
+            ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_uid, slug, eff_stage, trigger, cno_sha, cno_build, reason, host, reason, ts_start, ts_start, ts_start),
         )
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())

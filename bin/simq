@@ -107,6 +107,7 @@ from pathlib import Path
 _LIB_DIR = Path(__file__).resolve().parent.parent / "lib"
 if str(_LIB_DIR) not in sys.path:
     sys.path.insert(0, str(_LIB_DIR))
+import continuo_gate
 import deadlines
 
 HOME = Path.home()
@@ -1303,6 +1304,22 @@ def _infer_ops_slug_for_cwd(cwd, cno_cmds):
     return "", ""
 
 
+MIXING_SUBCOMMANDS = {"mix", "auto-fader-ride", "solve-fader-ride"}
+
+
+def _refuse_on_red_main(argv):
+    """Exit code when ARGV runs a mix and continuo's own tests reject main, else None."""
+    for toks in extract_cno_commands(argv):
+        if len(toks) < 2 or toks[1].lower() not in MIXING_SUBCOMMANDS or "--dry-run" in toks[2:]:
+            continue
+        why = continuo_gate.red_main()
+        if why:
+            print(f"simq: not run: continuo tests are red ({why}); JOLLY_ALLOW_RED_MAIN=1 overrides", file=sys.stderr)
+            return 4
+        return None
+    return None
+
+
 def _preflight_cno_and_offload(argv, *, kind, cwd, ops_slug="", no_auto_offload=False):
     """For cno jobs: verify latest cno on homebase and auto-offload eligible heavy jobs to ops-cno-worker.
 
@@ -1821,6 +1838,9 @@ def run(argv):
         argv = argv[1:]
     if not argv:
         sys.exit("simq run: no command; usage: simq run [--label TEXT] [--heavy] -- CMD ARGS...")
+    red_rc = _refuse_on_red_main(argv)
+    if red_rc is not None:
+        sys.exit(red_rc)
     with locked():
         everyone = jobs()
     if os.environ.get("SIMQ") == "off" or os.environ.get("SIMQ_JOB") \
