@@ -9606,8 +9606,8 @@ def test_ops_first(tmp):
                   json.dumps({"default_peer": bmod.default_peer(), "sync_peers": bmod.sync_peers()}))
             ops_ssh = bmod._peer_ssh_cmd("ops", "/srv/ops-home/bin/board _sync-exchange")
             hb_ssh = bmod._peer_ssh_cmd("homebase", "~/bin/board _sync-exchange")
-            check("_peer_ssh_cmd uses gcloud IAP + ControlMaster for ops and plain ssh for tailnet peers",
-                  "--tunnel-through-iap" in ops_ssh and any("ControlMaster=auto" in a for a in ops_ssh)
+            check("_peer_ssh_cmd uses gcloud IAP (no ControlPersist pipe hang) for ops and plain ssh for tailnet peers",
+                  "--tunnel-through-iap" in ops_ssh and not any("ControlPersist=" in a for a in ops_ssh)
                   and hb_ssh[0] == "ssh",
                   json.dumps({"ops_ssh": ops_ssh, "hb_ssh": hb_ssh}))
         finally:

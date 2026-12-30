@@ -7551,7 +7551,8 @@ def _worker_scrub_shell(sess: str) -> str:
     if sys.platform.startswith("linux"):
         base_sh += (
             'export PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/bin:/bin"; '
-            'export CCACHE_DIR="$HOME/.cache/ccache" CCACHE_MAXSIZE="5G" CCACHE_COMPRESS=1; '
+            'mkdir -p "$HOME/.cache/tmp" "$HOME/.cache/ccache"; '
+            'export TMPDIR="$HOME/.cache/tmp" CCACHE_DIR="$HOME/.cache/ccache" CCACHE_MAXSIZE="5G" CCACHE_COMPRESS=1; '
             'if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -r "$HOME/Projects/credentials/shared/claude-code-oauth-token.txt" ]; then '
             'export CLAUDE_CODE_OAUTH_TOKEN="$(tr -d "\\r\\n" < "$HOME/Projects/credentials/shared/claude-code-oauth-token.txt")"; fi; '
         )
@@ -12205,8 +12206,8 @@ def _peer_ssh_cmd(peer: str, remote_cmd: str) -> list[str]:
         project = os.environ.get("BOARD_OPS_PROJECT", "impulsearc-ops").strip() or "impulsearc-ops"
         zone = os.environ.get("BOARD_OPS_ZONE", "us-west1-a").strip() or "us-west1-a"
         ops_user = os.environ.get("BOARD_OPS_USER", "bkazez").strip() or "bkazez"
-        ctl_path = "/tmp/bssh-%C"
-        # Run directly via sudo -H -u bkazez env (no login shell rc stdout noise on JSONL stream).
+        # Run directly via sudo -H -u bkazez env (no login shell rc stdout noise on JSONL stream;
+        # avoid ControlPersist because its background mux inherits subprocess stdout/stderr pipes).
         sudo_cmd = (
             f"sudo -H -u {shlex.quote(ops_user)} env HOME=/srv/ops-home "
             f"PATH=/srv/ops-home/.local/bin:/srv/ops-home/bin:/usr/local/bin:/usr/bin:/bin "
@@ -12221,9 +12222,7 @@ def _peer_ssh_cmd(peer: str, remote_cmd: str) -> list[str]:
             "--",
             "-o", "ConnectTimeout=8",
             "-o", "BatchMode=yes",
-            "-o", "ControlMaster=auto",
-            "-o", f"ControlPath={ctl_path}",
-            "-o", "ControlPersist=300",
+            "-o", "ControlMaster=no",
         ]
     return ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", peer, remote_cmd]
 
