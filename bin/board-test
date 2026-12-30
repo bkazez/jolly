@@ -2842,6 +2842,45 @@ def test_scripts(stmp):
 
 
 # End-to-end bidirectional tests: AC-laptop --host auto overflow + battery refusal, board tidy-tmux, and direnv-safe worker spawn
+    # Repo instruction discovery (#8086 / Order #296): discovers root & nested AGENTS.md/CLAUDE.md
+    # inside git repos (skipping node_modules/.git/non-git parent dirs) and surfaces nested files in SessionStart.
+    ri_parent = Path(stmp) / "ri-parent"
+    ri_repo = ri_parent / "sample-repo"
+    (ri_repo / ".git").mkdir(parents=True)
+    (ri_repo / "AGENTS.md").write_text("# Root rules\n")
+    (ri_repo / "research").mkdir()
+    (ri_repo / "research" / "AGENTS.md").write_text("# Research rules\n")
+    (ri_repo / "shopping").mkdir()
+    (ri_repo / "shopping" / "CLAUDE.md").write_text("# Shopping rules\n")
+    (ri_repo / "node_modules" / "pkg").mkdir(parents=True)
+    (ri_repo / "node_modules" / "pkg" / "AGENTS.md").write_text("# Ignored\n")
+    ri_found = bmod.discover_repo_instruction_files(ri_repo)
+    ri_from_sub = bmod.discover_repo_instruction_files(ri_repo / "research")
+    ri_outside = bmod.discover_repo_instruction_files(ri_parent)
+    ri_spawn_dir = bmod.format_repo_instructions_directive(ri_repo, nested_only=False)
+    ri_nested_dir = bmod.format_repo_instructions_directive(ri_repo, nested_only=True)
+    ri_root_only_repo = ri_parent / "root-only"
+    (ri_root_only_repo / ".git").mkdir(parents=True)
+    (ri_root_only_repo / "AGENTS.md").write_text("# Root only\n")
+    ri_nested_empty = bmod.format_repo_instructions_directive(ri_root_only_repo, nested_only=True)
+    hook_res = run(
+        {**os.environ, "BOARD_DB": str(Path(stmp) / "ri-hook.db"), "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1"},
+        "hook", "--event", "SessionStart",
+        stdin=json.dumps({"hook_event_name": "SessionStart", "cwd": str(ri_repo), "session_id": "ri-test-sess"}),
+    )
+    check(
+        "discover_repo_instruction_files & SessionStart hook surface root + nested AGENTS.md/CLAUDE.md and skip ignored/non-git dirs (#8086)",
+        ri_found == ["AGENTS.md", "research/AGENTS.md", "shopping/CLAUDE.md"]
+        and ri_from_sub == ri_found
+        and ri_outside == []
+        and "research/AGENTS.md" in ri_spawn_dir and "AGENTS.md" in ri_spawn_dir
+        and "research/AGENTS.md" in ri_nested_dir and "shopping/CLAUDE.md" in ri_nested_dir
+        and ri_nested_empty == ""
+        and "research/AGENTS.md" in hook_res.stdout,
+        json.dumps({"found": ri_found, "sub": ri_from_sub, "out": ri_outside, "nested_empty": ri_nested_empty, "hook": hook_res.stdout[:240]}),
+    )
+
+
 def test_overflow(atmp):
     bmod = load_board_module()
     env = board_env(atmp)

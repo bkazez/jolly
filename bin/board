@@ -8390,6 +8390,84 @@ def maybe_auto_resume_network_workers(
         return None
 
 
+_INSTRUCTION_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "build", "_site", ".venv", "venv", "vendor",
+    "dist", "target", ".next", ".cache", "Media", "DerivedData", "Pods",
+    "tmp", ".turbo", "__pycache__", ".pytest_cache",
+})
+
+
+def _git_repo_root_fast(target_dir: str | Path) -> Path | None:
+    """Walk up from `target_dir` to find enclosing `.git` dir/file without spawning git."""
+    try:
+        cur = Path(target_dir).expanduser().resolve()
+    except OSError:
+        return None
+    if cur.is_file():
+        cur = cur.parent
+    for p in (cur, *cur.parents):
+        if (p / ".git").exists():
+            return p
+    return None
+
+
+def discover_repo_instruction_files(target_dir: str | Path, *, max_depth: int = 3, limit: int = 16) -> list[str]:
+    """Return repo-relative paths of root and nested AGENTS.md/CLAUDE.md files inside a git repo."""
+    root = _git_repo_root_fast(target_dir)
+    if root is None or not root.is_dir():
+        return []
+    found: list[str] = []
+    # Breadth-first up to `max_depth` directories below repo root (root = depth 0).
+    queue: list[tuple[Path, int]] = [(root, 0)]
+    while queue and len(found) < limit:
+        cur, depth = queue.pop(0)
+        try:
+            entries = sorted(cur.iterdir(), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        subdirs: list[Path] = []
+        for entry in entries:
+            name = entry.name
+            if name in ("AGENTS.md", "CLAUDE.md") and entry.is_file():
+                rel = entry.relative_to(root).as_posix()
+                found.append(rel)
+                if len(found) >= limit:
+                    break
+            elif depth < max_depth and entry.is_dir() and not entry.is_symlink():
+                if name in _INSTRUCTION_SKIP_DIRS or name.startswith("."):
+                    continue
+                subdirs.append(entry)
+        for sd in subdirs:
+            queue.append((sd, depth + 1))
+    # Root files first (AGENTS.md before CLAUDE.md), then nested files sorted alphabetically.
+    found.sort(key=lambda r: (0 if "/" not in r else 1, 0 if r.endswith("AGENTS.md") else 1, r.lower()))
+    return found[:limit]
+
+
+def format_repo_instructions_directive(target_dir: str | Path, *, nested_only: bool = False) -> str:
+    """Build a mandatory read-first directive listing root and/or nested AGENTS.md/CLAUDE.md files."""
+    files = discover_repo_instruction_files(target_dir)
+    if not files:
+        return ""
+    if nested_only:
+        nested = [f for f in files if "/" in f]
+        if not nested:
+            return ""
+        root = _git_repo_root_fast(target_dir)
+        repo_lbl = root.name if root else Path(target_dir).name
+        return (
+            f"[PROJECT INSTRUCTIONS] Nested repository instruction file(s) exist in {repo_lbl}: "
+            f"{', '.join(nested)}. Read every applicable AGENTS.md/CLAUDE.md BEFORE planning, answering, or editing."
+        )
+    root = _git_repo_root_fast(target_dir)
+    repo_lbl = root.name if root else Path(target_dir).name
+    return (
+        f"[PROJECT INSTRUCTIONS — READ FIRST] Before planning, answering, or editing in {repo_lbl}, "
+        f"read EVERY instruction file in this repository: {', '.join(files)}. "
+        "Follow their workflows, research-first rules, locks, and gates strictly."
+    )
+
+
 def spawn_tmux_worker(
     conn: sqlite3.Connection, *, name: str, directory: str = "", worktree_branch: str = "",
     order_id: int | None = None, tool: str | None = "agy", prompt: str = "", prompt_file: str = "",
@@ -8513,8 +8591,12 @@ def spawn_tmux_worker(
             max_idle_sec=max_idle_sec,
         )
 
-    def _build_full_prompt(*, fallback_note: str = "") -> str:
+    def _build_full_prompt(*, fallback_note: str = "", target_dir: str | Path = "") -> str:
         parts = []
+        if target_dir:
+            repo_dir_note = format_repo_instructions_directive(target_dir, nested_only=False)
+            if repo_dir_note:
+                parts.append(repo_dir_note)
         if fallback_note:
             parts.append(fallback_note)
         if order_id is not None:
@@ -8544,7 +8626,7 @@ def spawn_tmux_worker(
     # Reuse the original live idle worker directly when headroom & cache fit.
     if resume_decision and resume_decision["action"] == "reuse_live" and prior_worker:
         live_cwd = str((inspected_live_worker or {}).get("cwd") or prior_dir or raw_dir)
-        full_prompt = _build_full_prompt()
+        full_prompt = _build_full_prompt(target_dir=live_cwd)
         if full_prompt:
             send_to_tmux_worker(prior_worker, full_prompt)
         if order_id is not None:
@@ -8651,7 +8733,7 @@ def spawn_tmux_worker(
             elif resume_order is not None:
                 fallback_note = f"Prior context ({ref_lbl}): no saved conversation/session ID found; spawned fresh."
 
-    full_prompt = _build_full_prompt(fallback_note=fallback_note)
+    full_prompt = _build_full_prompt(fallback_note=fallback_note, target_dir=work_dir)
     if short == "overlord" and full_prompt:
         with contextlib.suppress(Exception):
             watchdog.save_overlord_handoff(full_prompt)
@@ -11545,6 +11627,10 @@ def cmd_hook(args) -> int:
                 if (parent_ben := format_parent_ben_sot(conn, session_id)):
                     notices.insert(0, parent_ben)
             if event == "SessionStart":
+                if cwd:
+                    repo_nested_note = format_repo_instructions_directive(cwd, nested_only=True)
+                    if repo_nested_note:
+                        notices.insert(0, repo_nested_note)
                 with contextlib.suppress(sqlite3.Error):
                     if (plate_notice := attention.format_session_plate_hook(conn)):
                         notices.append(plate_notice)
