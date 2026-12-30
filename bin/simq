@@ -1630,6 +1630,17 @@ def base_priority(job, now=None):
     return base
 
 
+def _waited_seconds(job, now):
+    """Actual seconds JOB spent waiting (excluding time already spent running)."""
+    enqueued = job.get("enqueued")
+    if enqueued is None:
+        return 0.0
+    ran = float(job.get("run_sec") or 0.0)
+    if job.get("state") == "running" and job.get("started") is not None:
+        ran += max(0.0, now - float(job["started"]))
+    return max(0.0, now - float(enqueued) - ran)
+
+
 def rank(job, now=None):
     """Priority tuple (effective_priority_level, focus_flag).
     Approaching/critical deadlines elevate effective priority (overdue/critical -> urgent,
@@ -1640,7 +1651,7 @@ def rank(job, now=None):
     focus = 1 if job.get("focus") else 0
     prio = base_priority(job, now=now_ts)
     if job.get("state") == "waiting" and job.get("enqueued") is not None:
-        waited = max(0.0, now_ts - float(job["enqueued"]))
+        waited = _waited_seconds(job, now_ts)
         if prio < PRIORITIES["high"]:
             steps = int(waited // (PRIORITY_AGE_MINUTES * 60))
             if steps > 0:
@@ -1659,7 +1670,7 @@ def aging_note(job, now=None):
     eff, focus = rank(job, now=now_ts)
     if eff > base:
         return f"aged->{PRIORITY_NAMES.get(eff, str(eff))}"
-    waited = max(0.0, now_ts - float(job["enqueued"]))
+    waited = _waited_seconds(job, now_ts)
     if not focus and waited >= FOCUS_HEAD_START_MINUTES * 60:
         return "aged>focus"
     return ""
@@ -1673,9 +1684,17 @@ def sjf_score(job, now=None):
     long nor non-focus jobs ever starve."""
     now = time.time() if now is None else now
     est = float(job.get("est_sec") or (TIMEOUT_MINUTES * 60))
-    waited = max(0.0, now - float(job.get("enqueued") or now))
+    waited = _waited_seconds(job, now)
     focus_bonus = FOCUS_BONUS_SEC if job.get("focus") else 0.0
     return est - focus_bonus - AGING_FACTOR * waited
+
+
+def _in_line_sort_key(job, now):
+    prio, _focus = rank(job, now=now)
+    dm = _deadline_info(job, now=now)
+    band = dm["simq_band"] if dm else 0
+    due_ts = dm["due_ts"] if (dm and dm["due_ts"] is not None) else float("inf")
+    return (-prio, -band, due_ts, sjf_score(job, now), job["id"])
 
 
 def in_line(everyone, now=None):
@@ -1683,15 +1702,7 @@ def in_line(everyone, now=None):
     and bounded cross-tier wait aging), deadline urgency band + Earliest-Deadline-First,
     SJF score (with bounded focus head start and wait aging), then ID."""
     now = time.time() if now is None else now
-
-    def sort_key(j):
-        prio, _focus = rank(j, now=now)
-        dm = _deadline_info(j, now=now)
-        band = dm["simq_band"] if dm else 0
-        due_ts = dm["due_ts"] if (dm and dm["due_ts"] is not None) else float("inf")
-        return (-prio, -band, due_ts, sjf_score(j, now), j["id"])
-
-    return sorted((j for j in everyone if j["state"] == "waiting"), key=sort_key)
+    return sorted((j for j in everyone if j["state"] == "waiting"), key=lambda j: _in_line_sort_key(j, now))
 
 
 CALM_IDLE = 50.0          # per cent of the CPU a calm job needs free
@@ -1762,6 +1773,8 @@ def preempt_candidate(job, running, place, reason="", now=None):
     my_band = my_dm["simq_band"] if my_dm else 0
     my_due = my_dm["due_ts"] if (my_dm and my_dm["due_ts"] is not None) else float("inf")
 
+    my_key = _in_line_sort_key({**job, "state": "waiting"}, now_ts)
+
     def can_preempt(other):
         if other.get("yield") or other.get("calm") or other.get("held"):
             return False
@@ -1771,11 +1784,13 @@ def preempt_candidate(job, running, place, reason="", now=None):
         o_due = o_dm["due_ts"] if (o_dm and o_dm["due_ts"] is not None) else float("inf")
         if o_due <= my_due and o_band >= my_band and o_due < float("inf"):
             return False
-        if o_prio < my_prio:
-            return True
-        if my_band >= 2 and o_prio == my_prio and o_band == 0:
-            return True
-        return False
+        allowed = (o_prio < my_prio) or (my_band >= 2 and o_prio == my_prio and o_band == 0)
+        if not allowed:
+            return False
+        # Never preempt a job that would immediately sort ahead of JOB in `in_line` after stepping aside.
+        ran_now = max(0.0, now_ts - float(other["started"])) if other.get("started") is not None else 0.0
+        after_yield = {**other, "state": "waiting", "run_sec": float(other.get("run_sec") or 0.0) + ran_now}
+        return _in_line_sort_key(after_yield, now_ts) > my_key
 
     lower = [j for j in running if can_preempt(j)]
     return max(lower, key=lambda j: j["started"]) if lower else None
@@ -2069,6 +2084,8 @@ def run_in_slot(job, path, argv, timeout, run_limit):
             with locked():
                 ended(job)
                 heed_priority(job, path)
+                if job.get("started") is not None:
+                    job["run_sec"] = round(float(job.get("run_sec") or 0.0) + max(0.0, time.time() - float(job["started"])), 3)
                 job["state"] = "waiting"
                 job.pop("started", None)
                 job.pop("pgid", None)

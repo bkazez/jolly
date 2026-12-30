@@ -598,6 +598,22 @@ check("wait-time aging never preempts an already-running peer job",
       simq.preempt_candidate(very_aged_norm, [run_peer_norm], 0, "load 21 >= cap 20", now=t_starve) is None
       and simq.preempt_candidate(very_aged_low, [run_peer_norm], 0, "load 21 >= cap 20", now=t_starve) is None)
 
+# Preemption livelock guard: never preempt a job that would immediately sort ahead of the preemptor in_line(),
+# and do not count running time as waiting time when a job steps aside.
+fresh_high_preempt = {"id": 720, "priority": "high", "focus": False, "state": "waiting", "enqueued": t_starve - 10, "est_sec": 1800}
+fresh_urgent_preempt = {"id": 721, "priority": "urgent", "focus": False, "state": "waiting", "enqueued": t_starve - 10, "est_sec": 1800}
+run_truly_aged_norm = {"id": 722, "priority": "normal", "focus": False, "state": "running", "enqueued": t_starve - 25 * 60, "started": t_starve - 60, "est_sec": 1800}
+run_long_no_wait_norm = {"id": 723, "priority": "normal", "focus": False, "state": "running", "enqueued": t_starve - 50 * 60, "started": t_starve - 49 * 60, "est_sec": 1800}
+yielded_long_no_wait = {**run_long_no_wait_norm, "state": "waiting", "run_sec": 49 * 60}
+yielded_long_no_wait.pop("started")
+check("fresh high never preempts a running job that truly aged into high (prevents yield/restart livelock)",
+      simq.preempt_candidate(fresh_high_preempt, [run_truly_aged_norm], 0, "cpu 90% >= 80% cap", now=t_starve) is None
+      and simq.preempt_candidate(fresh_urgent_preempt, [run_truly_aged_norm], 0, "cpu 90% >= 80% cap", now=t_starve) == run_truly_aged_norm)
+check("running time is excluded from wait aging so a long-running normal job stays behind high after yielding",
+      simq.preempt_candidate(fresh_high_preempt, [run_long_no_wait_norm], 0, "cpu 90% >= 80% cap", now=t_starve) == run_long_no_wait_norm
+      and simq.rank(yielded_long_no_wait, now=t_starve)[0] == simq.PRIORITIES["normal"]
+      and [j["id"] for j in simq.in_line([fresh_high_preempt, yielded_long_no_wait], now=t_starve)] == [720, 723])
+
 # (d) Compact aging display in describe() and `simq ls` / `simq ls --json`
 check("describe and aging_note show compact aging badges only when a waiting job rose (zero clutter on fresh/running)",
       simq.aging_note(fresh_bg_short, now=t_starve) == ""
@@ -815,7 +831,7 @@ with sandbox() as d:
     env = {k: v for k, v in os.environ.items() if k not in ("SIMQ_JOB", "SIMQ")}
     env.update(SIMQ_DIR=str(d), SIMQ_TEST_PLATFORM="linux", SIMQ_TEST_CPUS="64", SIMQ_TEST_CPU_IDLE_PCT="90",
                SIMQ_TEST_LOAD_1M=str(IO_LOAD), SIMQ_TEST_ON_BATTERY="1", SIMQ_TEST_BATTERY_PCT="3",
-               SIMQ_STAGGER_SEC="0.1", SIMQ_DISK_MIN_GB="0", SIMQ_LOCK_STALE_SEC="2", SIMQ_NO_REEXEC="1",
+               SIMQ_STAGGER_SEC="0.1", SIMQ_DISK_MIN_GB="0", SIMQ_LOCK_STALE_SEC="10", SIMQ_NO_REEXEC="1",
                SIMQ_SKIP_CNO_CHECK="1")
     N = 12
     t0 = time.time()
