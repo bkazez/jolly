@@ -1127,7 +1127,7 @@ public final class DriveController: ObservableObject {
 
                     case .unrecognized:
                         try? audioSession.activateForHighFidelityMusic()
-                        _ = await speech.speak("Say your reply, skip, or dismiss.")
+                        await speech.playSoftChime(.ready)
                         await sleepCalmBeat(0.15)
                         continue listenLoop
 
@@ -1346,7 +1346,6 @@ public final class DriveController: ObservableObject {
                 }
                 jumpStraightToListening = false
                 activeHighlightLabel = nil
-                let labelList = group.labels.joined(separator: ", ")
                 state = .listening(itemTitle: item.title, labels: group.labels, isAudio: true, liveTranscript: "")
 
                 var noSpeechAttempts = 0
@@ -1371,11 +1370,11 @@ public final class DriveController: ObservableObject {
                         }
 
                     case .noSpeech:
-                        // NEVER auto-skip on empty STT (#7796)!
+                        // NEVER auto-skip or scold on empty STT (#7796, #8428).
                         noSpeechAttempts += 1
                         if noSpeechAttempts == 1 {
                             try? audioSession.activateForHighFidelityMusic()
-                            _ = await speech.speak("Say \(labelList), replay, or tap below.")
+                            await speech.playSoftChime(.ready)
                             await sleepCalmBeat(0.15)
                             continue verdictLoop
                         }
@@ -1432,7 +1431,7 @@ public final class DriveController: ObservableObject {
 
                         case .unrecognized:
                             try? audioSession.activateForHighFidelityMusic()
-                            _ = await speech.speak("I didn't catch that. Say \(labelList), replay, or skip.")
+                            await speech.playSoftChime(.ready)
                             await sleepCalmBeat(0.15)
                             continue verdictLoop
 
@@ -1544,8 +1543,7 @@ public final class DriveController: ObservableObject {
                 await sleepCalmBeat(config.optionBeatSeconds)
 
                 state = .listening(itemTitle: item.title, labels: [], isAudio: true, liveTranscript: "")
-                // Clear, natural wording — never "give feedback" (#7624).
-                _ = await speakForTurn("How does it sound? Say approved, replay, or just tell me what you hear.", allowForegroundBargeIn: true)
+                _ = await speakForTurn("How does it sound?", allowForegroundBargeIn: true)
 
                 if let action = consumePendingManualAction() {
                     switch await handleSingleAudioManualAction(action, item: item) {
@@ -1587,11 +1585,11 @@ public final class DriveController: ObservableObject {
                     }
 
                 case .noSpeech:
-                    // NEVER auto-skip on empty STT (#7796)!
+                    // NEVER auto-skip or scold on empty STT (#7796, #8428).
                     noSpeechAttempts += 1
                     if noSpeechAttempts == 1 {
                         try? audioSession.activateForHighFidelityMusic()
-                        _ = await speech.speak("Say approved, replay, or tap below.")
+                        await speech.playSoftChime(.ready)
                         await sleepCalmBeat(0.15)
                         continue verdictLoop
                     }
@@ -1637,7 +1635,7 @@ public final class DriveController: ObservableObject {
                         break verdictLoop
                     case .unrecognized:
                         try? audioSession.activateForHighFidelityMusic()
-                        _ = await speech.speak("I didn't catch that. Say approved, replay, or skip.")
+                        await speech.playSoftChime(.ready)
                         await sleepCalmBeat(0.15)
                         continue verdictLoop
                     case .approve, .feedback, .pick, .noPreference:

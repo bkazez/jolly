@@ -10253,6 +10253,62 @@ def create_mix_ci_feedback_post(
     return row, True
 
 
+def trigger_bg_continuo_mark_done(
+    source_ids: list[str] | set[str] | None = None,
+    item_ids: list[int] | set[int] | None = None,
+) -> None:
+    """Immediately mark matching continuo.fm review items done in a background thread."""
+    if os.environ.get("BOARD_NO_CONTINUO") == "1":
+        return
+    if not continuo_review.is_enabled():
+        return
+    sids = sorted({str(s).strip() for s in (source_ids or []) if str(s or "").strip()})
+    iids = sorted({int(i) for i in (item_ids or []) if i})
+    if not sids and not iids:
+        return
+
+    def _run():
+        cfg = continuo_review.load_config()
+        for sid in sids:
+            with contextlib.suppress(Exception):
+                continuo_review.mark_source_done(sid, cfg=cfg, timeout=15.0)
+        for iid in iids:
+            with contextlib.suppress(Exception):
+                continuo_review.mark_item_done(iid, cfg=cfg, timeout=15.0)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _continuo_source_ids_for_thread(
+    conn: sqlite3.Connection,
+    *,
+    parent_id: int | None = None,
+    thread_id: int | None = None,
+    up_to_id: int | None = None,
+) -> set[str]:
+    sids: set[str] = set()
+    if parent_id:
+        with contextlib.suppress(TypeError, ValueError):
+            sids.add(f"board:post:{int(parent_id)}")
+    if thread_id:
+        try:
+            if up_to_id:
+                rows = conn.execute(
+                    "SELECT DISTINCT a.post_id FROM attachments a JOIN posts p ON p.id = a.post_id WHERE p.thread_id = ? AND p.id <= ?",
+                    (int(thread_id), int(up_to_id)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT DISTINCT a.post_id FROM attachments a JOIN posts p ON p.id = a.post_id WHERE p.thread_id = ?",
+                    (int(thread_id),),
+                ).fetchall()
+            for r in rows:
+                sids.add(f"board:post:{int(r['post_id'])}")
+        except sqlite3.OperationalError:
+            pass
+    return sids
+
+
 def trigger_bg_continuo_review_sync(post_id: int) -> None:
     if os.environ.get("BOARD_NO_CONTINUO") == "1":
         return
@@ -14397,6 +14453,20 @@ def cmd_serve(args) -> int:
                     src_in = str(data.get("source") or "web").strip() or "web"
                     with contextlib.closing(connect()) as c:
                         rs = attention.update_read_state(c, watermarks=wms or None, item_keys=keys or None, source=src_in)
+                    if keys:
+                        done_sids: set[str] = set()
+                        done_iids: set[int] = set()
+                        for k in keys:
+                            if k.startswith("audio-heard:post:"):
+                                with contextlib.suppress(ValueError):
+                                    done_sids.add(f"board:post:{int(k.split(':')[-1])}")
+                            elif k.startswith("audio-heard:cnt-rv-"):
+                                with contextlib.suppress(ValueError):
+                                    done_iids.add(int(k[len("audio-heard:cnt-rv-"):]))
+                            elif k.startswith("audio-heard:board:post:") or k.startswith("audio-heard:mix-ci:"):
+                                done_sids.add(k[len("audio-heard:"):])
+                        if done_sids or done_iids:
+                            trigger_bg_continuo_mark_done(done_sids, done_iids)
                     self.send_bytes(200, "application/json", json.dumps({"ok": True, "version": db_version_token(), **rs}).encode())
                 except (ValueError, TypeError) as exc:
                     self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
@@ -14508,12 +14578,23 @@ def cmd_serve(args) -> int:
                             reply_post_id=row["id"],
                             body=body_in,
                         )
+                        done_sids = _continuo_source_ids_for_thread(
+                            conn,
+                            parent_id=data.get("reply"),
+                            thread_id=row["thread_id"],
+                            up_to_id=row["id"],
+                        )
                         for r_it in resolved_atts:
                             if r_it.get("source_system") == "continuo.fm":
                                 threading.Thread(
                                     target=lambda it=r_it, ans=body_in: attention.push_resolution_to_continuo(it, answer=ans, action="resolve"),
                                     daemon=True,
                                 ).start()
+                            subj = str(r_it.get("subject_key") or "")
+                            if subj.startswith(("board:post:", "mix-ci:")):
+                                done_sids.add(subj)
+                        if done_sids:
+                            trigger_bg_continuo_mark_done(done_sids)
                     else:
                         with contextlib.suppress(PermissionError, ValueError):
                             attention.open_from_post(conn, row)
@@ -14589,6 +14670,12 @@ def cmd_serve(args) -> int:
                             conn, auid, actor=actor_in, answer=answer_txt, choice=choice_txt, resolution=res_meta,
                         )
                         pushed_uids = set()
+                        done_sids: set[str] = set()
+                        if post_id_ref:
+                            done_sids.add(f"board:post:{int(post_id_ref)}")
+                        subj_k = str(item.get("subject_key") or "")
+                        if subj_k.startswith(("board:post:", "mix-ci:")):
+                            done_sids.add(subj_k)
                         if item.get("source_system") == "continuo.fm":
                             pushed_uids.add(item["uid"])
                             threading.Thread(
@@ -14606,6 +14693,11 @@ def cmd_serve(args) -> int:
                                         target=lambda it=r_it, ans=answer_txt, ch=choice_txt: attention.push_resolution_to_continuo(it, answer=ans, choice=ch, action="resolve"),
                                         daemon=True,
                                     ).start()
+                                r_subj = str(r_it.get("subject_key") or "")
+                                if r_subj.startswith(("board:post:", "mix-ci:")):
+                                    done_sids.add(r_subj)
+                        if done_sids:
+                            trigger_bg_continuo_mark_done(done_sids)
                     except PermissionError as exc:
                         self.send_bytes(403, "application/json", json.dumps({"error": str(exc)}).encode())
                         return
@@ -14631,6 +14723,14 @@ def cmd_serve(args) -> int:
                                 target=lambda it=item, rsn=reason_in: attention.push_resolution_to_continuo(it, answer=rsn, action="withdraw"),
                                 daemon=True,
                             ).start()
+                        done_sids_d: set[str] = set()
+                        if linked_pid > 0:
+                            done_sids_d.add(f"board:post:{int(linked_pid)}")
+                        subj_d = str(item.get("subject_key") or "")
+                        if subj_d.startswith(("board:post:", "mix-ci:")):
+                            done_sids_d.add(subj_d)
+                        if done_sids_d:
+                            trigger_bg_continuo_mark_done(done_sids_d)
                     except PermissionError as exc:
                         self.send_bytes(403, "application/json", json.dumps({"error": str(exc)}).encode())
                         return
@@ -14653,6 +14753,9 @@ def cmd_serve(args) -> int:
                         conn.execute("UPDATE posts SET status = ?, updated_at = ? WHERE thread_id = ?", (st, now_utc(), tid))
                     if st in ("resolved", "archived"):
                         attention.resolve_for_thread(conn, tid, actor=USER, reason=st)
+                        done_sids_s = _continuo_source_ids_for_thread(conn, thread_id=tid)
+                        if done_sids_s:
+                            trigger_bg_continuo_mark_done(done_sids_s)
                     refresh_html_snapshot(conn)
                     trigger_bg_sync()
                     self.send_bytes(200, "application/json", json.dumps({"ok": True, "thread_id": tid, "status": st}).encode())
@@ -14691,7 +14794,9 @@ def cmd_serve(args) -> int:
                     refresh_html_snapshot(conn)
                     trigger_bg_sync()
                     if continuo_review.is_enabled():
-                        def _bg_cont_approve(s=slug, mk=mix_key, ap=approved):
+                        all_approved_now = bool(approved and mix_ci.project_sentinels_all_approved(conn, slug))
+
+                        def _bg_cont_approve(s=slug, mk=mix_key, ap=approved, mark_ci_done=all_approved_now):
                             with contextlib.suppress(Exception):
                                 cfg = continuo_review.load_config()
                                 continuo_review._http_json(
@@ -14701,6 +14806,8 @@ def cmd_serve(args) -> int:
                                     payload={"approved": ap},
                                     timeout=15.0,
                                 )
+                                if mark_ci_done:
+                                    continuo_review.mark_source_done(f"mix-ci:{s}", cfg=cfg, timeout=15.0)
                         threading.Thread(target=_bg_cont_approve, daemon=True).start()
                     self.send_bytes(200, "application/json", json.dumps({"ok": True, "sentinel": sent, "ci": _build_ci_state(conn)}).encode())
                 elif path_only == "/api/ci/promote":

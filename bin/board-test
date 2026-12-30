@@ -2165,13 +2165,16 @@ def test_dictation(tmp):
           and dmod._clean_words("  Yes.  ") == "Yes."
           and dmod._clean_words("check  cno\nmix") == "check cno mix")
 
-    # Bidirectional audio level checks: digital silence -> silent-mic; quiet -42dB fMP4 -> boosted & transcribed
+    # Bidirectional audio level checks: digital silence -> silent-mic; quiet -24dB and whispered -68dB -> boosted & transcribed
     fmp4_sil = dtmp_p / "sil.mp4"
     fmp4_quiet = dtmp_p / "quiet.mp4"
+    wav_whisper = dtmp_p / "whisper_m68.wav"
     subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
                     "-t", "1.5", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", str(fmp4_sil)], check=True)
     subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5",
                     "-af", "volume=-24dB", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", str(fmp4_quiet)], check=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=2800:sample_rate=16000:duration=1.5",
+                    "-af", "volume=-50dB", "-c:a", "pcm_s16le", str(wav_whisper)], check=True)
 
     orig_instead = dmod.INSTEAD
     orig_env_cmd = os.environ.pop("TRANSCRIBE_CMD", None)
@@ -2189,12 +2192,15 @@ def test_dictation(tmp):
         w_empty, st_empty = dmod.dictated_detail(b"", "", "Projects: agent-ops.")
         w_sil, st_sil = dmod.dictated_detail(fmp4_sil.read_bytes(), "", "Projects: agent-ops.")
         w_quiet, st_quiet = dmod.dictated_detail(fmp4_quiet.read_bytes(), "", "Projects: agent-ops.")
-        check("dictation.dictated_detail detects too-short and silent-mic without invoking whisper, and boosts quiet -42dB fMP4",
+        w_whisp, st_whisp = dmod.dictated_detail(wav_whisper.read_bytes(), "audio/wav", "Projects: agent-ops.")
+        check("dictation.dictated_detail rejects silence, boosts -24dB fMP4, and boosts -68dB whispered WAV instead of silent-mic",
               (w_empty, st_empty) == ("", "too-short")
               and (w_sil, st_sil) == ("", "silent-mic")
               and (w_quiet, st_quiet) == ("recovered quiet speech", "ok")
-              and len(seen_calls) == 1 and seen_calls[0][0] == "16k_norm.wav" and seen_calls[0][1] > -10.0,
-              json.dumps({"empty": (w_empty, st_empty), "sil": (w_sil, st_sil), "quiet": (w_quiet, st_quiet), "calls": seen_calls}))
+              and (w_whisp, st_whisp) == ("recovered quiet speech", "ok")
+              and len(seen_calls) == 2 and seen_calls[0][0] == "16k_norm.wav" and seen_calls[0][1] > -10.0
+              and seen_calls[1][0] == "16k_norm.wav" and seen_calls[1][1] > -30.0,
+              json.dumps({"empty": (w_empty, st_empty), "sil": (w_sil, st_sil), "quiet": (w_quiet, st_quiet), "whisp": (w_whisp, st_whisp), "calls": seen_calls}))
     finally:
         dmod._transcribe_wav = orig_transcribe
         dmod.INSTEAD = orig_instead
@@ -11151,6 +11157,123 @@ def test_auto_project_room(tmp):
           {"order_room": o_mix["room"], "post_ch": mix_post_ch})
 
 
+def test_continuo_two_way_sync(tmp):
+    """Order #326: listening, voting, replying, dismissing, or approving on board clears continuo.fm immediately."""
+    import http.server
+    import threading
+    sys.path.insert(0, str(BOARD.parent.parent / "lib"))
+    import continuo_review as crmod
+
+    env = board_env(tmp)
+    db_path = Path(env["BOARD_DB"])
+
+    # Start a tiny mock continuo.fm server capturing dismiss-by-source & PATCH calls.
+    calls = []
+    pending_items = [
+        {"id": 101, "source_id": "board:post:1", "status": "pending"},
+        {"id": 102, "source_id": "board:post:2", "status": "pending"},
+        {"id": 103, "source_id": "mix-ci:laurens", "status": "pending"},
+    ]
+
+    class MockContinuo(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/api/v1/review/items"):
+                out = [it for it in pending_items if it["status"] == "pending"]
+                raw = json.dumps({"items": out}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode() or "{}")
+            calls.append(("POST", self.path, body))
+            if self.path == "/api/v1/review/items/dismiss-by-source":
+                sid = body.get("source_id")
+                for it in pending_items:
+                    if it["source_id"] == sid:
+                        it["status"] = body.get("status", "done")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true,"matched":1}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def do_PATCH(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode() or "{}")
+            calls.append(("PATCH", self.path, body))
+            for it in pending_items:
+                if self.path == f"/api/v1/review/items/{it['id']}":
+                    it["status"] = body.get("status", "done")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockContinuo)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        mock_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        cfg = {"url": mock_url, "token": "test-tok", "webhook_url": "", "webhook_secret": ""}
+
+        # Seed two board posts + attention items + read_items in a real board DB.
+        run(env, "create", "continuo-mix", "Audio tests")
+        p1 = json.loads(run(env, "post", "-b", "continuo-mix", "--from", "agent", "--to", "ben", "--review", "Audio test 1", "--json").stdout)
+        p2 = json.loads(run(env, "post", "-b", "continuo-mix", "--from", "agent", "--to", "ben", "--review", "Audio test 2", "--json").stdout)
+        pending_items[0]["source_id"] = f"board:post:{p1['id']}"
+        pending_items[1]["source_id"] = f"board:post:{p2['id']}"
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        # Before hearing or answering, both posts are pending.
+        check("is_post_still_pending true before listen/answer",
+              crmod.is_post_still_pending(conn, p1["id"]) and crmod.is_post_still_pending(conn, p2["id"]))
+
+        # 1. Recording audio-heard:post:<p1> clears p1 immediately in is_post_still_pending.
+        conn.execute(
+            "INSERT INTO read_items (item_key, read_at, source) VALUES (?, '2026-12-30T18:00:00Z', 'web-audio')",
+            (f"audio-heard:post:{p1['id']}",),
+        )
+        # 2. Answering cnt-rv-103 in attention_items clears mix-ci:laurens in reconcile_done.
+        conn.execute(
+            """INSERT INTO attention_items (uid, source_system, source_ref, kind, status, priority, title, owner, subject_key, created_at, updated_at)
+               VALUES ('cnt-rv-103', 'continuo.fm', 'rv-103', 'mix_sentinel', 'answered', 'normal', 'Laurens', 'mix-ci', 'mix-ci:laurens', '2026-12-30T18:00:00Z', '2026-12-30T18:01:00Z')""",
+        )
+        conn.commit()
+
+        check("audio-heard read_items clears post in is_post_still_pending while unheard p2 stays pending",
+              not crmod.is_post_still_pending(conn, p1["id"]) and crmod.is_post_still_pending(conn, p2["id"]))
+
+        rec = crmod.reconcile_done(conn, cfg=cfg)
+        reconciled_ids = {x["item_id"] for x in rec["reconciled_done"]}
+        check("reconcile_done clears heard post (101) and answered cnt-rv mix-ci (103) while leaving unanswered p2 (102) pending",
+              reconciled_ids == {101, 103} and pending_items[1]["status"] == "pending",
+              json.dumps({"rec": rec, "pending": pending_items}))
+
+        # 3. Direct mark_source_done immediately clears p2 in one POST call.
+        res_direct = crmod.mark_source_done(f"board:post:{p2['id']}", cfg=cfg)
+        check("mark_source_done clears board:post immediately via dismiss-by-source",
+              res_direct.get("ok") and pending_items[1]["status"] == "done",
+              json.dumps({"res": res_direct, "pending": pending_items}))
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -11190,6 +11313,7 @@ GROUPS = {
     "ui_readmore_327": test_ui_readmore_327,
     "ui_font_sizes_333": test_ui_font_sizes_333,
     "auto_project_room": test_auto_project_room,
+    "continuo_two_way_sync": test_continuo_two_way_sync,
 }
 
 

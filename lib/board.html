@@ -9171,12 +9171,39 @@ function paintMix(mix) {
   mix.querySelector('.mix-seek').value = 1000 * a.currentTime / a.duration;
   mix.querySelector('.mix-time').textContent = `${clock(a.currentTime)} / ${clock(a.duration)}`;
 }
+const _audioHeardSent = new Set();
+function reportAudioHeard(mix, audioEl) {
+  if (!LIVE || !mix || !audioEl) return;
+  // Never auto-dismiss a blind A/B test just from listening — wait for the vote or reply.
+  if (mix.classList.contains('is-blind') || mix.dataset.blind === '1' || audioEl.dataset.blind === '1') return;
+  const keys = [];
+  const msgEl = mix.closest?.('.msg');
+  const rawPostId = Number(mix.dataset.postId || msgEl?.dataset.id || 0);
+  if (Number.isFinite(rawPostId) && rawPostId > 0) keys.push(`audio-heard:post:${rawPostId}`);
+  const attEl = mix.closest?.('.att-item');
+  const attUid = String(mix.dataset.attUid || attEl?.dataset.attUid || '').trim();
+  if (attUid) keys.push(`audio-heard:${attUid}`);
+  const fresh = keys.filter((k) => !_audioHeardSent.has(k));
+  if (!fresh.length) return;
+  fresh.forEach((k) => _audioHeardSent.add(k));
+  fetch('/api/read', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ item_keys: fresh, source: 'web-audio' }),
+  }).catch(() => {});
+}
+
 for (const on of ['play', 'pause', 'ended', 'timeupdate', 'seeked', 'loadedmetadata']) {
   document.addEventListener(on, (e) => {
     const mix = e.target.closest?.('.mix');
     if (mix) paintMix(mix);
     if (!e.target.matches?.('audio, video')) return;
     if (mix && e.target !== heard(mix)) return;
+    if (on === 'ended' && mix) {
+      reportAudioHeard(mix, e.target);
+    } else if (on === 'pause' && mix && e.target.currentTime >= 5 && (!e.target.duration || e.target.currentTime >= Math.min(5, e.target.duration * 0.5))) {
+      reportAudioHeard(mix, e.target);
+    }
     if (on === 'pause' || on === 'ended') {
       if (state.mediaContext && (!mix || e.target === heard(mix))) {
         recordMediaContext(e.target, { forceShow: false, playing: false });

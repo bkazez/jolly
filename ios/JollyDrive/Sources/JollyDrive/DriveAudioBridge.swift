@@ -1433,7 +1433,8 @@ public final class WhisperDriveSpeechRecognizer: DriveSpeechRecognizing {
         case .captured(let pcm16):
             guard !pcm16.isEmpty else { return .noSpeech }
             onStatus("Transcribing…")
-            let wav = DriveWAVEncoder.encodeMonoPCM16(samples: pcm16, sampleRate: 16000)
+            let normalized = DriveWAVEncoder.normalizeForWhisper(pcm16)
+            let wav = DriveWAVEncoder.encodeMonoPCM16(samples: normalized, sampleRate: 16000)
             do {
                 let result = try await boardClient.transcribe(wavData: wav)
                 if Task.isCancelled { return .cancelled }
@@ -1792,10 +1793,10 @@ final class SpeechBandFilter {
 
     init(sampleRate: Double = 16000.0) {
         // 4th-order cascaded Butterworth HPF at 300 Hz (-24 dB/oct) rejects loud 60–120 Hz
-        // car/road rumble by >40 dB so soft human vocalizations ("um") stand cleanly above floor.
+        // car/road rumble by >40 dB, while the 6500 Hz LPF preserves whisper fricatives/sibilants (2–6.5 kHz).
         self.hpf1 = Biquad.highPass(cutoffHz: 300.0, sampleRate: sampleRate)
         self.hpf2 = Biquad.highPass(cutoffHz: 300.0, sampleRate: sampleRate)
-        self.lpf = Biquad.lowPass(cutoffHz: 3400.0, sampleRate: sampleRate)
+        self.lpf = Biquad.lowPass(cutoffHz: 6500.0, sampleRate: sampleRate)
     }
 
     /// Returns RMS dBFS of `chunk` strictly inside the 300–3400 Hz human voice band.
@@ -1902,6 +1903,29 @@ public final class BargeInDetector: @unchecked Sendable {
 }
 
 public enum DriveWAVEncoder {
+    /// Peak-normalize quiet/whispered PCM16 clips before sending to Whisper so faint whispers
+    /// (-46 to -70 dBFS) arrive loud and clear without clipping loud transients.
+    public static func normalizeForWhisper(_ samples: [Int16]) -> [Int16] {
+        guard !samples.isEmpty else { return samples }
+        var peakAbs: Int32 = 0
+        for s in samples {
+            let a = abs(Int32(s))
+            if a > peakAbs { peakAbs = a }
+        }
+        guard peakAbs > 0 else { return samples }
+        let peakDb = 20.0 * log10(Double(peakAbs) / 32768.0)
+        guard peakDb >= -74.0 && peakDb < -14.0 else { return samples }
+        let gainDb = min(42.0, -6.0 - peakDb)
+        let linearGain = pow(10.0, gainDb / 20.0)
+        return samples.map { s in
+            let scaled = (Double(s) / 32768.0) * linearGain
+            // Soft-limit only above 0.85 full-scale so transients stay natural.
+            let limited = abs(scaled) <= 0.85 ? scaled : (0.85 + 0.15 * tanh((abs(scaled) - 0.85) / 0.15)) * (scaled < 0 ? -1.0 : 1.0)
+            let clamped = max(-1.0, min(1.0, limited))
+            return Int16((clamped * 32767.0).rounded())
+        }
+    }
+
     public static func encodeMonoPCM16(samples: [Int16], sampleRate: UInt32 = 16000) -> Data {
         let channels: UInt16 = 1
         let bitsPerSample: UInt16 = 16
@@ -1961,8 +1985,9 @@ final class VADCaptureState: @unchecked Sendable {
     private let bandFilter = SpeechBandFilter(sampleRate: 16000.0)
 
     private var samples: [Int16] = []
-    private var noiseFloorDb: Double = -52.0
+    private var noiseFloorDb: Double = -64.0
     private var noiseFloorInitialized = false
+    private var peakSpeechBandDb: Double = -120.0
     private var elapsedSeconds: Double = 0
     private var speechStarted = false
     private var speechStartedAtElapsed: Double = 0
@@ -2079,31 +2104,38 @@ final class VADCaptureState: @unchecked Sendable {
                 return activeChunk.contains { $0 != first }
             }()
             speechDb = (isSteadyNonDC && isLowFreqRumble) ? bandDb : (isSteadyNonDC ? bandDb : wideDb)
-        }
-
-        // Adaptive road-noise floor estimation (#8132):
-        // - During initial calibration (first 0.35s) of quiet/ambient road noise (steady frames < -16 dBFS),
-        //   adapt quickly so highway cabin noise establishes its true baseline without locking out speech.
-        // - Never let immediate loud voice (> -16 dBFS) raise the noise floor (#7950).
-        if !speechStarted && !inChimeGate {
-            if !noiseFloorInitialized && speechDb < -18.0 && elapsedSeconds <= 0.40 {
-                noiseFloorDb = min(-18.0, max(-60.0, speechDb))
-                noiseFloorInitialized = true
-            } else if speechDb < min(-18.0, noiseFloorDb + 5.5) {
-                let alpha = elapsedSeconds <= 0.50 ? 0.30 : 0.06
-                noiseFloorDb = min(-18.0, max(-60.0, noiseFloorDb * (1.0 - alpha) + speechDb * alpha))
+            if speechDb > peakSpeechBandDb {
+                peakSpeechBandDb = speechDb
             }
         }
 
-        let onsetThreshold = max(noiseFloorDb + 7.5, -45.0)
-        // Sensitive hold threshold (+4.5 dB over road-noise floor) so soft human vocalizations
-        // ("um", quiet thinking voice) keep waiting and reset the countdown (#8132)!
-        let holdThreshold = max(noiseFloorDb + 4.5, -48.5)
+        // Adaptive noise-floor estimation (supports both quiet-room whispers down to -74 dBFS
+        // and steady highway cabin rumble without locking out soft speech).
+        if !speechStarted && !inChimeGate {
+            if !noiseFloorInitialized && speechDb < -18.0 && elapsedSeconds <= 0.40 {
+                noiseFloorDb = min(-18.0, max(-74.0, speechDb))
+                noiseFloorInitialized = true
+            } else if speechDb < min(-18.0, noiseFloorDb + 4.5) {
+                let alpha = elapsedSeconds <= 0.50 ? 0.30 : 0.06
+                noiseFloorDb = min(-18.0, max(-74.0, noiseFloorDb * (1.0 - alpha) + speechDb * alpha))
+            }
+        } else if speechStarted && !noiseFloorInitialized && !inChimeGate
+            && speechDb < min(-38.0, peakSpeechBandDb - 24.0) {
+            // Speech started immediately on chunk 0 before room floor was sampled;
+            // anchor the floor on the first deep quiet drop so trailing silence terminates cleanly.
+            noiseFloorDb = min(-18.0, max(-74.0, speechDb))
+            noiseFloorInitialized = true
+        }
+
+        let onsetThreshold = max(noiseFloorDb + 5.0, -60.0)
+        // Sensitive hold threshold (+3.0 dB over floor, down to -64 dBFS) so whispers and soft
+        // pauses keep recording without prematurely cutting off.
+        let holdThreshold = max(noiseFloorDb + 3.0, -64.0)
 
         if !speechStarted {
             if !inChimeGate && speechDb >= onsetThreshold {
                 consecutiveSpeechSeconds += chunkSec
-                if consecutiveSpeechSeconds >= 0.10 {
+                if consecutiveSpeechSeconds >= 0.08 {
                     speechStarted = true
                     speechStartedAtElapsed = elapsedSeconds
                     if elapsedSeconds <= 1.5 {
@@ -2127,7 +2159,13 @@ final class VADCaptureState: @unchecked Sendable {
 
             if !speechStarted && initialTimeoutSeconds > 0 && elapsedSeconds >= initialTimeoutSeconds {
                 finished = true
-                outcomeToFire = .noSpeech
+                // If a very faint whisper (-68 to -60 dBFS) never crossed onset, still send
+                // the captured audio to Whisper instead of discarding it as silence.
+                if peakSpeechBandDb >= -68.0 && peakSpeechBandDb >= noiseFloorDb + 3.0 && !samples.isEmpty {
+                    outcomeToFire = .captured(samples)
+                } else {
+                    outcomeToFire = .noSpeech
+                }
             }
         } else {
             if !inChimeGate && speechDb >= holdThreshold {
@@ -2143,7 +2181,7 @@ final class VADCaptureState: @unchecked Sendable {
             } else {
                 if !inChimeGate && speechDb < holdThreshold {
                     // Track gradual road-surface noise drift during quiet pauses.
-                    noiseFloorDb = min(-18.0, max(-60.0, noiseFloorDb * 0.97 + speechDb * 0.03))
+                    noiseFloorDb = min(-18.0, max(-74.0, noiseFloorDb * 0.97 + speechDb * 0.03))
                 }
                 let silenceSoFar = elapsedSeconds - lastSpeechSeconds
                 var shouldCommitNow = silenceSoFar >= trailingSilenceSeconds

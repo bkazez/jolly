@@ -21,20 +21,21 @@ public enum DriveCommandParser {
     public static func parse(_ rawTranscript: String,
                              availableLabels: [String],
                              isBlindComparison: Bool,
-                             isTextBrief: Bool = false) -> DriveCommand {
+                             isTextBrief: Bool = false,
+                             feedbackOnly: Bool = false) -> DriveCommand {
         let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .unrecognized }
+
+        if feedbackOnly {
+            return .feedback(trimmed)
+        }
 
         let normalized = normalize(trimmed)
         let tokens = normalized.split(separator: " ").map(String.init)
         guard !tokens.isEmpty else { return .unrecognized }
 
-        let fillers: Set<String> = ["um", "uh", "uhh", "hmm", "hm", "er", "ah", "like", "well"]
-        if tokens.allSatisfy({ fillers.contains($0) }) {
-            return .unrecognized
-        }
-        // Guard against a literal "give feedback" echo from an old prompt.
-        if normalized == "give feedback" {
+        let fillers: Set<String> = ["um", "uh", "uhh", "hmm", "hm", "er", "ah"]
+        if tokens.count == 1 && fillers.contains(tokens[0]) {
             return .unrecognized
         }
 

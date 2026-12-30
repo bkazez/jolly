@@ -1592,8 +1592,78 @@ def sync_project_sentinels(
     return {"ok": len(errors) == 0, "synced": synced, "errors": errors}
 
 
+def mark_source_done(
+    source_id: str,
+    *,
+    cfg: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> dict:
+    """Immediately mark a continuo.fm review item done by source_id (e.g. board:post:123 or mix-ci:slug)."""
+    sid = str(source_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "empty source_id"}
+    c = cfg if cfg is not None else load_config()
+    if not is_enabled(c):
+        return {"ok": False, "skipped": "disabled"}
+    st, resp = _http_json(
+        "POST",
+        f"{c['url']}/api/v1/review/items/dismiss-by-source",
+        token=c["token"],
+        payload={"source_id": sid, "status": "done"},
+        timeout=timeout,
+    )
+    if 200 <= st < 300:
+        return {"ok": True, "source_id": sid, "response": resp}
+    # Fallback for older continuo-web deploys before /dismiss-by-source exists.
+    if st == 404:
+        lst, remote = _http_json(
+            "GET",
+            f"{c['url']}/api/v1/review/items?status=pending",
+            token=c["token"],
+            timeout=timeout,
+        )
+        if 200 <= lst < 300 and isinstance(remote, dict):
+            matched = 0
+            for it in remote.get("items") or []:
+                if str(it.get("source_id") or "") == sid and it.get("id"):
+                    pst, presp = _http_json(
+                        "PATCH",
+                        f"{c['url']}/api/v1/review/items/{it['id']}",
+                        token=c["token"],
+                        payload={"status": "done"},
+                        timeout=timeout,
+                    )
+                    if 200 <= pst < 300:
+                        matched += 1
+                    else:
+                        return {"ok": False, "source_id": sid, "status": pst, "error": presp}
+            return {"ok": True, "source_id": sid, "matched": matched}
+    return {"ok": False, "source_id": sid, "status": st, "error": resp}
+
+
+def mark_item_done(
+    item_id: int,
+    *,
+    cfg: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> dict:
+    """Immediately mark a continuo.fm review item done by numeric item id."""
+    c = cfg if cfg is not None else load_config()
+    if not is_enabled(c):
+        return {"ok": False, "skipped": "disabled"}
+    st, resp = _http_json(
+        "PATCH",
+        f"{c['url']}/api/v1/review/items/{int(item_id)}",
+        token=c["token"],
+        payload={"status": "done"},
+        timeout=timeout,
+    )
+    return {"ok": 200 <= st < 300, "item_id": int(item_id), "status": st, "response": resp}
+
+
 def is_post_still_pending(conn: sqlite3.Connection, post_id: int) -> bool:
-    row = conn.execute("SELECT id, thread_id, status, tags FROM posts WHERE id = ?", (int(post_id),)).fetchone()
+    pid = int(post_id)
+    row = conn.execute("SELECT id, thread_id, status, tags FROM posts WHERE id = ?", (pid,)).fetchone()
     if not row or row["status"] != "open":
         return False
     tags = {t.strip().lower() for t in (row["tags"] or "").split(",") if t.strip()}
@@ -1604,9 +1674,99 @@ def is_post_still_pending(conn: sqlite3.Connection, post_id: int) -> bool:
            WHERE (parent_id = ? AND (LOWER(author) = ? OR ',' || tags || ',' LIKE '%,withdrawn,%'))
               OR (thread_id = ? AND id > ? AND LOWER(author) = ?)
            LIMIT 1""",
-        (int(post_id), USER, int(row["thread_id"] or row["id"]), int(post_id), USER),
+        (pid, USER, int(row["thread_id"] or row["id"]), pid, USER),
     ).fetchone()
-    return replied is None
+    if replied is not None:
+        return False
+    # If the corresponding attention item was answered/withdrawn/superseded on board, it is no longer pending.
+    try:
+        closed_att = conn.execute(
+            """SELECT 1 FROM attention_items
+               WHERE status IN ('answered', 'withdrawn', 'superseded')
+                 AND (source_ref = ? OR subject_key IN (?, ?))
+               LIMIT 1""",
+            (f"post:{pid}", f"board:post:{pid}", f"post:{pid}"),
+        ).fetchone()
+        if closed_att is not None:
+            return False
+    except sqlite3.OperationalError:
+        pass
+    # If Ben already listened to a non-blind audio share on board, it is no longer pending.
+    try:
+        heard = conn.execute(
+            "SELECT 1 FROM read_items WHERE item_key = ? LIMIT 1",
+            (f"audio-heard:post:{pid}",),
+        ).fetchone()
+        if heard is not None:
+            return False
+    except sqlite3.OperationalError:
+        pass
+    return True
+
+
+def _is_remote_review_item_closed_locally(conn: sqlite3.Connection, item: dict) -> bool:
+    """True when a pending continuo.fm review item (board:post:*, mix-ci:*, or cnt-rv-<id>)
+    has already been answered, dismissed, approved, or heard on the board."""
+    item_id = item.get("id")
+    sid = str(item.get("source_id") or "").strip()
+
+    # 1. Check board attention_items for cnt-rv-<id> or matching subject_key.
+    try:
+        att_uid = f"cnt-rv-{int(item_id)}" if item_id is not None else ""
+        if att_uid:
+            row = conn.execute(
+                "SELECT 1 FROM attention_items WHERE uid = ? AND status IN ('answered', 'withdrawn', 'superseded') LIMIT 1",
+                (att_uid,),
+            ).fetchone()
+            if row is not None:
+                return True
+        if sid:
+            row = conn.execute(
+                "SELECT 1 FROM attention_items WHERE subject_key = ? AND status IN ('answered', 'withdrawn', 'superseded') LIMIT 1",
+                (sid,),
+            ).fetchone()
+            if row is not None:
+                return True
+    except (sqlite3.OperationalError, TypeError, ValueError):
+        pass
+
+    # 2. Check audio-heard read_items for cnt-rv-<id> or source_id.
+    try:
+        heard_keys = []
+        if item_id is not None:
+            heard_keys.append(f"audio-heard:cnt-rv-{int(item_id)}")
+        if sid:
+            heard_keys.append(f"audio-heard:{sid}")
+        for hk in heard_keys:
+            if conn.execute("SELECT 1 FROM read_items WHERE item_key = ? LIMIT 1", (hk,)).fetchone() is not None:
+                return True
+    except (sqlite3.OperationalError, TypeError, ValueError):
+        pass
+
+    # 3. Board post checks.
+    if sid.startswith("board:post:"):
+        try:
+            pid = int(sid.split(":")[-1])
+        except ValueError:
+            return False
+        return not is_post_still_pending(conn, pid)
+
+    # 4. Mix CI checks: if all sentinels are approved locally (or project is inactive), clear it.
+    if sid.startswith("mix-ci:"):
+        rest = sid[len("mix-ci:"):]
+        slug = rest.split(":", 1)[0].strip()
+        if slug:
+            try:
+                proj = conn.execute("SELECT status FROM ci_projects WHERE slug = ?", (slug,)).fetchone()
+                if proj and proj["status"] != "active":
+                    return True
+                import mix_ci as _mc
+                if _mc.project_sentinels_all_approved(conn, slug):
+                    return True
+            except Exception:
+                pass
+
+    return False
 
 
 def reconcile_done(
@@ -1615,8 +1775,8 @@ def reconcile_done(
     cfg: dict[str, str] | None = None,
     timeout: float = 20.0,
 ) -> dict:
-    """Mark pending continuo.fm evaluation items as done if their board thread
-    has already been answered by Ben or resolved/archived."""
+    """Mark pending continuo.fm evaluation items as done if their board thread,
+    attention item, or Mix CI sentinel has already been answered/dismissed/approved/heard."""
     c = cfg if cfg is not None else load_config()
     if not is_enabled(c):
         return {"ok": False, "skipped": "disabled", "reconciled_done": [], "errors": []}
@@ -1631,14 +1791,14 @@ def reconcile_done(
     if not (200 <= st < 300) or not isinstance(remote, dict):
         return {"ok": False, "status": st, "reconciled_done": [], "errors": [{"error": remote}]}
     for item in remote.get("items") or []:
-        sid = str(item.get("source_id") or "")
-        if not sid.startswith("board:post:"):
+        if not item.get("id"):
             continue
-        try:
-            pid = int(sid.split(":")[-1])
-        except ValueError:
-            continue
-        if not is_post_still_pending(conn, pid):
+        if _is_remote_review_item_closed_locally(conn, item):
+            sid = str(item.get("source_id") or "")
+            pid = None
+            if sid.startswith("board:post:"):
+                with contextlib.suppress(ValueError):
+                    pid = int(sid.split(":")[-1])
             pst, presp = _http_json(
                 "PATCH",
                 f"{c['url']}/api/v1/review/items/{item['id']}",
@@ -1647,9 +1807,12 @@ def reconcile_done(
                 timeout=timeout,
             )
             if 200 <= pst < 300:
-                reconciled_done.append({"item_id": item["id"], "post_id": pid})
+                entry = {"item_id": item["id"], "source_id": sid}
+                if pid is not None:
+                    entry["post_id"] = pid
+                reconciled_done.append(entry)
             else:
-                errors.append({"item_id": item["id"], "post_id": pid, "error": presp})
+                errors.append({"item_id": item["id"], "source_id": sid, "error": presp})
     return {"ok": len(errors) == 0, "reconciled_done": reconciled_done, "errors": errors}
 
 

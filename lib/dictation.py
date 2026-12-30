@@ -27,10 +27,10 @@ WHISPER_MODEL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-
 VAD_MODEL = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"
 PAGE_SCRIPT = Path(__file__).with_name("dictation.js")
 
-SILENT_PEAK_DBFS = -65.0
+SILENT_PEAK_DBFS = -74.0
 BOOST_BELOW_DBFS = -18.0
 BOOST_TARGET_DBFS = -3.0
-BOOST_MAX_DB = 36.0
+BOOST_MAX_DB = 44.0
 SHORT_CLIP_NO_VAD_MAX_S = 30.0
 SERVER_IDLE_SECONDS = 900.0
 
@@ -206,7 +206,7 @@ class _WhisperServer:
             "--host", "127.0.0.1",
             "--port", str(port),
             "--vad", "-vm", str(model(VAD_MODEL)),
-            "-vt", "0.35",
+            "-vt", "0.25",
             "-sns",
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

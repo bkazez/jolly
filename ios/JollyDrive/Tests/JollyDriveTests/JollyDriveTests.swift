@@ -26,10 +26,14 @@ final class JollyDriveTests: XCTestCase {
             DriveCommandParser.parse("a little too loud on the strings", availableLabels: ab, isBlindComparison: true),
             .feedback("a little too loud on the strings")
         )
-        // Guard against literal "give feedback" prompt echo (#7624).
+        // Single filler token stays unrecognized, while natural spoken notes pass through as feedback.
         XCTAssertEqual(
-            DriveCommandParser.parse("give feedback", availableLabels: ab, isBlindComparison: true),
+            DriveCommandParser.parse("uh", availableLabels: ab, isBlindComparison: true),
             .unrecognized
+        )
+        XCTAssertEqual(
+            DriveCommandParser.parse("well it sounds a bit bright", availableLabels: ab, isBlindComparison: true),
+            .feedback("well it sounds a bit bright")
         )
         XCTAssertTrue(DriveCommandParser.isLikelyWakeHallucination("Thank you."))
         XCTAssertFalse(DriveCommandParser.isLikelyWakeHallucination("Check on the Laurens mix."))
@@ -769,6 +773,139 @@ final class JollyDriveTests: XCTestCase {
         let state = VADCaptureState(initialTimeoutSeconds: 10, trailingSilenceSeconds: 3.8, maxDurationSeconds: 20, onStatus: { _ in }, onFinish: { outcome = $0 })
         state.completeWithFastCommand("skip")
         XCTAssertEqual(outcome, .fastCommand("skip"))
+    }
+
+    // MARK: - Order #326 (#8428): Whisper-Tolerant VAD, Gain Normalization, Parser & No-Scold
+
+    func testWhisperSpeechTriggersVADCapturesAndNormalizesWhileSilenceAndRumbleStayRejected() {
+        // 1. Positive control: whispered fricative/high-band voice at -54 dBFS (4200 Hz, above old 3400 Hz cutoff!)
+        var whisperOutcome: VADCaptureOutcome?
+        let whisperVAD = VADCaptureState(
+            initialTimeoutSeconds: 5.0,
+            trailingSilenceSeconds: 1.0,
+            maxDurationSeconds: 10.0,
+            onStatus: { _ in },
+            onFinish: { whisperOutcome = $0 }
+        )
+
+        func makeSine(freqHz: Double, amp: Double, count: Int, phaseStart: Int) -> [Int16] {
+            var out = [Int16](repeating: 0, count: count)
+            for i in 0..<count {
+                let t = Double(phaseStart + i) / 16000.0
+                out[i] = Int16((sin(2.0 * Double.pi * freqHz * t) * amp * 32767.0).rounded())
+            }
+            return out
+        }
+
+        // Quiet room calibration (-72 dBFS noise floor) for 0.3s
+        var idx = 0
+        for _ in 0..<3 {
+            whisperVAD.process(samples: makeSine(freqHz: 1000.0, amp: 0.00025, count: 1600, phaseStart: idx))
+            idx += 1600
+        }
+        // Whisper at -54 dBFS peak (~0.002 amp) at 4200 Hz for 0.5s
+        for _ in 0..<5 {
+            whisperVAD.process(samples: makeSine(freqHz: 4200.0, amp: 0.0022, count: 1600, phaseStart: idx))
+            idx += 1600
+        }
+        // Trailing quiet room for 1.2s -> commits
+        for _ in 0..<12 {
+            if whisperOutcome != nil { break }
+            whisperVAD.process(samples: makeSine(freqHz: 1000.0, amp: 0.00025, count: 1600, phaseStart: idx))
+            idx += 1600
+        }
+        guard case .captured(let rawWhisper) = whisperOutcome else {
+            return XCTFail("Whisper at -54 dBFS (4200 Hz) must trigger VAD and capture, got \(String(describing: whisperOutcome))")
+        }
+        XCTAssertFalse(rawWhisper.isEmpty)
+
+        // Normalize for Whisper: -54 dBFS whisper must be boosted cleanly to ~-12 to -6 dBFS without clipping!
+        let boosted = DriveWAVEncoder.normalizeForWhisper(rawWhisper)
+        let rawPeak = rawWhisper.map { abs(Int32($0)) }.max() ?? 0
+        let boostedPeak = boosted.map { abs(Int32($0)) }.max() ?? 0
+        let boostedPeakDb = 20.0 * log10(Double(max(1, boostedPeak)) / 32768.0)
+        XCTAssertGreaterThan(boostedPeak, rawPeak * 10, "Whisper clip must be amplified strongly for Whisper")
+        XCTAssertGreaterThan(boostedPeakDb, -15.0, "Normalized whisper should arrive clearly audible at Whisper")
+        XCTAssertLessThanOrEqual(boostedPeak, 32767)
+
+        // 2. Faint whisper fallback (-64 dBFS below onset) still captured on initial timeout instead of .noSpeech
+        var faintOutcome: VADCaptureOutcome?
+        let faintVAD = VADCaptureState(
+            initialTimeoutSeconds: 1.0,
+            trailingSilenceSeconds: 1.0,
+            maxDurationSeconds: 10.0,
+            onStatus: { _ in },
+            onFinish: { faintOutcome = $0 }
+        )
+        faintVAD.process(samples: [Int16](repeating: 0, count: 3200)) // 0.2s digital silence calibrates floor to -74 dBFS
+        for i in 0..<9 {
+            if faintOutcome != nil { break }
+            faintVAD.process(samples: makeSine(freqHz: 2800.0, amp: 0.0009, count: 1600, phaseStart: i * 1600))
+        }
+        guard case .captured(let faintSamples) = faintOutcome else {
+            return XCTFail("Faint -64 dBFS whisper must fall back to .captured on timeout, got \(String(describing: faintOutcome))")
+        }
+        XCTAssertFalse(faintSamples.isEmpty)
+
+        // 3. Negative control: pure -78 dBFS digital silence still returns .noSpeech
+        var silenceOutcome: VADCaptureOutcome?
+        let silenceVAD = VADCaptureState(
+            initialTimeoutSeconds: 1.0,
+            trailingSilenceSeconds: 1.0,
+            maxDurationSeconds: 10.0,
+            onStatus: { _ in },
+            onFinish: { silenceOutcome = $0 }
+        )
+        for _ in 0..<12 {
+            if silenceOutcome != nil { break }
+            silenceVAD.process(samples: [Int16](repeating: 0, count: 1600))
+        }
+        XCTAssertEqual(silenceOutcome, .noSpeech, "True silence must still return .noSpeech")
+    }
+
+    func testParserFeedbackOnlyModeAndNeverRejectsNaturalWhisperedFeedback() {
+        // feedbackOnly = true routes literally any non-empty utterance verbatim as .feedback
+        XCTAssertEqual(
+            DriveCommandParser.parse("skip the intro fade", availableLabels: ["A", "B"], isBlindComparison: true, feedbackOnly: true),
+            .feedback("skip the intro fade")
+        )
+        XCTAssertEqual(
+            DriveCommandParser.parse("skip", availableLabels: ["A", "B"], isBlindComparison: true, feedbackOnly: true),
+            .feedback("skip")
+        )
+        XCTAssertEqual(
+            DriveCommandParser.parse("um", availableLabels: [], isBlindComparison: false, feedbackOnly: true),
+            .feedback("um")
+        )
+        XCTAssertEqual(
+            DriveCommandParser.parse("   ", availableLabels: [], isBlindComparison: false, feedbackOnly: true),
+            .unrecognized
+        )
+        // Normal mode: multi-word soft phrases with fillers are preserved as feedback
+        XCTAssertEqual(
+            DriveCommandParser.parse("well like the voice is a bit bright", availableLabels: [], isBlindComparison: false),
+            .feedback("well like the voice is a bit bright")
+        )
+    }
+
+    @MainActor
+    func testNoScoldingPromptsOnNoSpeechOrUnrecognized() async throws {
+        let item = makeSingleAudioItem(id: "rv-noscold", title: "Brahms Lieder")
+        let audio = MockAudioSession()
+        let speech = MockSpeech()
+        let player = MockPlayer(audioSession: audio)
+        let recognizer = MockRecognizer(results: [.noSpeech, .transcript("um"), .transcript("voice sits nicely")])
+        let provider = MockProvider(batches: [[item], []])
+
+        let controller = makeController(audio: audio, speech: speech, recognizer: recognizer, playback: player, provider: provider)
+        controller.start(scope: .mixesOnly)
+        await waitUntil { provider.resolutions.count == 1 }
+        controller.stop()
+
+        let joined = speech.spoken.joined(separator: " | ").lowercased()
+        XCTAssertFalse(joined.contains("didn't catch"), "Must never scold with 'I didn't catch that': \(joined)")
+        XCTAssertFalse(joined.contains("say approved"), "Must never scold with 'Say approved...': \(joined)")
+        XCTAssertFalse(joined.contains("give feedback"), "Must never say 'give feedback': \(joined)")
     }
 
     // MARK: - Order #298 (#8142): Turn-by-Turn Navigation Interruption Pauses & Resumes TTS Cleanly
