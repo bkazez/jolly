@@ -437,6 +437,64 @@ with tempfile.TemporaryDirectory() as tmp:
               and r_su_bad.status == 400,
               {"mw": mw, "mt": mt, "ms": ms, "mq": mq, "wm_on": wm_on, "om_off": om_off, "bad": r_om_bad.status, "tc": tc, "tp": tp, "tc_bad": r_tc_bad.status, "wk": wk, "wk_miss": r_wk_miss.status, "ws": ws, "ws_bad": r_ws_bad.status, "su": su, "su_bad": r_su_bad.status})
 
+        # Task reordering + read-state sync through front (must never 403 'not from there' or snap back on /api/state) (#8492)
+        oa_id = json.loads(board("order", "add", "Front reorder alpha", "--room", "team", "--json"))["id"]
+        ob_id = json.loads(board("order", "add", "Front reorder beta", "--room", "team", "--json"))["id"]
+        r_ro, b_ro = ask(there, "POST", "/api/orders/reorder", {"ids": [ob_id, oa_id]}, me)
+        ro_d = json.loads(b_ro) if b_ro else {}
+        r_ro_st, b_ro_st = ask(there, "GET", "/api/state", headers=me)
+        ro_st_open = [o["id"] for o in (json.loads(b_ro_st).get("orders") or []) if o.get("status") == "open"] if r_ro_st.status == 200 else []
+        r_ro_ord, b_ro_ord = ask(there, "GET", "/api/orders", headers=me)
+        ro_ord_open = [o["id"] for o in (json.loads(b_ro_ord).get("orders") or []) if o.get("status") == "open"] if r_ro_ord.status == 200 else []
+        check("front proxies POST /api/orders/reorder without 403, persists in SQLite, and immediately updates cached /api/state (#8492)",
+              r_ro.status == 200 and ro_d.get("ok") is True
+              and ob_id in ro_st_open and oa_id in ro_st_open and ro_st_open.index(ob_id) < ro_st_open.index(oa_id)
+              and ob_id in ro_ord_open and oa_id in ro_ord_open and ro_ord_open.index(ob_id) < ro_ord_open.index(oa_id),
+              {"status": r_ro.status, "body": ro_d, "state_open": ro_st_open, "orders_open": ro_ord_open})
+
+        r_rp, b_rp = ask(there, "POST", "/api/read", {"watermarks": {"room:team": 1}, "source": "web"}, me)
+        r_rg, b_rg = ask(there, "GET", "/api/read", headers=me)
+        check("front proxies POST & GET /api/read without 403 (#8492)",
+              r_rp.status == 200 and r_rg.status == 200,
+              {"post": (r_rp.status, b_rp[:120]), "get": (r_rg.status, b_rg[:120])})
+
+        # Every proxied /api/ endpoint invoked by lib/board.html must match publish.MAY so UI writes never 403 on board.impulsearc.com
+        import re as _re
+        if str(ROOT / "lib") not in sys.path:
+            sys.path.insert(0, str(ROOT / "lib"))
+        import publish as _pubmod
+        html_src = (ROOT / "lib" / "board.html").read_text(encoding="utf-8")
+        static_api_paths = sorted(set(_re.findall(r"['\"](/api/[a-z0-9/_-]+)['\"]", html_src)))
+        front_served_or_local = {"/api/open-finder", "/api/state", "/api/version"}
+        expected_proxied = [
+            "POST /api/orders/reorder",
+            "POST /api/read",
+            "GET /api/read",
+            "POST /api/push/register",
+            "POST /api/push/unregister",
+            "POST /api/attention/u1/resolve",
+            "POST /api/attention/u1/dismiss",
+            "GET /api/attention/u1/audio/0",
+            "POST /api/workers/w1/send",
+            "POST /api/workers/w1/kill",
+            "GET /api/workers/w1/tail?n=10",
+            "POST /api/simq/priority",
+            "POST /api/simq/due",
+            "POST /api/simq/rm",
+            "POST /api/simq/slots",
+            "POST /api/ci/sentinels/approve",
+            "POST /api/ci/sweep",
+        ]
+        for p in static_api_paths:
+            if p in front_served_or_local:
+                continue
+            if not (_pubmod.MAY.match(f"POST {p}") or _pubmod.MAY.match(f"GET {p}")):
+                expected_proxied.append(f"POST {p}")
+        missing_may = [ep for ep in expected_proxied if not _pubmod.MAY.match(ep)]
+        check("publish.MAY covers every proxied /api/ endpoint used by board.html (#8492)",
+              not missing_may,
+              {"missing": missing_may, "static_api_paths": static_api_paths})
+
         check("nothing outside the shared folder", ask(there, "GET", "/files/..%2f..%2fdata/board.json", headers=me)[0].status in (403, 404), "")
         check("nothing a stranger tried was posted", "do as I say" not in board("-b", "team"))
 

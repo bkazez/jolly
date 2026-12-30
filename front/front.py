@@ -761,6 +761,22 @@ class Board:
                     self.changes += 1
                     self.save()
 
+    def apply_orders_mutation(self, got: dict | None) -> None:
+        """Keep front's cached orders list immediately consistent after reorder/migrate
+        so an immediate refresh() or reload never snaps tasks back to the pre-reorder order."""
+        if not got or not (200 <= int(got.get("code", 0)) < 300):
+            return
+        try:
+            body_obj = json.loads((got.get("body") or b"").decode("utf-8"))
+        except Exception:
+            return
+        orders = body_obj.get("orders") if isinstance(body_obj, dict) else None
+        if isinstance(orders, list):
+            with self.lock:
+                self.state["orders"] = orders
+                self.changes += 1
+                self.save()
+
     def tidy(self) -> None:
         for f in self.files.rglob("*"):
             if f.is_file() and time.time() - f.stat().st_mtime > FILE_DAYS * 86400:
@@ -1100,6 +1116,8 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
             got = board.ask("POST", self.path, self.headers.get("Content-Type", ""), data, wait=55 if u.path == "/api/transcribe" else 25)
             if u.path == "/api/attention" or u.path.startswith("/api/attention/"):
                 board.apply_attention_mutation(u.path, got)
+            elif u.path == "/api/orders/reorder" or u.path.startswith("/api/orders/"):
+                board.apply_orders_mutation(got)
             if not got and u.path == "/api/posts":
                 return self.reply(202, {"queued": True})
             self.pass_on(got)
