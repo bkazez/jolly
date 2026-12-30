@@ -2150,29 +2150,30 @@ def refuse_claimed_approval(author: str, *texts: str) -> None:
         sys.exit(f'board: not posted: "{m[0]}". Say what {NAME} said or cite the message (#123).')
 
 
-SYCOPHANCY_OPENER_RE = re.compile(
-    r"(?:^|\n)\s*(?:@[a-z0-9_.-]+[:,]?\s+)*"
-    r"(?:(?:i\s+)?love\s+that|great\s+(?:catch|point|idea|call|question)|good\s+(?:catch|point|call)"
-    r"|spot\s+on|nails?\s+it|brilliant|awesome|fantastic\s+(?:idea|catch|point)|totally\s+agree|fair\s+point|so\s+true)\b",
-    re.I,
-)
-SYCOPHANCY_ANYWHERE_RE = re.compile(
-    r"\byou(?:'re|\s+are)\s+(?:so\s+|totally\s+|completely\s+|absolutely\s+|100%\s+)?right\b"
-    r"|(?:^|[.!?\n]\s*|[—–-]\s*)(?:i\s+)?love\s+that\b",
-    re.I,
-)
+def _no_near_miss_bin() -> str | None:
+    found = shutil.which("no-near-miss")
+    if found:
+        return found
+    for candidate in (Path.home() / "bin" / "no-near-miss", Path.home() / "Projects" / "agent-ops" / "bin" / "no-near-miss"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
 def refuse_sycophancy(author: str, *texts: str) -> None:
     if author.lower() == USER:
         return
-    raw = "\n".join(t for t in texts if t).replace("\u2019", "'")
-    # Strip double-quoted spans so quoting Ben or naming banned phrases in prose is allowed.
-    unquoted = re.sub(r'"[^"\n]*"', '""', raw)
-    m = SYCOPHANCY_OPENER_RE.search(unquoted) or SYCOPHANCY_ANYWHERE_RE.search(unquoted)
-    if m:
-        phrase = m.group(0).strip()
-        sys.exit(f'board: not posted: sycophantic filler ("{phrase}"). Start straight with the substance.')
+    raw = "\n".join(t for t in texts if t)
+    if not raw.strip():
+        return
+    tool = _no_near_miss_bin()
+    if not tool:
+        return
+    res = subprocess.run([tool, "--check-agreement"], input=raw, capture_output=True, text=True)
+    if res.returncode == 2:
+        detail = (res.stderr or "").strip().splitlines()
+        hint = detail[1].strip() if len(detail) > 1 else "sycophantic filler"
+        sys.exit(f"board: not posted: sycophantic filler ({hint}). Start straight with the substance.")
 
 
 def _merge_post_tags(base: str | None, *extra: str, drop: set[str] | None = None) -> str:
