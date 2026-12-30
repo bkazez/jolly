@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS ci_projects (
     approved_stage        TEXT NOT NULL DEFAULT '',
     approved_cno_sha      TEXT NOT NULL DEFAULT '',
     approved_at           TEXT NOT NULL DEFAULT '',
+    approved_post_id      INTEGER NOT NULL DEFAULT 0,
     updated_at            TEXT NOT NULL
 );
 
@@ -345,6 +346,7 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
         ("approved_stage", "TEXT NOT NULL DEFAULT ''"),
         ("approved_cno_sha", "TEXT NOT NULL DEFAULT ''"),
         ("approved_at", "TEXT NOT NULL DEFAULT ''"),
+        ("approved_post_id", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if col not in proj_cols:
             conn.execute(f"ALTER TABLE ci_projects ADD COLUMN {col} {ddl}")
@@ -1139,13 +1141,25 @@ def register_project(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str
     elif isinstance(subsystems, str):
         subsystems = [s.strip() for s in subsystems.split(",") if s.strip()]
     mix_args = merged.get("mix_args") or []
+    approved_post_id = int(merged.get("approved_post_id") or 0)
+    approved_at = str(merged.get("approved_at") or "")
+    if spec.get("approved_post_id") is not None:
+        approved_post_id = int(spec["approved_post_id"] or 0)
+        if approved_post_id > 0:
+            prow = conn.execute(
+                "SELECT id, author FROM posts WHERE id = ?", (approved_post_id,)
+            ).fetchone()
+            if not prow or str(prow["author"] or "") != USER:
+                raise ValueError(f"approved_post_id {approved_post_id} must reference a post authored by {USER}")
+            if not approved_at:
+                approved_at = ts
     conn.execute(
         """INSERT INTO ci_projects (
             slug, name, repo, project_file, local_dir, status, stage, sequence,
             stage_a_region, stage_a_from_s, stage_a_to_s, stage_b_region, stage_c_sequence,
             subsystems_json, mix_args_json, deliver_set, deliver_share, deliver_only,
-            deliver_auto, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            deliver_auto, approved_at, approved_post_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
             name=excluded.name, repo=excluded.repo, project_file=excluded.project_file,
             local_dir=excluded.local_dir, status=excluded.status, stage=excluded.stage,
@@ -1155,6 +1169,7 @@ def register_project(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str
             subsystems_json=excluded.subsystems_json, mix_args_json=excluded.mix_args_json,
             deliver_set=excluded.deliver_set, deliver_share=excluded.deliver_share,
             deliver_only=excluded.deliver_only, deliver_auto=excluded.deliver_auto,
+            approved_at=excluded.approved_at, approved_post_id=excluded.approved_post_id,
             updated_at=excluded.updated_at""",
         (
             slug, str(merged.get("name") or slug), str(merged.get("repo") or ""),
@@ -1166,7 +1181,7 @@ def register_project(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str
             json.dumps(subsystems), json.dumps(mix_args),
             str(merged.get("deliver_set") or ""), str(merged.get("deliver_share") or ""),
             str(merged.get("deliver_only") or "continuo"), int(bool(merged.get("deliver_auto"))),
-            ts,
+            approved_at, approved_post_id, ts,
         ),
     )
     conn.commit()
@@ -1249,7 +1264,14 @@ def get_run_assertions(conn: sqlite3.Connection, run_uid: str) -> list[dict[str,
     return out
 
 
-def promote_project(conn: sqlite3.Connection, slug: str, to_stage: str, *, force: bool = False) -> dict[str, Any]:
+def promote_project(
+    conn: sqlite3.Connection,
+    slug: str,
+    to_stage: str,
+    *,
+    force: bool = False,
+    approved_post_id: int | None = None,
+) -> dict[str, Any]:
     """Explicitly promote a project from a -> b or b -> c (requires green current stage unless force)."""
     ensure_ci_schema(conn)
     to_stage = to_stage.strip().lower()
@@ -1268,10 +1290,20 @@ def promote_project(conn: sqlite3.Connection, slug: str, to_stage: str, *, force
     if proj["last_status"] != "pass" and not force:
         raise ValueError(f"stage '{cur_stage}' on '{slug}' is '{proj['last_status']}', not green 'pass' (pass --force to override)")
     ts = now_utc()
-    conn.execute(
-        "UPDATE ci_projects SET stage = ?, updated_at = ? WHERE slug = ?",
-        (to_stage, ts, slug),
-    )
+    if approved_post_id is not None and int(approved_post_id) > 0:
+        pid = int(approved_post_id)
+        prow = conn.execute("SELECT id, author FROM posts WHERE id = ?", (pid,)).fetchone()
+        if not prow or str(prow["author"] or "") != USER:
+            raise ValueError(f"approved_post_id {pid} must reference a post authored by {USER}")
+        conn.execute(
+            "UPDATE ci_projects SET stage = ?, approved_post_id = ?, approved_at = CASE WHEN approved_at = '' THEN ? ELSE approved_at END, updated_at = ? WHERE slug = ?",
+            (to_stage, pid, ts, ts, slug),
+        )
+    else:
+        conn.execute(
+            "UPDATE ci_projects SET stage = ?, updated_at = ? WHERE slug = ?",
+            (to_stage, ts, slug),
+        )
     conn.commit()
     return get_project(conn, slug) or proj
 
@@ -1722,7 +1754,10 @@ def listener_approval_words(conn: sqlite3.Connection, slug: str, limit: int = 3)
     the project's approval still stands, so words about superseded audio are never reused.
     """
     proj = get_project(conn, slug)
-    if not proj or not str(proj.get("approved_at") or ""):
+    if not proj:
+        return ""
+    approved_post_id = int(proj.get("approved_post_id") or 0)
+    if not str(proj.get("approved_at") or "") and approved_post_id <= 0:
         return ""
     with contextlib.suppress(sqlite3.OperationalError):
         rows = conn.execute(
@@ -1731,8 +1766,40 @@ def listener_approval_words(conn: sqlite3.Connection, slug: str, limit: int = 3)
                ORDER BY id DESC LIMIT ?""",
             (USER, f"({slug} · ci-", limit),
         ).fetchall()
-        return "; ".join(f"{USER} #{r['id']}: {' '.join(str(r['body']).split())}" for r in rows)
+        if rows:
+            return "; ".join(f"{USER} #{r['id']}: {' '.join(str(r['body']).split())}" for r in rows)
+        if approved_post_id > 0:
+            row = conn.execute(
+                "SELECT id, body FROM posts WHERE id = ? AND author = ?",
+                (approved_post_id, USER),
+            ).fetchone()
+            if row:
+                return f"{USER} #{row['id']}: {' '.join(str(row['body']).split())}"
     return ""
+
+
+def _parse_deliver_destinations(out_s: str) -> list[dict[str, Any]]:
+    """Extract destinations[] from either JSON or cno key-value deliver output."""
+    if not out_s:
+        return []
+    if out_s.startswith("{"):
+        try:
+            parsed = json.loads(out_s)
+            dests = parsed.get("destinations")
+            if isinstance(dests, list):
+                return [d for d in dests if isinstance(d, dict)]
+        except Exception:
+            pass
+    for line in out_s.splitlines():
+        m = re.match(r"^\s*destinations\s+(\[.*\])\s*$", line)
+        if m:
+            try:
+                dests = json.loads(m.group(1))
+                if isinstance(dests, list):
+                    return [d for d in dests if isinstance(d, dict)]
+            except Exception:
+                pass
+    return []
 
 
 def render_set_regions(project_file: Path, set_name: str) -> list[str]:
@@ -1824,6 +1891,9 @@ def deliver_project_ci(
 
     deliver_only = (proj.get("deliver_only") or "continuo").strip() or "continuo"
     deliver_sets = parse_csv_names(deliver_set)
+    deliver_all = deliver_only.lower() in ("all", "*")
+    deliver_kinds = [""] if deliver_all else (parse_csv_names(deliver_only) or ["continuo"])
+    wants_continuo = deliver_all or any(k.lower() == "continuo" for k in deliver_kinds)
     del_env = os.environ.copy()
     del_env["BOARD_CI_RUN"] = "1"
     approval = listener_approval_words(conn, slug)
@@ -1834,55 +1904,65 @@ def deliver_project_ci(
 
     combined_parts: list[str] = []
     delivered_urls: list[str] = []
+    delivered_dirs: list[str] = []
     ok = True
     failed_set = ""
     last_rc = 0
     for one_set in deliver_sets:
-        # --force only skips cno's five-take sample: the green Stage c check just covered every song.
-        cmd = [cno_bin, "deliver", str(pfile), "--set", one_set, "--only", deliver_only, "--force",
-               *(f"--allow-{a}" for a in allow)]
-        if dry_run:
-            cmd.append("--dry-run")
-        elif approval:
-            cmd += ["--approved", approval]
-        r_del = run_cno(cmd)
-        if r_del.returncode != 0 and re.search(r"so render (one|it again) first", f"{r_del.stdout}{r_del.stderr}"):
-            why = _render_first_takes(run_cno, cno_bin, pfile, one_set)
-            r_del = run_cno(cmd) if not why else subprocess.CompletedProcess(cmd, 1, "", why)
-        out_s = (r_del.stdout or "").strip()
-        err_s = (r_del.stderr or "").strip()
-        piece = "\n".join(x for x in (out_s, err_s) if x)
-        if piece:
-            combined_parts.append(f"[{one_set}] {piece}" if len(deliver_sets) > 1 else piece)
-        # Prefer structured destinations[].url from cno deliver JSON before regex fallback.
-        found_url = ""
-        if out_s.startswith("{"):
-            try:
-                parsed = json.loads(out_s)
-                for d in parsed.get("destinations") or []:
-                    if isinstance(d, dict) and isinstance(d.get("url"), str) and d["url"].startswith("https://continuo.fm/"):
+        for one_kind in deliver_kinds:
+            # --force only skips cno's five-take sample: the green Stage c check just covered every song.
+            cmd = [cno_bin, "deliver", str(pfile), "--set", one_set]
+            if one_kind:
+                cmd += ["--only", one_kind]
+            cmd += ["--force", *(f"--allow-{a}" for a in allow)]
+            if dry_run:
+                cmd.append("--dry-run")
+            elif approval:
+                cmd += ["--approved", approval]
+            r_del = run_cno(cmd)
+            if r_del.returncode != 0 and re.search(r"so render (one|it again) first", f"{r_del.stdout}{r_del.stderr}"):
+                why = _render_first_takes(run_cno, cno_bin, pfile, one_set)
+                r_del = run_cno(cmd) if not why else subprocess.CompletedProcess(cmd, 1, "", why)
+            out_s = (r_del.stdout or "").strip()
+            err_s = (r_del.stderr or "").strip()
+            piece = "\n".join(x for x in (out_s, err_s) if x)
+            if piece:
+                combined_parts.append(f"[{one_set}] {piece}" if len(deliver_sets) > 1 else piece)
+            # Prefer structured destinations[] from cno deliver output before regex fallback.
+            found_url = ""
+            for d in _parse_deliver_destinations(out_s):
+                if isinstance(d.get("url"), str) and d["url"].startswith("https://continuo.fm/"):
+                    if not found_url:
                         found_url = d["url"]
-                        break
-            except Exception:
-                pass
-        if not found_url:
-            m_url = re.search(r"https://continuo\.fm/[^\s\"'<>]+", piece)
-            if m_url:
-                found_url = m_url.group(0)
-        if found_url and found_url not in delivered_urls:
-            delivered_urls.append(found_url)
-        if r_del.returncode != 0:
-            ok = False
-            failed_set = one_set
-            last_rc = r_del.returncode
+                if d.get("kind") == "dir" and isinstance(d.get("path"), str) and d["path"].strip():
+                    dpath = d["path"].strip()
+                    if dpath not in delivered_dirs:
+                        delivered_dirs.append(dpath)
+            if not found_url and wants_continuo:
+                m_url = re.search(r"https://continuo\.fm/[^\s\"'<>]+", piece)
+                if m_url:
+                    found_url = m_url.group(0)
+            if found_url and found_url not in delivered_urls:
+                delivered_urls.append(found_url)
+            if r_del.returncode != 0:
+                ok = False
+                failed_set = one_set
+                last_rc = r_del.returncode
+                break
+        if not ok:
             break
     combined = "\n".join(combined_parts).strip()
     share_slug = (proj.get("deliver_share") or "").strip()
-    delivery_url = delivered_urls[0] if delivered_urls else (f"https://continuo.fm/{share_slug}" if share_slug else "")
+    delivery_url = (
+        delivered_urls[0]
+        if delivered_urls
+        else (f"https://continuo.fm/{share_slug}" if (share_slug and wants_continuo) else "")
+    )
     ts = now_utc()
     if ok:
         del_status = "dry-run" if dry_run else "delivered"
-        detail = combined[-400:] if combined else f"delivered set '{deliver_set}' ({deliver_only})"
+        fallback_target = ", ".join(delivered_dirs) if delivered_dirs else deliver_only
+        detail = combined[-400:] if combined else f"delivered set '{deliver_set}' ({fallback_target})"
     else:
         del_status = "failed"
         detail = combined[-500:] if combined else f"cno deliver --set '{failed_set}' exited {last_rc}"
@@ -1910,6 +1990,7 @@ def deliver_project_ci(
         "delivery_status": del_status,
         "delivery_url": delivery_url,
         "delivery_urls": delivered_urls,
+        "delivered_dirs": delivered_dirs,
         "detail": detail,
     }
 
@@ -5979,6 +6060,8 @@ def _deliver_ops_mix(
     try:
         mixed = Path(str(ext.get("mixed_project_path") or ""))
         clone = _locate_existing_isolated_project(proj, cache_root)
+        if clone is None:
+            clone, _, _, _ = prepare_isolated_project(proj, cache_root)
         if not mixed.is_file() or clone is None:
             raise RuntimeError("ops returned no mixed project, so there is nothing new to deliver")
         with contextlib.closing(sqlite3.connect(f"file:{mixed}?mode=ro", uri=True)) as c:

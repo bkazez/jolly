@@ -7719,7 +7719,9 @@ function renderCi() {
         .map(([k, v]) => `${k} ${v > 0 ? '+' : ''}${v}`)
         .join(', ');
       const deliverLabel = hasDeliver
-        ? (p.deliver_share ? `continuo.fm/${p.deliver_share} (${p.deliver_set})` : `set ${p.deliver_set}`)
+        ? (p.deliver_only === 'dir'
+            ? `folder (${p.deliver_set})`
+            : (p.deliver_share ? `continuo.fm/${p.deliver_share} (${p.deliver_set})` : `set ${p.deliver_set}`))
         : '';
 
       const fixOrderId = latestRun?.fix_order_id || owner?.order_id || null;

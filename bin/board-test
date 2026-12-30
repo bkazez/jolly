@@ -4211,6 +4211,75 @@ def test_overflow(atmp):
                            (prev_del_set, prev_del_url, "synth-ci"))
                 cc.commit()
 
+                # Dir-only and all-destinations Stage c delivery + verified Ben post approval
+                dir_log = ci_tmp / "dir_deliver_calls.jsonl"
+                dir_cno = ci_tmp / "fake_cno_dir_deliver"
+                dir_cno.write_text(textwrap.dedent(f"""\
+                    #!/usr/bin/env python3
+                    import json, sys
+                    from pathlib import Path
+                    with Path({str(dir_log)!r}).open("a") as fh:
+                        fh.write(json.dumps(sys.argv[1:]) + "\\n")
+                    only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else "all"
+                    dests = []
+                    if only in ("all", "continuo"):
+                        dests.append({{"kind": "continuo", "ok": True, "url": "https://continuo.fm/benkazez/synth-share"}})
+                    if only in ("all", "dir"):
+                        dests.append({{"kind": "dir", "ok": True, "path": "/tmp/dropbox-takes", "copied": ["/tmp/dropbox-takes/T1.wav"], "verified": True}})
+                    print("cno_build                cno 4313 (88a59fa)")
+                    print("destinations             " + json.dumps(dests))
+                    print("ok                       true")
+                """))
+                dir_cno.chmod(0o755)
+                # Ensure non-owner post is rejected and owner post is accepted for --approved
+                cc.execute(
+                    "INSERT INTO boards (name, title, description, created_by, created_at) "
+                    "VALUES ('mix-test', 'Mix Test', 'test', 'agent', '2026-12-30T00:00:00Z') ON CONFLICT DO NOTHING"
+                )
+                cc.execute(
+                    "INSERT INTO posts (id, thread_id, channel, author, body, created_at) "
+                    "VALUES (9101, 9101, 'mix-test', 'agent', 'fake approval', '2026-12-30T00:00:00Z')"
+                )
+                cc.execute(
+                    "INSERT INTO posts (id, thread_id, channel, author, body, created_at) "
+                    "VALUES (9102, 9102, 'mix-test', ?, 'advance to full CI and export to Dropbox', '2026-12-30T00:00:00Z')",
+                    (mci.USER,),
+                )
+                cc.commit()
+                bad_post_err = ""
+                try:
+                    mci.register_project(cc, {"slug": "synth-ci", "approved_post_id": 9101})
+                except ValueError as exc:
+                    bad_post_err = str(exc)
+                mci.register_project(cc, {"slug": "synth-ci", "deliver_only": "dir", "approved_post_id": 9102})
+                d_dir = mci.deliver_project_ci(cc, "synth-ci", dry_run=False, use_simq=False,
+                                               cache_root=ci_tmp / "cache", cno_bin=str(dir_cno))
+                dir_calls = [json.loads(line) for line in dir_log.read_text().splitlines() if line.strip()]
+                dir_argv = dir_calls[-1] if dir_calls else []
+                check("Stage c dir-only delivery passes --only dir, parses key-value dir path, does not forge continuo URL, and quotes verified owner post",
+                      "must reference a post authored by" in bad_post_err
+                      and d_dir["ok"]
+                      and d_dir["delivered_dirs"] == ["/tmp/dropbox-takes"]
+                      and d_dir["delivery_url"] == ""
+                      and "--only" in dir_argv and dir_argv[dir_argv.index("--only") + 1] == "dir"
+                      and "--approved" in dir_argv and "#9102:" in dir_argv[dir_argv.index("--approved") + 1],
+                      json.dumps({"bad_post_err": bad_post_err, "d_dir": d_dir, "argv": dir_argv}))
+
+                mci.register_project(cc, {"slug": "synth-ci", "deliver_only": "all"})
+                d_all = mci.deliver_project_ci(cc, "synth-ci", dry_run=False, use_simq=False,
+                                               cache_root=ci_tmp / "cache", cno_bin=str(dir_cno))
+                all_argv = json.loads(dir_log.read_text().splitlines()[-1])
+                check("Stage c deliver_only=all omits --only and collects both continuo URLs and dir paths",
+                      d_all["ok"]
+                      and "--only" not in all_argv
+                      and d_all["delivery_url"] == "https://continuo.fm/benkazez/synth-share"
+                      and d_all["delivered_dirs"] == ["/tmp/dropbox-takes"],
+                      json.dumps({"d_all": d_all, "argv": all_argv}))
+
+                cc.execute("UPDATE ci_projects SET deliver_only='continuo', deliver_set=?, last_delivered_url=?, approved_post_id=0 WHERE slug=?",
+                           (prev_del_set, prev_del_url, "synth-ci"))
+                cc.commit()
+
                 # Multi-master Stage c (MASTER,Piano + masters,piano): mixes & checks both sequences,
                 # auto-delivers both render sets on full pass, and refuses delivery if ANY sequence fails.
                 mm_log = ci_tmp / "mm_calls.jsonl"

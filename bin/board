@@ -4956,6 +4956,7 @@ def cmd_ci(args) -> int:
                 "deliver_share": getattr(args, "deliver_share", None),
                 "deliver_only": getattr(args, "deliver_only", None),
                 "deliver_auto": getattr(args, "deliver_auto", None),
+                "approved_post_id": getattr(args, "approved_post", None),
                 "subsystems": args.subsystems,
             }
             proj = mix_ci.register_project(conn, {k: v for k, v in raw_spec.items() if v is not None})
@@ -4981,7 +4982,13 @@ def cmd_ci(args) -> int:
             return 0
 
         if action == "promote":
-            proj = mix_ci.promote_project(conn, args.slug, args.to, force=bool(args.force))
+            proj = mix_ci.promote_project(
+                conn,
+                args.slug,
+                args.to,
+                force=bool(args.force),
+                approved_post_id=getattr(args, "approved_post", None),
+            )
             run_out = None
             if args.run:
                 run_out = mix_ci.run_project_ci(
@@ -5306,7 +5313,8 @@ def cmd_ci(args) -> int:
             if args.json:
                 print(json.dumps(res))
             else:
-                print(f"deliver {res['slug']}: {res['delivery_status']} ({res['deliver_set']} -> {res['delivery_url'] or res['deliver_only']})")
+                target = res['delivery_url'] or ", ".join(res.get('delivered_dirs') or []) or res['deliver_only']
+                print(f"deliver {res['slug']}: {res['delivery_status']} ({res['deliver_set']} -> {target})")
             return 0 if res.get("ok") else 1
 
         if action == "run":
@@ -12418,8 +12426,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             last_run_uid, last_summary, baseline_run_uid, baseline_metrics_json,
                             baseline_wav_path, deliver_set, deliver_share, deliver_only, deliver_auto,
                             last_delivered_at, last_delivered_url,
-                            approved_run_uid, approved_stage, approved_cno_sha, approved_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            approved_run_uid, approved_stage, approved_cno_sha, approved_at, approved_post_id, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(slug) DO UPDATE SET
                             name=excluded.name, repo=excluded.repo, project_file=excluded.project_file,
                             local_dir=excluded.local_dir, status=excluded.status, stage=excluded.stage,
@@ -12440,6 +12448,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             approved_stage=excluded.approved_stage,
                             approved_cno_sha=excluded.approved_cno_sha,
                             approved_at=excluded.approved_at,
+                            approved_post_id=excluded.approved_post_id,
                             updated_at=excluded.updated_at
                         WHERE excluded.updated_at >= ci_projects.updated_at""",
                         (
@@ -12459,6 +12468,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             str(cp.get("last_delivered_at") or ""), str(cp.get("last_delivered_url") or ""),
                             str(cp.get("approved_run_uid") or ""), str(cp.get("approved_stage") or ""),
                             str(cp.get("approved_cno_sha") or ""), str(cp.get("approved_at") or ""),
+                            int(cp.get("approved_post_id") or 0),
                             inc_upd,
                         ),
                     )
@@ -15613,6 +15623,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci_rg.add_argument("--deliver-share", dest="deliver_share", default=None)
     ci_rg.add_argument("--deliver-only", dest="deliver_only", default=None)
     ci_rg.add_argument("--deliver-auto", dest="deliver_auto", action="store_true", default=None)
+    ci_rg.add_argument("--approved-post", dest="approved_post", type=int, default=None, help="post id authored by owner authorizing Stage c delivery")
     ci_rg.add_argument("--subsystems", default=None)
     ci_rg.add_argument("--json", action="store_true")
     ci_rn = cisub.add_parser("run", help="run Mix CI on one or all projects")
@@ -15642,6 +15653,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci_pm.add_argument("slug")
     ci_pm.add_argument("--to", choices=("b", "c"), required=True)
     ci_pm.add_argument("--force", action="store_true")
+    ci_pm.add_argument("--approved-post", dest="approved_post", type=int, default=None, help="post id authored by owner authorizing Stage c delivery")
     ci_pm.add_argument("--run", action="store_true")
     ci_pm.add_argument("--no-simq", action="store_true")
     ci_pm.add_argument("--json", action="store_true")
