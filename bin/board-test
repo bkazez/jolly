@@ -36,6 +36,10 @@ import zipfile
 from pathlib import Path
 
 BOARD = Path(__file__).resolve().parent / "board"
+# These fixtures model a Mac host (battery, AC, user presence); the Linux cloud rules have their own checks (#293).
+os.environ.setdefault("SIMQ_TEST_PLATFORM", "darwin")
+os.environ.setdefault("BOARD_TEST_PLATFORM", "darwin")
+
 failures = []
 
 
@@ -2752,6 +2756,56 @@ def test_scripts(stmp):
         host_load={"cpus": 10, "p_cores": 8, "e_cores": 2, "load_1m": 4.0, "load_cap": 16.0, "cpu_idle_pct": 70.0, "cpu_cap_pct": 80.0, "memory_pressure": 3, "at_cap": False},
         active_workers=2, parked_workers=0, disk_free_gb=80.0, is_local=True, overlord_active=True,
     )
+    # #293: Linux cloud VMs never stall on I/O-inflated load_1m or battery/AC heuristics (bidirectional vs a Mac).
+    io_load = {"cpus": 16, "load_1m": 400.0, "load_cap": 28.0, "cpu_busy_pct": 4.0, "cpu_idle_pct": 96.0, "cpu_cap_pct": 90.0,
+               "memory_pressure": 1}
+    nc_ops = bmod._normalize_host_load({**io_load, "os": "linux", "on_battery": True, "has_battery": True, "battery_pct": 3,
+                                        "mode": "low_battery", "user_active": True, "paused": True}, fallback_cpus=16)
+    nc_mac = bmod._normalize_host_load({k: v for k, v in io_load.items() if k != "cpu_busy_pct"} | {"cpu_busy_pct": 4.0, "on_battery": True,
+                                        "has_battery": True, "battery_pct": 3, "mode": "low_battery"}, fallback_cpus=16)
+    nc_ops_nocap = bmod._normalize_host_load({"cpus": 16, "os": "linux", "load_1m": 400.0, "load_cap": 28.0, "cpu_busy_pct": 5.0}, fallback_cpus=16)
+    nc_mac_nocap = bmod._normalize_host_load({"cpus": 16, "os": "darwin", "load_1m": 400.0, "load_cap": 28.0, "cpu_busy_pct": 5.0, "memory_pressure": 2}, fallback_cpus=16)
+    nc_ops_sat = bmod._normalize_host_load({"cpus": 16, "os": "linux", "load_1m": 2.0, "load_cap": 28.0, "cpu_busy_pct": 99.0}, fallback_cpus=16)
+    cap_ops_io = bmod.evaluate_host_capacity("ops", host_load=nc_ops, active_workers=1, disk_free_gb=100.0)
+    cap_ops_sat = bmod.evaluate_host_capacity("ops", host_load=nc_ops_sat, active_workers=1, disk_free_gb=100.0)
+    check("cloud Linux host_load ignores battery/user-active/paused and stays eligible with headroom at load_1m 400",
+          nc_ops["mode"] == "full" and not nc_ops["paused"] and not nc_ops["on_battery"] and not nc_ops["at_cap"]
+          and cap_ops_io["eligible"] and cap_ops_io["has_headroom"] and cap_ops_io["free_worker_slots"] >= 1,
+          json.dumps({"hl": nc_ops, "cap": cap_ops_io}, default=str)[:600])
+    check("...but a real CPU-saturated cloud host is at cap, and a Mac on battery stays paused",
+          nc_ops_sat["at_cap"] and not cap_ops_sat["has_headroom"] and nc_mac["paused"] and nc_mac["mode"] == "low_battery")
+    check("derived at_cap on cloud ignores load_1m, while a Mac under memory pressure still honors it",
+          (not nc_ops_nocap["at_cap"]) and nc_mac_nocap["at_cap"])
+    nc_hl = {"simq_waiting": 3, "oldest_wait_sec": 75.5, "os": "linux", "cpus": 4}
+    check("host_load/evaluate_host_capacity expose simq queue wait for the burst autoscaler",
+          bmod._normalize_host_load(nc_hl)["oldest_wait_sec"] == 75.5
+          and bmod.evaluate_host_capacity("ops", host_load=bmod._normalize_host_load(nc_hl), active_workers=0, disk_free_gb=90.0)["simq_waiting"] == 3)
+    _prev_env = {k: os.environ.get(k) for k in ("BOARD_TEST_PLATFORM", "BOARD_TEST_LOAD_1M", "BOARD_TEST_CPU_BUSY_PCT", "DISPATCH_LOAD_CAP", "DISPATCH_IGNORE_LOAD", "BOARD_WORKER", "BOARD_AGENT", "BOARD_TEST_DISK_FREE_GB")}
+    try:
+        os.environ["BOARD_TEST_DISK_FREE_GB"] = "100"
+        for k in ("DISPATCH_LOAD_CAP", "DISPATCH_IGNORE_LOAD", "BOARD_WORKER", "BOARD_AGENT"):
+            os.environ.pop(k, None)
+        os.environ["BOARD_TEST_LOAD_1M"] = "900"
+        os.environ["BOARD_TEST_CPU_BUSY_PCT"] = "6"
+        os.environ["BOARD_TEST_PLATFORM"] = "linux"
+        hr_cloud = bmod.host_resources()
+        os.environ["BOARD_TEST_PLATFORM"] = "darwin"
+        hr_mac = bmod.host_resources()
+        os.environ["BOARD_TEST_PLATFORM"] = "linux"
+        os.environ["BOARD_TEST_CPU_BUSY_PCT"] = "99"
+        hr_cloud_sat = bmod.host_resources()
+        check("cloud Linux spawn/turn gate ignores load_1m 900 at 6% real CPU (Mac with the same numbers still blocks)",
+              hr_cloud["spawn_blocked_reason"] == "" and bmod._turn_host_blocked_reason(hr_cloud) == ""
+              and hr_mac["spawn_blocked_reason"] != "" and bmod._turn_host_blocked_reason(hr_mac) != "",
+              json.dumps({"cloud": hr_cloud, "mac": hr_mac}))
+        check("cloud Linux still blocks when real CPU is saturated",
+              "cpu 99%" in hr_cloud_sat["spawn_blocked_reason"] and bmod._turn_host_blocked_reason(hr_cloud_sat) != "")
+    finally:
+        for k, v in _prev_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
     _prev_bw = os.environ.get("BOARD_WORKER")
     _prev_ba = os.environ.get("BOARD_AGENT")
     try:

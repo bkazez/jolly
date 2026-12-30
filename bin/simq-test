@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks for simq: a calm job runs alone, priorities order the line, and a job's
 simulators shut down when it ends, however it ends."""
-import importlib.machinery, importlib.util
+import contextlib, importlib.machinery, importlib.util, os, subprocess, sys, tempfile, threading
 from pathlib import Path
 
 loader = importlib.machinery.SourceFileLoader("simq", str(Path(__file__).resolve().parent / "simq"))
@@ -338,6 +338,7 @@ import os, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory(prefix="simq-heavy-") as td:
     simq_env = {k: v for k, v in os.environ.items() if k not in ("SIMQ_LOAD_CAP", "SIMQ_JOB", "SIMQ")}
     simq_env["SIMQ_DIR"] = td
+    simq_env["SIMQ_TEST_PLATFORM"] = "darwin"  # these checks model a Mac; Linux cloud VMs ignore battery by design (#293)
     test_hw_env = {
         **simq_env,
         "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_P_CORES": "8", "SIMQ_TEST_E_CORES": "2",
@@ -413,7 +414,7 @@ check("a simulator job keeps an idle one up", pick({"A": 50}, running=[job(100)]
 check("a heavy job does not", pick({"A": 50}, running=[job(100, kind="heavy")], idle={"A": 1}) == ["A"])
 
 # Real jobs, a process that looks like a booted simulator, and a stand-in for xcrun that stops it.
-import json, signal, uuid
+import contextlib, json, signal, uuid
 SIMQ = str(Path(__file__).resolve().parent / "simq")
 
 
@@ -448,7 +449,12 @@ def leftover(how):
             if how == "is stopped":
                 p.terminate()
             elif how == "has its simq killed":
-                pgid = json.loads(next((d / "q/jobs").glob("*.json")).read_text())["pgid"]
+                pgid = None
+                for _ in range(100):  # the job file gains its pgid just after the command starts
+                    with contextlib.suppress(StopIteration, ValueError, KeyError, OSError):
+                        pgid = json.loads(next((d / "q/jobs").glob("*.json")).read_text())["pgid"]
+                        break
+                    time.sleep(0.1)
                 p.kill()
                 p.wait()
                 reap = lambda: subprocess.run([sys.executable, SIMQ, "reap"], env=env, capture_output=True)
@@ -606,7 +612,7 @@ with tempfile.TemporaryDirectory(prefix="simq-ls-aged-") as ls_td:
         "enqueued": now_live - 10,
     }))
     ls_env = {**{k: v for k, v in os.environ.items() if k not in ("SIMQ_JOB", "SIMQ")},
-              "SIMQ_DIR": ls_td, "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_LOAD_1M": "4.0"}
+              "SIMQ_DIR": ls_td, "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_LOAD_1M": "4.0", "SIMQ_TEST_PLATFORM": "darwin"}
     r_ls_txt = subprocess.run([sys.executable, SIMQ, "ls"], env=ls_env, capture_output=True, text=True)
     r_ls_json = subprocess.run([sys.executable, SIMQ, "ls", "--json"], env=ls_env, capture_output=True, text=True)
     ls_j = json.loads(r_ls_json.stdout)
@@ -619,6 +625,207 @@ with tempfile.TemporaryDirectory(prefix="simq-ls-aged-") as ls_td:
           and ls_j["jobs"][0].get("aged_reason") == "aged->high"
           and ls_j["jobs"][0].get("queue_pos") == 0
           and "aged_reason" not in ls_j["jobs"][1])
+
+
+# ---- #293: cloud Linux VMs never stall (bidirectional: the same inputs DO throttle a Mac) ----
+import signal as _sig
+NOW = 1_000_000.0
+RUN1 = [{"id": 1, "kind": "heavy", "state": "running", "started": NOW - 60}]
+IO_LOAD = 900.0       # a box drowning in blocked I/O: huge load_1m, cores nearly idle
+
+
+def policy_for(os_name, **hw):
+    base = {"cpus": 16, "os": os_name, "memory_pressure": 1, "thermal_speed_limit": 100, "cpu_idle_pct": 92.0}
+    base.update(hw)
+    return simq.hardware_load_policy(base, load_1m=IO_LOAD)
+
+
+def admit(os_name, **hw):
+    base = {"cpus": 16, "os": os_name, "memory_pressure": 1, "thermal_speed_limit": 100, "cpu_idle_pct": 92.0}
+    base.update(hw)
+    return simq.load_room(RUN1, now=NOW, load_1m=IO_LOAD, disk_free_gb=500.0, hw=base)
+
+
+ok_l, why_l = admit("linux")
+ok_m, why_m = admit("darwin")
+check("cloud Linux admits a job at load_1m 900 when real CPU is 92% idle (I/O wait never gates)", ok_l and why_l == "")
+check("...while a Mac with the same numbers still holds back on its extreme-load ceiling", (not ok_m) and "load" in why_m)
+pl = policy_for("linux")
+check("cloud policy reports cloud, not at cap, full mode despite the inflated load",
+      pl["cloud"] and not pl["at_cap"] and pl["mode"] == "full" and pl["headroom_pct"] > 50 and pl["utilization_pct"] < 20)
+check("a Mac policy at that load is at cap", policy_for("darwin")["at_cap"])
+bat = dict(has_battery=True, on_battery=True, battery_pct=5, not_charging=True, hid_idle_sec=1.0)
+pb = policy_for("linux", **bat)
+check("battery / AC / user-active signals are ignored on cloud Linux (never paused, never quiet)",
+      pb["mode"] == "full" and not pb["paused"] and not pb["on_battery"] and not pb["has_battery"]
+      and simq.battery_pause_reason({"id": 9, "priority": "low"}, pb) == "" and admit("linux", **bat)[0])
+pm = policy_for("darwin", **bat)
+check("...whereas the same battery signals pause a Mac",
+      pm["mode"] == "low_battery" and pm["paused"] and simq.battery_pause_reason({"id": 9, "priority": "low"}, pm) != "")
+ok_sat, why_sat = admit("linux", cpu_idle_pct=2.0)
+check("cloud Linux still protects itself: saturated real CPU holds admission", (not ok_sat) and "cpu" in why_sat)
+ok_unk, _ = simq.load_room(RUN1, now=NOW, load_1m=IO_LOAD, disk_free_gb=500.0,
+                           hw={"cpus": 16, "os": "linux", "cpu_idle_pct": None})
+check("an unreadable CPU sample never blocks cloud admission", ok_unk)
+ok_mem, why_mem = admit("linux", memory_pressure=4)
+check("cloud memory-critical (<5% free) holds new jobs; a first job on an idle VM always runs",
+      (not ok_mem) and "memory" in why_mem and simq.load_room([], now=NOW, hw={"cpus": 16, "os": "linux", "memory_pressure": 4})[0])
+fresh = [{"id": 1, "kind": "heavy", "state": "running", "started": NOW - 4}]
+check("cloud staggers starts 3s (not the Mac's 15s)",
+      simq.load_room(fresh, now=NOW, load_1m=0, disk_free_gb=500.0, hw={"cpus": 64, "os": "linux", "cpu_idle_pct": 95.0})[0]
+      and not simq.load_room(fresh, now=NOW, load_1m=0, disk_free_gb=500.0, hw={"cpus": 64, "os": "darwin", "cpu_idle_pct": 95.0})[0])
+os.environ["SIMQ_TEST_PLATFORM"] = "linux"
+os.environ["SIMQ_TEST_ON_BATTERY"] = "1"
+os.environ["SIMQ_TEST_HAS_BATTERY"] = "1"
+pp = simq.probe_hardware(cpu_idle_pct=90.0)
+check("probe_hardware on cloud discards injected/real battery state", not pp["has_battery"] and not pp["on_battery"] and pp["os"] == "linux")
+os.environ["SIMQ_TEST_PLATFORM"] = "darwin"
+check("...but keeps it for a Mac", simq.probe_hardware(cpu_idle_pct=90.0)["on_battery"])
+for k in ("SIMQ_TEST_PLATFORM", "SIMQ_TEST_ON_BATTERY", "SIMQ_TEST_HAS_BATTERY"):
+    os.environ.pop(k, None)
+
+# queue pressure signals the burst autoscaler reads
+qp = simq.queue_pressure([{"id": 1, "enqueued": time.time() - 70}, {"id": 2, "enqueued": time.time() - 5}])
+check("queue_pressure reports waiting count and oldest wait", qp["simq_waiting"] == 2 and 69 <= qp["oldest_wait_sec"] <= 75
+      and simq.queue_pressure([]) == {"simq_waiting": 0, "oldest_wait_sec": 0.0})
+
+
+@contextlib.contextmanager
+def sandbox():
+    """Points simq's lock/jobs at a throwaway dir."""
+    with tempfile.TemporaryDirectory(prefix="stall293-") as d:
+        saved = (simq.DIR, simq.JOBS, simq.LOCK, simq.LOCK_HOLDER, simq.ENDED)
+        dd = Path(d)
+        simq.DIR, simq.JOBS, simq.LOCK, simq.LOCK_HOLDER, simq.ENDED = dd, dd / "jobs", dd / "lock", dd / "lock.holder", dd / "ended.json"
+        os.environ["SIMQ_LOCK_STALE_SEC"] = "1"
+        try:
+            yield dd
+        finally:
+            os.environ.pop("SIMQ_LOCK_STALE_SEC", None)
+            simq.DIR, simq.JOBS, simq.LOCK, simq.LOCK_HOLDER, simq.ENDED = saved
+
+
+def lock_holder(d, name, age=100):
+    """A separate process that grabs the queue lock and never lets go; NAME is in its command line."""
+    code = ("import fcntl,json,sys,time\n"
+            f"f=open({str(d / 'lock')!r},'a'); fcntl.flock(f,fcntl.LOCK_EX)\n"
+            f"open({str(d / 'lock.holder')!r},'w').write(json.dumps({{'pid':__import__('os').getpid(),'at':time.time()-{age}}}))\n"
+            "print('held',flush=True); time.sleep(600)\n")
+    p = subprocess.Popen([sys.executable, "-c", code, name], stdout=subprocess.PIPE, text=True)
+    assert p.stdout.readline().strip() == "held"
+    return p
+
+
+def timed_lock():
+    t0 = time.time()
+    with simq.locked():
+        pass
+    return time.time() - t0
+
+
+with sandbox() as d:
+    simq.JOBS.mkdir(parents=True)
+    h = lock_holder(d, "/opt/bin/simq")
+    os.kill(h.pid, _sig.SIGSTOP)  # a stopped simq holding the lock, the classic stall
+    try:
+        took = timed_lock()
+        h.wait(timeout=5)
+        check(f"a wedged simq holding the queue lock is stopped and the lock freed ({took:.1f}s, never forever)", took < 10 and h.wait(timeout=5) is not None)
+    finally:
+        h.kill()
+with sandbox() as d:
+    simq.JOBS.mkdir(parents=True)
+    h = lock_holder(d, "/opt/bin/orphan")
+    try:
+        took = timed_lock()
+        check(f"a lock held by a process we cannot identify as simq is replaced ({took:.1f}s) and that process left alone",
+              took < 10 and h.poll() is None)
+    finally:
+        h.kill()
+with sandbox() as d:
+    simq.JOBS.mkdir(parents=True)
+    h = lock_holder(d, "/opt/bin/simq", age=0)
+    os.environ["SIMQ_LOCK_STALE_SEC"] = "60"
+
+    def release_soon():
+        time.sleep(0.6)
+        h.kill()
+    th = threading.Thread(target=release_soon)
+    th.start()
+    took = timed_lock()
+    th.join()
+    check("a healthy, recent lock holder is waited for, never killed early", 0.4 < took < 5 and h.wait(timeout=5) == -9)
+
+# stale queue entries never occupy a slot
+def put(d, jid, **kw):
+    job = {"id": jid, "state": "waiting", "priority": "normal", "kind": "heavy", "label": "j", "cwd": f"/x/{jid}",
+           "enqueued": time.time() - 5, "pid": os.getpid()}
+    job.update(kw)
+    (d / "jobs").mkdir(exist_ok=True)
+    pth = d / "jobs" / f"{jid}.json"
+    pth.write_text(json.dumps(job))
+    return pth
+
+
+with sandbox() as d:
+    zombie = subprocess.Popen(["true"])
+    time.sleep(0.3)  # exited, unreaped: a zombie
+    reused = subprocess.Popen(["sleep", "60"])   # live pid that is not simq: a recycled pid
+    healthy = put(d, 1, state="running", started=time.time() - 10, pgid=os.getpid(), timeout_min=30)
+    p_zombie = put(d, 2, state="running", started=time.time() - 10, pid=zombie.pid)
+    p_reused = put(d, 3, state="running", started=time.time() - 10, pid=reused.pid, pid_start=1)
+    p_over = put(d, 4, state="running", started=time.time() - 3600, pgid=os.getpid(), timeout_min=5)
+    p_ghost = put(d, 5, state="waiting", hb=1)
+    os.utime(p_ghost, (time.time() - 3600, time.time() - 3600))
+    p_nolaunch = put(d, 6, state="running", started=time.time() - 3600)
+    p_wait_ok = put(d, 7, state="waiting", hb=1)
+    p_legacy = put(d, 9, state="waiting")  # an older simq never heartbeats: left alone
+    os.utime(p_legacy, (time.time() - 3600, time.time() - 3600))
+    p_hold = put(d, 8, state="running", started=time.time() - 3600, pid=reused.pid, held=True)
+    try:
+        # `over`, `ghost` and `nolaunch` are this test process; eviction must not kill it (pid == ours)
+        left = sorted(j["id"] for j in simq.jobs())
+        check("stale entries (zombie, recycled pid, overrun, silent waiter, never-launched) are evicted; healthy, polling, held and legacy ones stay",
+              left == [1, 7, 8, 9])
+        check("an evicted wedged entry's file is gone", not any(p.exists() for p in (p_zombie, p_reused, p_over, p_ghost, p_nolaunch)))
+    finally:
+        reused.kill(); reused.wait(); zombie.wait()
+
+# end to end: heavy parallel burst on a "cloud" box with I/O-inflated load, a wedged lock holder and a ghost job
+with sandbox() as d:
+    simq.JOBS.mkdir(parents=True)
+    ghost_p = subprocess.Popen(["true"])
+    time.sleep(0.2)
+    put(d, 900, state="running", started=time.time() - 50, pid=ghost_p.pid, cwd="/ghost")
+    wedged = lock_holder(d, "/opt/bin/simq")
+    os.kill(wedged.pid, _sig.SIGSTOP)
+    env = {k: v for k, v in os.environ.items() if k not in ("SIMQ_JOB", "SIMQ")}
+    env.update(SIMQ_DIR=str(d), SIMQ_TEST_PLATFORM="linux", SIMQ_TEST_CPUS="64", SIMQ_TEST_CPU_IDLE_PCT="90",
+               SIMQ_TEST_LOAD_1M=str(IO_LOAD), SIMQ_TEST_ON_BATTERY="1", SIMQ_TEST_BATTERY_PCT="3",
+               SIMQ_STAGGER_SEC="0.1", SIMQ_DISK_MIN_GB="0", SIMQ_LOCK_STALE_SEC="2", SIMQ_NO_REEXEC="1",
+               SIMQ_SKIP_CNO_CHECK="1")
+    N = 12
+    t0 = time.time()
+    procs = []
+    for i in range(N):
+        cwd = Path(tempfile.mkdtemp(prefix=f"burst{i}-", dir=d))
+        procs.append(subprocess.Popen([sys.executable, SIMQ, "run", "--heavy", "--no-auto-offload", "--label", f"burst-{i}", "--",
+                                       "bash", "-c", "sleep 1"], cwd=cwd, env=env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True))
+    codes = []
+    for pr in procs:
+        try:
+            pr.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            pr.kill()
+        codes.append(pr.returncode)
+    elapsed = time.time() - t0
+    wedged.kill()
+    check(f"{N} parallel heavy jobs on a loaded cloud box (load_1m {IO_LOAD:g}, 'battery 3%', wedged lock, ghost job) all complete ({elapsed:.0f}s)",
+          codes == [0] * N and elapsed < 90)
+    left = list((d / "jobs").glob("*.json"))
+    check("the queue drains completely: no job, ghost or lock left behind", not left)
+    ghost_p.wait()
 
 from concurrent.futures import ThreadPoolExecutor
 ways = ("passes", "fails", "times out", "is stopped", "has its simq killed")

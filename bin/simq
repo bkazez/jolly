@@ -75,9 +75,18 @@ A job's own build loads the Mac too: the Sunsets film's xcodebuild left the
 load at 170 when its recording began. So a recorder also runs `simq calm`
 right before it starts recording, after everything heavy in its own job.
 
+Linux cloud VMs (ops, burst VMs) never stall (#293): admission there is real CPU
+busy %, memory headroom and disk only. load_1m (inflated by blocked I/O while
+cores idle) and every battery / AC / user-active rule are ignored. The queue
+heals itself: a queue-lock holder wedged past LOCK_STALE_SEC is killed (or the
+lock file replaced), and entries whose simq is dead, a zombie, a recycled pid,
+silent for GHOST_WAIT_SEC, or running far past its --timeout are evicted.
+`simq ls --json` reports simq_waiting and oldest_wait_sec for the burst autoscaler.
+
 CMD runs with SIMQ_JOB set, so a script that queues itself does not wait
 behind itself. The queue lives in ~/.cache/simq; `SIMQ=off` runs CMD at once.
 """
+import contextlib
 import ctypes
 import fcntl
 import importlib.machinery
@@ -133,6 +142,12 @@ OVERLORD_RESERVED_CPU_PCT = 10.0  # dedicated homebase CPU share reserved for ov
 OVERLORD_RESERVED_EFF_CORES = 1.0 # dedicated homebase effective core reserved for overlord (#7732)
 MIN_CPU_CAP_PCT = 20.0        # floor for non-paused CPU busy cap
 LOAD_HARD_MULTIPLIER = 3.0    # extreme load_1m safety ceiling (blocks even if CPU appears idle)
+CLOUD_STAGGER_SECONDS = 3.0   # cloud Linux: /proc/stat reflects a launch within a second, so start jobs 3s apart (#8032, #293)
+CLOUD_RESERVE_WINDOW = 20.0   # cloud Linux: synthetic core reserve for a just-started job lasts 20s, not 90s
+LOCK_STALE_SEC = 30.0         # a queue-lock holder older than this is wedged (critical sections last milliseconds)
+GHOST_WAIT_SEC = 120.0        # a waiting job whose simq process has not polled in this long is wedged
+GHOST_CALM_WAIT_SEC = 900.0   # calm jobs measure the CPU for a minute outside the lock
+RUN_OVERRUN_GRACE_SEC = 300.0 # a running job this far past its own --timeout means its simq parent is wedged
 CPU_TICKS_CACHE_MIN_AGE = 0.5
 CPU_TICKS_CACHE_MAX_AGE = 60.0
 CPU_SAMPLE_FALLBACK_SEC = 0.2
@@ -184,43 +199,193 @@ def profiler():
         return None
 
 
+def cloud_linux():
+    """True on Linux cloud VMs (ops, burst VMs): admission there is gated ONLY on real CPU
+    utilization, memory headroom and disk. Never on load_1m (I/O-blocked D-state tasks inflate
+    it while cores sit idle) and never on battery / AC / user-presence heuristics (#293)."""
+    forced = os.environ.get("SIMQ_TEST_PLATFORM", "").strip().lower()
+    if forced:
+        return forced == "linux"
+    return sys.platform.startswith("linux")
+
+
 def seconds(s):
     s = int(s)
     return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
 
 
+LOCK_HOLDER = DIR / "lock.holder"
+
+
+def _lock_stale_sec():
+    try:
+        return max(0.05, float(os.environ.get("SIMQ_LOCK_STALE_SEC", str(LOCK_STALE_SEC))))
+    except ValueError:
+        return LOCK_STALE_SEC
+
+
+def _same_inode(f):
+    try:
+        return os.fstat(f.fileno()).st_ino == os.stat(LOCK).st_ino
+    except OSError:
+        return False
+
+
+def _is_simq_pid(pid):
+    """Whether PID is a live simq process (Linux /proc; elsewhere assume a live pid is)."""
+    if pid == os.getpid():
+        return True
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return alive(pid) and not Path("/proc").is_dir()
+    return any(os.path.basename(a).startswith(b"simq") for a in raw.split(b"\0") if a)
+
+
+def _read_holder():
+    try:
+        d = json.loads(LOCK_HOLDER.read_text())
+        return int(d.get("pid") or 0), float(d.get("at") or 0.0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0, 0.0
+
+
+def _acquire_lock():
+    """Takes the queue lock, self-healing a stale one: a holder that kept it past LOCK_STALE_SEC
+    (a stopped or wedged simq) is killed, and a lock nobody we can kill still holds is replaced
+    by a fresh file. Nothing waits on the lock forever."""
+    JOBS.mkdir(parents=True, exist_ok=True)
+    stale = _lock_stale_sec()
+    began = time.time()
+    while True:
+        f = open(LOCK, "a")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            f.close()
+            hpid, hat = _read_holder()
+            now = time.time()
+            held_for = now - (hat or began)
+            if held_for >= stale:
+                if hpid and hpid != os.getpid() and _is_simq_pid(hpid) and now - began < stale * 2:
+                    print(f"simq: queue lock held {int(held_for)}s by wedged pid {hpid}; stopping it", file=sys.stderr)
+                    for sig in (signal.SIGCONT, signal.SIGKILL):
+                        with contextlib.suppress(OSError):
+                            os.kill(hpid, sig)
+                    time.sleep(0.05)
+                else:
+                    # Held by something we cannot stop (an orphan holding an inherited fd): replace the file.
+                    print("simq: replacing a stuck queue lock", file=sys.stderr)
+                    with contextlib.suppress(OSError):
+                        os.replace(LOCK, DIR / f"lock.stuck.{os.getpid()}")
+                    with contextlib.suppress(OSError):
+                        LOCK_HOLDER.unlink()
+                    began = time.time()
+            time.sleep(0.02)
+            continue
+        if not _same_inode(f):
+            f.close()
+            continue
+        try:
+            LOCK_HOLDER.write_text(json.dumps({"pid": os.getpid(), "at": time.time()}))
+        except OSError:
+            pass
+        return f
+
+
 @contextmanager
 def locked():
-    JOBS.mkdir(parents=True, exist_ok=True)
-    with open(LOCK, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
+    f = _acquire_lock()
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
             fcntl.flock(f, fcntl.LOCK_UN)
+        f.close()
 
 
 def alive(pid):
+    """Whether PID is a running process; a zombie (killed, unreaped) is not."""
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    return _proc_state(pid) != "Z"
+
+
+def _proc_state(pid):
+    """Linux /proc state letter for PID ('Z' zombie, 'T' stopped, ...), or None where unavailable."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rindex(")") + 2:].split()[0]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def pid_start(pid):
+    """A process's start time (Linux /proc clock ticks), which tells a recycled pid from the original; None elsewhere."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat[stat.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def stale_reason(job, path=None, now=None):
+    """Why JOB's queue entry is dead weight (so it can never hold up the line), or ''.
+    Beyond a dead pid: a zombie, a recycled pid now running something else, a waiting job whose
+    simq stopped polling, or a running job far past its own --timeout (its simq parent is wedged)."""
+    now = time.time() if now is None else now
+    pid = job.get("pid")
+    if not isinstance(pid, int) or not alive(pid):
+        return "process gone"
+    if job.get("pid_start") and not job.get("held") and pid_start(pid) not in (None, job["pid_start"]):
+        return "pid reused by another process"
+    if job.get("state") == "running" and not job.get("held"):
+        started = float(job.get("started") or 0.0)
+        limit = job.get("timeout_min")
+        if started and limit and now - started > float(limit) * 60.0 + RUN_OVERRUN_GRACE_SEC:
+            return f"ran {int(now - started)}s, past its {float(limit):g}m timeout"
+        if started and not job.get("pgid") and now - started > RUN_OVERRUN_GRACE_SEC:
+            return "never launched its command"
+    if job.get("state") == "waiting" and path is not None and job.get("hb"):
+        try:
+            idle = now - path.stat().st_mtime
+        except OSError:
+            return ""
+        limit = GHOST_CALM_WAIT_SEC if job.get("calm") else GHOST_WAIT_SEC
+        if idle > float(os.environ.get("SIMQ_GHOST_WAIT_SEC", limit)):
+            return f"waiting job stopped polling for {int(idle)}s"
+    return ""
+
+
+def evict(job, path, why):
+    """Drops a stale entry (and its wedged simq process when it is verifiably ours). Call it locked."""
+    pid = job.get("pid")
+    print(f"simq: dropping stale #{job.get('id')} ({why})", file=sys.stderr)
+    path.unlink(missing_ok=True)
+    if why != "process gone" and isinstance(pid, int) and not job.get("held") and _is_simq_pid(pid) and pid != os.getpid():
+        for pg in {job.get("pgid"), pid} - {None}:
+            with contextlib.suppress(OSError, ValueError):
+                os.killpg(int(pg), signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+    ended(job)
 
 
 def jobs():
-    """Every job, oldest first; a job whose simq process is gone is dropped."""
+    """Every live job, oldest first; a stale entry (dead, zombie, recycled pid, wedged) is evicted."""
     out = []
     for path in JOBS.glob("*.json"):
         try:
             job = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        if not alive(job["pid"]):
-            path.unlink(missing_ok=True)
-            ended(job)
+        why = stale_reason(job, path)
+        if why:
+            evict(job, path, why)
             continue
         out.append(job)
     return sorted(out, key=lambda j: j["id"])
@@ -540,7 +705,8 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
     e_val = e_cores if e_cores is not None else _env_int("SIMQ_TEST_E_CORES")
     mem_val = memory_pressure if memory_pressure is not None else _env_int("SIMQ_TEST_MEM_PRESSURE")
 
-    is_darwin = sys.platform == "darwin"
+    cloud = cloud_linux()
+    is_darwin = sys.platform == "darwin" and not cloud
     need_sysctl_cores = (is_darwin and p_val is None and e_val is None and not mocked_cpus)
     if is_darwin and (need_sysctl_cores or mem_val is None):
         sys_vals = parse_sysctl_ints(_run_probe([
@@ -583,6 +749,10 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
             hb_val = False
         if ob_val is None:
             ob_val = False
+    if cloud:
+        # Cloud VMs are always-on servers: any battery/AC/user-presence signal (real or injected) is ignored.
+        hb_val = ob_val = nc_val = False
+        bp_val = amp_val = None
     if ob_val or nc_val:
         hb_val = True
     if is_darwin and hb_val and not ob_val and amp_val is None and _env_bool("SIMQ_TEST_NOT_CHARGING") is None and not_charging is None:
@@ -610,6 +780,8 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
     if cpu_idle_val is not None:
         cpu_idle_val = round(max(0.0, min(100.0, float(cpu_idle_val))), 1)
     hb_host = is_homebase if is_homebase is not None else _env_bool("SIMQ_TEST_IS_HOMEBASE")
+    if cloud:
+        hb_host = False
     if hb_host is None:
         # In mocked SIMQ_TEST_* runs without explicit SIMQ_TEST_IS_HOMEBASE, default to generic laptop/host rules.
         hb_host = False if (os.environ.get("SIMQ_TEST_CPUS") or os.environ.get("SIMQ_TEST_HID_IDLE_SEC")) else HOST.lower().startswith("homebase")
@@ -629,7 +801,7 @@ def probe_hardware(*, cpus=None, p_cores=None, e_cores=None, memory_pressure=Non
         "display_awake": bool(disp_val),
         "cpu_idle_pct": cpu_idle_val,
         "is_homebase": bool(hb_host),
-        "os": "linux" if sys.platform.startswith("linux") else ("darwin" if sys.platform == "darwin" else sys.platform),
+        "os": "linux" if cloud else ("darwin" if (sys.platform == "darwin" or os.environ.get("SIMQ_TEST_PLATFORM", "").strip().lower() == "darwin") else sys.platform),
     }
 
 
@@ -732,7 +904,13 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
             "display_awake": bool(hw.get("display_awake", True)),
             "cpu_idle_pct": cpu_idle_clean,
             "is_homebase": bool(hw.get("is_homebase", False)),
+            "os": str(hw.get("os") or "darwin").lower(),
         }
+    cloud = str(info.get("os") or "").lower() == "linux"
+    if cloud:
+        # Real-CPU-only gating on Linux cloud VMs: no battery, AC, user-presence or homebase rules.
+        info.update(has_battery=False, on_battery=False, battery_pct=None, not_charging=False,
+                    instant_amperage_ma=None, hid_idle_sec=None, display_awake=True, is_homebase=False)
     cpus = info["cpus"]
     p_cores = info["p_cores"]
     e_cores = info["e_cores"]
@@ -825,7 +1003,14 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
         and therm_lim >= THERM_THROTTLE_THRESHOLD
         and cur_load < load_hard_cap
     )
-    if effective_cap <= 0 or low_battery:
+    if cloud:
+        # Gate strictly on real CPU busy %. load_1m is reported for display but never throttles:
+        # I/O-blocked tasks inflate it while cores idle (#293). Unknown CPU never blocks admission.
+        busy = cpu_busy if cpu_busy is not None else 0.0
+        at_cap = busy >= cpu_cap_pct
+        util_pct = int(round((busy / cpu_cap_pct) * 100.0)) if cpu_cap_pct > 0 else 100
+        headroom_pct = round(max(0.0, cpu_cap_pct - busy), 1)
+    elif effective_cap <= 0 or low_battery:
         at_cap = True
         util_pct = 100
         headroom_pct = 0.0
@@ -863,6 +1048,8 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
         "mode": mode,
         "reason": reason,
         "utilization_pct": util_pct,
+        "cloud": cloud,
+        "waiting_count": int(waiting_count or 0),
     }
     policy["status"] = format_load_status(policy, waiting_count=waiting_count)
     return policy
@@ -1208,8 +1395,10 @@ def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_g
         policy = hardware_load_policy(policy_hw, load_1m=load_1m, cpu_idle_pct=cpu_idle_pct)
         effective_cap = float(policy["load_cap"])
         policy_reason = policy["reason"]
-    stagger = float(os.environ.get("SIMQ_STAGGER_SEC", str(STAGGER_SECONDS)))
-    disk_min_gb = float(os.environ.get("SIMQ_DISK_MIN_GB", "20"))
+    cloud = bool(policy and policy.get("cloud"))
+    stagger = float(os.environ.get("SIMQ_STAGGER_SEC", str(CLOUD_STAGGER_SECONDS if cloud else STAGGER_SECONDS)))
+    reserve_window = CLOUD_RESERVE_WINDOW if cloud else RESERVE_WINDOW
+    disk_min_gb = float(os.environ.get("SIMQ_DISK_MIN_GB", "10" if cloud else "20"))
     max_heavy = os.environ.get("SIMQ_MAX_HEAVY")
     if max_heavy:
         running_heavy = [j for j in running if j.get("kind") == "heavy"]
@@ -1222,6 +1411,8 @@ def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_g
         load_1m = policy["load_1m"] if policy is not None else current_load_1m()
     if disk_free_gb is None:
         disk_path = Path("/System/Volumes/Data") if Path("/System/Volumes/Data").exists() else Path("/")
+        if cloud:
+            disk_path = DIR if DIR.exists() else Path("/")
         try:
             disk_free_gb = shutil.disk_usage(disk_path).free / (1024 ** 3)
         except OSError:
@@ -1229,11 +1420,23 @@ def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_g
     if disk_free_gb < disk_min_gb:
         return False, f"free disk {disk_free_gb:.1f} GB < {disk_min_gb:g} GB"
     reserve = sum(
-        RESERVE_CORES * max(0.0, 1.0 - (now - float(j.get("started") or 0)) / RESERVE_WINDOW)
+        RESERVE_CORES * max(0.0, 1.0 - (now - float(j.get("started") or 0)) / reserve_window)
         for j in running
-        if 0 <= now - float(j.get("started") or 0) < RESERVE_WINDOW
+        if 0 <= now - float(j.get("started") or 0) < reserve_window
     )
     why = f" ({policy_reason})" if policy_reason else ""
+    if cloud:
+        # Real CPU + memory only. load_1m is never consulted (I/O wait inflates it), nor any battery rule.
+        eff_cores = max(1.0, float(policy.get("eff_cores") or policy.get("cpus") or 4))
+        cpu_busy = float(policy["cpu_busy_pct"]) if policy.get("cpu_busy_pct") is not None else 0.0
+        cpu_cap = float(policy["cpu_cap_pct"])
+        reserve_pct = (reserve / eff_cores) * 100.0
+        if int(policy.get("memory_pressure") or 1) >= 4:
+            return False, "memory critical (<5% available)"
+        if cpu_busy + reserve_pct >= cpu_cap:
+            res_txt = f" + {reserve_pct:.0f}% starting" if reserve_pct >= 5.0 else ""
+            return False, f"cpu {cpu_busy:.0f}%{res_txt} >= {cpu_cap:g}% cap{why}"
+        return True, ""
     if policy is not None and policy.get("cpu_busy_pct") is not None:
         cpu_busy = float(policy["cpu_busy_pct"])
         cpu_cap = float(policy["cpu_cap_pct"])
@@ -1269,6 +1472,8 @@ heavy_room = load_room
 def battery_pause_reason(job, policy, now=None):
     """Reason JOB is paused by laptop battery rails, or '' when allowed.
     Uses unaged base_priority so wait-time aging never bypasses battery protection."""
+    if policy.get("cloud"):
+        return ""
     prio = base_priority(job, now=now) if isinstance(job, dict) else 0
     if policy["mode"] == "low_battery" and prio < PRIORITIES["urgent"]:
         return f"{policy['reason']} (non-urgent jobs paused)"
@@ -1541,7 +1746,7 @@ def run(argv):
     if os.environ.get("SIMQ") == "off" or os.environ.get("SIMQ_JOB") \
             or inside_held_slot(everyone, ancestors(os.getpid())):
         os.execvp(argv[0], argv)
-    if kind == "sim" and on_battery(subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout):
+    if kind == "sim" and not cloud_linux() and on_battery(_run_probe(["pmset", "-g", "batt"]) or ""):
         sys.exit("simq: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\n"
                  "Push your branch and run it on homebase: ssh homebase '~/bin/simq run -- bash -c \"cd DIR && CMD\"'")
 
@@ -1568,6 +1773,8 @@ def run(argv):
                 try:
                     resumed = json.loads(rpath.read_text())
                     resumed["pid"] = os.getpid()
+                    resumed["pid_start"] = pid_start(os.getpid())
+                    resumed["hb"] = 1
                     resumed.setdefault("focus", focus)
                     resumed.setdefault("est_sec", round(est_sec, 1))
                     write(resumed)
@@ -1578,6 +1785,7 @@ def run(argv):
         else:
             job = {"id": next_id(), "pid": os.getpid(), "state": "waiting", "priority": priority, "kind": kind,
                    "focus": focus, "est_sec": round(est_sec, 1),
+                   "pid_start": pid_start(os.getpid()), "hb": 1,
                    "label": job_label, "cwd": cwd, "calm": calm,
                    "calm_minutes": calm_minutes,
                    "session": session_name(), "worker": worker_name(), "enqueued": time.time(),
@@ -1628,6 +1836,8 @@ def wait_for_slot(job, path, finish, wait_limit):
                 finish(REMOVED)
                 sys.exit(REMOVED)
             heed_priority(job, path)
+            with contextlib.suppress(OSError):
+                os.utime(path)
             everyone = jobs()
             running = [j for j in everyone if j["state"] == "running"]
             waiting = in_line(everyone)
@@ -1700,6 +1910,8 @@ def wait_for_slot(job, path, finish, wait_limit):
                 os.execv(sys.executable, [sys.executable, str(_SCRIPT_PATH), *sys.argv[1:]])
             except OSError:
                 os.environ.pop("SIMQ_RESUME_ID", None)
+        with contextlib.suppress(OSError):
+            os.utime(path)  # heartbeat: proves this simq is still polling
         time.sleep(POLL)
 
 
@@ -1733,6 +1945,7 @@ def run_in_slot(job, path, argv, timeout, run_limit):
     with locked():
         heed_priority(job, path)
         job["pgid"] = child.pid
+        job["timeout_min"] = float(timeout)
         write(job)
     warned = False
     while True:
@@ -1792,6 +2005,13 @@ def _format_cli_policy(policy):
     return f"{policy['status']} ({cpu_part}load {policy['load_1m']:.1f} / auto {policy['load_cap']:g}, {cores})"
 
 
+def queue_pressure(waiting, now=None):
+    """Queue-wait signals the elastic burst autoscaler reads: how many are waiting and how long the oldest has."""
+    now = time.time() if now is None else now
+    waits = [max(0.0, now - float(j["enqueued"])) for j in waiting if j.get("enqueued")]
+    return {"simq_waiting": len(waiting), "oldest_wait_sec": round(max(waits), 1) if waits else 0.0}
+
+
 def ls(args):
     with locked():
         everyone = jobs()
@@ -1817,6 +2037,7 @@ def ls(args):
         print(json.dumps({
             "jobs": enriched,
             **policy,
+            **queue_pressure(waiting, now_ts),
         }))
         return
     status = _format_cli_policy(policy)

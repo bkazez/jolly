@@ -2744,6 +2744,24 @@ def _quick_cpu_busy_pct() -> float | None:
     if override:
         with contextlib.suppress(ValueError):
             return round(max(0.0, min(100.0, float(override))), 1)
+    if sys.platform.startswith("linux"):
+        # Real CPU busy from /proc/stat over a short window (iowait counts as idle: blocked I/O is not CPU load).
+        def _linux_ticks() -> tuple[int, int] | None:
+            try:
+                with open("/proc/stat", "r", encoding="utf-8") as fh:
+                    v = [int(x) for x in fh.readline().split()[1:]]
+                idle = v[3] + (v[4] if len(v) > 4 else 0)
+                return sum(v[:8]), idle
+            except (OSError, ValueError, IndexError):
+                return None
+        a = _linux_ticks()
+        if a is None:
+            return None
+        time.sleep(0.15)
+        b = _linux_ticks()
+        if b is None or b[0] <= a[0]:
+            return None
+        return round(max(0.0, min(100.0, 100.0 * (1.0 - (b[1] - a[1]) / (b[0] - a[0])))), 1)
     if sys.platform != "darwin":
         return None
     try:
@@ -2788,8 +2806,17 @@ def _quick_cpu_busy_pct() -> float | None:
         return None
 
 
+def _is_cloud_linux_host() -> bool:
+    """This machine is a Linux cloud VM (ops, ops-burst*): gate on real CPU + disk, never load_1m (#293)."""
+    forced = os.environ.get("BOARD_TEST_PLATFORM", "").strip().lower()
+    if forced:
+        return forced == "linux"
+    return sys.platform.startswith("linux")
+
+
 def host_resources() -> dict:
     cpus = os.cpu_count() or 4
+    cloud = _is_cloud_linux_host()
     test_load = os.environ.get("BOARD_TEST_LOAD_1M", "").strip()
     if test_load:
         try:
@@ -2801,19 +2828,23 @@ def host_resources() -> dict:
             load_1m = round(os.getloadavg()[0], 2)
         except OSError:
             load_1m = 0.0
-    disk_path = Path("/System/Volumes/Data") if Path("/System/Volumes/Data").exists() else Path("/")
-    try:
-        disk_free_gb = round(shutil.disk_usage(disk_path).free / (1024 ** 3), 1)
-    except OSError:
-        disk_free_gb = 999.0
+    # The work disk, not the tiny root volume: on ops that is /srv (root has ~3 GB free by design).
+    free = local_disk_free_gb()
+    disk_free_gb = 999.0 if free is None else free
     explicit_cap = os.environ.get("DISPATCH_LOAD_CAP")
     load_cap = float(explicit_cap) if explicit_cap is not None else float(cpus * 5.0)
     hard_load_cap = float(cpus * 8.0)
-    disk_min_gb = float(os.environ.get("DISPATCH_DISK_MIN_GB", "20"))
+    disk_min_gb = float(os.environ.get("DISPATCH_DISK_MIN_GB", "15" if cloud else "20"))
     cpu_busy_pct: float | None = None
     reasons = []
     if os.environ.get("DISPATCH_IGNORE_LOAD") != "1":
-        if load_1m > load_cap:
+        if cloud and explicit_cap is None:
+            # Linux cloud VM: blocked-I/O tasks inflate load_1m while cores idle, so only measured CPU
+            # saturation gates spawns. An unreadable CPU sample never blocks.
+            cpu_busy_pct = _quick_cpu_busy_pct()
+            if cpu_busy_pct is not None and cpu_busy_pct >= 90.0:
+                reasons.append(f"cpu {cpu_busy_pct:.0f}% >= 90%")
+        elif load_1m > load_cap:
             if explicit_cap is not None:
                 reasons.append(f"load {load_1m} > {load_cap:g}")
             else:
@@ -2832,6 +2863,7 @@ def host_resources() -> dict:
         "cpu_busy_pct": cpu_busy_pct,
         "disk_free_gb": disk_free_gb,
         "disk_min_gb": disk_min_gb,
+        "cloud": cloud,
         "spawn_blocked_reason": "; ".join(reasons),
     }
 
@@ -2886,7 +2918,13 @@ def _turn_host_blocked_reason(res: dict) -> str:
     hard_turn_cap = float(cpus * 15.0)
     reasons = []
     load_1m = float(res.get("load_1m", 0.0))
-    if not _is_overlord_process() and load_1m > turn_cap:
+    if res.get("cloud") and explicit_cap is None:
+        cpu_busy = res.get("cpu_busy_pct")
+        if cpu_busy is None:
+            cpu_busy = _quick_cpu_busy_pct()
+        if not _is_overlord_process() and cpu_busy is not None and float(cpu_busy) >= 95.0:
+            reasons.append(f"cpu {float(cpu_busy):.0f}% >= 95%")
+    elif not _is_overlord_process() and load_1m > turn_cap:
         if explicit_cap is not None:
             reasons.append(f"load {res['load_1m']} > {turn_cap:g}")
         else:
@@ -6568,6 +6606,12 @@ def _format_host_load_status(hl: dict, waiting_count: int = 0) -> str:
 
 def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fallback_cpus: int = 4, waiting_count: int = 0) -> dict:
     src = raw if isinstance(raw, dict) else {}
+    # Linux cloud VMs (ops, ops-burst*): real CPU + memory only. Never load_1m (I/O wait inflates it)
+    # and never battery/AC/user-presence heuristics (#293).
+    is_cloud_src = str(src.get("os") or "").strip().lower() == "linux" or str(src.get("role") or "").strip().lower() == "cloud_worker"
+    if is_cloud_src:
+        src = {**src, "on_battery": False, "not_charging": False, "has_battery": False, "battery_pct": None,
+               "user_active": False, "hid_idle_sec": None}
     cpus = max(1, int(src.get("cpus") or fallback_cpus or 4))
     p_cores = src.get("p_cores")
     e_cores = src.get("e_cores")
@@ -6620,7 +6664,9 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
             mode, reason = "quiet", "user active"
         else:
             mode, reason = "full", ""
-    paused = bool(src.get("paused", False) or mode == "low_battery")
+    if is_cloud_src and mode in ("battery", "low_battery", "quiet"):
+        mode, reason = "full", ""
+    paused = bool(src.get("paused", False) or mode == "low_battery") and not is_cloud_src
     eff_cores = round(float(p_cores + 0.5 * (e_cores or 0)), 1) if p_cores else float(cpus)
     if isinstance(src.get("eff_cores"), (int, float)) and float(src["eff_cores"]) > 0:
         eff_cores = round(float(src["eff_cores"]), 1)
@@ -6648,6 +6694,8 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
         at_cap = at_cap_raw
     elif paused or load_cap <= 0:
         at_cap = True
+    elif is_cloud_src:
+        at_cap = cpu_busy_pct is not None and cpu_busy_pct >= cpu_cap_pct
     elif cpu_busy_pct is not None:
         strict_rail = (mem_p >= 2 or therm < 95 or on_batt or load_1m >= load_hard_cap)
         at_cap = (cpu_busy_pct >= cpu_cap_pct) or (strict_rail and load_1m >= load_cap)
@@ -6660,6 +6708,8 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
         headroom_pct = 0.0
     elif cpu_busy_pct is not None:
         headroom_pct = round(max(0.0, cpu_cap_pct - cpu_busy_pct), 1)
+    elif is_cloud_src:
+        headroom_pct = 100.0
     else:
         headroom_pct = round(max(0.0, (1.0 - load_1m / load_cap) * 100.0), 1)
     util_raw = src.get("utilization_pct")
@@ -6667,6 +6717,8 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
         util_pct = max(0, int(round(float(util_raw))))
     elif load_cap <= 0 or paused:
         util_pct = 100
+    elif is_cloud_src:
+        util_pct = max(0, int(round((cpu_busy_pct / cpu_cap_pct) * 100.0))) if (cpu_busy_pct is not None and cpu_cap_pct > 0) else 0
     elif cpu_busy_pct is not None and cpu_cap_pct > 0 and mem_p < 2 and therm >= 95 and not on_batt and load_1m < load_hard_cap:
         util_pct = max(0, int(round((cpu_busy_pct / cpu_cap_pct) * 100.0)))
     else:
@@ -6703,6 +6755,8 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
         "local_hour": int(src["local_hour"]) % 24 if isinstance(src.get("local_hour"), (int, float)) and not isinstance(src.get("local_hour"), bool) else None,
         "os": str(src.get("os") or "").strip().lower(),
         "role": str(src.get("role") or "").strip().lower(),
+        "simq_waiting": max(0, int(src.get("simq_waiting") or waiting_count or 0)),
+        "oldest_wait_sec": round(max(0.0, float(src.get("oldest_wait_sec") or 0.0)), 1),
     }
     out["status"] = _format_host_load_status(out, waiting_count=waiting_count)
     return out
@@ -7836,6 +7890,8 @@ def evaluate_host_capacity(
         "headroom_pct": hl.get("headroom_pct"),
         "load_1m": hl.get("load_1m"),
         "load_cap": hl.get("load_cap"),
+        "simq_waiting": hl.get("simq_waiting", 0),
+        "oldest_wait_sec": hl.get("oldest_wait_sec", 0.0),
         "at_cap": at_cap,
         "mode": mode,
         "user_active": user_active,
@@ -12648,7 +12704,7 @@ def cmd_sync(args) -> int:
     return 0
 
 
-def maybe_tick_burst_autoscale(*, min_interval_sec: float = 180.0) -> dict | None:
+def maybe_tick_burst_autoscale(*, min_interval_sec: float = 60.0) -> dict | None:
     """Rate-limited elastic burst autoscaler tick on homebase (0 -> 16-32 vCPU on queue, 20m idle -> 0)."""
     if not is_keeper_host() or os.environ.get("BOARD_DB") or os.environ.get("BOARD_NO_BURST") == "1":
         return None
@@ -14514,11 +14570,19 @@ def cmd_serve(args) -> int:
                         maybe_auto_rerun_ci()
                     with contextlib.suppress(Exception):
                         maybe_auto_sweep_ci()
-                    with contextlib.suppress(Exception):
-                        maybe_tick_burst_autoscale(min_interval_sec=180.0)
                     time.sleep(min(reap_interval, 180.0))
 
             threading.Thread(target=_bg_reap, daemon=True).start()
+
+            def _bg_burst_tick():
+                # Its own thread: a queued job must reach the burst autoscaler within ~a minute even
+                # when the reaper loop is mid-sweep or sleeping (#293).
+                while True:
+                    with contextlib.suppress(Exception):
+                        maybe_tick_burst_autoscale(min_interval_sec=45.0)
+                    time.sleep(30.0)
+
+            threading.Thread(target=_bg_burst_tick, daemon=True).start()
         if os.environ.get("BOARD_NO_AUTO_RESUME") != "1" and (not os.environ.get("BOARD_DB") or os.environ.get("BOARD_SERVE_NET_RESUME") == "1"):
             def _bg_net_resume():
                 try:
