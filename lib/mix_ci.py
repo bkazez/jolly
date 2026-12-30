@@ -140,6 +140,11 @@ CREATE TABLE IF NOT EXISTS ci_mix_sentinels (
     status             TEXT NOT NULL DEFAULT 'pending',
     sort_order         INTEGER NOT NULL DEFAULT 0,
     updated_at         TEXT NOT NULL,
+    audio_sha256       TEXT NOT NULL DEFAULT '',
+    approved_sha256    TEXT NOT NULL DEFAULT '',
+    approved_wav_path  TEXT NOT NULL DEFAULT '',
+    last_delta_db      REAL,
+    approval_note      TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (project_slug, mix_key)
 );
 CREATE INDEX IF NOT EXISTS idx_ci_mix_sentinels_project ON ci_mix_sentinels(project_slug, sort_order);
@@ -356,6 +361,11 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
         ("stem_residual_path", "TEXT NOT NULL DEFAULT ''"),
         ("rendered_at", "TEXT NOT NULL DEFAULT ''"),
         ("approved_at", "TEXT NOT NULL DEFAULT ''"),
+        ("audio_sha256", "TEXT NOT NULL DEFAULT ''"),
+        ("approved_sha256", "TEXT NOT NULL DEFAULT ''"),
+        ("approved_wav_path", "TEXT NOT NULL DEFAULT ''"),
+        ("last_delta_db", "REAL"),
+        ("approval_note", "TEXT NOT NULL DEFAULT ''"),
     ):
         if col not in sent_cols:
             conn.execute(f"ALTER TABLE ci_mix_sentinels ADD COLUMN {col} {ddl}")
@@ -1265,7 +1275,20 @@ def record_project_approval(
     conn.commit()
     promoted_to = ""
     delivered_res: dict[str, Any] | None = None
-    if auto_promote and proj.get("status") == "active" and proj.get("last_status") == "pass":
+    # A run-level [Sounds good] approves the project's primary sentinel (recording its audio
+    # signature); the project then goes straight to stage c once every sentinel is approved (#309).
+    sentinel_rows = list_mix_sentinels(conn, slug)
+    if sentinel_rows:
+        pkey = normalize_mix_key(proj.get("sequence") or "Mix")
+        target = next((r for r in sentinel_rows if r["mix_key"] == pkey), sentinel_rows[0] if len(sentinel_rows) == 1 else None)
+        if target is not None and not target.get("approved_at"):
+            with contextlib.suppress(Exception):
+                set_sentinel_approval(conn, slug, target["mix_key"], approved=True)
+        proj = get_project(conn, slug) or proj
+        if auto_promote:
+            promoted_to = promote_if_sentinels_approved(conn, slug)
+            proj = get_project(conn, slug) or proj
+    if auto_promote and not sentinel_rows and proj.get("status") == "active" and proj.get("last_status") == "pass":
         cur_stage = str(proj.get("stage") or "a").strip().lower()
         if cur_stage == "a":
             promote_project(conn, slug, "b")
@@ -1273,7 +1296,8 @@ def record_project_approval(
         elif cur_stage == "b":
             promote_project(conn, slug, "c")
             promoted_to = "c"
-        elif cur_stage == "c" and proj.get("deliver_auto") and (proj.get("deliver_set") or "").strip():
+    if auto_promote and not promoted_to and proj.get("status") == "active" and proj.get("last_status") == "pass":
+        if str(proj.get("stage") or "") == "c" and proj.get("deliver_auto") and (proj.get("deliver_set") or "").strip():
             fn = deliver_fn or deliver_project_ci
             delivered_res = fn(conn, slug, run_uid=eff_run_uid)
     return {
@@ -1797,6 +1821,26 @@ def deliver_project_ci(
     }
 
 
+RUN_STALE_S = {"a": 2 * 3600, "b": 3 * 3600, "c": 8 * 3600}
+
+
+def active_run_for_project(conn: sqlite3.Connection, slug: str, *, stale_s: float | None = None,
+                           exclude_uid: str = "") -> dict[str, Any] | None:
+    """Newest still-fresh `running` ci_runs row for a project (one live run per slug, #309)."""
+    rows = conn.execute(
+        "SELECT * FROM ci_runs WHERE project_slug = ? AND status = 'running' ORDER BY started_at DESC", (slug,),
+    ).fetchall()
+    now = time.time()
+    for r in rows:
+        if exclude_uid and r["uid"] == exclude_uid:
+            continue
+        limit = stale_s if stale_s is not None else RUN_STALE_S.get(str(r["stage"] or "a"), 2 * 3600)
+        ts = _parse_iso_utc(str(r["updated_at"] or r["started_at"] or "")) or _parse_iso_utc(str(r["started_at"] or ""))
+        if ts is not None and now - ts <= limit:
+            return _decode_run_row(r)
+    return None
+
+
 def run_project_ci(
     conn: sqlite3.Connection,
     slug: str,
@@ -1920,6 +1964,15 @@ def run_project_ci(
         )
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+    # One live run per project: a second concurrent run (e.g. two Stage c runs queued on a busy
+    # homebase) would only fight the first for simq and media (#309).
+    if not dry_run:
+        live = active_run_for_project(conn, slug)
+        if live is not None:
+            live["deduped"] = True
+            live["dedupe_reason"] = f"run {live['uid']} ({live['stage']}) already running for '{slug}'"
+            return live
 
     # Insert running row so UI immediately sees live run
     conn.execute(
@@ -2575,6 +2628,8 @@ def run_ci_tick(
             continue
         if head_sha and _same_sha(proj["last_cno_sha"], head_sha) and proj["last_status"] in ("pass", "skipped"):
             continue
+        if not dry_run and active_run_for_project(conn, proj["slug"]) is not None:
+            continue  # already has a live run: never queue a second one behind it (#309)
         targets.append(proj)
     if not targets:
         return []
@@ -5445,8 +5500,9 @@ def plan_parallel_assignments(
         eff_stage = ((stage_by_slug or {}).get(str(proj.get("slug") or "")) or stage or proj.get("stage") or "a").strip().lower()
         ops_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=ops_cloud_slugs, ops_cloud_repos=ops_cloud_repos)
         candidates: list[dict[str, Any]] = []
-        # Stage c runs (full record + local continuo.fm/video delivery) always run locally so deliver_auto fires.
-        if eff_stage != "c":
+        # Stage c (full record + continuo.fm delivery) stays on the local host unless it is busy
+        # (battery/CPU); then an up-to-date ops-cno-worker takes the build and delivery still fires (#309).
+        if eff_stage != "c" or bool(runner_plan.get("local_busy")):
             if ops_r is not None and ops_slug:
                 if ops_r.get("sha_matches", True):
                     candidates.append(ops_r)
@@ -5462,7 +5518,7 @@ def plan_parallel_assignments(
                     )
                     if ok_lag:
                         candidates.append(ops_r)
-            if use_peer:
+            if use_peer and eff_stage != "c":
                 candidates.extend(peer_rs)
         candidates.append(local_r)
         # Pick candidate with lowest load ratio (assigned / slots); prefer ops when tied at 0.
@@ -6010,7 +6066,11 @@ def run_ci_parallel(
                 if reload_signal is not None:
                     reload_signal.append(True)
                 return None
-            if rkind == "ops" and not dry_run and eff_stage != "c":
+            if not dry_run:
+                with contextlib.closing(conn_factory()) as cg:
+                    if active_run_for_project(cg, slug) is not None:
+                        return None  # one live run per project
+            if rkind == "ops" and not dry_run:
                 c_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=eff_ops_slugs, ops_cloud_repos=detected_repos) or slug
                 ext = (
                     ops_exec_fn(proj, eff_stage, cno_info=cno_info, cache_root=croot)
@@ -6023,10 +6083,16 @@ def run_ci_parallel(
                 )
                 if ext:
                     with contextlib.closing(conn_factory()) as cw:
-                        return _record_external_ci_result(
+                        rec = _record_external_ci_result(
                             cw, proj, stage=eff_stage, trigger=trigger,
                             runner_host=rid, ext=ext, cache_root=croot, auto_fix=auto_fix, order_fn=order_fn,
                         )
+                        if eff_stage == "c" and rec.get("status") == "pass" and (deliver or proj.get("deliver_auto")) \
+                                and (proj.get("deliver_set") or "").strip():
+                            with contextlib.suppress(Exception):
+                                deliver_project_ci(cw, slug, run_uid=rec["uid"], use_simq=use_simq, cache_root=croot, cno_bin=cno_bin)
+                            rec = _decode_run_row(cw.execute("SELECT * FROM ci_runs WHERE uid = ?", (rec["uid"],)).fetchone())
+                        return rec
             elif rkind == "peer" and not dry_run and eff_stage != "c":
                 ext = (
                     peer_exec_fn(rid, slug, eff_stage, skip_mix=skip_mix)
@@ -6673,14 +6739,45 @@ def list_mix_sentinels(conn: sqlite3.Connection, project_slug: str = "", *, incl
 discover_mix_sentinels = discover_project_mixes
 
 
+def approved_sentinel_dir(project_slug: str, cache_root: Path | None = None) -> Path:
+    return (cache_root or default_cache_root()) / "approved-sentinels" / project_slug
+
+
+def _valid_wav_file(p: str | Path | None) -> bool:
+    if not p:
+        return False
+    fp = Path(str(p))
+    return fp.is_file() and fp.stat().st_size > 0
+
+
+def _snapshot_approved_audio(row: dict[str, Any], cache_root: Path | None = None) -> tuple[str, str]:
+    """Copy the sentinel's current WAV into the approved-sentinels store; return (sha256, copy_path)."""
+    import sentinel_audio
+    wav = row.get("wav_path")
+    if not _valid_wav_file(wav):
+        return "", ""
+    sha = sentinel_audio.sha256_file(wav)
+    dst_dir = approved_sentinel_dir(row["project_slug"], cache_root)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / f"{row['mix_key']}.wav"
+    tmp = dst.with_suffix(".wav.tmp")
+    shutil.copyfile(str(wav), str(tmp))
+    os.replace(tmp, dst)
+    return sha, str(dst)
+
+
 def set_sentinel_approval(
     conn: sqlite3.Connection,
     project_slug: str,
     mix_key: str,
     *,
     approved: bool = True,
+    cache_root: Path | None = None,
+    auto_promote: bool = False,
 ) -> dict[str, Any]:
-    """Set or clear approval on a per-mix sentinel in `ci_mix_sentinels`."""
+    """Set or clear approval on a per-mix sentinel; approving snapshots the audio (SHA-256 + WAV copy)
+    so later re-renders within 0.1 dB keep the approval (#309). With `auto_promote`, once every
+    sentinel of the project is approved the project is promoted to stage c."""
     ensure_ci_schema(conn)
     mk = normalize_mix_key(mix_key)
     row = conn.execute(
@@ -6691,10 +6788,24 @@ def set_sentinel_approval(
         raise KeyError(f"unknown sentinel '{project_slug}/{mk}'")
     ts = now_utc()
     app_ts = ts if approved else ""
-    conn.execute(
-        "UPDATE ci_mix_sentinels SET approved_at = ?, updated_at = ? WHERE project_slug = ? AND mix_key = ?",
-        (app_ts, ts, project_slug, mk),
-    )
+    if approved:
+        sha, copy = _snapshot_approved_audio(dict(row), cache_root)
+        conn.execute(
+            """UPDATE ci_mix_sentinels SET approved_at = ?, approved_sha256 = ?, approved_wav_path = ?,
+               audio_sha256 = CASE WHEN ? != '' THEN ? ELSE audio_sha256 END, last_delta_db = 0.0,
+               approval_note = 'approved', updated_at = ? WHERE project_slug = ? AND mix_key = ?""",
+            (app_ts, sha, copy, sha, sha, ts, project_slug, mk),
+        )
+    else:
+        old_copy = str(row["approved_wav_path"] or "")
+        conn.execute(
+            """UPDATE ci_mix_sentinels SET approved_at = '', approved_sha256 = '', approved_wav_path = '',
+               approval_note = 'approval cleared', updated_at = ? WHERE project_slug = ? AND mix_key = ?""",
+            (ts, project_slug, mk),
+        )
+        if old_copy:
+            with contextlib.suppress(OSError):
+                Path(old_copy).unlink()
     proj = get_project(conn, project_slug)
     if proj and normalize_mix_key(proj.get("sequence") or "Mix") == mk:
         if approved:
@@ -6712,7 +6823,99 @@ def set_sentinel_approval(
         "SELECT * FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?",
         (project_slug, mk),
     ).fetchone()
-    return dict(updated)
+    out = dict(updated)
+    if approved and auto_promote:
+        out["promoted_to"] = promote_if_sentinels_approved(conn, project_slug)
+    return out
+
+
+def project_sentinels_all_approved(conn: sqlite3.Connection, project_slug: str) -> bool:
+    ensure_ci_schema(conn)
+    rows = list_mix_sentinels(conn, project_slug)
+    return bool(rows) and all(str(r.get("approved_at") or "") for r in rows)
+
+
+def promote_if_sentinels_approved(conn: sqlite3.Connection, project_slug: str) -> str:
+    """Promote an active, green project straight to stage c once all its sentinels are approved.
+
+    Returns the new stage ('c') or '' when nothing changed."""
+    proj = get_project(conn, project_slug)
+    if not proj or proj.get("status") != "active" or proj.get("last_status") not in ("pass", "running"):
+        return ""
+    if proj.get("stage") not in ("a", "b"):
+        return ""
+    if proj.get("last_status") != "pass" and proj.get("stage") != "a":
+        return ""
+    if not project_sentinels_all_approved(conn, project_slug):
+        return ""
+    ts = now_utc()
+    conn.execute("UPDATE ci_projects SET stage = 'c', updated_at = ? WHERE slug = ?", (ts, project_slug))
+    conn.commit()
+    return "c"
+
+
+def carry_sentinel_approval(
+    conn: sqlite3.Connection,
+    project_slug: str,
+    mix_key: str,
+    *,
+    threshold_db: float | None = None,
+) -> dict[str, Any]:
+    """After a sentinel was re-rendered: keep an existing approval when the audio is unchanged
+    (same SHA-256) or within `threshold_db` (default 0.1 dB) of the approved WAV; otherwise
+    invalidate it and record the measured delta. Returns {"action", "delta_db", "approved"}."""
+    import sentinel_audio
+    thr = sentinel_audio.THRESHOLD_DB if threshold_db is None else threshold_db
+    row = conn.execute(
+        "SELECT * FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?", (project_slug, mix_key),
+    ).fetchone()
+    if not row:
+        return {"action": "none", "delta_db": None, "approved": False}
+    r = dict(row)
+    if not _valid_wav_file(r.get("wav_path")):
+        return {"action": "no_audio", "delta_db": None, "approved": bool(r.get("approved_at"))}
+    new_sha = sentinel_audio.sha256_file(r["wav_path"])
+    ts = now_utc()
+    if not r.get("approved_at"):
+        conn.execute("UPDATE ci_mix_sentinels SET audio_sha256 = ? WHERE project_slug = ? AND mix_key = ?",
+                     (new_sha, project_slug, mix_key))
+        conn.commit()
+        return {"action": "unapproved", "delta_db": None, "approved": False}
+    if new_sha == (r.get("approved_sha256") or ""):
+        conn.execute(
+            "UPDATE ci_mix_sentinels SET audio_sha256 = ?, last_delta_db = 0.0, approval_note = ? WHERE project_slug = ? AND mix_key = ?",
+            (new_sha, "approval kept: identical audio", project_slug, mix_key))
+        conn.commit()
+        return {"action": "kept_identical", "delta_db": 0.0, "approved": True}
+    ref = r.get("approved_wav_path") or ""
+    if not _valid_wav_file(ref):
+        # Approved before signatures existed: adopt this render as the baseline instead of re-prompting.
+        sha, copy = _snapshot_approved_audio(r)
+        conn.execute(
+            "UPDATE ci_mix_sentinels SET audio_sha256 = ?, approved_sha256 = ?, approved_wav_path = ?, last_delta_db = 0.0, approval_note = ? WHERE project_slug = ? AND mix_key = ?",
+            (new_sha, sha, copy, "approval kept: baseline adopted from legacy approval", project_slug, mix_key))
+        conn.commit()
+        return {"action": "kept_legacy_baseline", "delta_db": 0.0, "approved": True}
+    try:
+        cmp_res = sentinel_audio.compare_wavs(ref, r["wav_path"], threshold_db=thr)
+    except Exception as exc:  # unreadable audio => cannot prove it is unchanged
+        cmp_res = {"max_db": sentinel_audio.LENGTH_MISMATCH_DB, "within": False, "reason": f"compare failed: {exc}"}
+    delta = float(cmp_res["max_db"])
+    if cmp_res.get("within"):
+        conn.execute(
+            "UPDATE ci_mix_sentinels SET audio_sha256 = ?, last_delta_db = ?, approval_note = ? WHERE project_slug = ? AND mix_key = ?",
+            (new_sha, delta, f"approval kept: within {thr:g} dB of approved audio (max Δ {delta:.3f} dB)", project_slug, mix_key))
+        conn.commit()
+        return {"action": "kept_within_threshold", "delta_db": delta, "approved": True, "compare": cmp_res}
+    conn.execute(
+        """UPDATE ci_mix_sentinels SET approved_at = '', audio_sha256 = ?, last_delta_db = ?, approval_note = ?,
+           updated_at = ? WHERE project_slug = ? AND mix_key = ?""",
+        (new_sha, delta, f"re-approval needed: audio changed {delta:.2f} dB vs approved ({cmp_res.get('reason') or 'level/spectrum'})", ts, project_slug, mix_key))
+    proj = get_project(conn, project_slug)
+    if proj and normalize_mix_key(proj.get("sequence") or "Mix") == mix_key:
+        conn.execute("UPDATE ci_projects SET approved_at = '', updated_at = ? WHERE slug = ?", (ts, project_slug))
+    conn.commit()
+    return {"action": "invalidated", "delta_db": delta, "approved": False, "compare": cmp_res}
 
 
 def record_and_render_mix_sentinels(
@@ -6866,7 +7069,13 @@ def record_and_render_mix_sentinels(
         )
         # Never hold a SQLite write lock across subsequent render/stem subprocesses.
         conn.commit()
+        carry: dict[str, Any] = {}
+        if wav_path:
+            with contextlib.suppress(Exception):
+                carry = carry_sentinel_approval(conn, slug, mix_key)
         saved.append({
+            "approval": carry.get("action", ""),
+            "approval_delta_db": carry.get("delta_db"),
             "project_slug": slug,
             "mix_key": mix_key,
             "mix_name": m["mix_name"],

@@ -9932,13 +9932,27 @@ def create_external_reply(
     return row, True
 
 
-def _is_mix_ci_approval_choice(choice: str) -> bool:
-    c = (choice or "").strip().lower()
-    if not c:
-        return False
-    return c in {"sounds good", "latest mix", "sounds fine", "approve"} or any(
-        c.startswith(pfx) for pfx in ("sounds good", "latest mix", "sounds fine", "approve")
-    )
+_MIX_CI_APPROVAL_LABELS = ("sounds good", "latest mix", "sounds fine", "approve")
+
+
+def _norm_choice(raw: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (raw or "").lower())).strip()
+
+
+def _is_mix_ci_approval_choice(choice: str, body: str = "") -> bool:
+    """True for an explicit approval choice. Also accepts a body that is just the leading
+    `[Sounds good]` tag (optionally repeating the label), because continuo.fm replies can arrive with an
+    empty/oddly-cased `choice` while the formatted body still carries it (#7728/#7772/#8244)."""
+    c = _norm_choice(choice)
+    if c and any(c == lab or c.startswith(lab) for lab in _MIX_CI_APPROVAL_LABELS):
+        return True
+    m = re.match(r"^\s*\[([^\]]+)\]\s*(.*)$", body or "", re.S)
+    if m:
+        lab = _norm_choice(m.group(1))
+        if any(lab == x or lab.startswith(x) for x in _MIX_CI_APPROVAL_LABELS):
+            rest = _norm_choice(re.sub(r"\([^)]*\)\s*$", "", m.group(2)))
+            return rest == "" or rest == lab or rest in _MIX_CI_APPROVAL_LABELS
+    return False
 
 
 def create_mix_ci_feedback_post(
@@ -9965,7 +9979,7 @@ def create_mix_ci_feedback_post(
             return existing, False
     title_label = (item_title or project_slug or "Mix CI").strip()
     meta_suffix = f" ({project_slug}" + (f" · {run_uid}" if run_uid else "") + ")" if project_slug else ""
-    is_approval = _is_mix_ci_approval_choice(choice)
+    is_approval = _is_mix_ci_approval_choice(choice, body)
 
     if is_approval and project_slug:
         approval_note = ""
@@ -14474,7 +14488,7 @@ def cmd_serve(args) -> int:
                     approved = True if data.get("approved") is None else bool(data.get("approved"))
                     if not slug or not mix_key:
                         raise ValueError("slug and mix_key required")
-                    sent = mix_ci.set_sentinel_approval(conn, slug, mix_key, approved=approved)
+                    sent = mix_ci.set_sentinel_approval(conn, slug, mix_key, approved=approved, auto_promote=approved)
                     refresh_html_snapshot(conn)
                     trigger_bg_sync()
                     if continuo_review.is_enabled():

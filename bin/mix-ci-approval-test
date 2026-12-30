@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Checks for order #309: sentinel approval carry-forward (hash + <=0.1 dB), Sounds-good approval
+detection -> stage c promotion, duplicate-run guard and Stage c routing.
+
+    mix-ci-approval-test    # exit 1 on any miss
+"""
+import importlib.machinery
+import importlib.util
+import math
+import os
+import random
+import sqlite3
+import struct
+import sys
+import tempfile
+import time
+import unittest
+import wave
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+os.environ.setdefault("BOARD_NO_CONTINUO", "1")
+import mix_ci  # noqa: E402
+import sentinel_audio  # noqa: E402
+
+SR = 16000
+
+
+def write_wav(path: Path, gain_db: float = 0.0, seconds: float = 1.5, seed: int = 7, shape_db: float = 0.0,
+              extra_noise: float = 0.0) -> Path:
+    """Deterministic music-ish stereo clip: chords + seeded noise. `shape_db` boosts only the 2-4 kHz tone."""
+    rnd = random.Random(seed)
+    g = 10 ** (gain_db / 20.0)
+    hi = 10 ** (shape_db / 20.0)
+    frames = bytearray()
+    for i in range(int(SR * seconds)):
+        t = i / SR
+        env = 0.5 + 0.5 * math.sin(2 * math.pi * 1.3 * t)
+        v = 0.18 * math.sin(2 * math.pi * 220 * t) + 0.12 * math.sin(2 * math.pi * 440 * t) * env
+        v += 0.05 * hi * math.sin(2 * math.pi * 3000 * t) + 0.01 * (rnd.random() - 0.5)
+        v += extra_noise * (random.Random(i * 31 + 5).random() - 0.5)
+        s = max(-1.0, min(1.0, v * g))
+        q = int(round(s * 32767))
+        frames += struct.pack("<hh", q, q)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(SR)
+        wf.writeframes(bytes(frames))
+    return path
+
+
+def fresh_db(tmp: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(tmp / "board.db"))
+    conn.row_factory = sqlite3.Row
+    mix_ci.ensure_ci_schema(conn)
+    return conn
+
+
+def add_project(conn, slug="hugo", stage="a", last_status="pass", deliver=True, seq="Recital"):
+    ts = mix_ci.now_utc()
+    conn.execute(
+        """INSERT INTO ci_projects (slug, name, repo, project_file, sequence, stage, status, last_status,
+           deliver_set, deliver_share, deliver_auto, updated_at)
+           VALUES (?, ?, '', 'x.cno', ?, ?, 'active', ?, ?, ?, ?, ?)""",
+        (slug, slug.title(), seq, stage, last_status, "set" if deliver else "", "share", 1 if deliver else 0, ts),
+    )
+    conn.commit()
+
+
+def add_sentinel(conn, slug, mix_key, wav: Path):
+    conn.execute(
+        """INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, wav_path, status, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'pass', ?)""",
+        (slug, mix_key, mix_key, mix_key, str(wav), mix_ci.now_utc()),
+    )
+    conn.commit()
+
+
+def row(conn, slug, mk):
+    return dict(conn.execute("SELECT * FROM ci_mix_sentinels WHERE project_slug=? AND mix_key=?", (slug, mk)).fetchone())
+
+
+class CarryForward(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        os.environ["BOARD_CI_CACHE_DIR"] = str(self.tmp / "cache")
+        self.conn = fresh_db(self.tmp)
+        add_project(self.conn, "hugo", seq="recital")
+        self.base = write_wav(self.tmp / "base.wav")
+        add_sentinel(self.conn, "hugo", "recital", self.base)
+        mix_ci.set_sentinel_approval(self.conn, "hugo", "recital", approved=True)
+
+    def tearDown(self):
+        os.environ.pop("BOARD_CI_CACHE_DIR", None)
+        self._td.cleanup()
+
+    def rerender(self, wav: Path):
+        self.conn.execute("UPDATE ci_mix_sentinels SET wav_path=? WHERE project_slug='hugo'", (str(wav),))
+        self.conn.commit()
+        return mix_ci.carry_sentinel_approval(self.conn, "hugo", "recital")
+
+    def test_approval_snapshots_hash_and_wav(self):
+        r = row(self.conn, "hugo", "recital")
+        self.assertEqual(r["approved_sha256"], sentinel_audio.sha256_file(self.base))
+        self.assertTrue(Path(r["approved_wav_path"]).is_file())
+        self.assertIn("approved-sentinels/hugo/recital.wav", r["approved_wav_path"])
+
+    def test_identical_audio_stays_approved(self):
+        same = self.tmp / "same.wav"
+        same.write_bytes(self.base.read_bytes())
+        res = self.rerender(same)
+        self.assertEqual(res["action"], "kept_identical")
+        self.assertTrue(row(self.conn, "hugo", "recital")["approved_at"])
+
+    def test_tiny_change_stays_approved(self):
+        quiet = write_wav(self.tmp / "q.wav", gain_db=-0.05)
+        res = self.rerender(quiet)
+        self.assertEqual(res["action"], "kept_within_threshold", res)
+        self.assertLessEqual(res["delta_db"], 0.1)
+        r = row(self.conn, "hugo", "recital")
+        self.assertTrue(r["approved_at"])
+        self.assertAlmostEqual(r["last_delta_db"], 0.05, delta=0.02)
+        self.assertEqual(r["audio_sha256"], sentinel_audio.sha256_file(quiet))
+
+    def test_louder_half_db_reprompts(self):
+        loud = write_wav(self.tmp / "l.wav", gain_db=0.5)
+        res = self.rerender(loud)
+        self.assertEqual(res["action"], "invalidated", res)
+        self.assertGreaterEqual(res["delta_db"], 0.45)
+        r = row(self.conn, "hugo", "recital")
+        self.assertEqual(r["approved_at"], "")
+        self.assertGreaterEqual(r["last_delta_db"], 0.45)
+        self.assertIn("re-approval needed", r["approval_note"])
+
+    def test_spectral_only_change_reprompts(self):
+        # Same loudness class but a +1 dB bump of the 3 kHz tone only -> band diff catches it.
+        shaped = write_wav(self.tmp / "s.wav", shape_db=3.0)
+        res = self.rerender(shaped)
+        self.assertEqual(res["action"], "invalidated", res)
+
+    def test_length_change_reprompts(self):
+        longer = write_wav(self.tmp / "long.wav", seconds=2.5)
+        self.assertEqual(self.rerender(longer)["action"], "invalidated")
+
+    def test_unapproved_sentinel_is_untouched(self):
+        mix_ci.set_sentinel_approval(self.conn, "hugo", "recital", approved=False)
+        res = self.rerender(write_wav(self.tmp / "z.wav", gain_db=3))
+        self.assertEqual(res["action"], "unapproved")
+        self.assertEqual(row(self.conn, "hugo", "recital")["approved_at"], "")
+
+    def test_legacy_approval_without_signature_adopts_baseline(self):
+        self.conn.execute("UPDATE ci_mix_sentinels SET approved_sha256='', approved_wav_path=''")
+        self.conn.commit()
+        res = self.rerender(write_wav(self.tmp / "n.wav", gain_db=0.01))
+        self.assertEqual(res["action"], "kept_legacy_baseline")
+
+    def test_clear_approval_removes_copy(self):
+        copy = Path(row(self.conn, "hugo", "recital")["approved_wav_path"])
+        mix_ci.set_sentinel_approval(self.conn, "hugo", "recital", approved=False)
+        self.assertFalse(copy.exists())
+
+    def test_schema_migration_is_idempotent_on_old_table(self):
+        c = sqlite3.connect(":memory:")
+        c.row_factory = sqlite3.Row
+        c.executescript("""CREATE TABLE ci_mix_sentinels (project_slug TEXT, mix_key TEXT, mix_name TEXT,
+            sequence_name TEXT, sort_order INTEGER NOT NULL DEFAULT 0, updated_at TEXT, PRIMARY KEY(project_slug, mix_key));""")
+        mix_ci.ensure_ci_schema(c)
+        mix_ci.ensure_ci_schema(c)
+        cols = {r[1] for r in c.execute("PRAGMA table_info(ci_mix_sentinels)")}
+        self.assertTrue({"audio_sha256", "approved_sha256", "approved_wav_path", "last_delta_db", "approval_note"} <= cols)
+
+
+class Promotion(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        os.environ["BOARD_CI_CACHE_DIR"] = str(self.tmp / "cache")
+        self.conn = fresh_db(self.tmp)
+
+    def tearDown(self):
+        os.environ.pop("BOARD_CI_CACHE_DIR", None)
+        self._td.cleanup()
+
+    def test_single_sentinel_approval_promotes_to_c(self):
+        add_project(self.conn, "hugo", seq="recital")
+        add_sentinel(self.conn, "hugo", "recital", write_wav(self.tmp / "h.wav"))
+        res = mix_ci.set_sentinel_approval(self.conn, "hugo", "recital", approved=True, auto_promote=True)
+        self.assertEqual(res["promoted_to"], "c")
+        self.assertEqual(mix_ci.get_project(self.conn, "hugo")["stage"], "c")
+
+    def test_multi_mix_waits_for_all_sentinels(self):
+        add_project(self.conn, "brian", seq="voice-piano")
+        for k in ("voice-piano", "solo-piano", "duet-piano"):
+            add_sentinel(self.conn, "brian", k, write_wav(self.tmp / f"{k}.wav"))
+        for k, want in (("voice-piano", ""), ("solo-piano", ""), ("duet-piano", "c")):
+            self.assertEqual(mix_ci.set_sentinel_approval(self.conn, "brian", k, approved=True, auto_promote=True)["promoted_to"], want)
+        self.assertEqual(mix_ci.get_project(self.conn, "brian")["stage"], "c")
+
+    def test_failing_project_is_not_promoted(self):
+        add_project(self.conn, "x", last_status="fail", seq="x")
+        add_sentinel(self.conn, "x", "x", write_wav(self.tmp / "x.wav"))
+        self.assertEqual(mix_ci.set_sentinel_approval(self.conn, "x", "x", approved=True, auto_promote=True)["promoted_to"], "")
+        self.assertEqual(mix_ci.get_project(self.conn, "x")["stage"], "a")
+
+    def test_record_project_approval_runs_sentinel_path_and_delivers_at_c(self):
+        add_project(self.conn, "hugo", seq="recital")
+        add_sentinel(self.conn, "hugo", "recital", write_wav(self.tmp / "h.wav"))
+        out = mix_ci.record_project_approval(self.conn, "hugo", run_uid="ci-hugo-a-1", stage="a")
+        self.assertEqual(out["promoted_to"], "c")
+        self.assertTrue(row(self.conn, "hugo", "recital")["approved_at"])
+        # Already at c + approval => deliver_auto fires through deliver_fn.
+        calls = []
+        out2 = mix_ci.record_project_approval(self.conn, "hugo", deliver_fn=lambda c, s, **kw: calls.append(s) or {"ok": True})
+        self.assertEqual(calls, ["hugo"])
+        self.assertTrue(out2["delivered"]["ok"])
+
+
+def load_board():
+    loader = importlib.machinery.SourceFileLoader("board_cli_309", str(ROOT / "bin" / "board"))
+    spec = importlib.util.spec_from_loader("board_cli_309", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class ApprovalDetection(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.board = load_board()
+
+    def test_choice_variants_approve(self):
+        f = self.board._is_mix_ci_approval_choice
+        for c in ("Sounds good", "sounds_good", "SOUNDS-GOOD", "Sounds good!", "Latest mix", "Approve"):
+            self.assertTrue(f(c), c)
+
+    def test_body_only_sounds_good_approves(self):
+        # The real posts: choice arrived empty, body was "[Sounds good] Sounds good".
+        f = self.board._is_mix_ci_approval_choice
+        self.assertTrue(f("", "[Sounds good] Sounds good"))
+        self.assertTrue(f("", "[Sounds good]"))
+
+    def test_real_feedback_is_not_approval(self):
+        f = self.board._is_mix_ci_approval_choice
+        self.assertFalse(f("", "[Sounds good] but the cello is too loud at 0:12"))
+        self.assertFalse(f("Needs work", "[Needs work] too boomy"))
+        self.assertFalse(f("", "Please raise the piano"))
+
+    def test_feedback_post_promotes_hugo(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            os.environ["BOARD_CI_CACHE_DIR"] = str(tmp / "cache")
+            try:
+                conn = fresh_db(tmp)
+                add_project(conn, "hugo", seq="recital")
+                add_sentinel(conn, "hugo", "recital", write_wav(tmp / "h.wav"))
+                conn.executescript(
+                    "CREATE TABLE IF NOT EXISTS posts_stub(id INTEGER);")
+                calls = {}
+                real = mix_ci.record_project_approval
+
+                def spy(c, slug, **kw):
+                    r = real(c, slug, **kw)
+                    calls["res"] = r
+                    return r
+                self.board.mix_ci.record_project_approval = spy
+                try:
+                    with contextlib_suppress():
+                        self.board.create_mix_ci_feedback_post(
+                            conn, project_slug="hugo", run_uid="ci-hugo-a-x", item_title="Hugo",
+                            body="[Sounds good] Sounds good", choice="", stage="a")
+                finally:
+                    self.board.mix_ci.record_project_approval = real
+                self.assertEqual(calls["res"]["promoted_to"], "c")
+                self.assertEqual(mix_ci.get_project(conn, "hugo")["stage"], "c")
+            finally:
+                os.environ.pop("BOARD_CI_CACHE_DIR", None)
+
+
+class contextlib_suppress:
+    """Swallow post-creation errors from the minimal in-memory DB (no posts table); approval ran first."""
+    def __enter__(self):
+        return self
+
+    def __exit__(self, et, ev, tb):
+        return et is not None and issubclass(et, sqlite3.Error)
+
+
+class DuplicateRuns(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.conn = fresh_db(self.tmp)
+        add_project(self.conn, "brian", stage="c", seq="x")
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _running(self, uid, age_s):
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age_s))
+        self.conn.execute(
+            "INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, started_at, updated_at) VALUES (?, 'brian', 'c', 'running', 'tick', ?, ?)",
+            (uid, ts, ts))
+        self.conn.commit()
+
+    def test_second_stage_c_run_is_deduped(self):
+        self._running("ci-brian-c-live", 600)
+        res = mix_ci.run_project_ci(self.conn, "brian", stage="c", trigger="tick", use_simq=False,
+                                    continuo_dir=self.tmp, cache_root=self.tmp)
+        self.assertTrue(res.get("deduped"))
+        self.assertEqual(res["uid"], "ci-brian-c-live")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM ci_runs").fetchone()[0], 1)
+
+    def test_stale_running_row_does_not_block(self):
+        self._running("ci-brian-c-old", 9 * 3600)
+        self.assertIsNone(mix_ci.active_run_for_project(self.conn, "brian"))
+
+    def test_other_project_unaffected(self):
+        self._running("ci-brian-c-live", 60)
+        self.assertIsNone(mix_ci.active_run_for_project(self.conn, "hugo"))
+
+
+class StageCRouting(unittest.TestCase):
+    def plan(self, local_busy, stage="c"):
+        runner_plan = {
+            "target_cno_sha": "4ef66ac", "local_busy": local_busy,
+            "runners": [
+                {"id": "homebase", "kind": "local", "ready": True, "slots": 1},
+                {"id": "ops-cno-worker", "kind": "ops", "ready": True, "slots": 1, "sha_matches": True},
+            ],
+        }
+        proj = {"slug": "brian", "stage": stage, "repo": "bkazez/x", "status": "active"}
+        out = mix_ci.plan_parallel_assignments([proj], runner_plan, ops_cloud_slugs={"brian"}, ops_cloud_repos={})
+        return out[0][1]["id"]
+
+    def test_stage_c_goes_to_ops_when_homebase_busy(self):
+        self.assertEqual(self.plan(True), "ops-cno-worker")
+
+    def test_stage_c_stays_local_when_idle(self):
+        self.assertEqual(self.plan(False), "homebase")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

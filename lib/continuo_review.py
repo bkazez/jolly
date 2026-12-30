@@ -5,6 +5,7 @@ or `#continuo-mix` for Mix CI feedback.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
@@ -989,7 +990,15 @@ def sync_mix_ci_project(
         and str(primary_run.get("status") or "").lower() == "pass"
         and not bool(primary_run.get("diff_notable"))
     )
-    if already_approved_unchanged:
+    try:
+        import mix_ci as _mc
+        sentinels_ok = _mc.project_sentinels_all_approved(conn, slug)
+    except Exception:
+        sentinels_ok = False
+    if sentinels_ok and str(primary_run.get("status") or "").lower() == "pass":
+        # Every sentinel is approved (possibly carried within 0.1 dB): never re-prompt Ben (#309).
+        upsert_body["status"] = "done"
+    elif already_approved_unchanged:
         if existing_remote is None:
             upsert_body["status"] = "done"
     elif existing_remote is None or run_changed:
@@ -1207,6 +1216,29 @@ def _upload_project_sentinel_audio(
     return (200 <= st < 300), resp
 
 
+def _reconcile_sentinel_approval(conn, cfg, slug, mix_key, rec, rem, run_uid, *, timeout=20.0) -> str:
+    import mix_ci as _mix_ci
+    row = conn.execute(
+        "SELECT approved_at FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?", (slug, mix_key),
+    ).fetchone()
+    local_ok = bool(row and row["approved_at"])
+    remote_ok = bool(rem.get("approved") or rem.get("approved_at"))
+    if remote_ok and not local_ok:
+        rem_run = str(rem.get("run_uid") or "")
+        if rem_run and run_uid and rem_run != run_uid:
+            return "stale_remote_approval"
+        _mix_ci.set_sentinel_approval(conn, slug, mix_key, approved=True, auto_promote=True)
+        return "pulled"
+    if local_ok and not remote_ok:
+        st, _ = _http_json(
+            "POST",
+            f"{cfg['url']}/api/v1/projects/{urllib.parse.quote(slug, safe='')}/sentinels/{urllib.parse.quote(mix_key, safe='')}/approve",
+            token=cfg["token"], payload={"approved": True}, timeout=timeout,
+        )
+        return "pushed" if 200 <= st < 300 else "push_failed"
+    return "in_sync"
+
+
 def sync_project_sentinels(
     conn: sqlite3.Connection,
     *,
@@ -1390,6 +1422,13 @@ def sync_project_sentinels(
                         rem = mresp["sentinel"]
                 else:
                     errors.append({"slug": slug, "mix_key": mix_key, "error": mresp})
+
+            # Reconcile approval both ways so Ben never re-verifies an unchanged mix (#309):
+            #  - approved on continuo.fm but unknown locally  -> record it (audio signature + stage c promotion)
+            #  - carried locally (hash differs <= 0.1 dB)     -> re-assert it remotely after the new upload
+            if rec and isinstance(rem, dict):
+                with contextlib.suppress(Exception):
+                    _reconcile_sentinel_approval(conn, c, slug, mix_key, rec, rem, run_uid, timeout=min(timeout, 20.0))
 
             # Also upload computed solo stem + accompaniment residual alongside the sentinel (#6834).
             if rec:
@@ -1653,7 +1692,8 @@ def pull_replies(
                 sig = inspect.signature(create_mix_ci_feedback_fn)
                 has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
                 if has_varkw or "choice" in sig.parameters:
-                    kwargs["choice"] = str(r.get("choice") or "")
+                    ans = r.get("answer") if isinstance(r.get("answer"), dict) else {}
+                    kwargs["choice"] = str(r.get("choice") or ans.get("choice") or r.get("selected_choice") or "")
                 if has_varkw or "stage" in sig.parameters:
                     kwargs["stage"] = str(ctx.get("stage") or "")
                 if has_varkw or "cno_sha" in sig.parameters:
