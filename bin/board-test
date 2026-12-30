@@ -9424,7 +9424,7 @@ def test_ab_card(tmp):
     html = (BOARD.resolve().parent.parent / "lib" / "board.html").read_text()
     check("board.html clears media context on send, room switch and unrelated reply",
           "function clearMediaContext()" in html and html.count("clearMediaContext();") >= 3 and "mp.channel === state.room" in html)
-    check("board.html renders audio as one lt-card with a single review link", 'class="att-audio lt-card"' in html and html.count("Continuo ↗</a>`") >= 1)
+    check("board.html renders audio as one lt-card with a single review link", 'class="att-audio lt-card"' in html and html.count(">Review on Continuo</a>`") >= 1)
     # #7514 / #7518: Order #NNN deep links and the task-first /#active view.
     check("board.html links Order #NNN to #active/NNN", "function linkifyOrders" in html and 'href="#active/${id}"' in html and "data-order-link" in html)
     check("board.html Active view lists tasks first and shows assigned workers inside a task",
