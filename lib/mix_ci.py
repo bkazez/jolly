@@ -3417,6 +3417,21 @@ def classify_failure_group(
             "concise_error": concise_err,
             "assertions": fail_ids or ["cno_mix_error"],
         }
+    if any(tok in combined for tok in ("ran past ", "timed out", "exit 124")) and any(
+        tok in combined for tok in ("waiting for gpu lock", "cno-separate.lock")
+    ):
+        return {
+            "key": "infra:gpu_lock_contention",
+            "kind": "infra_gpu_lock",
+            "scope": "infra",
+            "error_class": "infra_gpu_lock",
+            "assertion_signature": "+".join(fail_ids) or "cno_mix_error",
+            "is_upstream": False,
+            "skip_sweep": True,
+            "label": "transient GPU-lock contention timeout",
+            "concise_error": concise_err,
+            "assertions": fail_ids or ["cno_mix_error"],
+        }
     if "ci_harness_error" not in fail_ids and any(tok in combined for tok in ("ran past ", "timed out", "exit 124")):
         return {
             "key": "upstream:cno_mix_timeout",
