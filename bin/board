@@ -2119,6 +2119,115 @@ def move_thread(conn: sqlite3.Connection, post_id: int, room: str) -> int:
     return n
 
 
+_GENERIC_INBOX_ROOMS = {"", "agent-ops", "team", "ben"}
+_NON_PROJECT_ROOMS = {
+    "agent-ops", "team", "ben", "jolly", "dotfiles", "infra", "manager",
+    "visual-test-tools", "scripts", "bin", "tmp", "scratch",
+}
+
+
+def _norm_project_tokens(text: str) -> tuple[str, str]:
+    """Return (ascii_spaced, ascii_compact) for accent- and punctuation-insensitive matching."""
+    import unicodedata
+    folded = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii").lower()
+    spaced = re.sub(r"[^a-z0-9]+", " ", folded).strip()
+    compact = spaced.replace(" ", "")
+    return spaced, compact
+
+
+def _extract_matching_phrase(text_spaced: str, repo_compact: str) -> str:
+    """If consecutive words in text_spaced concatenate to repo_compact (e.g. 'absurdly optimized' -> 'absurdlyoptimized'), return hyphenated form."""
+    words = text_spaced.split()
+    n = len(words)
+    for i in range(n):
+        acc = ""
+        for j in range(i, min(n, i + 4)):
+            acc += words[j]
+            if acc == repo_compact:
+                return "-".join(words[i : j + 1])
+            if len(acc) >= len(repo_compact):
+                break
+    return ""
+
+
+def resolve_order_project_room(
+    conn: sqlite3.Connection,
+    *,
+    title: str,
+    ben_words: str,
+    requested_room: str,
+    post_channel: str,
+) -> str:
+    """Route a project order from a generic inbox room into its dedicated project room (#8516).
+
+    - Explicit non-generic --room wins (and will be created if missing).
+    - If the source post is already in a non-generic room, keep it there.
+    - Otherwise match a unique project from active boards or ~/Projects git repos (preferring
+      existing active boards over creating duplicates) and return its room slug.
+    """
+    req = norm_board(requested_room) if requested_room else ""
+    src = norm_board(post_channel) if post_channel else ""
+    if req and req not in _GENERIC_INBOX_ROOMS:
+        return req
+    if src and src not in _GENERIC_INBOX_ROOMS:
+        return src
+
+    active_boards = [
+        r[0].lower()
+        for r in conn.execute("SELECT name FROM boards WHERE archived = 0").fetchall()
+        if r[0] and r[0].lower() not in _NON_PROJECT_ROOMS
+    ]
+    board_by_compact: dict[str, str] = {}
+    for b in active_boards:
+        _, bc = _norm_project_tokens(b)
+        if bc and len(bc) >= 4:
+            board_by_compact.setdefault(bc, b)
+
+    # Build candidate map: compact_key -> (canonical_slug_or_None, spaced_form, repo_slug)
+    candidates: dict[str, tuple[str | None, str, str]] = {}
+    for b in active_boards:
+        bs, bc = _norm_project_tokens(b)
+        if len(bc) >= 4:
+            candidates[bc] = (b, bs, b)
+    for repo in list_project_repos():
+        rl = repo.lower()
+        if rl in _NON_PROJECT_ROOMS or rl.startswith(("music-", "continuo-", "jolly-", "arc-")):
+            continue
+        rs, rc = _norm_project_tokens(rl)
+        if len(rc) < 4:
+            continue
+        if rc not in candidates:
+            candidates[rc] = (board_by_compact.get(rc), rs, rl)
+
+    for haystack in (title or "", ben_words or ""):
+        if not haystack.strip():
+            continue
+        hs, _ = _norm_project_tokens(haystack)
+        if not hs:
+            continue
+        matched: dict[str, str] = {}
+        for rc, (existing_board, cand_spaced, repo_slug) in candidates.items():
+            hit = False
+            if re.search(rf"(?<![a-z0-9]){re.escape(cand_spaced)}(?![a-z0-9])", hs):
+                hit = True
+            elif re.search(rf"(?<![a-z0-9]){re.escape(rc)}(?![a-z0-9])", hs):
+                hit = True
+            else:
+                phrase = _extract_matching_phrase(hs, rc)
+                if phrase:
+                    hit = True
+                    if not existing_board:
+                        matched[rc] = norm_board(phrase)
+                        continue
+            if hit:
+                matched[rc] = existing_board or norm_board(repo_slug)
+        if len(matched) == 1:
+            return next(iter(matched.values()))
+        if len(matched) > 1:
+            return req or src
+    return req or src
+
+
 def room_for(conn: sqlite3.Connection, to_agent: str, room: str) -> str:
     """Route a root post Ben starts to the target room/project when he tags one other room or project."""
     known_boards = {r[0].lower() for r in conn.execute("SELECT name FROM boards WHERE archived = 0")}
@@ -5396,14 +5505,32 @@ def cmd_order(args) -> int:
     try:
         if action == "add":
             ben_words = ""
-            room = norm_board(args.room) if args.room else ""
+            requested_room = norm_board(args.room) if args.room else ""
+            post_channel = ""
+            post_tid = None
             post_id = args.from_post
             if post_id is not None:
-                prow = conn.execute("SELECT id, channel, title, body FROM posts WHERE id = ?", (post_id,)).fetchone()
+                prow = conn.execute("SELECT id, thread_id, channel, title, body FROM posts WHERE id = ?", (post_id,)).fetchone()
                 if not prow:
                     sys.exit(f"board order add: post #{post_id} not found")
                 ben_words = "\n".join(x for x in (prow["title"], prow["body"]) if x).strip()
-                room = room or prow["channel"]
+                post_channel = norm_board(prow["channel"] or "")
+                post_tid = prow["thread_id"] or prow["id"]
+            room = resolve_order_project_room(
+                conn,
+                title=args.title.strip(),
+                ben_words=ben_words,
+                requested_room=requested_room,
+                post_channel=post_channel,
+            )
+            moved_posts = 0
+            if room and room not in _GENERIC_INBOX_ROOMS:
+                with conn:
+                    room = ensure_board(conn, room, created_by="order-add")
+                if post_id is not None and post_channel in _GENERIC_INBOX_ROOMS and post_channel != room:
+                    t_count = conn.execute("SELECT COUNT(*) FROM posts WHERE thread_id = ?", (post_tid,)).fetchone()[0]
+                    if post_id == post_tid or t_count <= 25:
+                        moved_posts = move_thread(conn, post_id, room)
             ts = now_utc()
             me = local_host()
             uid = f"{me}-{uuid.uuid4().hex[:12]}"

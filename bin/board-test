@@ -11077,6 +11077,62 @@ const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"]
             srv.kill()
 
 
+def test_auto_project_room(tmp):
+    """Order #337 (#8516): board order add auto-creates project rooms and moves inbox threads."""
+    proj_root = Path(tmp) / "fake_projects"
+    (proj_root / "absurdlyoptimized" / ".git").mkdir(parents=True)
+    (proj_root / "jolly" / ".git").mkdir(parents=True)
+    e = {
+        **board_env(tmp),
+        "BOARD_PROJECTS_DIR": str(proj_root),
+    }
+    run(e, "create", "agent-ops", "ops")
+    run(e, "create", "tournee", "travel")
+    run(e, "create", "continuo-mix", "mixes")
+
+    # 1. New project repo ('absurdlyoptimized') with no room yet -> creates #absurdly-optimized and moves #agent-ops thread
+    p_ao = json.loads(run(e, "post", "-b", "agent-ops", "--from", "ben", "For Absurdly Optimized, update the carnitas recipe", "--json").stdout)
+    o_ao = json.loads(run(e, "order", "add", "Absurdly Optimized: carnitas yields", "--from-post", str(p_ao["id"]), "--room", "agent-ops", "--deliverable", "live", "--json").stdout)
+    ao_boards = run(e, "boards").stdout
+    ao_post_ch = run(e, "sql", f"SELECT channel FROM posts WHERE id = {p_ao['id']}").stdout.strip().splitlines()[-1]
+    check("auto-creates #absurdly-optimized from repo match and moves thread out of #agent-ops (#8516)",
+          o_ao["room"] == "absurdly-optimized" and "#absurdly-optimized" in ao_boards and ao_post_ch == "absurdly-optimized",
+          {"order_room": o_ao["room"], "post_ch": ao_post_ch, "boards": ao_boards})
+
+    # 2. Existing room matched accent-insensitively ('Tournée' -> #tournee) -> moves thread to #tournee without duplicate
+    p_tr = json.loads(run(e, "post", "-b", "agent-ops", "--from", "ben", "Tournee: move settings button", "--json").stdout)
+    o_tr = json.loads(run(e, "order", "add", "Tournée: move Settings button", "--from-post", str(p_tr["id"]), "--room", "agent-ops", "--deliverable", "preview", "--json").stdout)
+    tr_post_ch = run(e, "sql", f"SELECT channel FROM posts WHERE id = {p_tr['id']}").stdout.strip().splitlines()[-1]
+    check("routes accented project name to existing #tournee room and moves thread (#8516)",
+          o_tr["room"] == "tournee" and tr_post_ch == "tournee",
+          {"order_room": o_tr["room"], "post_ch": tr_post_ch})
+
+    # 3. Explicit new --room auto-creates the room and moves inbox thread
+    p_new = json.loads(run(e, "post", "-b", "agent-ops", "--from", "ben", "Build a new thing", "--json").stdout)
+    o_new = json.loads(run(e, "order", "add", "Launch widget", "--from-post", str(p_new["id"]), "--room", "new-venture", "--deliverable", "shipped", "--json").stdout)
+    new_boards = run(e, "boards").stdout
+    new_post_ch = run(e, "sql", f"SELECT channel FROM posts WHERE id = {p_new['id']}").stdout.strip().splitlines()[-1]
+    check("explicit new --room auto-creates room and moves inbox thread (#8516)",
+          o_new["room"] == "new-venture" and "#new-venture" in new_boards and new_post_ch == "new-venture",
+          {"order_room": o_new["room"], "post_ch": new_post_ch})
+
+    # 4. Control (negative direction): genuine #agent-ops / tooling task stays in #agent-ops
+    p_ops = json.loads(run(e, "post", "-b", "agent-ops", "--from", "ben", "Reordering tasks in jolly board does not stick", "--json").stdout)
+    o_ops = json.loads(run(e, "order", "add", "Fix board task reordering", "--from-post", str(p_ops["id"]), "--room", "agent-ops", "--deliverable", "fixed", "--json").stdout)
+    ops_post_ch = run(e, "sql", f"SELECT channel FROM posts WHERE id = {p_ops['id']}").stdout.strip().splitlines()[-1]
+    check("control: genuine agent-ops/jolly task stays in #agent-ops (#8516)",
+          o_ops["room"] == "agent-ops" and ops_post_ch == "agent-ops",
+          {"order_room": o_ops["room"], "post_ch": ops_post_ch})
+
+    # 5. Control: post already in a non-generic project room (#continuo-mix) is never hijacked
+    p_mix = json.loads(run(e, "post", "-b", "continuo-mix", "--from", "ben", "Compare audio with Absurdly Optimized demo", "--json").stdout)
+    o_mix = json.loads(run(e, "order", "add", "Audio demo check", "--from-post", str(p_mix["id"]), "--deliverable", "done", "--json").stdout)
+    mix_post_ch = run(e, "sql", f"SELECT channel FROM posts WHERE id = {p_mix['id']}").stdout.strip().splitlines()[-1]
+    check("control: post already in #continuo-mix stays in #continuo-mix (#8516)",
+          o_mix["room"] == "continuo-mix" and mix_post_ch == "continuo-mix",
+          {"order_room": o_mix["room"], "post_ch": mix_post_ch})
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -11115,6 +11171,7 @@ GROUPS = {
     "ui_mobile_328": test_ui_mobile_328,
     "ui_readmore_327": test_ui_readmore_327,
     "ui_font_sizes_333": test_ui_font_sizes_333,
+    "auto_project_room": test_auto_project_room,
 }
 
 
