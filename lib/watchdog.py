@@ -71,6 +71,7 @@ DEFAULT_BEN_UNANSWERED_MIN = 5.0
 DEFAULT_BEN_RELAUNCH_MIN = 10.0
 DEFAULT_OVERLORD_RELAUNCH_COOLDOWN_S = 180.0
 DEFAULT_BEN_LOOKBACK_HOURS = 24.0
+DEFAULT_ETA_OVERDUE_GRACE_MIN = 2.0
 DEFAULT_OVERLORD_BOOTSTRAP_PROMPT = (
     "<!-- resume-prompt -->\n"
     "You are **overlord**, running as tmux worker `w-overlord` on homebase. Post as `--from overlord`.\n\n"
@@ -827,6 +828,49 @@ def _save_overlord_wd_state(path: Path, state: dict[str, Any]) -> None:
         os.replace(tmp, path)
 
 
+def find_overdue_order_etas(
+    conn: sqlite3.Connection,
+    *,
+    now_dt: datetime,
+    grace_min: float = DEFAULT_ETA_OVERDUE_GRACE_MIN,
+) -> list[dict[str, Any]]:
+    """Return active (open/running) orders whose promised `eta_at` has passed by >= `grace_min`."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+    if not cols or "eta_at" not in cols or "status" not in cols:
+        return []
+    has_post_id = "post_id" in cols
+    has_worker = "worker" in cols
+    sel_pid = "post_id" if has_post_id else "NULL AS post_id"
+    sel_w = "COALESCE(worker, '') AS worker" if has_worker else "'' AS worker"
+    rows = conn.execute(
+        f"SELECT id, title, status, {sel_w}, {sel_pid}, eta_at FROM orders "
+        "WHERE status IN ('open', 'running') AND COALESCE(eta_at, '') != '' "
+        "ORDER BY eta_at ASC, id ASC"
+    ).fetchall()
+    overdue: list[dict[str, Any]] = []
+    min_s = max(0.0, float(grace_min)) * 60.0
+    for r in rows:
+        eta_raw = str(r["eta_at"] or "").strip()
+        eta_dt = _parse_iso(eta_raw)
+        if eta_dt is None:
+            continue
+        delta_s = (now_dt - eta_dt).total_seconds()
+        if delta_s < min_s:
+            continue
+        eta_local = eta_dt.astimezone().strftime("%H:%M %Z")
+        overdue.append({
+            "id": int(r["id"]),
+            "title": str(r["title"] or ""),
+            "status": str(r["status"] or ""),
+            "worker": str(r["worker"] or ""),
+            "post_id": int(r["post_id"]) if r["post_id"] is not None else None,
+            "eta_at": eta_raw,
+            "eta_local": eta_local,
+            "overdue_min": round(delta_s / 60.0, 1),
+        })
+    return overdue
+
+
 def check_overlord_health(
     conn: sqlite3.Connection,
     *,
@@ -837,19 +881,24 @@ def check_overlord_health(
     unanswered_grace_min: float = DEFAULT_BEN_UNANSWERED_MIN,
     relaunch_after_min: float = DEFAULT_BEN_RELAUNCH_MIN,
     cooldown_s: float = DEFAULT_OVERLORD_RELAUNCH_COOLDOWN_S,
+    eta_grace_min: float = DEFAULT_ETA_OVERDUE_GRACE_MIN,
     ben_author: str = "ben",
     act: bool = False,
     handoff_path: Path | None = None,
     state_path: Path | None = None,
     relaunch_fn: Callable[[str, str, list[dict[str, Any]]], dict[str, Any]] | None = None,
     nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+    eta_nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Deterministic check (zero LLM calls) that overlord is live and answering @ben posts."""
+    """Deterministic check (zero LLM calls) that overlord is live, answering @ben posts, and catching missed order ETAs."""
     now = now_dt or datetime.now(timezone.utc)
     now_ts = now.timestamp()
     live = bool(overlord_live) if overlord_live is not None else is_overlord_live(workers)
     unanswered = find_unanswered_ben_posts(
         conn, now_dt=now, grace_min=unanswered_grace_min, ben_author=ben_author,
+    )
+    overdue_etas = find_overdue_order_etas(
+        conn, now_dt=now, grace_min=eta_grace_min,
     )
 
     findings: list[dict[str, Any]] = []
@@ -874,6 +923,14 @@ def check_overlord_health(
             "severity": "degraded",
             "summary": f"{len(unanswered)} @ben post(s) unanswered >={unanswered_grace_min:.0f}m (oldest {oldest:.0f}m): {ids_s}",
             "details": {"posts": unanswered[:10], "oldest_min": oldest},
+        })
+    if overdue_etas:
+        ids_s = ", ".join(f"#{o['id']} (promised {o['eta_local']}, +{o['overdue_min']:.0f}m)" for o in overdue_etas[:6])
+        findings.append({
+            "code": "order_eta_overdue",
+            "severity": "degraded",
+            "summary": f"{len(overdue_etas)} active order(s) past promised ETA: {ids_s}",
+            "details": {"orders": overdue_etas[:10]},
         })
 
     if act:
@@ -934,6 +991,28 @@ def check_overlord_health(
                 wd_state.pop("last_nudged_ts", None)
                 _save_overlord_wd_state(st_path, wd_state)
 
+        if live and not should_relaunch:
+            raw_eta_map = wd_state.get("last_overdue_eta_nudged")
+            prev_eta_map = {str(k): str(v) for k, v in raw_eta_map.items()} if isinstance(raw_eta_map, dict) else {}
+            active_overdue_map = {str(o["id"]): o["eta_at"] for o in overdue_etas}
+            newly_overdue = [o for o in overdue_etas if prev_eta_map.get(str(o["id"])) != o["eta_at"]]
+            pruned_map = {k: v for k, v in prev_eta_map.items() if active_overdue_map.get(k) == v}
+            if newly_overdue:
+                if eta_nudge_fn is not None:
+                    eres = eta_nudge_fn(newly_overdue)
+                    actions.append({"action": "nudge_overlord_eta", "order_ids": [o["id"] for o in newly_overdue], **eres})
+                    if eres.get("ok", True):
+                        for o in newly_overdue:
+                            pruned_map[str(o["id"])] = o["eta_at"]
+                else:
+                    actions.append({"action": "nudge_overlord_eta_skipped", "order_ids": [o["id"] for o in newly_overdue], "reason": "no_eta_nudge_fn"})
+            if pruned_map != prev_eta_map:
+                if pruned_map:
+                    wd_state["last_overdue_eta_nudged"] = pruned_map
+                else:
+                    wd_state.pop("last_overdue_eta_nudged", None)
+                _save_overlord_wd_state(st_path, wd_state)
+
         if should_relaunch:
             if last_relaunch_ts > 0 and since_relaunch < cooldown_s:
                 actions.append({
@@ -971,6 +1050,7 @@ def check_overlord_health(
         "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "overlord_live": live,
         "unanswered_ben_posts": unanswered,
+        "overdue_order_etas": overdue_etas,
         "findings": findings,
         "actions": actions,
     }
@@ -1034,6 +1114,7 @@ def run_watchdog(
     overlord_state_path: Path | None = None,
     overlord_relaunch_fn: Callable[[str, str, list[dict[str, Any]]], dict[str, Any]] | None = None,
     overlord_nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+    overlord_eta_nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run all deterministic fleet & performance checks, persist snapshot, optionally remediate & alert."""
     ensure_watchdog_schema(conn)
@@ -1069,6 +1150,7 @@ def run_watchdog(
             state_path=overlord_state_path,
             relaunch_fn=overlord_relaunch_fn,
             nudge_fn=overlord_nudge_fn,
+            eta_nudge_fn=overlord_eta_nudge_fn,
         )
         findings.extend(overlord_health["findings"])
         actions.extend(overlord_health["actions"])

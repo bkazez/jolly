@@ -837,17 +837,17 @@ h1 {
 }
 /* Listening-test card: one hairline card, one grid, sizes from variables so Driving Mode (#281) can enlarge them. */
 .lt-card {
-  --lt-play: 30px; --lt-row-pad: 12px; --lt-font: var(--font-size-sm);
+  --lt-play: 30px; --lt-row-pad: 12px;
   gap: 0; margin: 4px 0; padding: 0 14px; max-width: 560px;
   border: 1px solid var(--line); border-radius: 12px; background: var(--bg);
-  font-size: var(--lt-font);
+  font-size: var(--font-size-sm);
 }
 .lt-head { display: flex; align-items: center; justify-content: space-between; min-height: 36px; color: var(--dim); }
 .lt-head .att-ext-link { min-height: 0; padding: 0; }
 .lt-card .att-audio-list { gap: 0; }
 .lt-card .mix { padding: var(--lt-row-pad) 0; gap: 6px; }
 .lt-card .mix:first-child { padding-top: var(--lt-row-pad); }
-.lt-card .mix-ask, .lt-card .mix-title { font-size: var(--lt-font); }
+.lt-card .mix-ask, .lt-card .mix-title { font-size: var(--font-size-sm); }
 .lt-card .mix-play span { width: var(--lt-play); height: var(--lt-play); }
 .lt-card .mix-bar { gap: 10px; }
 .lt-card .att-actions { padding: 8px 0 10px; border-top: 1px solid var(--line); }

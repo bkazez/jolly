@@ -2753,8 +2753,10 @@ def test_scripts(stmp):
         active_workers=2, parked_workers=0, disk_free_gb=80.0, is_local=True, overlord_active=True,
     )
     _prev_bw = os.environ.get("BOARD_WORKER")
+    _prev_ba = os.environ.get("BOARD_AGENT")
     try:
         os.environ.pop("BOARD_WORKER", None)
+        os.environ.pop("BOARD_AGENT", None)
         blk_worker = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 160.0, "cpu_busy_pct": 98.0, "disk_free_gb": 50.0, "disk_min_gb": 20.0})
         os.environ["BOARD_WORKER"] = "w-overlord"
         blk_ol_load = bmod._turn_host_blocked_reason({"cpus": 10, "load_1m": 160.0, "cpu_busy_pct": 98.0, "disk_free_gb": 50.0, "disk_min_gb": 20.0})
@@ -2764,6 +2766,8 @@ def test_scripts(stmp):
             os.environ.pop("BOARD_WORKER", None)
         else:
             os.environ["BOARD_WORKER"] = _prev_bw
+        if _prev_ba is not None:
+            os.environ["BOARD_AGENT"] = _prev_ba
     check("load-based admission allows 12 workers when below CPU/load/RAM cap, blocks 2 workers when at_cap or memory_pressure>=3, and exempts overlord from load stalls (#7928, #7732)",
           cap_hb_many_idle["has_headroom"] is True and cap_hb_many_idle["free_worker_slots"] >= 1 and cap_hb_many_idle["overlord_reserved_cpu_pct"] == 10.0
           and cap_hb_at_cap["has_headroom"] is False and cap_hb_at_cap["free_worker_slots"] == 0 and cap_hb_at_cap["overlord_has_slot"] is True
@@ -6513,6 +6517,113 @@ def test_watchdog(_wd_tmp_s):
         f"rc={_ol_cli.returncode} ez={_ol_cli_ez.returncode} out={_ol_cli.stdout[:200]}",
     )
 
+    # (e) Deterministic missed-ETA promise watchdog (#8048 / Order #294): future ETA -> clean,
+    # overdue ETA -> nudges once per (order_id, eta_at), updated ETA -> nudges again if missed,
+    # delivered/cleared -> drops out; plus `board wait --orders` wakes immediately on overdue ETA.
+    _eta_db = _wd_tmp / "eta-watchdog.db"
+    _eta_env = {**os.environ, "BOARD_DB": str(_eta_db), "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1"}
+    run(_eta_env, "create", "agent-ops", "ops")
+    _o_eta = json.loads(run(_eta_env, "order", "add", "TestFlight upload", "--deliverable", "build live", "--json").stdout)
+    _o_oid = int(_o_eta["id"])
+    _eta_state = _wd_tmp / "eta-wd-state.json"
+    _eta_nudges = []
+    with sqlite3.connect(_eta_db) as _ec:
+        _ec.row_factory = sqlite3.Row
+        _t0 = _dt29(2026, 12, 30, 3, 0, 0, tzinfo=_tz29.utc)
+        _ec.execute("UPDATE orders SET eta_at = ? WHERE id = ?", ("2026-12-30T03:10:00Z", _o_oid))
+        _ec.commit()
+        _r_future = _wd29.check_overlord_health(
+            _ec, now_dt=_t0, overlord_live=True, act=True, state_path=_eta_state,
+            eta_nudge_fn=lambda ov: (_eta_nudges.append(ov), {"ok": True})[1],
+        )
+        check(
+            "future order ETA triggers zero overdue findings and zero nudges",
+            _r_future["status"] == "ok" and _r_future["overdue_order_etas"] == [] and len(_eta_nudges) == 0,
+            _r_future,
+        )
+        _r_over1 = _wd29.check_overlord_health(
+            _ec, now_dt=_t0 + _td29(minutes=13), overlord_live=True, act=True, state_path=_eta_state,
+            eta_nudge_fn=lambda ov: (_eta_nudges.append(ov), {"ok": True})[1],
+        )
+        _r_over2 = _wd29.check_overlord_health(
+            _ec, now_dt=_t0 + _td29(minutes=16), overlord_live=True, act=True, state_path=_eta_state,
+            eta_nudge_fn=lambda ov: (_eta_nudges.append(ov), {"ok": True})[1],
+        )
+        check(
+            "overdue order ETA flags order_eta_overdue and nudges overlord once per (order, eta_at)",
+            _r_over1["status"] == "degraded"
+            and any(f["code"] == "order_eta_overdue" for f in _r_over1["findings"])
+            and len(_eta_nudges) == 1 and _eta_nudges[0][0]["id"] == _o_oid
+            and len(_r_over2["actions"]) == 0,
+            {"r1": _r_over1["actions"], "r2": _r_over2["actions"], "nudges": len(_eta_nudges)},
+        )
+        _ec.execute("UPDATE orders SET eta_at = ? WHERE id = ?", ("2026-12-30T03:20:00Z", _o_oid))
+        _ec.commit()
+        _r_over3 = _wd29.check_overlord_health(
+            _ec, now_dt=_t0 + _td29(minutes=23), overlord_live=True, act=True, state_path=_eta_state,
+            eta_nudge_fn=lambda ov: (_eta_nudges.append(ov), {"ok": True})[1],
+        )
+        check(
+            "re-promised ETA that also passes triggers a fresh overdue nudge",
+            len(_eta_nudges) == 2 and _eta_nudges[1][0]["eta_at"] == "2026-12-30T03:20:00Z",
+            {"nudges": _eta_nudges, "r3": _r_over3["actions"]},
+        )
+        _ec.execute("UPDATE orders SET status = 'delivered' WHERE id = ?", (_o_oid,))
+        _ec.commit()
+        _r_done = _wd29.check_overlord_health(
+            _ec, now_dt=_t0 + _td29(minutes=25), overlord_live=True, act=True, state_path=_eta_state,
+            eta_nudge_fn=lambda ov: (_eta_nudges.append(ov), {"ok": True})[1],
+        )
+        check(
+            "delivered order clears overdue ETA finding and persisted nudge state",
+            _r_done["status"] == "ok" and _r_done["overdue_order_etas"] == []
+            and "last_overdue_eta_nudged" not in json.loads(_eta_state.read_text()),
+            _r_done,
+        )
+
+    # `board wait --orders` wakes immediately when an active order's ETA crosses into the past
+    _o_wait = json.loads(run(_eta_env, "order", "add", "Wait ETA test", "--deliverable", "done", "--json").stdout)
+    _future_iso = (_dt29.now(_tz29.utc) + _td29(seconds=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with sqlite3.connect(_eta_db) as _ec2:
+        _ec2.execute("UPDATE orders SET eta_at = ? WHERE id = ?", (_future_iso, int(_o_wait["id"])))
+        _ec2.commit()
+    _w_eta = json.loads(run(_eta_env, "wait", "--as", "overlord", "--orders", "--interval", "0.1", "--timeout", "9", "--json").stdout)
+    check(
+        "board wait --orders wakes immediately with eta_overdue when promised ETA passes",
+        _w_eta["timeout"] is False and any(e["kind"] == "eta_overdue" and e["id"] == int(_o_wait["id"]) for e in _w_eta["events"]),
+        _w_eta,
+    )
+
+    # Safe tar extractor for cloud/IAP peer share pulling accepts valid slug archives and rejects path traversal
+    import importlib.util as _ilu_tar
+    import io as _io_tar
+    import tarfile as _tf_tar
+    _b_spec = _ilu_tar.spec_from_loader("board_mod_tar", importlib.machinery.SourceFileLoader("board_mod_tar", str(BOARD)))
+    _b_mod = _ilu_tar.module_from_spec(_b_spec)
+    _b_spec.loader.exec_module(_b_mod)
+    _tar_dest = _wd_tmp / "tar-dest"
+    _good_buf = _io_tar.BytesIO()
+    with _tf_tar.open(fileobj=_good_buf, mode="w") as _gtf:
+        _ti = _tf_tar.TarInfo("2026-12-29-test-pair/A.wav")
+        _ti.size = 4
+        _gtf.addfile(_ti, _io_tar.BytesIO(b"RIFF"))
+    _ext_ok = _b_mod._extract_tar_bytes_safely(_good_buf.getvalue(), _tar_dest)
+    _bad_buf = _io_tar.BytesIO()
+    with _tf_tar.open(fileobj=_bad_buf, mode="w") as _btf:
+        _bti = _tf_tar.TarInfo("../escape.txt")
+        _bti.size = 3
+        _btf.addfile(_bti, _io_tar.BytesIO(b"bad"))
+    _bad_rejected = False
+    try:
+        _b_mod._extract_tar_bytes_safely(_bad_buf.getvalue(), _tar_dest)
+    except ValueError:
+        _bad_rejected = True
+    check(
+        "_extract_tar_bytes_safely extracts valid share slugs and rejects traversal entries",
+        _ext_ok == ["2026-12-29-test-pair"] and (_tar_dest / "2026-12-29-test-pair" / "A.wav").read_bytes() == b"RIFF" and _bad_rejected,
+        {"ext_ok": _ext_ok, "bad_rejected": _bad_rejected},
+    )
+
 # 30. Order queue reordering (SQLite sort_order, CLI `board order reorder`, POST /api/orders/reorder, sync LWW, and removal of 'Move to homebase on handoff' UI) (#6518)
 def test_queue(qtmp):
     tmp = qtmp
@@ -7762,6 +7873,47 @@ const sharePostId = {share_post_id};
             all(_att_z.linked_post_id(it) != int(old_ov["id"]) for it in open_after_new)
             and any(_att_z.linked_post_id(it) == int(new_ov["id"]) for it in open_after_new),
             [(_att_z.linked_post_id(it), it["uid"]) for it in open_after_new],
+        )
+
+        # Multi-pair blind audio shares in the same thread must NEVER supersede each other (#8056)
+        # and cross-host import must remap payload.post_id/source_ref via post_uid.
+        _mp_root = json.loads(run(a_env, "post", "-b", "continuo-mix", "--from", "ben", "HF distance test thread", "--json").stdout)
+        _p1 = json.loads(run(a_env, "reply", str(_mp_root["id"]), "--from", "share/hf", "--to", "ben", "--tags", "blind,needs-reply,review,share", "Pair 1 of 2", "--json").stdout)
+        _p2 = json.loads(run(a_env, "reply", str(_mp_root["id"]), "--from", "share/hf", "--to", "ben", "--tags", "blind,needs-reply,review,share", "Pair 2 of 2", "--json").stdout)
+        _r1 = conn_z.execute("SELECT * FROM posts WHERE id = ?", (int(_p1["id"]),)).fetchone()
+        _r2 = conn_z.execute("SELECT * FROM posts WHERE id = ?", (int(_p2["id"]),)).fetchone()
+        _att_z.open_from_post(conn_z, _r1, attachments=[{"slug": "pair-1-of-2", "files": [{"name": "A.wav", "kind": "audio", "blind": True, "ab_slot": "A"}]}])
+        _att_z.open_from_post(conn_z, _r2, attachments=[{"slug": "pair-2-of-2", "files": [{"name": "A.wav", "kind": "audio", "blind": True, "ab_slot": "A"}]}])
+        _open_pairs = [it for it in _att_z.list_items(conn_z, status="open", source_system="jolly") if _att_z.linked_post_id(it) in (int(_p1["id"]), int(_p2["id"]))]
+        check(
+            "multiple distinct audio shares in the same thread both stay open (never supersede each other)",
+            len(_open_pairs) == 2,
+            [(it["uid"], it["subject_key"], it["status"], _att_z.linked_post_id(it)) for it in _open_pairs],
+        )
+        # Simulate cross-host sync where remote post_id=9999 differs from local post id, matched via post_uid.
+        _p1_uid = str(_r1["uid"])
+        _imported_cnt = _att_z.import_attention_rows(conn_z, [{
+            "uid": "att-crosshost-remap-test",
+            "item_kind": "audio_review",
+            "subject_key": "share:pair-1-remote",
+            "status": "open",
+            "owner": "share/hf",
+            "source_system": "jolly",
+            "source_ref": "post:9999",
+            "priority": "normal",
+            "title": "Pair 1 remote",
+            "summary": "Pair 1 of 2",
+            "payload_json": json.dumps({"post_id": 9999, "thread_id": 9990, "post_uid": _p1_uid, "has_audio": True}),
+            "created_at": "2026-12-30T02:35:00Z",
+            "updated_at": "2026-12-30T02:35:00Z",
+        }])
+        _remapped = _att_z.get_item(conn_z, "att-crosshost-remap-test")
+        check(
+            "cross-host import_attention_rows remaps payload.post_id and source_ref via post_uid",
+            _imported_cnt[0] == 1 and _remapped is not None
+            and _remapped["source_ref"] == f"post:{int(_p1['id'])}"
+            and int(_remapped["payload"]["post_id"]) == int(_p1["id"]),
+            _remapped,
         )
     finally:
         conn_z.close()

@@ -4562,6 +4562,18 @@ def cmd_watchdog(args) -> int:
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
+        def _nudge_overlord_eta(overdue: list[dict]) -> dict:
+            bits = ", ".join(
+                f"#{o['id']} (promised {o['eta_local']}, overdue {o['overdue_min']:.0f}m: {o['title'][:60]})"
+                for o in overdue[:6]
+            )
+            msg = f"[WATCHDOG] Promised ETA passed on Order {bits}. Check worker status, update ETA, and proactively tell @ben why."
+            try:
+                send_to_tmux_worker("overlord", msg)
+                return {"ok": True}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
         if getattr(args, "overlord", False):
             workers_live = merged_workers(conn)
             me = local_host()
@@ -4572,6 +4584,7 @@ def cmd_watchdog(args) -> int:
                 unanswered_grace_min=float(getattr(args, "ben_grace_min", watchdog.DEFAULT_BEN_UNANSWERED_MIN)),
                 act=bool(getattr(args, "act", False)),
                 nudge_fn=_nudge_overlord,
+                eta_nudge_fn=_nudge_overlord_eta,
             )
             if args.json:
                 print(json.dumps(ores))
@@ -4619,6 +4632,7 @@ def cmd_watchdog(args) -> int:
             post_alert_fn=None if getattr(args, "no_alert", False) else _post_alert,
             auto_resume_fn=(lambda: run_network_auto_resume(conn, trigger_sync=False)) if getattr(args, "act", False) else None,
             overlord_nudge_fn=_nudge_overlord,
+            overlord_eta_nudge_fn=_nudge_overlord_eta,
         )
         if res.get("alert_post_id"):
             refresh_html_snapshot(conn)
@@ -9449,6 +9463,7 @@ def poll_wait_events(
     last_arrived: int = 0,
     watch_orders: bool = False,
     orders_snap: dict[int, tuple[str, str, str, str, str]] | None = None,
+    overdue_snap: set[tuple[int, str]] | None = None,
     watch_workers: bool = False,
     workers_snap: dict[str, tuple[str, int | None]] | None = None,
     watch_ben: bool = False,
@@ -9505,6 +9520,19 @@ def poll_wait_events(
                     "note": state[3][:160],
                     "title": str(row["title"] or "") if row else "",
                 })
+        if overdue_snap is not None:
+            for ov in watchdog.find_overdue_order_etas(conn, now_dt=datetime.now(timezone.utc), grace_min=0.0):
+                key = (int(ov["id"]), str(ov["eta_at"]))
+                if key not in overdue_snap:
+                    events.append({
+                        "kind": "eta_overdue",
+                        "id": int(ov["id"]),
+                        "eta_at": str(ov["eta_at"]),
+                        "eta_local": str(ov["eta_local"]),
+                        "overdue_min": float(ov["overdue_min"]),
+                        "worker": str(ov["worker"]),
+                        "title": str(ov["title"]),
+                    })
 
     if watch_workers and workers_snap is not None:
         cur_workers = _workers_wait_snapshot(conn)
@@ -9551,6 +9579,11 @@ def cmd_wait(args) -> int:
             (conn.execute("SELECT MAX(arrived) FROM posts").fetchone()[0] or 0)
         )
         orders_snap = _orders_wait_snapshot(conn) if watch_orders else None
+        overdue_snap = (
+            {(int(o["id"]), str(o["eta_at"])) for o in watchdog.find_overdue_order_etas(conn, now_dt=datetime.now(timezone.utc), grace_min=0.0)}
+            if watch_orders
+            else None
+        )
         workers_snap = _workers_wait_snapshot(conn) if watch_workers else None
         hosts_snap = _hosts_wait_snapshot(conn) if watch_hosts else None
     finally:
@@ -9566,6 +9599,7 @@ def cmd_wait(args) -> int:
                 last_arrived=last_arrived,
                 watch_orders=watch_orders,
                 orders_snap=orders_snap,
+                overdue_snap=overdue_snap,
                 watch_workers=watch_workers,
                 workers_snap=workers_snap,
                 watch_ben=watch_ben,
@@ -9586,6 +9620,8 @@ def cmd_wait(args) -> int:
                         prev = f"{ev['prev_status']}->" if ev["prev_status"] else "new:"
                         note = f" ({ev['note']})" if ev["note"] else ""
                         print(f"[order] #{ev['id']} {prev}{ev['status']} {ev['title']}{note}")
+                    elif k == "eta_overdue":
+                        print(f"[eta_overdue] #{ev['id']} promised {ev.get('eta_local') or ev['eta_at']} (overdue {ev['overdue_min']:.0f}m) {ev['title']}")
                     elif k == "host":
                         print(f"[host] {ev['host']} {ev['prev_state']}->{ev['state']}")
                     else:
@@ -12347,6 +12383,114 @@ def _offload_verified_audio_shares(conn: sqlite3.Connection, peer: str, peer_sha
     return removed
 
 
+def _extract_tar_bytes_safely(raw: bytes, dest_root: Path) -> list[str]:
+    """Safely extract tar archive bytes into `dest_root`, rejecting traversal or absolute paths."""
+    import io
+    import tarfile
+
+    extracted: set[str] = set()
+    dest_resolved = dest_root.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+        members = tf.getmembers()
+        for m in members:
+            raw_name = m.name or ""
+            if raw_name.startswith("/") or ".." in Path(raw_name).parts:
+                raise ValueError(f"unsafe tar member path: {m.name!r}")
+            name = raw_name
+            while name.startswith("./"):
+                name = name[2:]
+            if not name or name.startswith("/") or ".." in Path(name).parts:
+                raise ValueError(f"unsafe tar member path: {m.name!r}")
+            if m.issym() or m.islnk():
+                raise ValueError(f"refusing tar link member: {m.name!r}")
+            target = (dest_root / name).resolve()
+            if target != dest_resolved and dest_resolved not in target.parents:
+                raise ValueError(f"tar member escapes share root: {m.name!r}")
+            top = Path(name).parts[0]
+            extracted.add(top)
+        for m in members:
+            tf.extract(m, path=dest_root)
+    return sorted(extracted)
+
+
+def _pull_cloud_peer_shares(
+    conn: sqlite3.Connection,
+    peer: str,
+    root: Path,
+    missing: list[str],
+    *,
+    timeout: float = SYNC_TIMEOUT,
+) -> list[str]:
+    """Stream missing shared attachment folders from a cloud/IAP peer (e.g. ops) into local `share_root()`."""
+    if not should_pull_remote_shares():
+        return []
+    _valid_slug = lambda s: bool(s and re.fullmatch(r"[A-Za-z0-9._-]+", s) and s not in (".", ".."))
+    candidates: list[str] = [s for s in missing if _valid_slug(s) and not (root / s).exists()]
+    # Also retry recent attachments from this peer whose files failed to pull on an earlier sync.
+    cut = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with contextlib.suppress(sqlite3.OperationalError):
+        for r in conn.execute(
+            "SELECT DISTINCT a.slug FROM attachments a JOIN posts p ON p.id = a.post_id "
+            "WHERE a.created_at >= ? AND LOWER(p.host) = LOWER(?)",
+            (cut, peer),
+        ).fetchall():
+            s = str(r["slug"] or "").strip()
+            if _valid_slug(s) and not (root / s).exists() and s not in candidates:
+                candidates.append(s)
+    if not candidates:
+        return []
+    tombstoned = (
+        {
+            str(r["slug"])
+            for r in conn.execute("SELECT slug FROM local_share_state WHERE status = 'deleted'").fetchall()
+        }
+        if not is_keeper_host()
+        else set()
+    )
+    want = [s for s in candidates if s not in tombstoned][:20]
+    if not want:
+        return []
+    quoted = " ".join(shlex.quote(s) for s in want)
+    remote_tar = (
+        f"sh -c 'cd /srv/ops-home/.local/state/board/shared 2>/dev/null || exit 0; "
+        f"found=\"\"; for s in {quoted}; do [ -e \"$s\" ] && found=\"$found $s\"; done; "
+        f"[ -n \"$found\" ] && tar -cf - $found'"
+    )
+    ssh_cmd = _peer_ssh_cmd(peer, remote_tar)
+    pulled: list[str] = []
+    with _try_rsync_lock() as got_lock:
+        if not got_lock:
+            return []
+        with contextlib.suppress(subprocess.SubprocessError, OSError, ValueError):
+            res = subprocess.run(ssh_cmd, capture_output=True, timeout=max(timeout, 90.0))
+            if res.returncode == 0 and res.stdout:
+                pulled = _extract_tar_bytes_safely(res.stdout, root)
+                if pulled:
+                    with conn:
+                        for slug in pulled:
+                            if (root / slug).exists():
+                                record_local_share_state(conn, slug, "present")
+                    refresh_html_snapshot(conn)
+                    for slug in pulled:
+                        for pr in conn.execute(
+                            "SELECT DISTINCT p.id, p.to_agent, p.tags, a.files_json "
+                            "FROM attachments a JOIN posts p ON p.id = a.post_id WHERE a.slug = ?",
+                            (slug,),
+                        ).fetchall():
+                            files = []
+                            with contextlib.suppress(ValueError, TypeError):
+                                files = json.loads(pr["files_json"] or "[]")
+                            has_audio = any(
+                                isinstance(f, dict)
+                                and (f.get("kind") == "audio" or Path(str(f.get("name") or "")).suffix.lower() in AUDIO_EXTS)
+                                for f in files
+                            )
+                            if has_audio and continuo_review.should_sync_share(pr["to_agent"], pr["tags"]):
+                                trigger_bg_continuo_review_sync(int(pr["id"]))
+    return pulled
+
+
 def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = None) -> dict | None:
     if not peer_reachable(peer):
         return None
@@ -12394,6 +12538,9 @@ def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = No
             raise RuntimeError(res.stderr.strip() or f"ssh to {peer} exited {res.returncode}")
         stats = import_jsonl(conn, res.stdout)
         if cloud_peer:
+            pulled = _pull_cloud_peer_shares(conn, peer, root, stats.get("missing_slugs") or [], timeout=timeout)
+            if pulled:
+                stats["pulled_shares"] = pulled
             return stats
         last = res.stdout.strip().splitlines()[-1:]
         wanted = json.loads(last[0]).get("slugs", []) if last and '"missing"' in last[0][:20] else []

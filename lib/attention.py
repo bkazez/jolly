@@ -764,6 +764,11 @@ def _filter_stale_jolly_thread_items(conn: sqlite3.Connection, items: list[dict]
         if it.get("source_system") != "jolly":
             kept.append(it)
             continue
+        # Multi-pair listening tests / audio shares often share one thread; never hide
+        # an earlier audio share just because another pair or follow-up was posted later.
+        if it.get("kind") in ("audio_review", "share_review", "mix_sentinel") or bool((it.get("payload") or {}).get("has_audio")):
+            kept.append(it)
+            continue
         pid = linked_post_id(it)
         if pid <= 0 or pid not in thread_by_pid:
             kept.append(it)
@@ -1230,7 +1235,15 @@ def open_from_post(
             out["superseded"] = []
             return out
 
-    eff_subject = str(subject_key or "").strip() or f"thread:{tid}:{author.lower()}"
+    first_slug = next((str(a.get("slug") or "").strip() for a in atts if str(a.get("slug") or "").strip()), "")
+    if str(subject_key or "").strip():
+        eff_subject = str(subject_key).strip()
+    elif has_audio:
+        # Distinct audio shares (e.g. multi-pair blind listening tests) in one thread must never supersede each other.
+        eff_subject = f"share:{first_slug}" if first_slug else f"post:{pid}"
+    else:
+        eff_subject = f"thread:{tid}:{author.lower()}"
+    post_uid = str(post["uid"] or "").strip() if "uid" in post.keys() else ""
     payload: dict = {
         "post_id": pid,
         "thread_id": tid,
@@ -1238,6 +1251,8 @@ def open_from_post(
         "tags": sorted(tags),
         "has_audio": has_audio,
     }
+    if post_uid:
+        payload["post_uid"] = post_uid
     if is_ab:
         payload["ab"] = True
     if is_blind:
@@ -2084,15 +2099,31 @@ def sync_tournee(conn: sqlite3.Connection, *, timeout: float = 12.0) -> dict:
 
 def export_attention_rows(conn: sqlite3.Connection) -> list[dict]:
     with contextlib.suppress(sqlite3.OperationalError):
-        return [
-            {"kind": "attention_item", "item_kind": r["kind"], **{k: r[k] for k in r.keys() if k != "kind"}}
-            for r in conn.execute("SELECT * FROM attention_items ORDER BY updated_at ASC")
-        ]
+        post_uid_by_id: dict[int, str] = {}
+        with contextlib.suppress(sqlite3.OperationalError):
+            for pr in conn.execute("SELECT id, uid FROM posts WHERE COALESCE(uid, '') != ''"):
+                post_uid_by_id[int(pr["id"])] = str(pr["uid"])
+        out: list[dict] = []
+        for r in conn.execute("SELECT * FROM attention_items ORDER BY updated_at ASC"):
+            rec = {"kind": "attention_item", "item_kind": r["kind"], **{k: r[k] for k in r.keys() if k != "kind"}}
+            if str(rec.get("source_system") or "jolly") == "jolly":
+                pl = _parse_json_obj(rec.get("payload_json"))
+                if not pl.get("post_uid"):
+                    pid = linked_post_id(r)
+                    if pid > 0 and pid in post_uid_by_id:
+                        pl["post_uid"] = post_uid_by_id[pid]
+                        rec["payload_json"] = json.dumps(pl, ensure_ascii=False)
+            out.append(rec)
+        return out
     return []
 
 
 def import_attention_rows(conn: sqlite3.Connection, rows: list[dict]) -> tuple[int, int]:
     added = updated = 0
+    local_by_uid: dict[str, tuple[int, int]] = {}
+    with contextlib.suppress(sqlite3.OperationalError):
+        for pr in conn.execute("SELECT id, COALESCE(thread_id, id) AS tid, uid FROM posts WHERE COALESCE(uid, '') != ''"):
+            local_by_uid[str(pr["uid"])] = (int(pr["id"]), int(pr["tid"]))
     for rec in rows:
         uid = str(rec.get("uid") or "").strip()
         if not uid:
@@ -2108,18 +2139,37 @@ def import_attention_rows(conn: sqlite3.Connection, rows: list[dict]) -> tuple[i
         priority = str(rec.get("priority") or "normal")
         if priority not in VALID_PRIORITIES:
             priority = "normal"
+        src_sys = str(rec.get("source_system") or "jolly")
+        src_ref = str(rec.get("source_ref") or "")
+        payload_json = str(rec.get("payload_json") or "{}")
+        if src_sys == "jolly":
+            pl = _parse_json_obj(payload_json)
+            p_uid = str(pl.get("post_uid") or "").strip()
+            if p_uid and p_uid in local_by_uid:
+                local_pid, local_tid = local_by_uid[p_uid]
+                changed = False
+                if pl.get("post_id") != local_pid:
+                    pl["post_id"] = local_pid
+                    changed = True
+                if pl.get("thread_id") != local_tid:
+                    pl["thread_id"] = local_tid
+                    changed = True
+                if _BOARD_POST_REF_RE.match(src_ref.strip()):
+                    src_ref = f"post:{local_pid}"
+                if changed:
+                    payload_json = json.dumps(pl, ensure_ascii=False)
         vals = (
             item_kind,
             str(rec.get("subject_key") or ""),
             status,
             str(rec.get("owner") or ""),
-            str(rec.get("source_system") or "jolly"),
-            str(rec.get("source_ref") or ""),
+            src_sys,
+            src_ref,
             priority,
             str(rec.get("due_at") or ""),
             str(rec.get("title") or ""),
             str(rec.get("summary") or ""),
-            str(rec.get("payload_json") or "{}"),
+            payload_json,
             str(rec.get("resolution_json") or "{}"),
             str(rec.get("resolved_by") or ""),
             str(rec.get("superseded_by") or ""),
