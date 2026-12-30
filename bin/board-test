@@ -2707,10 +2707,9 @@ def test_scripts(stmp):
         host_load={"cpus": 16, "p_cores": 12, "e_cores": 4, "has_battery": True, "on_battery": False, "user_active": False, "local_hour": 11, "load_1m": 2.0, "load_cap": 28.0, "cpu_idle_pct": 90.0, "cpu_cap_pct": 90.0, "at_cap": False},
         active_workers=0, parked_workers=0, disk_free_gb=200.0,
     )
-    check("host capacity reserves 1 overlord slot on homebase, ignores parked workers, blocks battery laptop (#5321), blocks daytime AC laptop 07:00-22:00 (#7472), and allows overnight AC laptop",
-          cap_hb_parked["has_headroom"] is True and cap_hb_parked["worker_cap"] == 8
-          and cap_hb_parked["total_worker_cap"] == 9 and cap_hb_parked["overlord_reserved_slots"] == 1
-          and cap_hb_parked["free_worker_slots"] == 5 and cap_hb_parked["overlord_has_slot"] is True
+    check("host capacity is load/memory-gated (not static worker count), ignores parked workers, blocks battery laptop (#5321), blocks daytime AC laptop 07:00-22:00 (#7472), and allows overnight AC laptop",
+          cap_hb_parked["has_headroom"] is True and cap_hb_parked["free_worker_slots"] >= 1
+          and cap_hb_parked["overlord_has_slot"] is True
           and cap_lap_batt["eligible"] is False and "battery" in cap_lap_batt["ineligible_reason"]
           and cap_lap_daytime["eligible"] is False and "daytime" in cap_lap_daytime["ineligible_reason"] and cap_lap_daytime["worker_cap"] == 0
           and cap_lap_ac_act["eligible"] is True and cap_lap_ac_act["has_headroom"] is True
@@ -2718,18 +2717,24 @@ def test_scripts(stmp):
           and cap_lap_ac_act["worker_cap"] < cap_lap_ac_idle["worker_cap"],
           json.dumps({"hb": cap_hb_parked, "batt": cap_lap_batt, "day": cap_lap_daytime, "act": cap_lap_ac_act, "idle": cap_lap_ac_idle}))
 
-    # Overlord reserved worker slot bidirectional check (#7732):
-    # 8 general workers fill general headroom (free_slots=0) while overlord_has_slot stays True;
-    # when overlord itself is active (8 total = 7 general + 1 overlord), 1 general slot remains free.
-    cap_hb_full_gen = bmod.evaluate_host_capacity(
+    # Load-based admission bidirectional check (#7928, #7732):
+    # High worker count (12 active sleeping on simq) still has headroom when CPU/load/RAM are below cap;
+    # low worker count (2 active) is blocked when CPU/load is at_cap or memory pressure is high;
+    # overlord stays exempt from load stalls while still respecting disk floor.
+    cap_hb_many_idle = bmod.evaluate_host_capacity(
         "homebase",
         host_load={"cpus": 10, "p_cores": 8, "e_cores": 2, "load_1m": 10.0, "load_cap": 16.0, "cpu_idle_pct": 40.0, "cpu_cap_pct": 80.0, "overlord_reserved_cpu_pct": 10.0, "at_cap": False},
-        active_workers=8, parked_workers=0, disk_free_gb=80.0, is_local=True, overlord_active=False,
+        active_workers=12, parked_workers=0, disk_free_gb=80.0, is_local=True, overlord_active=True,
     )
-    cap_hb_with_ol = bmod.evaluate_host_capacity(
+    cap_hb_at_cap = bmod.evaluate_host_capacity(
         "homebase",
-        host_load={"cpus": 10, "p_cores": 8, "e_cores": 2, "load_1m": 10.0, "load_cap": 16.0, "cpu_idle_pct": 40.0, "cpu_cap_pct": 80.0, "overlord_reserved_cpu_pct": 10.0, "at_cap": False},
-        active_workers=8, parked_workers=0, disk_free_gb=80.0, is_local=True, overlord_active=True,
+        host_load={"cpus": 10, "p_cores": 8, "e_cores": 2, "load_1m": 22.0, "load_cap": 16.0, "cpu_idle_pct": 5.0, "cpu_cap_pct": 80.0, "overlord_reserved_cpu_pct": 10.0, "at_cap": True},
+        active_workers=2, parked_workers=0, disk_free_gb=80.0, is_local=True, overlord_active=True,
+    )
+    cap_hb_mem_hi = bmod.evaluate_host_capacity(
+        "homebase",
+        host_load={"cpus": 10, "p_cores": 8, "e_cores": 2, "load_1m": 4.0, "load_cap": 16.0, "cpu_idle_pct": 70.0, "cpu_cap_pct": 80.0, "memory_pressure": 3, "at_cap": False},
+        active_workers=2, parked_workers=0, disk_free_gb=80.0, is_local=True, overlord_active=True,
     )
     _prev_bw = os.environ.get("BOARD_WORKER")
     try:
@@ -2743,12 +2748,12 @@ def test_scripts(stmp):
             os.environ.pop("BOARD_WORKER", None)
         else:
             os.environ["BOARD_WORKER"] = _prev_bw
-    check("overlord reserved slot keeps 1 slot off-limits to general workers, excludes live overlord from general count, and exempts overlord from load stalls (#7732)",
-          cap_hb_full_gen["has_headroom"] is False and cap_hb_full_gen["free_worker_slots"] == 0 and cap_hb_full_gen["overlord_has_slot"] is True
-          and cap_hb_with_ol["has_headroom"] is True and cap_hb_with_ol["general_active_workers"] == 7 and cap_hb_with_ol["free_worker_slots"] == 1
-          and cap_hb_with_ol["overlord_reserved_cpu_pct"] == 10.0
+    check("load-based admission allows 12 workers when below CPU/load/RAM cap, blocks 2 workers when at_cap or memory_pressure>=3, and exempts overlord from load stalls (#7928, #7732)",
+          cap_hb_many_idle["has_headroom"] is True and cap_hb_many_idle["free_worker_slots"] >= 1 and cap_hb_many_idle["overlord_reserved_cpu_pct"] == 10.0
+          and cap_hb_at_cap["has_headroom"] is False and cap_hb_at_cap["free_worker_slots"] == 0 and cap_hb_at_cap["overlord_has_slot"] is True
+          and cap_hb_mem_hi["has_headroom"] is False and cap_hb_mem_hi["free_worker_slots"] == 0
           and "load" in blk_worker and blk_ol_load == "" and "disk" in blk_ol_disk,
-          json.dumps({"full": cap_hb_full_gen, "with_ol": cap_hb_with_ol, "blk_w": blk_worker, "blk_ol": blk_ol_load, "blk_disk": blk_ol_disk}))
+          json.dumps({"many": cap_hb_many_idle, "at_cap": cap_hb_at_cap, "mem_hi": cap_hb_mem_hi, "blk_w": blk_worker, "blk_ol": blk_ol_load, "blk_disk": blk_ol_disk}))
 
     # PreToolUse low-disk Catch-22 fix (bidirectional): df/du/ls always allowed; rm/cleanup allowed when disk-blocked; heavy build still blocked
     mk_bash = lambda cmd: {"tool_name": "Bash", "tool_input": {"command": cmd}}

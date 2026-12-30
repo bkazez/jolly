@@ -7564,13 +7564,23 @@ def evaluate_host_capacity(
     park_n = max(0, int(parked_workers))
     ol_act = bool(overlord_active) and act_n > 0
     general_active = max(0, act_n - (1 if (is_homebase and ol_act) else 0))
-    free_slots = max(0, worker_cap - general_active)
+    # Admission is strictly hardware-load / memory / thermal / disk gated (#7928),
+    # never blocked by a static tmux worker-session count when workers are asleep
+    # waiting on simq or LLM turns.
     has_headroom = bool(
         eligible
-        and free_slots > 0
         and not at_cap
-        and (is_homebase or mem_p < 2)
+        and (mem_p < 3 if is_homebase else mem_p < 2)
     )
+    if not has_headroom:
+        free_slots = 0
+    else:
+        hp = hl.get("headroom_pct")
+        step = 15.0 if is_homebase else 20.0
+        if isinstance(hp, (int, float)):
+            free_slots = max(1, int(float(hp) // step))
+        else:
+            free_slots = max(1, worker_cap)
     overlord_has_slot = bool(is_homebase and mem_p < 4 and total_worker_cap >= reserved_slots)
     return {
         "host": host_name,
@@ -7640,7 +7650,7 @@ def select_spawn_host(conn: sqlite3.Connection, *, local_workers: list[dict] | N
         return {
             "host": homebase["host"],
             "overflow": False,
-            "reason": f"homebase primary has headroom ({homebase['active_workers']}/{homebase['worker_cap']} active, {homebase['parked_workers']} parked)",
+            "reason": f"homebase primary has load headroom ({homebase['active_workers']} active, {homebase['parked_workers']} parked)",
             "hosts": evaluated,
         }
 
@@ -7656,7 +7666,7 @@ def select_spawn_host(conn: sqlite3.Connection, *, local_workers: list[dict] | N
         hb_why = ""
         if homebase:
             hb_why = homebase["ineligible_reason"] or (
-                f"cpu/load at cap" if homebase["at_cap"] else f"{homebase['active_workers']}/{homebase['worker_cap']} active"
+                "cpu/load at cap" if homebase["at_cap"] else "memory pressure"
             )
         mode_note = " (interactive headroom reserved)" if pick["user_active"] else " (AC idle)"
         return {
@@ -8760,16 +8770,16 @@ def cmd_worker(args) -> int:
         for h in plan["hosts"]:
             cpu_s = f"cpu {h['cpu_busy_pct']:.0f}%/{h['cpu_cap_pct']:g}%" if h.get("cpu_busy_pct") is not None else f"load {h['load_1m']:.1f}/{h['load_cap']:g}"
             disk_s = f" disk {h['disk_free_gb']:.1f}GB" if h.get("disk_free_gb") is not None else ""
-            state_s = "ready" if h["has_headroom"] else (h["ineligible_reason"] or "full")
+            state_s = "ready" if h["has_headroom"] else (h["ineligible_reason"] or ("busy (cpu/load at cap)" if h.get("at_cap") else "busy (memory pressure)"))
             flags = []
             if h.get("on_battery"):
                 flags.append(f"battery {h.get('battery_pct') or '?'}%")
             elif h.get("user_active"):
                 flags.append("user-active")
             flag_s = f" [{', '.join(flags)}]" if flags else ""
-            res_s = f" (+{h['overlord_reserved_slots']} overlord reserved)" if h.get("overlord_reserved_slots") else ""
-            w_act = h.get("general_active_workers", h["active_workers"]) if h.get("overlord_reserved_slots") else h["active_workers"]
-            print(f"  {h['host']}: {state_s} | workers {w_act}/{h['worker_cap']} active{res_s} ({h['parked_workers']} parked) | {cpu_s}{disk_s}{flag_s}")
+            res_s = f" (+{h['overlord_reserved_slots']} overlord)" if h.get("overlord_active") else ""
+            w_act = h.get("general_active_workers", h["active_workers"]) if h.get("overlord_active") else h["active_workers"]
+            print(f"  {h['host']}: {state_s} | workers {w_act} active{res_s} ({h['parked_workers']} parked) | {cpu_s}{disk_s}{flag_s}")
         return 0
     if action == "tail":
         try:
