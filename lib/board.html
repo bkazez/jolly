@@ -524,6 +524,25 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
   user-select: none;
 }
 .subbar-sep[hidden] { display: none; }
+.worker-del {
+  background: none; border: 0; border-radius: 8px; color: var(--dim);
+  min-width: 44px; min-height: 44px; padding: 0 10px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.worker-del svg { width: 16px; height: 16px; flex: none; }
+.worker-del:hover, .worker-del:focus-visible { color: #d70015; background: var(--hover); }
+.worker-del[hidden] { display: none; }
+.worker-del[disabled] { opacity: .4; cursor: default; }
+.worker-del.confirming { color: #fff; background: #d70015; }
+.worker-del.confirming:hover { background: #b80012; color: #fff; }
+.subbar .worker-del { margin-left: auto; }
+.act-item.has-del { display: flex; align-items: center; }
+.act-item.has-del > .act-row { flex: 1 1 auto; min-width: 0; }
+.act-item.has-del > .worker-del { min-width: 44px; padding: 0; opacity: .5; }
+.act-item.has-del:hover > .worker-del, .act-item.has-del > .worker-del:focus-visible, .act-item.has-del > .worker-del.confirming { opacity: 1; }
+.act-item.has-del > .worker-del.confirming { padding: 0 12px; }
+@media (hover: none) { .act-item.has-del > .worker-del { opacity: .7; } }
 .subbar h1 {
   font-weight: 600;
 }
@@ -3550,6 +3569,7 @@ __SMOOTH_CORNERS__</script></head>
         <span class="subbar-sep" id="worker-sep" aria-hidden="true" hidden>/</span>
         <h1 id="room-heading"></h1>
         <button type="button" class="btn" id="clear-person" hidden>Clear</button>
+        <button type="button" class="worker-del" id="worker-delete" aria-label="Delete worker" title="Delete worker" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.6 8.2a1 1 0 0 0 1 .8h4.8a1 1 0 0 0 1-.8l.6-8.2M6.7 7v3.7M9.3 7v3.7"/></svg></button>
       </div>
       <div class="search-scope" id="search-scope" role="group" aria-label="Where to search" hidden></div>
       <div class="ben-filter" id="ben-filter" role="group" aria-label="Filter inbox messages" hidden>
@@ -6481,7 +6501,8 @@ function renderWorkers() {
       const etaLiveAttr = !isParked && Number.isFinite(wEta.ms) && wEta.ms > nowMs
         ? ` data-eta-ms="${wEta.ms}" data-eta-est="${wEta.estimated ? '1' : '0'}"`
         : '';
-      return `<li class="act-item"><button type="button" class="act-row worker-btn worker-summary" data-worker="${esc(w.name)}" data-host="${esc(wHost)}" data-parked="${isParked ? '1' : '0'}" title="${esc(tipTitle)}">
+      const canDel = canDeleteWorker(w.name);
+      return `<li class="act-item${canDel ? ' has-del' : ''}"><button type="button" class="act-row worker-btn worker-summary" data-worker="${esc(w.name)}" data-host="${esc(wHost)}" data-parked="${isParked ? '1' : '0'}" title="${esc(tipTitle)}">
         <span class="worker-col-main">
           <span class="worker-col-top">
             <span class="dot ${isParked ? 'waiting' : 'working'}"></span>
@@ -6494,7 +6515,7 @@ function renderWorkers() {
         </span>
         <span class="simq-col-elapsed ${isParked ? '' : 'running'}"${elSinceAttr} title="${isParked ? esc(w.parked_reason || 'Parked') : 'Elapsed'}">${esc(age)}</span>
         <span class="simq-col-eta"${etaLiveAttr} title="${esc(wEtaTip)}">${esc(wEtaCell)}</span>
-      </button></li>`;
+      </button>${canDel ? `<button type="button" class="worker-del" data-worker-delete="${esc(w.name)}" data-host="${esc(wHost)}" aria-label="Delete ${esc(w.session || `w-${w.name}`)}" title="Delete worker"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.6 8.2a1 1 0 0 0 1 .8h4.8a1 1 0 0 0 1-.8l.6-8.2M6.7 7v3.7M9.3 7v3.7"/></svg></button>` : ''}</li>`;
     }).join('');
     sections.push(`<section class="act-sec" id="active-workers" aria-label="Workers">
       <div class="simq-col-head" role="row">
@@ -7549,6 +7570,49 @@ function renderCi() {
   if (Math.abs(window.scrollY - prevWinY) > 1) window.scrollTo(window.scrollX, prevWinY);
 }
 
+function canDeleteWorker(name) {
+  const n = String(name || '').replace(/^w-/, '').toLowerCase();
+  return !!n && n !== 'overlord';
+}
+let delTimer = null;
+function resetDeleteBtn(btn) {
+  if (!btn) return;
+  btn.classList.remove('confirming');
+  btn.disabled = false;
+  if (btn.id === 'worker-delete') btn.innerHTML = DELETE_ICON;
+  else btn.innerHTML = DELETE_ICON;
+}
+const DELETE_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.6 8.2a1 1 0 0 0 1 .8h4.8a1 1 0 0 0 1-.8l.6-8.2M6.7 7v3.7M9.3 7v3.7"/></svg>';
+async function deleteWorker(name, host) {
+  if (!LIVE || !canDeleteWorker(name)) return;
+  const r = await fetch(`/api/workers/${encodeURIComponent(name)}/kill`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ host: host || '' }),
+  }).catch(() => null);
+  const d = r ? await r.json().catch(() => null) : null;
+  if (!r || !r.ok) { alert(`Could not delete w-${name}${d?.error ? `: ${d.error}` : ''}`); return; }
+  if (Array.isArray(d.workers)) DATA.workers = d.workers;
+  if (Array.isArray(d.orders)) DATA.orders = d.orders;
+  if (state.worker === name) {
+    if (workerPoll) { clearInterval(workerPoll); workerPoll = null; }
+    state.worker = null; state.workerHost = '';
+    if (state.workerReturn === 'ci') openCi({ restoreScroll: true }); else openActive();
+  } else render(false);
+}
+function onDeleteClick(btn, name, host) {
+  if (btn.disabled) return;
+  if (!btn.classList.contains('confirming')) {
+    clearTimeout(delTimer);
+    document.querySelectorAll('.worker-del.confirming').forEach(resetDeleteBtn);
+    btn.classList.add('confirming');
+    btn.innerHTML = `${DELETE_ICON}<span>Delete w-${esc(name)}?</span>`;
+    delTimer = setTimeout(() => resetDeleteBtn(btn), 4000);
+    return;
+  }
+  clearTimeout(delTimer);
+  btn.disabled = true;
+  deleteWorker(name, host).finally(() => { if (document.body.contains(btn)) resetDeleteBtn(btn); });
+}
+
 function openWorker(name, host = '', { push = true, from = '' } = {}) {
   const origin = from || (state.view === 'ci' ? 'ci' : (state.worker ? state.workerReturn : 'active'));
   if (origin === 'ci') {
@@ -7626,6 +7690,7 @@ function render(scrollToBottom = false) {
     if (backLbl) backLbl.textContent = state.workerReturn === 'ci' ? 'CI' : 'Active';
     $('worker-sep').hidden = false;
     $('clear-person').hidden = true;
+    { const wd = $('worker-delete'); wd.hidden = !(LIVE && canDeleteWorker(state.worker)); if (wd.dataset.for !== state.worker) { wd.dataset.for = state.worker; resetDeleteBtn(wd); } }
     $('room-heading').textContent = `w-${state.worker}`;
     $('room-heading').classList.remove('filtering');
     $('search-scope').hidden = true;
@@ -8147,6 +8212,13 @@ document.addEventListener('click', async (e) => {
   if (e.target.closest('#ben-waiting-strip')) {
     state.benFilter = 'needs-reply';
     openRoom(FOR_YOU, { type: false });
+    return;
+  }
+  const delBtn = e.target.closest('#worker-delete, [data-worker-delete]');
+  if (delBtn) {
+    e.stopPropagation();
+    if (delBtn.id === 'worker-delete') onDeleteClick(delBtn, state.worker, state.workerHost || '');
+    else onDeleteClick(delBtn, delBtn.dataset.workerDelete, delBtn.dataset.host || '');
     return;
   }
   if (e.target.closest('#worker-back')) {

@@ -14145,6 +14145,8 @@ def cmd_serve(args) -> int:
                 try:
                     data = self.read_json()
                     req_host = str(data.get("host") or "").strip()
+                    if _worker_short_name(m.group(1)).lower() == "overlord":
+                        raise ValueError("w-overlord cannot be deleted")
                     with contextlib.closing(connect()) as c:
                         res = kill_worker(c, m.group(1), host=req_host)
                         local_w = list_tmux_workers(c)

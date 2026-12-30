@@ -2263,6 +2263,31 @@ def test_eta(etmp):
           and eta_est_fallback is not None and eta_est_fallback["estimated"] is True and eta_est_fallback["id"] == 14,
           json.dumps({"eta_simq": eta_simq, "eta_order_wins": eta_order_wins, "eta_none": eta_none, "eta_est_fallback": eta_est_fallback}))
 
+    # Order #312: deleting a parked remote worker queues worker_kill and hides it at once; board.html wires the Delete button.
+    with contextlib.closing(sqlite3.connect(edb)) as dconn:
+        dconn.row_factory = sqlite3.Row
+        bmod.ensure_schema(dconn) if hasattr(bmod, "ensure_schema") else None
+        pw = {"name": "malka-lookup", "session": "w-malka-lookup", "host": "peer-laptop", "state": "parked", "parked": True,
+              "created_at": t_iso(-600), "last_line": "waiting"}
+        dconn.execute("INSERT OR REPLACE INTO host_state (host, payload_json, updated_at) VALUES (?, ?, ?)",
+                      ("peer-laptop", json.dumps({"workers": [pw]}), t_iso(0)))
+        dconn.commit()
+        before_ws = [w["name"] for w in bmod.merged_workers(dconn, local_workers=[])]
+        kres = bmod.kill_worker(dconn, "w-malka-lookup", host="peer-laptop")
+        after_ws = [w["name"] for w in bmod.merged_workers(dconn, local_workers=[])]
+        check("delete parked remote worker: queues worker_kill for its host and drops it from merged workers immediately",
+              "malka-lookup" in before_ws and kres.get("queued") is True and kres.get("host") == "peer-laptop"
+              and "malka-lookup" not in after_ws,
+              json.dumps({"before": before_ws, "after": after_ws, "kres": kres}))
+    _bh = (Path(__file__).resolve().parent.parent / "lib" / "board.html").read_text(encoding="utf-8")
+    _bb = (Path(__file__).resolve().parent / "board").read_text(encoding="utf-8")
+    check("board.html Delete worker: header + row buttons, two-tap confirm, POSTs /kill with host, hidden for overlord; server refuses overlord",
+          'id="worker-delete"' in _bh and "data-worker-delete=" in _bh and "function canDeleteWorker" in _bh
+          and "n !== 'overlord'" in _bh and "/kill`" in _bh and "host: host || ''" in _bh
+          and "DATA.workers = d.workers" in _bh and "DATA.orders = d.orders" in _bh
+          and "min-height: 44px" in _bh and "w-overlord cannot be deleted" in _bb,
+          "delete wiring missing")
+
     # Bug #5658 regression (bidirectional): strictly anchored est_eta_at ticks down across polls,
     # never re-stamps now+N when past median, and excludes parked workers from header next_eta.
     with contextlib.closing(sqlite3.connect(edb)) as econn:
