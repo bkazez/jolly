@@ -2658,7 +2658,7 @@ def test_scripts(stmp):
             "has_pill_and_dismiss": 'id="media-ctx-pill"' in src and 'id="dismiss-media-ctx"' in src,
             "has_att_reply_pill": "att-media-ctx" in src and "data-att-media-dismiss" in src,
             "attaches_on_submit": "appendMediaContext(" in src and "activeMedia?.postId" in src,
-            "tags_ci_and_post_audio": 'data-media-source="post"' in src and 'data-media-source="ci"' in src and 'data-media-source="attention"' in src,
+            "tags_ci_and_post_audio": 'data-media-source="post"' in src and "source === 'ci'" in src and 'data-media-source="attention"' in src,
         }
     ctx_real = _check_audio_ctx_src(board_html_src)
     ctx_planted = _check_audio_ctx_src("<div>plain composer</div>")
@@ -4257,7 +4257,11 @@ def test_overflow(atmp):
                     [mci.get_project(cc, "mm-album"), {"slug": "stage-a-proj", "stage": "a"}],
                     rp_mm, ops_cloud_slugs={"mm-album", "stage-a-proj"},
                 ))
-                check("Stage c multi-master mixes/checks every sequence, blocks auto-delivery when one fails, delivers all sets when green, and stays local",
+                # Stage c stays local while homebase is free; when busy (#309) an up-to-date ops worker takes it (never a peer).
+                mm_assign_free = dict((p["slug"], r["id"]) for p, r in mci.plan_parallel_assignments(
+                    [mci.get_project(cc, "mm-album")], {**rp_mm, "local_busy": False}, ops_cloud_slugs={"mm-album"},
+                ))
+                check("Stage c multi-master mixes/checks every sequence, blocks auto-delivery when one fails, delivers all sets when green, stays local when homebase is free, and moves to ops when homebase is busy",
                       r_mm_fail["status"] == "fail" and not r_mm_fail["delivered"]
                       and not any(c and c[0] == "deliver" for c in mm_calls_fail)
                       and any(a["assertion_id"] == "solo_balance" and "[Piano]" in a["detail"] for a in mm_fail_asserts)
@@ -4265,8 +4269,9 @@ def test_overflow(atmp):
                       and mm_mix_seqs == ["MASTER", "Piano"] and mm_chk_seqs == ["MASTER", "Piano"]
                       and mm_del_sets == ["masters", "piano"]
                       and set((r_mm_pass["metrics"].get("sequences") or {}).keys()) == {"MASTER", "Piano"}
-                      and mm_assign["mm-album"] == "homebase" and mm_assign["stage-a-proj"] == "ops-cno-worker",
-                      json.dumps({"fail": r_mm_fail["status"], "pass": r_mm_pass["status"], "mix": mm_mix_seqs, "del": mm_del_sets, "assign": mm_assign}))
+                      and mm_assign_free["mm-album"] == "homebase"
+                      and mm_assign["mm-album"] == "ops-cno-worker" and mm_assign["stage-a-proj"] == "peer-mac",
+                      json.dumps({"fail": r_mm_fail["status"], "pass": r_mm_pass["status"], "mix": mm_mix_seqs, "del": mm_del_sets, "assign": mm_assign, "free": mm_assign_free}))
 
                 # Stage c video delivery bidirectional check + seed_projects deliver_auto preservation
                 mci.register_project(cc, {
