@@ -10910,6 +10910,145 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
             srv.kill()
 
 
+FONT_SIZE_COLLECTOR_JS = r"""
+function collectFontSizes(rootSel) {
+  const sizes = {};
+  const root = rootSel ? document.querySelector(rootSel) : document.body;
+  if (!root) return sizes;
+  const tags = new Set(["INPUT", "TEXTAREA", "SELECT", "BUTTON"]);
+  for (const el of root.querySelectorAll("*")) {
+    if (["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "OPTION", "OPTGROUP", "svg", "path"].includes(el.tagName)) continue;
+    if (el.closest("svg")) continue;
+    const hasText = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+    const isControl = tags.has(el.tagName) && !(el.tagName === "INPUT" && ["hidden", "checkbox", "radio", "range", "file"].includes(el.type));
+    if (!hasText && !isControl) continue;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    if (!r.width || !r.height || cs.display === "none" || cs.visibility === "hidden") continue;
+    const px = Math.round(parseFloat(cs.fontSize));
+    const sel = el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + [...el.classList].slice(0, 2).map((c) => "." + c).join("");
+    (sizes[px] = sizes[px] || []).push(sel);
+  }
+  return sizes;
+}
+"""
+
+def test_ui_font_sizes_333(tmp):
+    """#333: every rendered board view uses at most 2 distinct computed font sizes (1 on Active/CI), desktop + 375px."""
+    import re
+    import shutil
+    import socket as _sock
+    import urllib.request as _ureq
+    html = (BOARD.parent.parent / "lib" / "board.html").read_text()
+    # Static (runs on CI without a browser)
+    check("two font-size tokens only: --font-size and --font-size-sm",
+          len(re.findall(r"^\s*--font-size[\w-]*:", html, re.M)) == 4 and "--font-size: 14px;" in html and "--font-size-sm: 12px;" in html)
+    bad = [m for m in re.findall(r"font-size:\s*([^;}\n]+)", html)
+           if not re.match(r"(var\(--font-size(-sm)?\)|inherit(\s*!important)?)$", m.strip())]
+    bad = [b for b in bad if b.strip() not in ("14px", "16px", "13px", "12px")]  # only the token definitions
+    check("no stray literal font-size values in CSS", not bad, str(bad[:5]))
+    check("Active and CI views force one inherited font size", ".active-view *, .ci-view * { font-size: inherit !important; }" in html)
+    vtt_root = Path.home() / "Projects/visual-test-tools"
+    vtt_chrome = vtt_root / "lib/chrome.mjs"
+    vtt_mods = vtt_root / "node_modules"
+    node_bin = shutil.which("node")
+    if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
+        return
+    env = board_env(tmp)
+    env["BOARD_NO_SYNC"] = "1"
+    run(env, "create", "team", "Team room")
+    wav = Path(tmp) / "clip.wav"
+    import wave
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\0\0" * 8000)
+    long_body = ("# Heading one\n\n## Heading two\n\nA **long** post with `inline code`, a [link](https://example.com) and _emphasis_. " + "Lorem ipsum dolor sit amet. " * 60 +
+                 "\n\n- bullet one\n- bullet two\n\n> quoted text\n\n```\ncode block line\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n")
+    run(env, "post", "-b", "team", "--from", "tester", "--to", "ben", "--needs-reply", "-t", "Long post", long_body)
+    run(env, "post", "-b", "team", "--from", "tester", "--to", "ben", "--needs-reply", "-a", str(wav), "--not-a-mix", "test clip", "Audio card post")
+    run(env, "post", "-b", "team", "--from", "tester", "Short reply post")
+    with _sock.create_server(("127.0.0.1", 0)) as cs:
+        port = cs.getsockname()[1]
+    srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
+                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            if srv.poll() is not None:
+                break
+            try:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+        js = f"""
+const puppeteer = require("puppeteer");
+const base = {json.dumps(f"http://127.0.0.1:{port}")};
+{FONT_SIZE_COLLECTOR_JS}
+const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"], ["active", "#active"], ["ci", "#ci"]];
+(async () => {{
+  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
+  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  const out = {{}};
+  try {{
+    const page = await browser.newPage();
+    page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
+    await page.setRequestInterception(true);
+    page.on("request", (rq) => rq.url().includes("continuo.fm") ? rq.respond({{ status: 200, contentType: "text/html", body: "<html></html>" }}) : rq.continue());
+    for (const [vpName, vp] of [["desktop", {{ width: 1440, height: 900 }}], ["mobile", {{ width: 375, height: 812, isMobile: true, hasTouch: true }}]]) {{
+      await page.setViewport(vp);
+      for (const [name, hash] of views) {{
+        await page.goto(base + "/", {{ waitUntil: "networkidle0" }});
+        await page.evaluate((h) => {{ location.hash = h; }}, hash);
+        await new Promise((r) => setTimeout(r, 800));
+        if (name === "room+reply") {{
+          await page.evaluate(() => {{ for (const b of document.querySelectorAll("[data-att-reply-toggle],[data-reply-toggle],.msg-reply-btn")) b.click(); }});
+          await new Promise((r) => setTimeout(r, 300));
+        }}
+        const sizes = await page.evaluate(collectFontSizes);
+        const pane = name === "active" ? ".active-view" : name === "ci" ? ".ci-view" : "";
+        const paneSizes = pane ? await page.evaluate(collectFontSizes, pane) : null;
+        await page.evaluate((paneSel) => {{
+          const el = document.createElement("span"); el.id = "planted"; el.textContent = "planted third size";
+          el.style.cssText = "position:fixed;top:0;left:0;z-index:99999"; el.style.setProperty("font-size", "19px", "important");
+          (paneSel && document.querySelector(paneSel) || document.body).appendChild(el);
+        }}, pane);
+        const planted = await page.evaluate(collectFontSizes);
+        const plantedPane = pane ? await page.evaluate(collectFontSizes, pane) : null;
+        await page.evaluate(() => document.getElementById("planted")?.remove());
+        out[vpName + ":" + name] = {{ sizes, paneSizes, plantedPane: plantedPane && Object.keys(plantedPane).length, plantedCount: Object.keys(planted).length, hasText: Object.values(sizes).reduce((a, v) => a + v.length, 0) }};
+      }}
+    }}
+    console.log(JSON.stringify(out));
+  }} finally {{
+    await browser.close();
+  }}
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+        script = Path(tmp) / "ui_font_sizes_333.cjs"
+        script.write_text(js, encoding="utf-8")
+        cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
+        cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=180)
+        out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
+        detail = {"rc": cp.returncode, "stderr": cp.stderr[:500]}
+        check("rendered every view at desktop + 375px", cp.returncode == 0 and len(out) == 10, detail)
+        for key, v in out.items():
+            n = len(v["sizes"])
+            check(f"{key}: <= 2 distinct computed font sizes on the whole page",
+                  v["hasText"] > 0 and n <= 2, {"sizes": {k: x[:6] for k, x in v["sizes"].items()}})
+            check(f"{key}: planted 3rd font size is detected (control)", v["plantedCount"] == n + (0 if "19" in v["sizes"] else 1))
+            if v["paneSizes"] is not None:
+                pn = len(v["paneSizes"])
+                check(f"{key}: Active/CI pane uses exactly 1 computed font size",
+                      pn == 1, {"sizes": {k: x[:6] for k, x in v["paneSizes"].items()}})
+                check(f"{key}: planted 3rd font size inside the Active/CI pane is detected (control)", v["plantedPane"] == pn + 1)
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except Exception:
+            srv.kill()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -10947,6 +11086,7 @@ GROUPS = {
     "ui_ci_audio_317": test_ui_ci_audio_317,
     "ui_mobile_328": test_ui_mobile_328,
     "ui_readmore_327": test_ui_readmore_327,
+    "ui_font_sizes_333": test_ui_font_sizes_333,
 }
 
 
