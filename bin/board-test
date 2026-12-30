@@ -308,6 +308,22 @@ assert not continuo_review.should_sync_share("ben", "review")
           and '"permissionDecision": "deny"' not in run(full, "hook", "--event", "PreToolUse", stdin=json.dumps({"session_id": "load-other", "cwd": "/tmp/tournee", "tool_name": "Bash", "tool_input": {"command": "board reply 122 ok"}})).stdout)
     check("PreInvocation blocks while machine stays full", json.loads(turn(full, "load-other", "/tmp/tournee", "PreInvocation")).get("decision") == "block")
     check("a Mac with room proceeds immediately", turn({**full, "DISPATCH_LOAD_CAP": "100000"}, "load-room", "/tmp/x").strip() == "")
+    # Bidirectional real-CPU awareness when DISPATCH_LOAD_CAP is not explicitly forced:
+    # high macOS I/O load_1m (60 > 5*cpus on 10-core) with idle CPU (25%) must NOT false-alarm full,
+    # while saturated CPU (94%) or extreme load MUST flag full.
+    auto_load_env = {k: v for k, v in full.items() if k not in ("DISPATCH_LOAD_CAP", "BOARD_TURN_LOAD_CAP")}
+    cpus_now = os.cpu_count() or 4
+    io_load = str(round(cpus_now * 6.0, 1))
+    turn_io_load = str(round(cpus_now * 11.0, 1))
+    turn(env, "load-io-idle", "/tmp/tournee")
+    idle_turn_out = turn({**auto_load_env, "BOARD_TEST_LOAD_1M": turn_io_load, "BOARD_TEST_CPU_BUSY_PCT": "25.0"}, "load-io-idle", "/tmp/tournee")
+    sat_turn_out = json.loads(turn({**auto_load_env, "BOARD_TEST_LOAD_1M": turn_io_load, "BOARD_TEST_CPU_BUSY_PCT": "96.0"}, "load-cpu-sat", "/tmp/tournee"))
+    check("hook ignores I/O-inflated load_1m when real CPU is idle, but blocks when real CPU is saturated",
+          '"decision": "block"' not in idle_turn_out
+          and sat_turn_out.get("decision") == "block"
+          and "cpu 96%" in sat_turn_out.get("reason", "")
+          and "[LOAD]" not in run({**auto_load_env, "BOARD_TEST_LOAD_1M": io_load, "BOARD_TEST_CPU_BUSY_PCT": "25.0"}, "hook", "--event", "SessionStart", stdin=json.dumps({"session_id": "load-ss-idle", "cwd": "/tmp/tournee"})).stdout
+          and "[LOAD]" in run({**auto_load_env, "BOARD_TEST_LOAD_1M": io_load, "BOARD_TEST_CPU_BUSY_PCT": "93.0"}, "hook", "--event", "SessionStart", stdin=json.dumps({"session_id": "load-ss-sat", "cwd": "/tmp/tournee"})).stdout)
     check("too little free disk blocks too", "free disk" in json.loads(turn({**full, "DISPATCH_LOAD_CAP": "100000", "DISPATCH_DISK_MIN_GB": "9999999"}, "load-disk", "/tmp/x")).get("reason", ""))
 
     id_post = json.loads(run(env, "post", "-b", "continuo", "--from", "continuo/helper", "--json", "@tester check this").stdout)

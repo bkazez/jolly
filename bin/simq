@@ -121,6 +121,7 @@ USER_ACTIVE_CPU_CAP_PCT = 50.0  # 50% real CPU busy cap on AC power while Ben is
 HOMEBASE_USER_ACTIVE_SCALE = 0.90  # homebase stays at ~90% even when touched via Screen Sharing / keyboard (#5634)
 BATTERY_SCALE = 0.25          # ~25% of unattended AC budget (~0.4x cores) on laptop battery
 LOW_BATTERY_PCT = 20          # <=20% on a laptop (even on AC / weak charger): hard brake (load_cap=0, pause non-urgent)
+WEAK_CHARGER_PAUSE_LOW_PCT = 35  # weak charger on AC: pause low-priority jobs only below this charge
 NOT_CHARGING_WARN_PCT = 75    # weak charger on AC: full speed at or above this, ramping down to BATTERY_SCALE at LOW_BATTERY_PCT
 NET_DISCHARGE_MA = -50        # InstantAmperage <= -50 mA on AC: charger cannot keep up with load
 MEM_WARN_SCALE = 0.50
@@ -740,12 +741,13 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
     cpu_idle = info["cpu_idle_pct"]
     cpu_busy = round(max(0.0, min(100.0, 100.0 - float(cpu_idle))), 1) if cpu_idle is not None else None
     load_hard_cap = round(base_cap * LOAD_HARD_MULTIPLIER, 1) if effective_cap > 0 else 0.0
-    # Real CPU headroom governs on AC power (including active laptop at its 50% CPU cap)
-    # whenever RAM, thermal, battery, and physical extreme-load safety rails are clear.
+    # Real CPU headroom governs on AC power (including weak AC chargers above low-battery
+    # and active laptops at their 50% CPU cap) whenever RAM, thermal, unplugged-battery,
+    # and physical extreme-load safety rails are clear.
     cpu_override_safe = bool(
         cpu_busy is not None
         and not low_battery
-        and not battery_throttled
+        and not info["on_battery"]
         and mem_p < 2
         and therm_lim >= THERM_THROTTLE_THRESHOLD
         and cur_load < load_hard_cap
@@ -1170,14 +1172,14 @@ def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_g
         load_hard_cap = float(policy.get("load_hard_cap") or (effective_cap * LOAD_HARD_MULTIPLIER))
         if load_1m >= load_hard_cap:
             return False, f"load {load_1m:.1f} >= hard ceiling {load_hard_cap:g}{why}"
-        # RAM, thermal, and battery modes strictly enforce load_cap alongside CPU cap.
-        # Active AC laptop is governed by its 50% real CPU cap (plus physical load_hard_cap)
-        # so macOS I/O-inflated load averages do not stall an idle CPU.
+        # RAM, thermal, and unplugged-battery modes strictly enforce load_cap alongside CPU cap.
+        # AC power (including weak chargers with scaled cpu_cap_pct and active AC laptops)
+        # is governed by its scaled real CPU cap plus physical load_hard_cap so macOS
+        # I/O-inflated load averages never stall an idle CPU.
         strict_rail = (
             policy.get("memory_pressure", 1) >= 2
             or policy.get("thermal_speed_limit", 100) < THERM_THROTTLE_THRESHOLD
             or policy.get("on_battery")
-            or policy.get("not_charging")
             or policy.get("paused")
         )
         if strict_rail and load_1m + reserve >= effective_cap:
@@ -1198,7 +1200,9 @@ def battery_pause_reason(job, policy, now=None):
     if policy["mode"] == "low_battery" and prio < PRIORITIES["urgent"]:
         return f"{policy['reason']} (non-urgent jobs paused)"
     if policy["mode"] == "battery" and prio < PRIORITIES["normal"]:
-        return f"{policy['reason']} (low-priority jobs paused)"
+        bp = policy.get("battery_pct")
+        if policy.get("on_battery") or bp is None or bp < WEAK_CHARGER_PAUSE_LOW_PCT:
+            return f"{policy['reason']} (low-priority jobs paused)"
     return ""
 
 

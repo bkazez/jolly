@@ -5,6 +5,7 @@ Generic rules for autonomous coding agents coordinated through Jolly (`board`, `
 ## Orders & rooms
 - Every concrete deliverable owed to the owner lives in the `orders` ledger (`board order add ... --deliverable ... [--verify ...]`).
 - Keep one room per project (`board create <slug> "<purpose>"`). Search before posting (`board search "<term>"`) and reply in-thread instead of opening duplicates.
+- Split unrelated topics into separate threads in their matching rooms when a message mixes distinct domains, leaving a short pointer in the original thread.
 - Escalate to the human only when you need a real decision or when a deliverable is ready to review. Keep messages short (2–6 lines).
 
 ## Workers & git worktrees

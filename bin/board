@@ -2689,26 +2689,102 @@ def manage(*args: str, timeout: float = 5.0) -> dict | None:
     return None
 
 
+def _quick_cpu_busy_pct() -> float | None:
+    """Fast real CPU busy % (0..100) for hook load gating; avoids false alarms from macOS I/O load spikes."""
+    override = os.environ.get("BOARD_TEST_CPU_BUSY_PCT", "").strip()
+    if override:
+        with contextlib.suppress(ValueError):
+            return round(max(0.0, min(100.0, float(override))), 1)
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+
+        class _HostCpuLoadInfo(ctypes.Structure):
+            _fields_ = [("cpu_ticks", ctypes.c_uint * 4)]
+
+        def _ticks() -> list[int] | None:
+            info = _HostCpuLoadInfo()
+            count = ctypes.c_uint(4)
+            if libc.host_statistics(libc.mach_host_self(), 3, ctypes.byref(info), ctypes.byref(count)) != 0:
+                return None
+            return [int(x) for x in info.cpu_ticks]
+
+        def _busy(a: list[int], b: list[int]) -> float | None:
+            deltas = [(int(y) - int(x)) & 0xFFFFFFFF for x, y in zip(a, b)]
+            total = sum(deltas)
+            if total <= 0:
+                return None
+            return round(max(0.0, min(100.0, 100.0 * (1.0 - deltas[2] / total))), 1)
+
+        cur = _ticks()
+        if cur is None:
+            return None
+        cache_path = Path(os.environ.get("SIMQ_DIR") or (Path.home() / ".cache/simq")) / "cpu_ticks.json"
+        if cache_path.is_file():
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                prev = json.loads(cache_path.read_text())
+                if isinstance(prev, dict) and isinstance(prev.get("ticks"), list) and isinstance(prev.get("at"), (int, float)):
+                    dt = time.time() - float(prev["at"])
+                    if 0.5 <= dt <= 60.0 and len(prev["ticks"]) == 4:
+                        val = _busy(prev["ticks"], cur)
+                        if val is not None:
+                            return val
+        time.sleep(0.1)
+        cur2 = _ticks()
+        return _busy(cur, cur2) if cur2 is not None else None
+    except Exception:
+        return None
+
+
 def host_resources() -> dict:
     cpus = os.cpu_count() or 4
-    try:
-        load_1m = round(os.getloadavg()[0], 2)
-    except OSError:
-        load_1m = 0.0
+    test_load = os.environ.get("BOARD_TEST_LOAD_1M", "").strip()
+    if test_load:
+        try:
+            load_1m = round(float(test_load), 2)
+        except ValueError:
+            load_1m = 0.0
+    else:
+        try:
+            load_1m = round(os.getloadavg()[0], 2)
+        except OSError:
+            load_1m = 0.0
     disk_path = Path("/System/Volumes/Data") if Path("/System/Volumes/Data").exists() else Path("/")
     try:
         disk_free_gb = round(shutil.disk_usage(disk_path).free / (1024 ** 3), 1)
     except OSError:
         disk_free_gb = 999.0
-    load_cap = float(os.environ.get("DISPATCH_LOAD_CAP", str(cpus * 5.0)))
+    explicit_cap = os.environ.get("DISPATCH_LOAD_CAP")
+    load_cap = float(explicit_cap) if explicit_cap is not None else float(cpus * 5.0)
+    hard_load_cap = float(cpus * 8.0)
     disk_min_gb = float(os.environ.get("DISPATCH_DISK_MIN_GB", "20"))
+    cpu_busy_pct: float | None = None
     reasons = []
     if os.environ.get("DISPATCH_IGNORE_LOAD") != "1":
         if load_1m > load_cap:
-            reasons.append(f"load {load_1m} > {load_cap:g}")
+            if explicit_cap is not None:
+                reasons.append(f"load {load_1m} > {load_cap:g}")
+            else:
+                cpu_busy_pct = _quick_cpu_busy_pct()
+                if cpu_busy_pct is None or cpu_busy_pct >= 90.0 or load_1m > hard_load_cap:
+                    if cpu_busy_pct is not None and cpu_busy_pct >= 90.0:
+                        reasons.append(f"cpu {cpu_busy_pct:.0f}% >= 90%, load {load_1m} > {load_cap:g}")
+                    else:
+                        reasons.append(f"load {load_1m} > {load_cap:g}")
         if disk_free_gb < disk_min_gb:
             reasons.append(f"free disk {disk_free_gb} GB < {disk_min_gb:g} GB")
-    return {"cpus": cpus, "load_1m": load_1m, "load_cap": load_cap, "disk_free_gb": disk_free_gb, "disk_min_gb": disk_min_gb, "spawn_blocked_reason": "; ".join(reasons)}
+    return {
+        "cpus": cpus,
+        "load_1m": load_1m,
+        "load_cap": load_cap,
+        "cpu_busy_pct": cpu_busy_pct,
+        "disk_free_gb": disk_free_gb,
+        "disk_min_gb": disk_min_gb,
+        "spawn_blocked_reason": "; ".join(reasons),
+    }
 
 
 _LIGHTWEIGHT_CMD_RE = re.compile(
@@ -2758,9 +2834,21 @@ def _turn_host_blocked_reason(res: dict) -> str:
     cpus = int(res.get("cpus") or (os.cpu_count() or 4))
     explicit_cap = os.environ.get("BOARD_TURN_LOAD_CAP") or os.environ.get("DISPATCH_LOAD_CAP")
     turn_cap = float(explicit_cap) if explicit_cap is not None else float(cpus * 10.0)
+    hard_turn_cap = float(cpus * 15.0)
     reasons = []
-    if not _is_overlord_process() and float(res.get("load_1m", 0.0)) > turn_cap:
-        reasons.append(f"load {res['load_1m']} > {turn_cap:g}")
+    load_1m = float(res.get("load_1m", 0.0))
+    if not _is_overlord_process() and load_1m > turn_cap:
+        if explicit_cap is not None:
+            reasons.append(f"load {res['load_1m']} > {turn_cap:g}")
+        else:
+            cpu_busy = res.get("cpu_busy_pct")
+            if cpu_busy is None:
+                cpu_busy = _quick_cpu_busy_pct()
+            if cpu_busy is None or float(cpu_busy) >= 95.0 or load_1m > hard_turn_cap:
+                if cpu_busy is not None and float(cpu_busy) >= 95.0:
+                    reasons.append(f"cpu {float(cpu_busy):.0f}% >= 95%, load {res['load_1m']} > {turn_cap:g}")
+                else:
+                    reasons.append(f"load {res['load_1m']} > {turn_cap:g}")
     if float(res.get("disk_free_gb", 999.0)) < float(res.get("disk_min_gb", 20.0)):
         reasons.append(f"free disk {res['disk_free_gb']} GB < {res['disk_min_gb']:g} GB")
     return "; ".join(reasons)
@@ -6493,7 +6581,7 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
     elif paused or load_cap <= 0:
         at_cap = True
     elif cpu_busy_pct is not None:
-        strict_rail = (mem_p >= 2 or therm < 95 or on_batt or not_chg or load_1m >= load_hard_cap)
+        strict_rail = (mem_p >= 2 or therm < 95 or on_batt or load_1m >= load_hard_cap)
         at_cap = (cpu_busy_pct >= cpu_cap_pct) or (strict_rail and load_1m >= load_cap)
     else:
         at_cap = load_1m >= load_cap
@@ -6511,7 +6599,7 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
         util_pct = max(0, int(round(float(util_raw))))
     elif load_cap <= 0 or paused:
         util_pct = 100
-    elif cpu_busy_pct is not None and cpu_cap_pct > 0 and mem_p < 2 and therm >= 95 and not on_batt and not not_chg and load_1m < load_hard_cap:
+    elif cpu_busy_pct is not None and cpu_cap_pct > 0 and mem_p < 2 and therm >= 95 and not on_batt and load_1m < load_hard_cap:
         util_pct = max(0, int(round((cpu_busy_pct / cpu_cap_pct) * 100.0)))
     else:
         util_pct = int(round((load_1m / load_cap) * 100.0))
