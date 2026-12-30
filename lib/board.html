@@ -872,6 +872,21 @@ h1 {
 .lt-card .mix-play span { width: var(--lt-play); height: var(--lt-play); }
 .lt-card .mix-bar { gap: 10px; }
 .lt-card .att-actions { padding: 8px 0 10px; border-top: 1px solid var(--line); }
+/* Audio actions (#319): one quiet pill style, one row (Review on Continuo, Open, Download). */
+.aud-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 0 12px; border-top: 1px solid var(--line); }
+.aud-btn {
+  display: inline-flex; align-items: center; justify-content: center; flex: none; box-sizing: border-box;
+  height: 32px; padding: 0 14px; margin: 0; border: 1px solid var(--line); border-radius: 999px;
+  background: none; color: var(--fg); font: inherit; font-size: var(--font-size-sm); font-weight: 500; line-height: 1;
+  white-space: nowrap; text-decoration: none; cursor: pointer;
+}
+.aud-btn:hover { background: var(--hover); }
+.aud-btn.is-main { color: var(--acc); border-color: var(--acc); }
+.aud-btn.is-main:hover { background: var(--acc-bg); }
+@media (max-width: 720px), (pointer: coarse) {
+  .aud-actions { gap: 5px; margin: 0 -14px; padding: 10px 8px 12px; }
+  .aud-btn { height: 44px; padding: 0 8px; }
+}
 .att-audio-label {
   font-size: var(--font-size-sm);
   color: var(--dim);
@@ -4276,28 +4291,31 @@ function renderAttachments(atts, asked, postId, opts = {}) {
     const groups = mixGroups(pooledAudios, asked);
     const hasBlind = groups.some((g) => isBlindGroup(g.files));
     const mixesHtml = groups.map((g) => renderMix(g, postId, opts)).join('');
-    let reviewRow = '', reviewLink = '';
+    let reviewRow = '';
     if (!opts.inAttention && postId > 0) {
       const openAtt = findOpenAttentionForPost(postId);
       const attPayload = (openAtt && typeof openAtt.payload === 'object' && openAtt.payload) ? openAtt.payload : {};
       const choices = (LIVE && openAtt && !hasBlind && Array.isArray(attPayload.choices))
         ? attPayload.choices.map((c) => String(c || '').trim()).filter((c) => c && !isUselessAttentionChoice(c))
         : [];
-      const choiceBtns = choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(openAtt.uid)}">${esc(c)}</button>`).join('');
       const extUrl = String(attPayload.url || '').trim();
       const reviewHref = /^https?:\/\//i.test(extUrl)
         ? extUrl
         : (reviewBase ? `${reviewBase}?source=${encodeURIComponent(`board:post:${postId}`)}` : '');
-      const extLink = reviewHref
-        ? `<a class="att-ext-link" href="${esc(reviewHref)}" target="_blank" rel="noopener noreferrer">Continuo ↗</a>`
+      const only = pooledAudios.length === 1 ? pooledAudios[0] : null;
+      const fileBtns = only
+        ? `<a class="aud-btn" href="${fileHref(only.rel)}" target="_blank" rel="noopener noreferrer">Open</a><a class="aud-btn" href="${fileHref(only.rel)}" download="${esc(only.name || 'audio')}">Download</a>`
         : '';
-      if (choiceBtns) reviewRow = `<div class="att-actions">${choiceBtns}</div>`;
-      reviewLink = extLink;
+      const reviewBtn = reviewHref
+        ? `<a class="aud-btn is-main" href="${esc(reviewHref)}" target="_blank" rel="noopener noreferrer">Review on Continuo</a>`
+        : '';
+      const choiceBtns2 = choices.map((c) => `<button type="button" class="aud-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(openAtt.uid)}">${esc(c)}</button>`).join('');
+      if (reviewBtn || fileBtns || choiceBtns2) reviewRow = `<div class="aud-actions">${choiceBtns2}${reviewBtn}${fileBtns}</div>`;
     }
     // One compact card per share (like continuo.fm's): a count and one link in the head, every test a row of one grid.
     const tests = groups.length;
-    const head = (tests > 1 || reviewLink)
-      ? `<div class="lt-head"><span class="lt-count">${tests} ${tests === 1 ? 'test' : 'tests'}</span>${reviewLink}</div>`
+    const head = tests > 1
+      ? `<div class="lt-head"><span class="lt-count">${tests} tests</span></div>`
       : '';
     audioHtml = `<div class="att-audio lt-card" data-tests="${tests}">${head}<div class="att-audio-list">${mixesHtml}</div>${reviewRow}</div>`;
   }
@@ -7690,7 +7708,7 @@ function renderCi() {
             : '');
         const reviewBase = String(DATA.continuo_review_url || '').trim();
         const reviewCiBtn = (reviewBase && audioUrl)
-          ? `<a class="simq-btn" href="${esc(`${reviewBase}?source=${encodeURIComponent(`mix-ci:${slug}`)}`)}" target="_blank" rel="noopener noreferrer">Review on Continuo ↗</a>`
+          ? `<a class="simq-btn aud-btn is-main" href="${esc(`${reviewBase}?source=${encodeURIComponent(`mix-ci:${slug}`)}`)}" target="_blank" rel="noopener noreferrer">Review on Continuo</a>`
           : '';
         const actionsInner = `<button type="button" class="simq-btn" data-ci-run="${esc(slug)}" data-ci-stage="${esc(p.stage)}"${ciUi.busy || isPending || st === 'running' ? ' disabled' : ''}>Run stage ${esc(p.stage)}</button>`
           + (nextStage ? `<button type="button" class="simq-btn" data-ci-advance="${esc(slug)}" data-ci-to="${esc(nextStage)}"${ciUi.busy || !canAdvance ? ' disabled' : ''}>Promote → ${esc(nextStage)}</button>` : '')
