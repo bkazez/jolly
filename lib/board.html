@@ -3596,6 +3596,60 @@ function loadReadMap() {
 function saveReadMap(map) {
   try { localStorage.setItem(READ_KEY, JSON.stringify(map)); } catch {}
 }
+let _readSyncTimer = null;
+let _pendingReadWms = {};
+function syncReadWatermarksToServer(wms) {
+  if (!LIVE || !wms || typeof wms !== 'object') return;
+  let dirty = false;
+  for (const [k, v] of Object.entries(wms)) {
+    const n = Number(v || 0);
+    if (k && n > (_pendingReadWms[k] || 0)) {
+      _pendingReadWms[k] = n;
+      dirty = true;
+    }
+  }
+  if (!dirty) return;
+  if (_readSyncTimer) return;
+  _readSyncTimer = setTimeout(() => {
+    _readSyncTimer = null;
+    const payload = _pendingReadWms;
+    _pendingReadWms = {};
+    fetch('/api/read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ watermarks: payload, source: 'web' }),
+    })
+      .then((r) => (r && r.ok ? r.json() : null))
+      .then((j) => {
+        if (j && j.version && typeof lastVersion !== 'undefined') lastVersion = j.version;
+      })
+      .catch(() => {});
+  }, 650);
+}
+function applyServerReadState(benRead, { pushHigherLocal = false } = {}) {
+  if (!benRead || typeof benRead !== 'object') return;
+  const sw = (benRead.watermarks && typeof benRead.watermarks === 'object') ? benRead.watermarks : {};
+  let changed = false;
+  for (const [k, v] of Object.entries(sw)) {
+    const n = Number(v || 0);
+    if (n > (state.read[k] || 0)) {
+      state.read[k] = n;
+      changed = true;
+    }
+  }
+  if (changed) saveReadMap(state.read);
+  if (Array.isArray(benRead.items)) {
+    state.readItems = new Set(benRead.items);
+  }
+  if (pushHigherLocal && LIVE) {
+    const toPush = {};
+    for (const [k, v] of Object.entries(state.read || {})) {
+      const n = Number(v || 0);
+      if (n > Number(sw[k] || 0)) toPush[k] = n;
+    }
+    if (Object.keys(toPush).length) syncReadWatermarksToServer(toPush);
+  }
+}
 
 // Everything for Ben from every room, first in the row. No real room's name can hold a space.
 const FOR_YOU = 'For you';  // the key that browsers hold his place under; he sees his own handle
@@ -3662,7 +3716,9 @@ const state = {
   mediaContextDismissed: _initMedia.dismissed,
   forYouSent: new Set(),
   read: loadReadMap(),
+  readItems: new Set((DATA.ben_read && Array.isArray(DATA.ben_read.items)) ? DATA.ben_read.items : []),
 };
+applyServerReadState(DATA.ben_read, { pushHigherLocal: true });
 
 function fmtAgo(iso) {
   if (!iso) return '';
@@ -3714,7 +3770,7 @@ function syncHash(val, { push = true } = {}) {
 function applyHash(rawHash) {
   const prevRoom = state.room;
   const ok = applyHashInner(rawHash);
-  if (ok && state.room !== prevRoom) clearMediaContext();
+  if (ok && ((prevRoom && state.room !== prevRoom) || (state.mediaContext?.channel && state.room && state.mediaContext.channel !== state.room))) clearMediaContext();
   return ok;
 }
 function applyHashInner(rawHash) {
@@ -4383,6 +4439,7 @@ function markRoomRead(roomName, posts) {
   if (maxId > (state.read[roomName] || 0)) {
     state.read[roomName] = maxId;
     saveReadMap(state.read);
+    syncReadWatermarksToServer({ [roomName]: maxId });
   }
 }
 
@@ -4552,7 +4609,7 @@ function renderRooms(rooms, posts) {
   const unreadByRoom = new Map(), readHere = state.read[FOR_YOU] || 0, byId = new Map(posts.map((p) => [p.id, p])), answered = benAnsweredIds(posts);
   for (const p of posts) {
     const seen = Math.max(state.read[p.channel] || 0, readHere);
-    if (p.arrived > seen && (state.view !== 'room' || p.channel !== state.room) && p.author.toLowerCase() !== ME_LOWER && forBen(p, byId) && !answered.has(p.id)) {
+    if (p.arrived > seen && !isPostReadByItem(p) && (state.view !== 'room' || p.channel !== state.room) && p.author.toLowerCase() !== ME_LOWER && forBen(p, byId) && !answered.has(p.id)) {
       for (const r of [p.channel, FOR_YOU]) unreadByRoom.set(r, (unreadByRoom.get(r) || 0) + 1);
     }
   }
@@ -5024,9 +5081,14 @@ const inRoom = (p, room, byId) => (room === FOR_YOU ? (forBen(p, byId) || state.
 let viewReadSnap = null;
 let viewReadRoom = '';
 
+function isPostReadByItem(p) {
+  if (!p || !state.readItems || !state.readItems.size) return false;
+  return state.readItems.has(`post:${p.id}`) || state.readItems.has(`fyi-post-${p.id}`);
+}
 function isMessageUnread(p, byId, answered) {
   if (!p || p._optimistic) return false;
   if ((p.author || '').toLowerCase() === ME_LOWER) return false;
+  if (isPostReadByItem(p)) return false;
   const snap = viewReadSnap || state.read;
   const isForBen = forBen(p, byId) && !(answered && answered.has(p.id));
   const seen = isForBen ? Math.max(snap[p.channel] || 0, snap[FOR_YOU] || 0) : (snap[p.channel] || 0);
@@ -7815,6 +7877,7 @@ async function refresh(sync = false) {
       highestSeen = Math.max(highestSeen, lastArrived(nextPosts));
       const mergedAttention = Array.isArray(next.attention) ? applyAttentionState(next.attention) : DATA.attention;
       DATA = { ...next, posts: mergePosts(DATA.posts || [], nextPosts), attention: mergedAttention };
+      if (next.ben_read) applyServerReadState(next.ben_read, { pushHigherLocal: true });
       lastVersion = DATA.version || lastVersion;
       if (DATA.page !== PAGE && !midAction()) {
         sessionStorage.setItem('room', state.room);

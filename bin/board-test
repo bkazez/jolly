@@ -7783,7 +7783,16 @@ const sharePostId = {share_post_id};
     ]);
     const ctxPost = await ctxRes.json();
 
-    // 4. Click dismiss × -> pill clears cleanly; next top-level post carries NO stale clip reference and parent_id null
+    // 4. Send auto-clears context (#7816); re-playing shows pill again, and dismiss × clears cleanly (#7308)
+    await page.waitForFunction(() => document.getElementById("reply-bar").hidden, {{ timeout: 5000 }});
+    await page.evaluate(async (pid) => {{
+      const a = document.querySelector(`#msgs .msg[data-id="${{pid}}"] .mix audio`);
+      await a.play();
+      a.currentTime = 10;
+      a.dispatchEvent(new Event("seeked", {{ bubbles: true }}));
+      a.pause();
+    }}, sharePostId);
+    await page.waitForSelector("#dismiss-media-ctx", {{ timeout: 5000 }});
     await page.click("#dismiss-media-ctx");
     await page.waitForFunction(() => document.getElementById("reply-bar").hidden, {{ timeout: 5000 }});
     const afterDismissHidden = await page.evaluate(() => document.getElementById("reply-bar").hidden);
@@ -9940,6 +9949,199 @@ def test_ops_first(tmp):
                 os.environ[k] = v
 
 
+def test_eval_push(tmp: str):
+    """Order #288: Evaluation mode APNs push registration, neutral alerts, dedup, and HTTP 410 pruning."""
+    import importlib.util
+    import sys as _sys
+
+    lib_dir = str(Path(BOARD).resolve().parent.parent / "lib")
+    if lib_dir not in _sys.path:
+        _sys.path.insert(0, lib_dir)
+    import apns
+    import attention
+    import board_db
+
+    db_file = Path(tmp) / "eval-push.db"
+    old_db = os.environ.get("BOARD_DB")
+    os.environ["BOARD_DB"] = str(db_file)
+    try:
+        conn = board_db.connect(db_file, local_host=lambda: "homebase", has_mention=lambda t, h: 0)
+        try:
+            # Register two devices (one healthy, one gone with HTTP 410)
+            tok_ok = "a" * 64
+            tok_gone = "b" * 64
+            apns.register_device(conn, tok_ok, environment="production", bundle_id="com.impulsearc.Continuo")
+            apns.register_device(conn, tok_gone, environment="sandbox", bundle_id="com.impulsearc.Continuo")
+            check("push_devices stores registered tokens", len(apns.list_devices(conn)) == 2)
+
+            sent_calls: list[tuple[dict, dict, str]] = []
+
+            def fake_sender(device: dict, payload: dict, collapse_id: str) -> tuple[int, str]:
+                sent_calls.append((device, payload, collapse_id))
+                if device["token"] == tok_gone:
+                    return 410, "Unregistered"
+                return 200, ""
+
+            apns.set_test_sender(fake_sender)
+            try:
+                # Negative control: non-mix text post sends 0 evaluation pushes
+                attention.open_item(
+                    conn,
+                    title="Should we book the train?",
+                    kind="question",
+                    owner="overlord",
+                    source_system="jolly",
+                    source_ref="post:9001",
+                    payload={"post_id": 9001, "has_audio": False},
+                )
+                check("non-mix text post sends 0 evaluation pushes", len(sent_calls) == 0, f"got {len(sent_calls)}")
+
+                # Positive: new blind A/B mix sends neutral, zero-priming push with deep-link payload & prunes 410 token
+                attention.open_item(
+                    conn,
+                    title="Dover Beach (+2.8 phon, cno 1234)",
+                    kind="audio_review",
+                    owner="mix-ci",
+                    source_system="continuo.fm",
+                    source_ref="continuo:cnt-ab-1",
+                    subject_key="board:post:9002",
+                    payload={"post_id": 9002, "review_item_id": 77, "blind": True, "ab": True, "has_audio": True, "continuo_uid": "cnt-ab-1"},
+                )
+                check("new blind A/B triggers push to both registered devices", len(sent_calls) == 2, f"got {len(sent_calls)}")
+                if sent_calls:
+                    _, pl, cid = sent_calls[0]
+                    alert = pl["aps"]["alert"]
+                    check("blind A/B push title strips DSP jargon", "phon" not in alert["title"].lower() and "dover beach" in alert["title"].lower(), repr(alert))
+                    check("blind A/B push body is neutral and zero-priming", "blind a/b" in alert["body"].lower() and "before" not in alert["body"].lower(), repr(alert))
+                    check("push carries evaluation deep-link payload",
+                          pl.get("type") == "evaluation" and pl.get("post_id") == 9002 and pl.get("review_item_id") == 77 and bool(pl.get("attention_uid")),
+                          json.dumps(pl))
+                    check("collapse_id is non-empty and <= 64 chars", 0 < len(cid) <= 64, cid)
+
+                # HTTP 410 pruned the dead device automatically
+                remaining_tokens = [d["token"] for d in apns.list_devices(conn)]
+                check("HTTP 410 Unregistered prunes dead device token", remaining_tokens == [tok_ok], repr(remaining_tokens))
+
+                # Negative control: duplicate sync for same board post (different source_system) sends 0 duplicate pushes
+                attention.open_item(
+                    conn,
+                    title="Dover Beach",
+                    kind="audio_review",
+                    owner="w-mix",
+                    source_system="jolly",
+                    source_ref="post:9002",
+                    payload={"post_id": 9002, "has_audio": True, "blind": True},
+                )
+                check("duplicate sync for same post sends 0 extra pushes", len(sent_calls) == 2, f"got {len(sent_calls)}")
+
+                # Positive: brand-new single mix sends 1 push (only to surviving healthy token)
+                attention.open_item(
+                    conn,
+                    title="Laurens Emma Organ",
+                    kind="mix_sentinel",
+                    owner="mix-ci",
+                    source_system="continuo.fm",
+                    source_ref="continuo:cnt-mix-2",
+                    payload={"review_item_id": 88, "continuo_uid": "cnt-mix-2"},
+                )
+                check("brand-new mix pushes to surviving healthy device only", len(sent_calls) == 3, f"got {len(sent_calls)}")
+                if len(sent_calls) >= 3:
+                    check("single mix push body says New mix ready to evaluate",
+                          sent_calls[2][1]["aps"]["alert"]["body"] == "New mix ready to evaluate",
+                          repr(sent_calls[2][1]))
+            finally:
+                apns.set_test_sender(None)
+        finally:
+            conn.close()
+    finally:
+        if old_db is None:
+            os.environ.pop("BOARD_DB", None)
+        else:
+            os.environ["BOARD_DB"] = old_db
+
+
+def test_read_sync(tmp: str):
+    """Order #302: Shared server-side read watermarks & item read state between board.html and Driving Mode."""
+    import sys as _sys
+
+    lib_dir = str(Path(BOARD).resolve().parent.parent / "lib")
+    if lib_dir not in _sys.path:
+        _sys.path.insert(0, lib_dir)
+    import attention
+    import board_db
+
+    db_file = Path(tmp) / "read-sync.db"
+    old_db = os.environ.get("BOARD_DB")
+    os.environ["BOARD_DB"] = str(db_file)
+    try:
+        conn = board_db.connect(db_file, local_host=lambda: "homebase", has_mention=lambda t, h: 0)
+        try:
+            ts = attention.now_utc()
+            with conn:
+                conn.execute("INSERT INTO boards(name, title, created_at) VALUES ('agent-ops', 'Agent Ops', ?)", (ts,))
+                # Seed 3 posts addressed to ben: 101 (fyi), 102 (needs-reply), 103 (brand-new after watermark)
+                conn.execute(
+                    """INSERT INTO posts(id, uid, thread_id, created_at, updated_at, channel, author, to_agent, tags, title, body, status, arrived)
+                       VALUES (101, 'hb-101', 101, ?, ?, 'agent-ops', 'overlord', 'ben', 'fyi', 'Old FYI', 'Already read on web', 'open', 101)""",
+                    (ts, ts),
+                )
+                conn.execute(
+                    """INSERT INTO posts(id, uid, thread_id, created_at, updated_at, channel, author, to_agent, tags, title, body, status, arrived)
+                       VALUES (102, 'hb-102', 102, ?, ?, 'agent-ops', 'overlord', 'ben', 'needs-reply', 'Old Ask', 'Question read on web', 'open', 102)""",
+                    (ts, ts),
+                )
+            p102 = conn.execute("SELECT * FROM posts WHERE id = 102").fetchone()
+            att102 = attention.open_from_post(conn, p102)
+
+            # Before marking read on board.html, Driving Mode sees both 101 (FYI) and 102 (open ask).
+            before = attention.list_items(conn, status="open", source_system="jolly", include_fyi=True, exclude_read=True)
+            before_pids = {attention.linked_post_id(i) for i in before}
+            check("before board.html read watermark, Driving Mode sees unread FYI and open ask",
+                  before_pids == {101, 102}, repr(before_pids))
+
+            # Ben reads #agent-ops on board.html up to arrived=102 -> server persists watermark.
+            rs = attention.update_read_state(conn, watermarks={"agent-ops": 102}, source="web")
+            check("server persists board.html room watermark", rs["watermarks"].get("agent-ops") == 102, json.dumps(rs))
+
+            # Positive: fresh iOS client (simulating app upgrade with empty UserDefaults) gets 0 read items!
+            after_web_read = attention.list_items(conn, status="open", source_system="jolly", include_fyi=True, exclude_read=True)
+            check("reading on board.html suppresses old FYI and read asks from Driving Mode",
+                  len(after_web_read) == 0, repr([i["uid"] for i in after_web_read]))
+
+            # Meanwhile board.html Plate (exclude_read=False) STILL retains open unanswered ask 102 until answered/dismissed.
+            plate = attention.list_items(conn, status="open", source_system="jolly", include_fyi=False, exclude_read=False)
+            check("board.html plate still shows unanswered open ask until answered/dismissed",
+                  any(i["uid"] == att102["uid"] for i in plate))
+
+            # Negative control: brand-new post #103 arriving AFTER watermark DOES surface in Driving Mode!
+            with conn:
+                conn.execute(
+                    """INSERT INTO posts(id, uid, thread_id, created_at, updated_at, channel, author, to_agent, tags, title, body, status, arrived)
+                       VALUES (103, 'hb-103', 103, ?, ?, 'agent-ops', 'overlord', 'ben', 'fyi', 'Brand New', 'Arrived after cursor', 'open', 103)""",
+                    (ts, ts),
+                )
+            after_new = attention.list_items(conn, status="open", source_system="jolly", include_fyi=True, exclude_read=True)
+            check("brand-new post after read watermark surfaces cleanly in Driving Mode",
+                  [attention.linked_post_id(i) for i in after_new] == [103],
+                  repr([i["uid"] for i in after_new]))
+
+            # Two-way sync: marking #103 read in Driving Mode records post:103 in read_items for board.html too!
+            attention.update_read_state(conn, item_keys=["fyi-post-103"], source="continuo")
+            rs2 = attention.get_read_state(conn)
+            check("Driving Mode mark-read records post:103 in server read_items for board.html",
+                  "post:103" in rs2["items"] and "fyi-post-103" in rs2["items"], json.dumps(rs2))
+            after_drive_read = attention.list_items(conn, status="open", source_system="jolly", include_fyi=True, exclude_read=True)
+            check("item marked read in Driving Mode is suppressed on subsequent fetches",
+                  len(after_drive_read) == 0, repr([i["uid"] for i in after_drive_read]))
+        finally:
+            conn.close()
+    finally:
+        if old_db is None:
+            os.environ.pop("BOARD_DB", None)
+        else:
+            os.environ["BOARD_DB"] = old_db
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -9962,6 +10164,8 @@ GROUPS = {
     "watchdog": test_watchdog,
     "queue": test_queue,
     "attention": test_attention,
+    "eval_push": test_eval_push,
+    "read_sync": test_read_sync,
     "ci_guard": test_ci_guard,
     "proxy": test_proxy,
     "sentinels": test_sentinels,

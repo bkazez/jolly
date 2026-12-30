@@ -439,6 +439,378 @@ final class JollyDriveTests: XCTestCase {
         XCTAssertGreaterThan(cfg.calmBeatSeconds, 0.5)
     }
 
+    // MARK: - Order #298: Interrupting Mid-TTS (Tap, Remote/CarPlay, Voice Barge-In, Rapid Double-Interrupt)
+
+    @MainActor
+    func testTapInterruptMidTTSCancelsImmediatelyAndJumpsStraightToListeningAcrossAllItemTypes() async throws {
+        let brief = makeTextItem(id: "jolly:att-int-1", sender: "Overlord", body: "Long message that Ben interrupts immediately.")
+        let audio = MockAudioSession()
+        let speech = MockSpeech()
+        speech.holdSpeakUntilStopped = true
+        let recognizer = MockRecognizer(results: [.transcript("actually stop and check Dover Beach")])
+        let playback = MockPlayer(audioSession: audio)
+        let provider = MockProvider(batches: [[brief], []])
+
+        let controller = makeController(audio: audio, speech: speech, recognizer: recognizer, playback: playback, provider: provider)
+        controller.start(scope: .fullJolly)
+
+        await waitUntil { controller.isSpeaking && speech.activeSpeakCount == 1 }
+        // Interrupt mid-TTS via screen tap / Interrupt button!
+        controller.tapInterrupt()
+
+        await waitUntil { provider.resolutions.count == 1 && audio.events.last == .deactivateNotifyOthers }
+
+        XCTAssertGreaterThanOrEqual(speech.stopCount, 1)
+        XCTAssertFalse(controller.isSpeaking)
+        if case .submit(let sub) = provider.resolutions.first?.resolution {
+            XCTAssertEqual(sub.body, "actually stop and check Dover Beach")
+        } else {
+            XCTFail("Expected interrupted brief to transition straight to Whisper reply submission")
+        }
+        XCTAssertTrue(provider.markedReadIds.contains("jolly:att-int-1"), "Resolved Jolly item must sync read state (#302)")
+        controller.stop()
+    }
+
+    @MainActor
+    func testRemoteCommandInterruptMidComparisonAndRapidDoubleInterruptNeverWedge() async throws {
+        let mix = makeBlindABItem(id: "review:298", title: "Vlieland Trio")
+        let audio = MockAudioSession()
+        let speech = MockSpeech()
+        speech.holdSpeakUntilStopped = true
+        let recognizer = MockRecognizer(results: [.transcript("B sounds warmer")])
+        let playback = MockPlayer(audioSession: audio)
+        let provider = MockProvider(batches: [[mix], []])
+
+        let controller = makeController(audio: audio, speech: speech, recognizer: recognizer, playback: playback, provider: provider)
+        controller.start(scope: .mixesOnly)
+
+        await waitUntil { controller.isSpeaking }
+        // Simulate rapid double press on steering-wheel / CarPlay Play-Pause button!
+        controller.handleRemoteInterrupt()
+        controller.handleRemoteInterrupt()
+
+        await waitUntil { provider.resolutions.count == 1 && audio.events.last == .deactivateNotifyOthers }
+
+        // Must have jumped straight to listening WITHOUT playing any clips or dropping the item!
+        XCTAssertTrue(playback.playedRecords.isEmpty, "Interrupting intro must jump straight to listening without playing clips")
+        if case .submit(let sub) = provider.resolutions.first?.resolution {
+            XCTAssertEqual(sub.choice, "Mix after")
+        } else {
+            XCTFail("Expected blind B pick after remote interrupt")
+        }
+        XCTAssertEqual(audio.events.last, .deactivateNotifyOthers, "Background podcast handoff must remain intact")
+        controller.stop()
+    }
+
+    @MainActor
+    func testForegroundVoiceBargeInPassesSeedSamplesToWhisperWithoutClipping() async throws {
+        let brief = makeTextItem(id: "jolly:att-barge", sender: "Overlord", body: "Here is a long status report.")
+        let audio = MockAudioSession()
+        let speech = MockSpeech()
+        let fakePreRoll: [Int16] = [1111, 2222, 3333, 4444]
+        speech.nextBargeInSeedSamples = fakePreRoll
+        let recognizer = MockRecognizer(results: [.transcript("hold on let's pause that")])
+        let playback = MockPlayer(audioSession: audio)
+        let provider = MockProvider(batches: [[brief], []])
+
+        let controller = makeController(audio: audio, speech: speech, recognizer: recognizer, playback: playback, provider: provider)
+        controller.start(scope: .fullJolly)
+
+        await waitUntil { provider.resolutions.count == 1 && audio.events.last == .deactivateNotifyOthers }
+
+        XCTAssertEqual(speech.lastEnableBargeIn, true, "Foreground TTS must enable hardware-AEC voice barge-in")
+        XCTAssertEqual(recognizer.receivedSeedSamples.first, fakePreRoll, "Barge-in pre-roll samples must seed Whisper capture")
+        XCTAssertTrue(audio.events.contains(.activateForegroundSpeechBargeIn))
+        controller.stop()
+    }
+
+    func testBargeInDetectorIgnoresStartupAndNoiseTriggersOnSustainedSpeechWithPreRoll() {
+        let detector = BargeInDetector(startupBlankingSeconds: 0.20, sustainedSpeechSeconds: 0.24, loudSpeechSeconds: 0.14, preRollSeconds: 0.50)
+        let chunkLen = 1600 // 0.1s at 16 kHz
+        func sineChunk(freqHz: Double, amp: Double) -> [Int16] {
+            (0..<chunkLen).map { i in
+                Int16((sin(2.0 * Double.pi * freqHz * Double(i) / 16000.0) * amp * 32767.0).rounded())
+            }
+        }
+        let quiet = [Int16](repeating: 40, count: chunkLen)      // ~-58 dBFS cabin floor
+        let loud = sineChunk(freqHz: 750.0, amp: 0.45)           // ~-10 dBFS human speech
+        let rumble = sineChunk(freqHz: 80.0, amp: 0.25)          // loud sub-300 Hz road/engine rumble
+
+        // Startup blanking ignores even loud transient during first 0.20s
+        XCTAssertNil(detector.process(samples: loud))
+        // Quiet cabin floor and loud 80 Hz car rumble must NEVER trigger voice barge-in
+        for _ in 0..<4 {
+            XCTAssertNil(detector.process(samples: quiet))
+            XCTAssertNil(detector.process(samples: rumble))
+        }
+        // Single short 0.1s click/cough must NOT trigger
+        XCTAssertNil(detector.process(samples: sineChunk(freqHz: 900.0, amp: 0.10)))
+        XCTAssertNil(detector.process(samples: quiet))
+
+        // Sustained conversational speech in 300-3400 Hz speech band triggers cleanly and returns pre-roll!
+        let speechChunk = sineChunk(freqHz: 750.0, amp: 0.08)    // ~-25 dBFS RMS in speech band
+        XCTAssertNil(detector.process(samples: speechChunk))
+        XCTAssertNil(detector.process(samples: speechChunk))
+        let seed = detector.process(samples: speechChunk)
+        XCTAssertNotNil(seed, "Sustained human voice past blanking must trigger barge-in")
+        let peak = seed?.map { abs(Int($0)) }.max() ?? 0
+        XCTAssertGreaterThan(peak, 1500, "Returned pre-roll must preserve opening speech words")
+    }
+
+    // MARK: - Order #303: Bimodal Escalating Silence Countdown Chimes & VAD Self-Trigger Guard
+
+    func testSilenceCountdownChimesEscalateAfterGraceAndNeverTriggerVADOrPolluteBuffer() {
+        var finalOutcome: VADCaptureOutcome?
+        var emittedChimes: [(step: Int, gainDb: Double)] = []
+        var cancelCount = 0
+        let chimeCfg = SilenceCountdownChimeConfig(
+            graceSeconds: 1.3,
+            intervalSeconds: 0.85,
+            gainDbSteps: [-30.0, -24.0, -18.0],
+            gateDurationSeconds: 0.22
+        )
+        let state = VADCaptureState(
+            initialTimeoutSeconds: 10.0,
+            trailingSilenceSeconds: 3.8,
+            maxDurationSeconds: 20.0,
+            countdownChimeConfig: chimeCfg,
+            onStatus: { _ in },
+            onCountdownChime: { step, gainDb in emittedChimes.append((step, gainDb)) },
+            onCancelCountdownChime: { cancelCount += 1 },
+            onFinish: { outcome in finalOutcome = outcome }
+        )
+
+        let chunkLen = 1600 // 0.1s at 16 kHz
+        let quiet = [Int16](repeating: 40, count: chunkLen)
+        let speech = [Int16](repeating: 8000, count: chunkLen)
+        // Simulated acoustic bleed from our own chime playback during the gate window!
+        let chimeAcousticBleed = [Int16](repeating: 14000, count: chunkLen)
+
+        // 0.3s calibration + 0.5s speech
+        for _ in 0..<3 { state.process(samples: quiet) }
+        for _ in 0..<5 { state.process(samples: speech) }
+
+        // Negative control 1: brief 1.0s mid-sentence pause (< 1.3s grace) emits 0 chimes!
+        for _ in 0..<10 { state.process(samples: quiet) }
+        XCTAssertTrue(emittedChimes.isEmpty, "Brief mid-sentence pause under grace window must emit 0 chimes")
+
+        // Resume speech + pause past first chime (1.5s), then resume speaking -> must cancel & reset!
+        for _ in 0..<3 { state.process(samples: speech) }
+        for _ in 0..<15 { state.process(samples: quiet) }
+        XCTAssertEqual(emittedChimes.count, 1, "Pause past grace must emit first tiny ding")
+        XCTAssertEqual(emittedChimes[0].step, 0)
+
+        // Negative control 2: resuming speech after first ding cancels chime & resets escalation to step 0!
+        for _ in 0..<4 { state.process(samples: speech) }
+        XCTAssertEqual(cancelCount, 1, "Resuming speech must cancel active countdown chime")
+        emittedChimes.removeAll()
+
+        // Now go silent until commit (3.8s), injecting loud chime bleed right after each chime fires!
+        var lastCount = 0
+        for _ in 0..<40 {
+            if finalOutcome != nil { break }
+            let justFired = emittedChimes.count > lastCount
+            lastCount = emittedChimes.count
+            // Feed loud acoustic bleed immediately after chime trigger -> gate MUST mute & ignore it!
+            state.process(samples: justFired ? chimeAcousticBleed : quiet)
+        }
+
+        guard case .captured(let pcm) = finalOutcome else {
+            return XCTFail("Chime playback must NEVER reset silence timer; expected .captured, got \(String(describing: finalOutcome))")
+        }
+        XCTAssertEqual(emittedChimes.map(\.step), [0, 1, 2], "Must emit all 3 escalating countdown steps")
+        XCTAssertEqual(emittedChimes.map(\.gainDb), [-30.0, -24.0, -18.0], "Gain steps must strictly increase")
+        // Verify chime acoustic bleed (14000) NEVER entered the Whisper PCM buffer!
+        XCTAssertFalse(pcm.contains(14000), "Chime bleed must NEVER pollute the captured Whisper PCM buffer")
+
+        // Verify synthesized countdown WAVs have strictly increasing peak amplitude across steps!
+        func wavPeak(_ wav: Data) -> Int {
+            guard wav.count > 44 else { return 0 }
+            var best = 0
+            wav.dropFirst(44).withUnsafeBytes { raw in
+                let buf = raw.bindMemory(to: Int16.self)
+                for s in buf {
+                    let a = abs(Int(s))
+                    if a > best { best = a }
+                }
+            }
+            return best
+        }
+        let peaks = chimeCfg.gainDbSteps.map { wavPeak(DriveChimeSynthesizer.countdownDingWav(gainDb: $0)) }
+        XCTAssertGreaterThan(peaks[0], 0)
+        XCTAssertGreaterThan(peaks[1], peaks[0], "Step 1 chime must be louder than step 0")
+        XCTAssertGreaterThan(peaks[2], peaks[1], "Step 2 chime must be louder than step 1")
+    }
+
+    // MARK: - Order #303 (#8132): Start-Listening Ding, Road-Noise-Aware Speech-Band VAD, & Fast On-Device Commands
+
+    func testStartListeningDingIsDistinctFromCountdownAndGatedOutOfWhisperAndVAD() {
+        let startWav = DriveChimeSynthesizer.wav(for: .listenStart)
+        let countdownWav = DriveChimeSynthesizer.countdownDingWav(gainDb: -24.0)
+        XCTAssertGreaterThan(startWav.count, 44)
+        XCTAssertNotEqual(startWav, countdownWav, "Start-listening ding must have distinct pitch/character from countdown ding (#8132)")
+
+        var finalOutcome: VADCaptureOutcome?
+        let state = VADCaptureState(
+            initialTimeoutSeconds: 1.0,
+            trailingSilenceSeconds: 3.8,
+            maxDurationSeconds: 10.0,
+            initialGateSeconds: 0.22,
+            onStatus: { _ in },
+            onFinish: { finalOutcome = $0 }
+        )
+
+        let chunkLen = 1600 // 0.1s at 16 kHz
+        let dingBleed = [Int16](repeating: 15000, count: chunkLen)
+        let quiet = [Int16](repeating: 40, count: chunkLen)
+
+        // Loud start-listening ding during the first 0.22s gate MUST NOT trip speech-started VAD!
+        state.process(samples: dingBleed)
+        state.process(samples: dingBleed)
+        for _ in 0..<10 {
+            if finalOutcome != nil { break }
+            state.process(samples: quiet)
+        }
+        XCTAssertEqual(finalOutcome, .noSpeech, "Start-listening ding inside initial gate must never falsely trigger VAD (#8132)")
+    }
+
+    func testRoadNoiseAwareSpeechBandVADIgnoresLowFreqRumbleAndHoldsOnSoftVocalization() {
+        var finalOutcome: VADCaptureOutcome?
+        var emittedChimes: [Int] = []
+        var cancelCount = 0
+        let chimeCfg = SilenceCountdownChimeConfig(
+            graceSeconds: 1.2,
+            intervalSeconds: 0.8,
+            gainDbSteps: [-30.0, -24.0, -18.0],
+            gateDurationSeconds: 0.20,
+            postFinalChimeCommitSeconds: 0.65
+        )
+        let state = VADCaptureState(
+            initialTimeoutSeconds: 10.0,
+            trailingSilenceSeconds: 3.8,
+            maxDurationSeconds: 20.0,
+            countdownChimeConfig: chimeCfg,
+            onStatus: { _ in },
+            onCountdownChime: { step, _ in emittedChimes.append(step) },
+            onCancelCountdownChime: { cancelCount += 1 },
+            onFinish: { finalOutcome = $0 }
+        )
+
+        func makeSine(freqHz: Double, amp: Double, count: Int, phaseStart: Int) -> [Int16] {
+            var out = [Int16](repeating: 0, count: count)
+            for i in 0..<count {
+                let t = Double(phaseStart + i) / 16000.0
+                out[i] = Int16((sin(2.0 * Double.pi * freqHz * t) * amp * 32767.0).rounded())
+            }
+            return out
+        }
+
+        let chunkLen = 1600 // 0.1s at 16 kHz
+        var sampleIdx = 0
+        func feed(freqHz: Double, amp: Double, chunks: Int) {
+            for _ in 0..<chunks {
+                if finalOutcome != nil { return }
+                let buf = makeSine(freqHz: freqHz, amp: amp, count: chunkLen, phaseStart: sampleIdx)
+                sampleIdx += chunkLen
+                state.process(samples: buf)
+            }
+        }
+
+        // 1. Calibration + steady loud 85 Hz car/road rumble (-14 dBFS wideband) -> MUST NOT trigger speech!
+        feed(freqHz: 85.0, amp: 0.20, chunks: 6)
+        XCTAssertNil(finalOutcome)
+
+        // 2. Normal 900 Hz human voice (-16 dBFS in speech band) starts speech cleanly.
+        feed(freqHz: 900.0, amp: 0.16, chunks: 5)
+        XCTAssertNil(finalOutcome)
+
+        // 3. Pause in loud 85 Hz road rumble past first countdown chime (1.4s):
+        //    road rumble MUST NOT keep the mic open — countdown chime 0 MUST fire!
+        feed(freqHz: 85.0, amp: 0.20, chunks: 14)
+        XCTAssertEqual(emittedChimes, [0], "Low-frequency road rumble must not block countdown chime (#8132)")
+
+        // 4. Soft human vocalization ("um", 600 Hz at -38 dBFS, well above road-band floor) MUST cancel chime & reset!
+        feed(freqHz: 600.0, amp: 0.015, chunks: 3)
+        XCTAssertEqual(cancelCount, 1, "Soft human vocalization ('um') must reset countdown and keep waiting (#8132)")
+        emittedChimes.removeAll()
+
+        // 5. Return to steady 85 Hz road rumble -> all 3 chimes escalate and commit promptly after final ding!
+        feed(freqHz: 85.0, amp: 0.20, chunks: 40)
+        guard case .captured = finalOutcome else {
+            return XCTFail("Steady road noise must NEVER keep mic open forever; expected .captured, got \(String(describing: finalOutcome))")
+        }
+        XCTAssertEqual(emittedChimes, [0, 1, 2], "Should emit escalating chimes and commit promptly after final ding")
+    }
+
+    func testFastCommandMatcherMatchesUnambiguousShortCommandsAndRejectsFullSentences() {
+        let ab = ["A", "B"]
+        // Positive controls: short unambiguous commands match immediately (<400ms fast-path)
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("skip", availableLabels: ab, isBlindComparison: true), "skip")
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("Next.", availableLabels: ab, isBlindComparison: false, isTextBrief: true), "next")
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("repeat", availableLabels: ab, isBlindComparison: false, isTextBrief: true), "repeat")
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("replay", availableLabels: ab, isBlindComparison: true), "replay")
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("stop", availableLabels: ab, isBlindComparison: false, isTextBrief: true), "stop")
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("pause", availableLabels: ab, isBlindComparison: false, isTextBrief: true), "pause")
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("cancel", availableLabels: ab, isBlindComparison: false, isTextBrief: true), "cancel")
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("prefer A", availableLabels: ab, isBlindComparison: true), "prefer A")
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("prefer B", availableLabels: ab, isBlindComparison: true), "prefer B")
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("A", availableLabels: ab, isBlindComparison: true), "A")
+        XCTAssertEqual(FastCommandMatcher.matchUnambiguousCommand("B", availableLabels: ab, isBlindComparison: true), "B")
+
+        // Negative controls: mid-sentence replies MUST return nil so full Whisper transcribes them!
+        XCTAssertNil(FastCommandMatcher.matchUnambiguousCommand("skip the intro and make it warmer", availableLabels: ab, isBlindComparison: true))
+        XCTAssertNil(FastCommandMatcher.matchUnambiguousCommand("prefer A because the room sounds natural", availableLabels: ab, isBlindComparison: true))
+        XCTAssertNil(FastCommandMatcher.matchUnambiguousCommand("a little too bright on the voice", availableLabels: ab, isBlindComparison: true))
+        XCTAssertNil(FastCommandMatcher.matchUnambiguousCommand("A", availableLabels: [], isBlindComparison: false, isTextBrief: true))
+        XCTAssertNil(FastCommandMatcher.matchUnambiguousCommand("next time use less reverb", availableLabels: ab, isBlindComparison: false, isTextBrief: true))
+
+        // Verify VADCaptureState fast-command completion immediately yields .fastCommand
+        var outcome: VADCaptureOutcome?
+        let state = VADCaptureState(initialTimeoutSeconds: 10, trailingSilenceSeconds: 3.8, maxDurationSeconds: 20, onStatus: { _ in }, onFinish: { outcome = $0 })
+        state.completeWithFastCommand("skip")
+        XCTAssertEqual(outcome, .fastCommand("skip"))
+    }
+
+    // MARK: - Order #298 (#8142): Turn-by-Turn Navigation Interruption Pauses & Resumes TTS Cleanly
+
+    @MainActor
+    func testNavigationInterruptionMidTTSPausesWithoutDroppingAndResumesToCompletion() async throws {
+        let brief = makeTextItem(id: "jolly:att-nav-8142", sender: "Overlord", body: "First sentence of update. Second sentence after turn.")
+        let audio = MockAudioSession()
+        let speech = MockSpeech()
+        speech.holdSpeakUntilStopped = true
+        let recognizer = MockRecognizer(results: [.transcript("sounds good")])
+        let playback = MockPlayer(audioSession: audio)
+        let provider = MockProvider(batches: [[brief], []])
+
+        let controller = makeController(audio: audio, speech: speech, recognizer: recognizer, playback: playback, provider: provider)
+        controller.start(scope: .fullJolly)
+
+        await waitUntil { controller.isSpeaking && speech.activeSpeakCount == 1 }
+
+        // Turn-by-turn navigation voice begins mid-TTS -> MUST pause WITHOUT cancelling, advancing, or dropping item!
+        controller.handleAudioInterruptionBegan()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        XCTAssertEqual(speech.interruptionBeganCount, 1)
+        XCTAssertTrue(controller.isSpeaking, "Nav interruption must pause TTS without cancelling or advancing queue (#8142)")
+        XCTAssertEqual(provider.resolutions.count, 0)
+        XCTAssertEqual(controller.state.activeItemTitle, "Overlord")
+
+        // Turn-by-turn navigation voice ends (even with shouldResume: false, as Maps/Waze often omits it!) -> resumes to completion!
+        controller.handleAudioInterruptionEnded(shouldResume: false)
+
+        await waitUntil { provider.resolutions.count == 1 && audio.events.last == .deactivateNotifyOthers }
+
+        XCTAssertEqual(speech.interruptionEndedCount, 1)
+        if case .submit(let sub) = provider.resolutions.first?.resolution {
+            XCTAssertEqual(sub.body, "sounds good")
+        } else {
+            XCTFail("Expected item to complete speech and accept reply after navigation interruption ended (#8142)")
+        }
+        controller.stop()
+    }
+
     // MARK: - Helpers & Mocks
 
     @MainActor
@@ -526,9 +898,10 @@ final class JollyDriveTests: XCTestCase {
 
 @MainActor
 private final class MockAudioSession: DriveAudioSessionControlling {
-    enum Mode { case inactive, highFidelityMusic, voiceCapture, keepalive }
+    enum Mode { case inactive, highFidelityMusic, foregroundSpeechBargeIn, voiceCapture, keepalive }
     enum Event: Equatable {
         case activateHighFidelityMusic
+        case activateForegroundSpeechBargeIn
         case activateVoiceCapture
         case deactivateNotifyOthers
         case startKeepalive
@@ -541,6 +914,11 @@ private final class MockAudioSession: DriveAudioSessionControlling {
     func activateForHighFidelityMusic() throws {
         currentMode = .highFidelityMusic
         events.append(.activateHighFidelityMusic)
+    }
+
+    func activateForForegroundSpeechWithBargeIn() throws {
+        currentMode = .foregroundSpeechBargeIn
+        events.append(.activateForegroundSpeechBargeIn)
     }
 
     func activateForVoiceCapture() throws {
@@ -579,15 +957,40 @@ private final class MockSpeech: DriveSpeechSynthesizing {
     var chimes: [DriveChimeKind] = []
     var stopCount = 0
     var failNextSpeakCount = 0
+    var holdSpeakUntilStopped = false
+    var activeSpeakCount = 0
+    var lastEnableBargeIn: Bool? = nil
+    var nextBargeInSeedSamples: [Int16]? = nil
+    var interruptionBeganCount = 0
+    var interruptionEndedCount = 0
+    var isPausedForInterruption = false
+    private var heldCont: CheckedContinuation<DriveSpeechOutcome, Never>?
 
     @discardableResult
     func speak(_ text: String) async -> Bool {
+        let outcome = await speakWithBargeIn(text, enableBargeIn: false)
+        return outcome == .completed
+    }
+
+    @discardableResult
+    func speakWithBargeIn(_ text: String, enableBargeIn: Bool) async -> DriveSpeechOutcome {
         spoken.append(text)
+        lastEnableBargeIn = enableBargeIn
         if failNextSpeakCount > 0 {
             failNextSpeakCount -= 1
-            return false
+            return .blocked
         }
-        return true
+        if enableBargeIn, let seed = nextBargeInSeedSamples {
+            nextBargeInSeedSamples = nil
+            return .interrupted(seedSamples: seed)
+        }
+        if holdSpeakUntilStopped {
+            activeSpeakCount += 1
+            return await withCheckedContinuation { cont in
+                self.heldCont = cont
+            }
+        }
+        return .completed
     }
 
     func playSoftChime(_ kind: DriveChimeKind) async {
@@ -596,6 +999,28 @@ private final class MockSpeech: DriveSpeechSynthesizing {
 
     func stopSpeaking() {
         stopCount += 1
+        isPausedForInterruption = false
+        if let cont = heldCont {
+            heldCont = nil
+            activeSpeakCount = max(0, activeSpeakCount - 1)
+            cont.resume(returning: .cancelled)
+        }
+    }
+
+    func handleAudioInterruptionBegan() {
+        interruptionBeganCount += 1
+        isPausedForInterruption = true
+    }
+
+    func handleAudioInterruptionEnded(shouldResume: Bool) {
+        interruptionEndedCount += 1
+        guard isPausedForInterruption else { return }
+        isPausedForInterruption = false
+        if let cont = heldCont {
+            heldCont = nil
+            activeSpeakCount = max(0, activeSpeakCount - 1)
+            cont.resume(returning: .completed)
+        }
     }
 }
 
@@ -603,6 +1028,7 @@ private final class MockSpeech: DriveSpeechSynthesizing {
 private final class MockRecognizer: DriveSpeechRecognizing {
     var permission: DrivePermissionStatus = .granted
     private var results: [DriveListenResult]
+    var receivedSeedSamples: [[Int16]] = []
 
     init(results: [DriveListenResult] = []) {
         self.results = results
@@ -614,6 +1040,21 @@ private final class MockRecognizer: DriveSpeechRecognizing {
                 trailingSilenceSeconds: Double,
                 maxDurationSeconds: Double,
                 onStatus: @escaping @MainActor (String) -> Void) async -> DriveListenResult {
+        await listen(
+            initialTimeoutSeconds: initialTimeoutSeconds,
+            trailingSilenceSeconds: trailingSilenceSeconds,
+            maxDurationSeconds: maxDurationSeconds,
+            seedSamples: [],
+            onStatus: onStatus
+        )
+    }
+
+    func listen(initialTimeoutSeconds: Double,
+                trailingSilenceSeconds: Double,
+                maxDurationSeconds: Double,
+                seedSamples: [Int16],
+                onStatus: @escaping @MainActor (String) -> Void) async -> DriveListenResult {
+        receivedSeedSamples.append(seedSamples)
         guard !results.isEmpty else { return .noSpeech }
         let next = results.removeFirst()
         if case .transcript(let t) = next { onStatus(t) }
@@ -674,6 +1115,7 @@ private final class MockProvider: DriveItemProvider {
     private var batches: [[DriveItem]]
     var resolutions: [ResolutionRecord] = []
     var overlordMessages: [String] = []
+    var markedReadIds: [String] = []
 
     init(batches: [[DriveItem]]) {
         self.batches = batches
@@ -690,5 +1132,9 @@ private final class MockProvider: DriveItemProvider {
 
     func postMessageToOverlord(_ body: String) async throws {
         overlordMessages.append(body)
+    }
+
+    func markRead(item: DriveItem) async {
+        markedReadIds.append(item.id)
     }
 }

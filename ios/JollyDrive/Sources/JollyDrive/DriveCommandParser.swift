@@ -316,7 +316,7 @@ public enum DriveCommandParser {
 
     private static func matchesStop(normalized: String, tokens: [String]) -> Bool {
         let exact: Set<String> = [
-            "stop", "exit", "quit", "cancel",
+            "stop", "pause", "exit", "quit", "cancel",
             "stop driving", "stop driving mode",
             "exit driving", "exit driving mode",
             "end driving", "end driving mode",
@@ -523,5 +523,67 @@ public enum DriveCommandParser {
 
     private static func hasExtraCommentary(tokens: [String], stripping boilerplate: Set<String>) -> Bool {
         tokens.contains { !boilerplate.contains($0) }
+    }
+}
+
+/// Low-latency strict allowlist matcher for parallel on-device `SFSpeechRecognizer` (#8132).
+///
+/// Matches ONLY when the ENTIRE utterance is an unambiguous short driving command
+/// (`skip`, `next`, `repeat`, `replay`, `stop`, `pause`, `cancel`, `prefer A/B`, `option A/B`, `A`, `B`).
+/// Never fires mid-sentence or on freeform replies, so real replies always go to Whisper for accuracy.
+public enum FastCommandMatcher {
+    private static let standaloneControls: Set<String> = [
+        "skip", "next", "repeat", "replay", "stop", "pause", "cancel"
+    ]
+
+    public static func matchUnambiguousCommand(
+        _ rawPartial: String,
+        availableLabels: [String],
+        isBlindComparison: Bool,
+        isTextBrief: Bool = false
+    ) -> String? {
+        let lower = rawPartial.lowercased()
+            .replacingOccurrences(of: "’", with: "")
+            .replacingOccurrences(of: "'", with: "")
+        let cleaned = lower.unicodeScalars.map { scalar -> Character in
+            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : " "
+        }
+        let tokens = String(cleaned).split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokens.isEmpty, tokens.count <= 2 else { return nil }
+        let normalized = tokens.joined(separator: " ")
+
+        if tokens.count == 1, standaloneControls.contains(normalized) {
+            return normalized
+        }
+
+        guard isBlindComparison, !isTextBrief, !availableLabels.isEmpty else { return nil }
+        let upperLabels = Set(availableLabels.map { $0.uppercased() })
+
+        func resolveLabel(_ token: String, allowHomophones: Bool) -> String? {
+            let up = token.uppercased()
+            if upperLabels.contains(up) { return up }
+            guard allowHomophones else { return nil }
+            switch token {
+            case "ay", "aye": return upperLabels.contains("A") ? "A" : nil
+            case "be", "bee": return upperLabels.contains("B") ? "B" : nil
+            case "see", "sea": return upperLabels.contains("C") ? "C" : nil
+            case "dee": return upperLabels.contains("D") ? "D" : nil
+            default: return nil
+            }
+        }
+
+        if tokens.count == 1 {
+            if let lbl = resolveLabel(tokens[0], allowHomophones: false) {
+                return lbl
+            }
+            return nil
+        }
+
+        if tokens.count == 2 && (tokens[0] == "prefer" || tokens[0] == "option") {
+            if let lbl = resolveLabel(tokens[1], allowHomophones: true) {
+                return "prefer \(lbl)"
+            }
+        }
+        return nil
     }
 }

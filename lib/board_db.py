@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 
+import apns
 import attention
 import mix_ci
 import net_resume
@@ -271,6 +272,7 @@ def migrate_schema(conn: sqlite3.Connection, local_host: Callable[[], str]) -> N
     watchdog.ensure_watchdog_schema(conn)
     net_resume.ensure_net_resume_schema(conn)
     attention.ensure_attention_schema(conn)
+    apns.ensure_apns_schema(conn)
 
 
 def connect(
@@ -278,7 +280,7 @@ def connect(
     readonly: bool = False,
 ) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"}
     if readonly:
         if not path.exists():
             connect(path, local_host=local_host, has_mention=has_mention).close()

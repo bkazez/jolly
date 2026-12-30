@@ -92,6 +92,7 @@ import jolly_config
 jolly_config.load_local_env()
 import agy_tokens
 from jolly_identity import USER, NAME, OPERATOR_RE
+import apns
 import attention
 import board_db
 import continuo_review
@@ -11855,6 +11856,8 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
             lines.append(json.dumps({"kind": "worker_net_resume", **row_to_dict(r)}))
     for rec in attention.export_attention_rows(conn):
         lines.append(json.dumps(rec))
+    for rec in attention.export_read_state_rows(conn):
+        lines.append(json.dumps(rec))
     bpath = broadcast_path()
     if bpath.exists():
         with contextlib.suppress(OSError, ValueError):
@@ -11866,7 +11869,7 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
 
 def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
     me, remote_host, req_since = local_host(), None, None
-    buckets: dict[str, list[dict]] = {k: [] for k in ("board", "post", "attachment", "presence", "name", "setting", "order", "host_state", "remote_action", "ci_project", "ci_run", "ci_stage_result", "ci_mix_sentinel", "watchdog_run", "worker_net_resume", "attention_item")}
+    buckets: dict[str, list[dict]] = {k: [] for k in ("board", "post", "attachment", "presence", "name", "setting", "order", "host_state", "remote_action", "ci_project", "ci_run", "ci_stage_result", "ci_mix_sentinel", "watchdog_run", "worker_net_resume", "attention_item", "read_watermark", "read_item")}
     bcast_in = None
     for line in text.splitlines():
         if not line.strip():
@@ -12359,6 +12362,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                     )
                 if buckets["attention_item"]:
                     attention.import_attention_rows(conn, buckets["attention_item"])
+                if buckets["read_watermark"] or buckets["read_item"]:
+                    attention.import_read_state_rows(conn, buckets["read_watermark"], buckets["read_item"])
 
                 if remote_host and not _is_local_host(remote_host):
                     conn.execute("DELETE FROM presence WHERE host = ?", (remote_host,))
@@ -13121,6 +13126,7 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
         "computers": computer_names(conn),
         "waiting": [r["id"] for r in waiting_for_ben(conn)],
         "attention": attention.list_items(conn, status="open", limit=200),
+        "ben_read": attention.get_read_state(conn),
     }
 
 
@@ -13159,7 +13165,9 @@ def publisher(port: int) -> Publisher | None:
                 """SELECT MAX(arrived), MAX(updated_at), COUNT(*),
                           (SELECT MAX(id) FROM attachments),
                           (SELECT MAX(updated_at) FROM attention_items),
-                          (SELECT COUNT(*) FROM attention_items WHERE status = 'open')
+                          (SELECT COUNT(*) FROM attention_items WHERE status = 'open'),
+                          (SELECT MAX(updated_at) FROM read_watermarks),
+                          (SELECT COUNT(*) FROM read_items)
                    FROM posts"""
             ).fetchone())
 
@@ -13800,16 +13808,22 @@ def cmd_serve(args) -> int:
                 src_f = (qs.get("source") or [None])[0]
                 own_f = (qs.get("owner") or [None])[0]
                 inc_fyi = (qs.get("include_fyi") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                excl_read = (qs.get("exclude_read") or ["0"])[0].strip().lower() in ("1", "true", "yes")
                 with contextlib.closing(connect(readonly=True)) as c:
                     items = attention.list_items(
                         c, status=st_f, kind=kind_f, source_system=src_f, owner=own_f,
-                        limit=200, include_fyi=inc_fyi,
+                        limit=200, include_fyi=inc_fyi, exclude_read=excl_read,
                     )
                 by_src: dict[str, int] = {}
                 for it in items:
                     if it.get("status") == "open":
                         by_src[it["source_system"]] = by_src.get(it["source_system"], 0) + 1
                 self.send_bytes(200, "application/json", json.dumps({"items": items, "count": len(items), "by_source": by_src}).encode())
+                return
+            if path_only == "/api/read":
+                with contextlib.closing(connect(readonly=True)) as c:
+                    rs = attention.get_read_state(c)
+                self.send_bytes(200, "application/json", json.dumps(rs).encode())
                 return
             if path_only == "/api/ci":
                 with contextlib.closing(connect(readonly=True)) as c:
@@ -14153,6 +14167,47 @@ def cmd_serve(args) -> int:
                 except KeyError as exc:
                     self.send_bytes(404, "application/json", json.dumps({"error": str(exc)}).encode())
                 except (ValueError, RuntimeError) as exc:
+                    self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
+                return
+            if path_only == "/api/read":
+                try:
+                    data = self.read_json()
+                    wms: dict[str, int] = {}
+                    if isinstance(data.get("watermarks"), dict):
+                        for k, v in data["watermarks"].items():
+                            if not isinstance(v, bool):
+                                wms[str(k)] = int(v)
+                    if data.get("room") and data.get("last_read_id") is not None and not isinstance(data.get("last_read_id"), bool):
+                        wms[str(data["room"])] = int(data["last_read_id"])
+                    raw_keys = data.get("item_keys")
+                    keys = [str(x) for x in raw_keys] if isinstance(raw_keys, list) else []
+                    src_in = str(data.get("source") or "web").strip() or "web"
+                    with contextlib.closing(connect()) as c:
+                        rs = attention.update_read_state(c, watermarks=wms or None, item_keys=keys or None, source=src_in)
+                    self.send_bytes(200, "application/json", json.dumps({"ok": True, "version": db_version_token(), **rs}).encode())
+                except (ValueError, TypeError) as exc:
+                    self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
+                return
+            if path_only == "/api/push/register":
+                try:
+                    data = self.read_json()
+                    tok = str(data.get("token") or "").strip()
+                    env_in = str(data.get("environment") or "production").strip()
+                    bid_in = str(data.get("bundle_id") or apns.DEFAULT_TOPIC).strip()
+                    with contextlib.closing(connect()) as c:
+                        rec = apns.register_device(c, tok, environment=env_in, bundle_id=bid_in)
+                    self.send_bytes(200, "application/json", json.dumps({"ok": True, "device": rec}).encode())
+                except (ValueError, TypeError) as exc:
+                    self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
+                return
+            if path_only == "/api/push/unregister":
+                try:
+                    data = self.read_json()
+                    tok = str(data.get("token") or "").strip()
+                    with contextlib.closing(connect()) as c:
+                        removed = apns.unregister_device(c, tok)
+                    self.send_bytes(200, "application/json", json.dumps({"ok": True, "removed": removed}).encode())
+                except (ValueError, TypeError) as exc:
                     self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
                 return
             if path_only == "/api/transcribe":

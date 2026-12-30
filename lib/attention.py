@@ -194,6 +194,18 @@ CREATE INDEX IF NOT EXISTS idx_attention_source
     ON attention_items(source_system, source_ref);
 CREATE INDEX IF NOT EXISTS idx_attention_owner
     ON attention_items(owner, status);
+
+CREATE TABLE IF NOT EXISTS read_watermarks (
+    scope        TEXT PRIMARY KEY,
+    last_read_id INTEGER NOT NULL DEFAULT 0,
+    updated_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS read_items (
+    item_key TEXT PRIMARY KEY,
+    read_at  TEXT NOT NULL,
+    source   TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -474,7 +486,17 @@ def open_item(
     out = get_item(conn, item_uid)
     out["created"] = True
     out["superseded"] = superseded_uids
+    _maybe_notify_evaluation_push(conn, out)
     return out
+
+
+def _maybe_notify_evaluation_push(conn: sqlite3.Connection, item: dict | None) -> None:
+    if not item or not item.get("created"):
+        return
+    with contextlib.suppress(Exception):
+        import apns
+        if apns.is_evaluation_item(item):
+            apns.notify_evaluation_item(conn, item)
 
 
 def _supersede_open_by_subject(
@@ -590,7 +612,10 @@ def withdraw_item(
                WHERE uid = ?""",
             (json.dumps(res, ensure_ascii=False), _norm_actor(actor) or row["owner"], ts, ts, row["uid"]),
         )
-    return get_item(conn, row["uid"])
+    out = get_item(conn, row["uid"])
+    if is_human_actor(actor):
+        mark_item_read(conn, out, source="board")
+    return out
 
 
 def resolve_item(
@@ -639,7 +664,10 @@ def resolve_item(
                 row["uid"],
             ),
         )
-    return get_item(conn, row["uid"])
+    out = get_item(conn, row["uid"])
+    if is_human_actor(actor):
+        mark_item_read(conn, out, source="board")
+    return out
 
 
 def list_items(
@@ -652,6 +680,7 @@ def list_items(
     subject_key: str | None = None,
     limit: int = 200,
     include_fyi: bool = False,
+    exclude_read: bool = False,
 ) -> list[dict]:
     clauses: list[str] = []
     params: list = []
@@ -721,11 +750,226 @@ def list_items(
     _enrich_jolly_full_bodies(conn, items)
     if not status or status == "open":
         items = _filter_stale_jolly_thread_items(conn, items)
+        if exclude_read:
+            items = _filter_read_jolly_items(conn, items)
     if include_fyi and (not status or status == "open") and (not source_system or _norm_source(source_system) == "jolly") and not kind and not subject_key:
         fyi_items = _list_unread_fyi_replies(conn, existing_items=items, owner=owner, limit=50)
         if fyi_items:
             items = items + fyi_items
     return items
+
+
+# ---- Shared server-side read state (board.html <-> Driving Mode, Order #302)
+
+FOR_YOU_SCOPE = "For you"
+
+
+def get_read_state(conn: sqlite3.Connection) -> dict:
+    """Return Ben's canonical server-side read watermarks and individually read item keys."""
+    watermarks: dict[str, int] = {}
+    with contextlib.suppress(sqlite3.OperationalError):
+        for r in conn.execute("SELECT scope, last_read_id FROM read_watermarks"):
+            watermarks[str(r["scope"])] = int(r["last_read_id"] or 0)
+    items: list[str] = []
+    with contextlib.suppress(sqlite3.OperationalError):
+        for r in conn.execute("SELECT item_key FROM read_items ORDER BY read_at DESC LIMIT 2000"):
+            items.append(str(r["item_key"]))
+    return {"watermarks": watermarks, "items": items}
+
+
+def update_read_state(
+    conn: sqlite3.Connection,
+    *,
+    watermarks: dict[str, int] | None = None,
+    item_keys: list[str] | None = None,
+    source: str = "web",
+) -> dict:
+    """Monotonically advance Ben's read watermarks and/or record individually read items."""
+    ensure_attention_schema(conn)
+    ts = now_utc()
+    clean_src = str(source or "web").strip()[:40]
+    with conn:
+        if isinstance(watermarks, dict):
+            for raw_scope, raw_id in watermarks.items():
+                scope = str(raw_scope or "").strip()[:120]
+                if not scope or isinstance(raw_id, bool):
+                    continue
+                try:
+                    val = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if val <= 0:
+                    continue
+                conn.execute(
+                    """INSERT INTO read_watermarks (scope, last_read_id, updated_at)
+                       VALUES (?, ?, ?)
+                       ON CONFLICT(scope) DO UPDATE SET
+                           last_read_id = MAX(read_watermarks.last_read_id, excluded.last_read_id),
+                           updated_at = CASE WHEN excluded.last_read_id > read_watermarks.last_read_id
+                                             THEN excluded.updated_at ELSE read_watermarks.updated_at END""",
+                    (scope, val, ts),
+                )
+                if scope == FOR_YOU_SCOPE:
+                    with contextlib.suppress(sqlite3.OperationalError):
+                        conn.execute(
+                            """INSERT INTO read_cursors (handle, last_seen_id, updated_at)
+                               VALUES (?, ?, ?)
+                               ON CONFLICT(handle) DO UPDATE SET
+                                   last_seen_id = MAX(read_cursors.last_seen_id, excluded.last_seen_id),
+                                   updated_at = excluded.updated_at""",
+                            (USER, val, ts),
+                        )
+        if item_keys:
+            for raw_key in item_keys:
+                key = str(raw_key or "").strip()[:200]
+                if not key:
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO read_items (item_key, read_at, source) VALUES (?, ?, ?)",
+                    (key, ts, clean_src),
+                )
+                m_post = re.fullmatch(r"(?:fyi-post-|post:)(\d+)", key)
+                if m_post:
+                    pid = int(m_post.group(1))
+                    conn.execute(
+                        "INSERT OR IGNORE INTO read_items (item_key, read_at, source) VALUES (?, ?, ?)",
+                        (f"post:{pid}", ts, clean_src),
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO read_items (item_key, read_at, source) VALUES (?, ?, ?)",
+                        (f"fyi-post-{pid}", ts, clean_src),
+                    )
+    return get_read_state(conn)
+
+
+def mark_item_read(conn: sqlite3.Connection, item_or_uid: dict | str | None, *, source: str = "continuo") -> None:
+    if not item_or_uid:
+        return
+    keys: list[str] = []
+    if isinstance(item_or_uid, str):
+        keys.append(item_or_uid.strip())
+    elif isinstance(item_or_uid, dict):
+        uid = str(item_or_uid.get("uid") or "").strip()
+        if uid:
+            keys.append(uid)
+        pid = linked_post_id(item_or_uid)
+        if pid > 0:
+            keys.append(f"post:{pid}")
+            keys.append(f"fyi-post-{pid}")
+    if keys:
+        with contextlib.suppress(sqlite3.OperationalError):
+            update_read_state(conn, item_keys=keys, source=source)
+
+
+def _load_read_filter(conn: sqlite3.Connection) -> tuple[dict[str, int], set[str]]:
+    watermarks: dict[str, int] = {}
+    read_keys: set[str] = set()
+    with contextlib.suppress(sqlite3.OperationalError):
+        for r in conn.execute("SELECT scope, last_read_id FROM read_watermarks"):
+            watermarks[str(r["scope"])] = int(r["last_read_id"] or 0)
+    with contextlib.suppress(sqlite3.OperationalError):
+        for r in conn.execute("SELECT item_key FROM read_items"):
+            read_keys.add(str(r["item_key"]))
+    return watermarks, read_keys
+
+
+def _is_post_marked_read(
+    pid: int,
+    arrived: int,
+    channel: str,
+    uid: str,
+    watermarks: dict[str, int],
+    read_keys: set[str],
+) -> bool:
+    if uid and uid in read_keys:
+        return True
+    if pid > 0 and (f"post:{pid}" in read_keys or f"fyi-post-{pid}" in read_keys):
+        return True
+    pos = arrived if arrived > 0 else pid
+    if pos <= 0:
+        return False
+    seen = max(watermarks.get(FOR_YOU_SCOPE, 0), watermarks.get(channel, 0))
+    return seen > 0 and pos <= seen
+
+
+def _filter_read_jolly_items(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
+    """Suppress non-audio `jolly` items that Ben has already read on `board.html` or
+    heard in Driving Mode so upgrading/reinstalling never replays old read messages (#302)."""
+    watermarks, read_keys = _load_read_filter(conn)
+    if not watermarks and not read_keys:
+        return items
+    jolly_pids = [linked_post_id(it) for it in items if it.get("source_system") == "jolly" and linked_post_id(it) > 0]
+    post_meta: dict[int, tuple[int, str]] = {}
+    if jolly_pids:
+        with contextlib.suppress(sqlite3.OperationalError):
+            ph = ",".join("?" for _ in jolly_pids)
+            for r in conn.execute(
+                f"SELECT id, COALESCE(NULLIF(arrived, 0), id) AS pos, channel FROM posts WHERE id IN ({ph})",
+                jolly_pids,
+            ).fetchall():
+                post_meta[int(r["id"])] = (int(r["pos"]), str(r["channel"] or ""))
+    kept: list[dict] = []
+    for it in items:
+        if it.get("source_system") != "jolly":
+            kept.append(it)
+            continue
+        # Audio/mix reviews stay open until explicitly evaluated or dismissed.
+        if it.get("kind") in ("audio_review", "share_review", "mix_sentinel") or bool((it.get("payload") or {}).get("has_audio")):
+            kept.append(it)
+            continue
+        uid = str(it.get("uid") or "")
+        pid = linked_post_id(it)
+        arrived, channel = post_meta.get(pid, (pid, str((it.get("payload") or {}).get("channel") or "")))
+        if _is_post_marked_read(pid, arrived, channel, uid, watermarks, read_keys):
+            continue
+        kept.append(it)
+    return kept
+
+
+def export_read_state_rows(conn: sqlite3.Connection) -> list[dict]:
+    out: list[dict] = []
+    with contextlib.suppress(sqlite3.OperationalError):
+        for r in conn.execute("SELECT scope, last_read_id, updated_at FROM read_watermarks"):
+            out.append({
+                "kind": "read_watermark",
+                "scope": str(r["scope"]),
+                "last_read_id": int(r["last_read_id"] or 0),
+                "updated_at": str(r["updated_at"] or ""),
+            })
+        for r in conn.execute("SELECT item_key, read_at, source FROM read_items ORDER BY read_at DESC LIMIT 2000"):
+            out.append({
+                "kind": "read_item",
+                "item_key": str(r["item_key"]),
+                "read_at": str(r["read_at"] or ""),
+                "source": str(r["source"] or ""),
+            })
+    return out
+
+
+def import_read_state_rows(conn: sqlite3.Connection, watermarks_in: list[dict], items_in: list[dict]) -> None:
+    ensure_attention_schema(conn)
+    for rec in watermarks_in:
+        scope = str(rec.get("scope") or "").strip()[:120]
+        val = int(rec.get("last_read_id") or 0)
+        ts = str(rec.get("updated_at") or now_utc())
+        if scope and val > 0:
+            conn.execute(
+                """INSERT INTO read_watermarks (scope, last_read_id, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(scope) DO UPDATE SET
+                       last_read_id = MAX(read_watermarks.last_read_id, excluded.last_read_id),
+                       updated_at = CASE WHEN excluded.last_read_id > read_watermarks.last_read_id
+                                         THEN excluded.updated_at ELSE read_watermarks.updated_at END""",
+                (scope, val, ts),
+            )
+    for rec in items_in:
+        key = str(rec.get("item_key") or "").strip()[:200]
+        ts = str(rec.get("read_at") or now_utc())
+        src = str(rec.get("source") or "")[:40]
+        if key:
+            conn.execute(
+                "INSERT OR IGNORE INTO read_items (item_key, read_at, source) VALUES (?, ?, ?)",
+                (key, ts, src),
+            )
 
 
 def _filter_stale_jolly_thread_items(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
@@ -866,6 +1110,8 @@ def _list_unread_fyi_replies(
             if r["tid"] is not None and r["max_id"] is not None:
                 latest_ben_by_thread[int(r["tid"])] = int(r["max_id"])
 
+    watermarks, read_keys = _load_read_filter(conn)
+
     out: list[dict] = []
     for r in rows:
         pid = int(r["id"])
@@ -874,6 +1120,10 @@ def _list_unread_fyi_replies(
         if pid in seen_pids or f"post:{pid}" in tracked_refs or uid in tracked_uids:
             continue
         if latest_ben_by_thread.get(tid, 0) > pid:
+            continue
+        arrived = int(r["arrived"] or 0) if "arrived" in r.keys() else pid
+        channel = str(r["channel"] or "")
+        if _is_post_marked_read(pid, arrived, channel, uid, watermarks, read_keys):
             continue
         author = str(r["author"] or "").strip()
         if owner_filter and author.lower() != owner_filter:
@@ -1355,6 +1605,10 @@ def resolve_for_ben_reply(
                 (json.dumps(res_obj, ensure_ascii=False), USER, ts, ts, r["uid"]),
             )
             resolved.append(get_item(conn, r["uid"]))
+    for item in resolved:
+        mark_item_read(conn, item, source="board")
+    if parent_id:
+        mark_item_read(conn, f"post:{int(parent_id)}", source="board")
     return resolved
 
 

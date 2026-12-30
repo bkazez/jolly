@@ -140,13 +140,17 @@ public final class JollyBoardClient: @unchecked Sendable {
     }
 
     /// Fetch open Jolly attention items (including unread FYI replies in Ben's threads when `includeFYI` is true).
-    public func fetchOpenItems(source: String? = "jolly", includeFYI: Bool = true) async throws -> [JollyAttentionItem] {
+    /// When `excludeRead` is true (default), items already read on `board.html` or heard in Driving Mode are filtered server-side (#302).
+    public func fetchOpenItems(source: String? = "jolly", includeFYI: Bool = true, excludeRead: Bool = true) async throws -> [JollyAttentionItem] {
         var query = "status=open"
         if let source, !source.isEmpty {
             query += "&source=\(source)"
         }
         if includeFYI {
             query += "&include_fyi=1"
+        }
+        if excludeRead {
+            query += "&exclude_read=1"
         }
         let (data, _) = try await sendWithFallback(
             method: "GET",
@@ -158,6 +162,54 @@ public final class JollyBoardClient: @unchecked Sendable {
         )
         let decoded = try JSONDecoder().decode(JollyAttentionResponse.self, from: data)
         return decoded.items.filter { $0.status == "open" }
+    }
+
+    /// Persist Driving Mode read state back to `board.db` so `board.html` and future app launches stay in sync (#302).
+    public func markRead(itemKeys: [String] = [], watermarks: [String: Int] = [:], source: String = "continuo") async throws {
+        guard !itemKeys.isEmpty || !watermarks.isEmpty else { return }
+        var payload: [String: Any] = ["source": source]
+        if !itemKeys.isEmpty { payload["item_keys"] = itemKeys }
+        if !watermarks.isEmpty { payload["watermarks"] = watermarks }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        _ = try await sendWithFallback(
+            method: "POST",
+            pathAndQuery: "/api/read",
+            body: body,
+            contentType: "application/json",
+            accept: "application/json",
+            timeout: 12
+        )
+    }
+
+    /// Register this iOS device's APNs token with Jolly `board-web` for Evaluation Mode push alerts (#288).
+    public func registerPushDevice(token: String, environment: String, bundleId: String = "com.impulsearc.Continuo") async throws {
+        let payload: [String: Any] = [
+            "token": token,
+            "environment": environment,
+            "bundle_id": bundleId,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        _ = try await sendWithFallback(
+            method: "POST",
+            pathAndQuery: "/api/push/register",
+            body: body,
+            contentType: "application/json",
+            accept: "application/json",
+            timeout: 12
+        )
+    }
+
+    /// Unregister an APNs device token from Jolly `board-web`.
+    public func unregisterPushDevice(token: String) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["token": token])
+        _ = try await sendWithFallback(
+            method: "POST",
+            pathAndQuery: "/api/push/unregister",
+            body: body,
+            contentType: "application/json",
+            accept: "application/json",
+            timeout: 12
+        )
     }
 
     /// Resolve a Jolly attention item AND post Ben's spoken reply directly into
