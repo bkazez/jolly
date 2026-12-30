@@ -5338,6 +5338,9 @@ def cmd_ci(args) -> int:
                     targets = [p["slug"] for p in mix_ci.list_projects(conn) if p["status"] == "active"]
                 else:
                     sys.exit("board ci run: pass --project SLUG, --all, --changed, or --changed-since SHA")
+                if not args.dry_run:
+                    with contextlib.suppress(Exception):
+                        mix_ci.reap_orphan_running_runs(conn, local_host=local_host())
                 if use_parallel and not args.dry_run and not args.skip_mix and targets:
                     runs = mix_ci.run_ci_parallel(
                         connect,

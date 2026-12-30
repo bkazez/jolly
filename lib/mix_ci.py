@@ -481,44 +481,56 @@ def prune_stem_cache(
     return {"pruned": pruned, "kept": len(kept), "total_bytes": total_bytes}
 
 
-def _discover_live_ci_slugs() -> tuple[set[str], set[str]]:
-    """Return (simq_active_slugs, proc_active_slugs) observed right now on this host."""
+def _discover_live_ci_slugs(
+    *,
+    ps_fn: Callable[[], list[tuple[int, int, str]]] | None = None,
+    include_simq: bool = True,
+) -> tuple[set[str], set[str]]:
+    """Return (simq_active_slugs, proc_active_slugs) observed right now on this host.
+
+    Matches real CI runner programs via `_process_program`, never arbitrary prompt argv
+    on agent processes (e.g. `antigravity`/`claude` resume prompts quoting `board ci`),
+    and skips our own PID/PPID so `board ci run --project X` can reap an orphaned row for X.
+    """
     simq_slugs: set[str] = set()
     proc_slugs: set[str] = set()
     repo_re = re.compile(r"board-mix-ci/repos/([a-z0-9._-]+)", re.I)
     ops_run_re = re.compile(r"/ops-runs/([a-z0-9._-]+)-[0-9a-f]{8}(?![0-9a-z])", re.I)
     proj_flag_re = re.compile(r"--project(?:=|\s+)([a-z0-9._-]+)", re.I)
 
-    simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
-    if os.path.exists(simq):
-        with contextlib.suppress(Exception):
-            r = subprocess.run([simq, "ls", "--json"], capture_output=True, text=True, timeout=10)
-            if r.returncode == 0 and r.stdout.strip():
-                data = json.loads(r.stdout)
-                for job in (data.get("jobs") or []):
-                    if str(job.get("state") or "").lower() not in ("running", "waiting"):
-                        continue
-                    lbl = str(job.get("label") or "")
-                    for m in repo_re.finditer(lbl):
-                        simq_slugs.add(m.group(1))
-                    for m in proj_flag_re.finditer(lbl):
-                        simq_slugs.add(m.group(1))
-
-    with contextlib.suppress(Exception):
-        r_ps = subprocess.run(["ps", "-ax", "-o", "args="], capture_output=True, text=True, timeout=5)
-        if r_ps.returncode == 0:
-            for line in r_ps.stdout.splitlines():
-                if "board-mix-ci/repos/" in line:
-                    is_simq = "simq" in line
-                    for m in repo_re.finditer(line):
-                        proc_slugs.add(m.group(1))
-                        if is_simq:
+    if include_simq:
+        simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
+        if os.path.exists(simq):
+            with contextlib.suppress(Exception):
+                r = subprocess.run([simq, "ls", "--json"], capture_output=True, text=True, timeout=10)
+                if r.returncode == 0 and r.stdout.strip():
+                    data = json.loads(r.stdout)
+                    for job in (data.get("jobs") or []):
+                        if str(job.get("state") or "").lower() not in ("running", "waiting"):
+                            continue
+                        lbl = str(job.get("label") or "")
+                        for m in repo_re.finditer(lbl):
                             simq_slugs.add(m.group(1))
-                for m in ops_run_re.finditer(line):
-                    proc_slugs.add(m.group(1))
-                if "board" in line and " ci " in line:
-                    for m in proj_flag_re.finditer(line):
-                        proc_slugs.add(m.group(1))
+                        for m in proj_flag_re.finditer(lbl):
+                            simq_slugs.add(m.group(1))
+
+    my_pid = os.getpid()
+    my_ppid = os.getppid()
+    for pid, _ppid, line in (ps_fn or _list_local_processes)():
+        if pid <= 1 or pid in (my_pid, my_ppid):
+            continue
+        prog = _process_program(line)
+        if prog in ("cno", "simq", "git", "board") and "board-mix-ci/repos/" in line:
+            for m in repo_re.finditer(line):
+                proc_slugs.add(m.group(1))
+                if prog == "simq":
+                    simq_slugs.add(m.group(1))
+        if prog in ("audio-route", "cloud-run", "board"):
+            for m in ops_run_re.finditer(line):
+                proc_slugs.add(m.group(1))
+        if prog == "board" and " ci " in line:
+            for m in proj_flag_re.finditer(line):
+                proc_slugs.add(m.group(1))
     return simq_slugs, proc_slugs
 
 
@@ -539,7 +551,7 @@ def _list_local_processes() -> list[tuple[int, int, str]]:
     return procs
 
 
-_INTERPRETER_RE = re.compile(r"(?:python[\d.]*|bash|zsh|sh)", re.I)
+_INTERPRETER_RE = re.compile(r"(?:python[\d.]*|node|bash|zsh|sh)", re.I)
 
 
 def _process_program(args: str) -> str:

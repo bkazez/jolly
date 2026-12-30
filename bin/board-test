@@ -5167,8 +5167,11 @@ def test_overflow(atmp):
                     sb_conn, local_host="homebase", active_slugs_fn=lambda: (set(), set()), ps_fn=lambda: [])
                 sb_conn.execute("DELETE FROM ci_runs WHERE uid LIKE 'ci-sb-ops-%'")
                 sb_conn.commit()
+                fake_ar = Path(sb_db).parent / "waiter-bin" / "audio-route"
+                fake_ar.parent.mkdir(exist_ok=True)
+                fake_ar.write_text("import time; time.sleep(30)\n")
                 waiter = subprocess.Popen(
-                    [sys.executable, "-c", "import time; time.sleep(30)", "--download", "/tmp/x/ops-runs/sb-two-part-0a1b2c3d"],
+                    [sys.executable, str(fake_ar), "run", "--download", "/tmp/x/ops-runs/sb-two-part-0a1b2c3d"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 try:
@@ -5179,6 +5182,21 @@ def test_overflow(atmp):
                 check("reap_orphan_running_runs clears a dead ops row, keeps a live or just-started one, and sees the process waiting on ops",
                       ops_live["reaped"] == [] and ops_dead["reaped"] == ["ci-sb-ops-old"] and "sb-two-part" in seen_slugs,
                       json.dumps({"live": ops_live, "dead": ops_dead, "seen": sorted(seen_slugs)}))
+
+                # (4-ops-neg) _discover_live_ci_slugs matches real CI runner programs only, ignoring agent prompts and self PID
+                mock_live_procs = [
+                    (os.getpid(), 1, "python3 /Users/bkazez/bin/board ci run --project self-slug --stage a"),
+                    (88001, 1, "/opt/homebrew/bin/antigravity --mode auto -i Resume: board ci run --project ghost-agy --stage a /tmp/board-mix-ci/repos/ghost-repo /tmp/ops-runs/ghost-ops-0a1b2c3d"),
+                    (88002, 1, "/Users/bkazez/.local/bin/claude -p 'run board ci run --project ghost-claude'"),
+                    (88003, 1, "zsh -lic 'PROMPT=\"board ci run --project ghost-zsh\"; agy -i \"$PROMPT\"'"),
+                    (88004, 1, "python3 /Users/bkazez/bin/board ci run --project real-board --stage a"),
+                    (88005, 1, "node /Users/bkazez/Projects/continuo-web/bin/cloud-run run real-cloud --download /tmp/ops-runs/real-cloud-deadbeef"),
+                    (88006, 1, "python3 /Users/bkazez/bin/simq run -- cno mix /tmp/board-mix-ci/repos/real-simq/Foo.cno"),
+                ]
+                simq_s, proc_s = mci._discover_live_ci_slugs(ps_fn=lambda: mock_live_procs, include_simq=False)
+                check("_discover_live_ci_slugs detects real board/cloud-run/simq processes and ignores agent prompts + self PID",
+                      proc_s == {"real-board", "real-cloud", "real-simq"} and simq_s == {"real-simq"},
+                      json.dumps({"simq": sorted(simq_s), "proc": sorted(proc_s)}))
 
                 # (4a) Real OS process kill verification: orphan subprocess carrying reaped uid is actually terminated
                 real_uid = "ci-sb-orphan-realproc"
