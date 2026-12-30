@@ -486,6 +486,7 @@ def _discover_live_ci_slugs() -> tuple[set[str], set[str]]:
     simq_slugs: set[str] = set()
     proc_slugs: set[str] = set()
     repo_re = re.compile(r"board-mix-ci/repos/([a-z0-9._-]+)", re.I)
+    ops_run_re = re.compile(r"/ops-runs/([a-z0-9._-]+)-[0-9a-f]{8}(?![0-9a-z])", re.I)
     proj_flag_re = re.compile(r"--project(?:=|\s+)([a-z0-9._-]+)", re.I)
 
     simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
@@ -513,6 +514,8 @@ def _discover_live_ci_slugs() -> tuple[set[str], set[str]]:
                         proc_slugs.add(m.group(1))
                         if is_simq:
                             simq_slugs.add(m.group(1))
+                for m in ops_run_re.finditer(line):
+                    proc_slugs.add(m.group(1))
                 if "board" in line and " ci " in line:
                     for m in proj_flag_re.finditer(line):
                         proc_slugs.add(m.group(1))
@@ -637,7 +640,7 @@ def reap_orphan_running_runs(
     kill_fn: Callable[[int, int], None] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Mark orphaned local `ci_runs` rows stuck in `status='running'` as `aborted`, kill orphan OS procs, and refresh project status."""
+    """Mark orphaned `ci_runs` rows this host started (local or on ops) stuck in `status='running'` as `aborted`, kill orphan OS procs, and refresh project status."""
     ensure_ci_schema(conn)
     loc = (local_host or "").strip().lower()
     rows = conn.execute(
@@ -656,12 +659,17 @@ def reap_orphan_running_runs(
             uid = str(r["uid"])
             slug = str(r["project_slug"])
             r_host = str(r["runner_host"] or "").strip().lower()
-            if loc and r_host and r_host != loc:
+            on_ops = r_host == "ops-cno-worker"
+            if loc and r_host and r_host != loc and not on_ops:
                 continue
             ref_iso = str(r["updated_at"] or r["started_at"] or "")
             ref_t = _parse_iso_utc(ref_iso)
             age_s = (cur_ts - ref_t) if ref_t is not None else (max_age_sec + 1.0)
-            is_dead = (slug not in live_any) or (age_s > max_age_sec and slug not in simq_slugs)
+            if on_ops:
+                # The process here waiting on ops owns the row, but only once its clone is refreshed.
+                is_dead = slug not in live_any and age_s > max_age_sec
+            else:
+                is_dead = (slug not in live_any) or (age_s > max_age_sec and slug not in simq_slugs)
             if not is_dead:
                 continue
             conn.execute(
