@@ -116,17 +116,18 @@ with tempfile.TemporaryDirectory() as tmp:
         r, page = ask(there, "GET", "/", headers=me)
         page_txt = page.decode("utf-8", "replace")
         check("he gets the page with what was said", r.status == 200 and b"the first word" in page and page.rstrip().endswith(b"</html>"), r.status)
+        idx_ben = page_txt.find('id="ben-tab"')
         idx_rooms = page_txt.find('id="rooms-trigger"')
         idx_active = page_txt.find('id="active-tab"')
         nav_active_css = page_txt.split(".nav-tab.active {", 1)[1].split("}", 1)[0] if ".nav-tab.active {" in page_txt else ""
-        check("served page puts Rooms popup trigger on left before Active with no separate #ben-tab, no active font-weight shift, header #next-eta countdown, and compressed desktop search icon",
-              idx_rooms > 0 and idx_active > idx_rooms and 'id="ben-tab"' not in page_txt and "font-weight" not in nav_active_css
+        check("served page puts #ben-tab before Rooms popup trigger and Active, no active font-weight shift, header #next-eta countdown, and compressed desktop search icon",
+              idx_ben > 0 and idx_rooms > idx_ben and idx_active > idx_rooms and "font-weight" not in nav_active_css
               and ".dot.unread-dot" in page_txt and "${unreadDot}<span class=\"msg-time\">" in page_txt
               and 'class="ic-send"' in page_txt and '!isMobileDevice()' in page_txt
               and 'id="next-eta"' in page_txt and "computeNextEta" in page_txt
               and "width: 30px;" in page_txt and ".open .search {" in page_txt
               and 'apple-mobile-web-app-status-bar-style' in page_txt and 'name="theme-color"' in page_txt,
-              {"idx_rooms": idx_rooms, "idx_active": idx_active, "has_ben_tab": 'id="ben-tab"' in page_txt, "nav_active_css": nav_active_css.strip()})
+              {"idx_ben": idx_ben, "idx_rooms": idx_rooms, "idx_active": idx_active, "nav_active_css": nav_active_css.strip()})
         state = lambda q="": json.loads(ask(there, "GET", "/api/state" + q, headers=me)[1])
         version = lambda: json.loads(ask(there, "GET", "/api/version", headers=me)[1])["v"]
         old = state()
