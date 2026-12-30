@@ -1811,6 +1811,15 @@ button.media-ctx-pill:hover { color: var(--fg); }
   max-width: 100%;
 }
 .ci-view[hidden] { display: none; }
+/* Active and CI: one font size, the body size, for every line (#331). Weight and color carry the hierarchy. */
+.active-view, .ci-view { font-size: var(--font-size); }
+.active-view *, .ci-view * { font-size: inherit !important; }
+.ben-short, .room-hash { display: none; }
+@media (max-width: 600px) {
+  .ben-full, .rooms-trigger .room-name, .rooms-trigger .chev { display: none; }
+  .ben-short, .room-hash { display: inline; }
+  .ben-trigger, .rooms-trigger { min-width: 44px; justify-content: center; }
+}
 .ci-head {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -3522,7 +3531,8 @@ __SMOOTH_CORNERS__</script></head>
 <div class="layout">
   <header class="topbar">
     <div class="topbar-left">
-      <button type="button" class="nav-tab rooms-trigger" id="rooms-trigger" popovertarget="rooms-menu" aria-haspopup="menu"><span class="room-name" id="rooms-label">Rooms</span><span class="unread" id="rooms-unread" hidden></span><svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg></button>
+      <button type="button" class="nav-tab ben-trigger" id="ben-tab" data-open-ben aria-label="@ben"><span class="ben-full" id="ben-full">@ben</span><span class="ben-short" aria-hidden="true">@</span><span class="unread" id="ben-unread" hidden></span></button>
+      <button type="button" class="nav-tab rooms-trigger" id="rooms-trigger" popovertarget="rooms-menu" aria-haspopup="menu"><span class="room-name" id="rooms-label">Rooms</span><span class="room-hash" aria-hidden="true">#</span><svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg></button>
       <div class="head-search">
         <input class="search" id="search" type="search" placeholder="Search" aria-label="Search messages" title="Search (/)">
         <button type="button" class="btn" id="search-x" aria-label="Close search">✕</button>
@@ -4650,14 +4660,20 @@ function renderRooms(rooms, posts) {
   const benUnread = onRoom && state.room === FOR_YOU ? 0 : (readHere > 0 ? (unreadByRoom.get(FOR_YOU) || 0) : waitingCount);
 
   const trigger = $('rooms-trigger');
-  trigger.classList.toggle('active', onRoom);
-  trigger.classList.toggle('has-unread', !onRoom && benUnread > 0);
-  const nextLabel = onRoom ? roomLabel(state.room) : 'Rooms';
+  const onBen = onRoom && state.room === FOR_YOU;
+  trigger.classList.toggle('active', onRoom && !onBen);
+  const benTab = $('ben-tab');
+  benTab.classList.toggle('active', onBen);
+  benTab.classList.toggle('has-unread', !onBen && benUnread > 0);
+  const benFull = $('ben-full'), benLabel = `@${ME_LOWER}`;
+  if (benFull.textContent !== benLabel) benFull.textContent = benLabel;
+  if (benTab.getAttribute('aria-label') !== benLabel) benTab.setAttribute('aria-label', benLabel);
+  const nextLabel = onRoom && !onBen ? roomLabel(state.room) : 'Rooms';
   const lbl = $('rooms-label');
   if (lbl.textContent !== nextLabel) lbl.textContent = nextLabel;
-  const ru = $('rooms-unread');
+  const ru = $('ben-unread');
   if (ru) {
-    const ruHidden = !(!onRoom && benUnread > 0);
+    const ruHidden = !(!onBen && benUnread > 0);
     const ruText = benUnread ? String(benUnread) : '';
     if (ru.hidden !== ruHidden) ru.hidden = ruHidden;
     if (ru.textContent !== ruText) ru.textContent = ruText;
@@ -7226,7 +7242,12 @@ function ciSentinelLabelParts(s, isMultiMix) {
 function ciEmbedSrc(raw) {
   const u = String(raw || '').trim();
   if (!/^https:\/\/[^/]*continuo\.fm\/embed\/[^/?#]+\/[^/?#]+/.test(u)) return '';
-  return u + (u.includes('?') ? '&' : '?') + 'theme=auto';
+  // html5=1: the player's native <audio> path. Its default gapless WebAudio engine stays silent inside a cross-origin
+  // iframe (iOS silent switch, suspended AudioContext, wasm FLAC decoder), which is why the board's embeds never played (#331).
+  const q = new URLSearchParams(u.includes('?') ? u.slice(u.indexOf('?') + 1) : '');
+  for (const k of ['theme', 'html5']) q.delete(k);
+  const rest = q.toString();
+  return `${u.split('?')[0]}?${rest ? rest + '&' : ''}theme=auto&html5=1`;
 }
 
 function ciEmbedHeight(stemCount) {
@@ -8226,6 +8247,10 @@ document.addEventListener('click', async (e) => {
   if (e.target.closest('#worker-back')) {
     if (state.workerReturn === 'ci') openCi({ restoreScroll: true });
     else openActive();
+    return;
+  }
+  if (e.target.closest('[data-open-ben]')) {
+    openRoom(FOR_YOU, { type: false });
     return;
   }
   if (e.target.closest('[data-view="active"]')) {

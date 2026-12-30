@@ -10389,6 +10389,46 @@ def test_ops_dark_sentinels(tmp):
         conn.close()
 
 
+def test_ui_audio_331(tmp):
+    """#331: @ben / @ / # header buttons, one font size on Active and CI, continuo.fm embed plays (native <audio>)."""
+    import re
+    import shutil
+    html = (BOARD.parent.parent / "lib" / "board.html").read_text()
+
+    # 1. Header: @ben button, '@' on mobile; rooms button '#' on mobile (<=600px)
+    check("header has an @ben button before the rooms button",
+          'id="ben-tab"' in html and html.index('id="ben-tab"') < html.index('id="rooms-trigger"'))
+    check("@ben button carries '@ben' and a short '@' label", 'id="ben-full">@ben<' in html and 'class="ben-short" aria-hidden="true">@<' in html)
+    check("rooms button carries a short '#' label", 'class="room-hash" aria-hidden="true">#<' in html)
+    mobile = re.search(r"@media \(max-width: 600px\) \{\s*\.ben-full[^}]*\}\s*\.ben-short, \.room-hash \{ display: inline; \}", html)
+    check("<=600px hides the long labels and shows '@' and '#'", bool(mobile))
+    check("@ben button opens the For-you room", "closest('[data-open-ben]')" in html and "openRoom(FOR_YOU" in html)
+
+    # 2. One font size on Active and CI: every descendant inherits the body size
+    check("Active and CI views force one font size on every descendant",
+          ".active-view, .ci-view { font-size: var(--font-size); }" in html
+          and ".active-view *, .ci-view * { font-size: inherit !important; }" in html)
+
+    # 3. continuo.fm embed: run the real ciEmbedSrc from board.html under node
+    m = re.search(r"function ciEmbedSrc\(raw\) \{.*?\n\}\n", html, re.S)
+    check("ciEmbedSrc found in board.html", bool(m))
+    node = shutil.which("node")
+    if m and node:
+        script = m.group(0) + """
+const good = ciEmbedSrc('https://continuo.fm/embed/ben/abc');
+const withq = ciEmbedSrc('https://continuo.fm/embed/ben/abc?layout=compact&html5=1');
+console.log(JSON.stringify([good, withq, ciEmbedSrc('https://evil.example/embed/ben/abc'), ciEmbedSrc('http://continuo.fm/embed/ben/abc'), ciEmbedSrc('')]));
+"""
+        res = subprocess.run([node, "-e", script], capture_output=True, text=True)
+        out = json.loads(res.stdout) if res.returncode == 0 else [None] * 5
+        check("embed URL asks for the native <audio> player (html5=1) and auto theme",
+              out[0] == "https://continuo.fm/embed/ben/abc?theme=auto&html5=1", str(out[0]))
+        check("existing query is kept and html5 is not duplicated",
+              out[1] is not None and "layout=compact" in out[1] and out[1].count("html5=1") == 1, str(out[1]))
+        check("non-continuo, non-https and empty URLs are refused", out[2:] == ["", "", ""], str(out))
+    check("embed iframe still allows autoplay", 'allow="autoplay"' in html and 'class="ci-sentinel-embed"' in html)
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -10420,6 +10460,7 @@ GROUPS = {
     "blind_ab": test_blind_ab,
     "ab_card": test_ab_card,
     "ops_dark_sentinels": test_ops_dark_sentinels,
+    "ui_audio_331": test_ui_audio_331,
 }
 
 
