@@ -1315,7 +1315,28 @@ button.media-ctx-pill:hover { color: var(--fg); }
 }
 .msg-body > :first-child { margin-top: 0; }
 .msg-body > :last-child { margin-bottom: 0; }
-.msg-body p { margin: 0 0 8px; }
+.msg-body { line-height: 1.55; }
+.msg-body p { margin: 0 0 12px; }
+.msg-body.is-clamped {
+  max-height: var(--clamp-h, 96px);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent);
+  mask-image: linear-gradient(to bottom, #000 62%, transparent);
+}
+.msg-more {
+  align-self: flex-start;
+  background: none;
+  border: 0;
+  padding: 0;
+  min-height: 44px;
+  margin: -8px 0 -10px;
+  color: var(--dim);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.msg-more:hover { color: var(--acc); }
 .msg-body .md-h {
   margin: 10px 0 4px;
   font-weight: 600;
@@ -5723,26 +5744,66 @@ function patchMessages(list, htmls) {
 }
 
 const LONG_MSG_PX = 260;
+// A post taller than this folds to CLAMP_PX of its lead, with a quiet Read more under it.
+const COLLAPSE_AT_PX = 190;
+const CLAMP_PX = 96;
+const expandedMsgs = new Set();
 let lastStreamWidth = 0;
 function syncLongMessages(root = $('msgs')) {
-  if (!LIVE || !root) return;
-  if (root === $('msgs')) {
+  if (!root) return;
+  if (LIVE && root === $('msgs')) {
     const w = $('stream')?.clientWidth || 0;
     if (w > 0) lastStreamWidth = w;
   }
   const items = root.classList?.contains('msg') ? [root] : root.querySelectorAll('.msg');
   for (const li of items) {
-    const foot = li.querySelector('.msg-foot');
-    if (!foot) continue;
     const body = li.querySelector('.msg-body');
+    if (!body) continue;
+    const id = li.dataset.id;
+    const more = li.querySelector('.msg-more');
+    const clamped = body.classList.contains('is-clamped');
+    // scrollHeight is the whole post even while it is folded.
+    const full = body.scrollHeight;
+    if (full > 0) {
+      const fold = full > COLLAPSE_AT_PX;
+      if (fold) {
+        const open = expandedMsgs.has(id);
+        body.classList.toggle('is-clamped', !open);
+        body.style.setProperty('--clamp-h', `${CLAMP_PX}px`);
+        let btn = more;
+        if (!btn) {
+          btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'msg-more';
+          body.after(btn);
+        }
+        btn.textContent = open ? 'Show less' : 'Read more';
+        btn.setAttribute('aria-expanded', String(open));
+      } else if (more || clamped) {
+        more?.remove();
+        body.classList.remove('is-clamped');
+      }
+    }
+    const foot = li.querySelector('.msg-foot');
+    if (!LIVE || !foot) continue;
     const last = li.querySelector('.att-list') || body;
-    if (!body || !last) continue;
-    const h = last.getBoundingClientRect().bottom - body.getBoundingClientRect().top;
+    const open = !body.classList.contains('is-clamped');
+    const h = (last === body ? 0 : last.getBoundingClientRect().bottom - body.getBoundingClientRect().top)
+      || (open ? body.getBoundingClientRect().height : body.scrollHeight);
     if (h <= 0) continue;
-    const isLong = h >= LONG_MSG_PX;
+    const isLong = h >= LONG_MSG_PX && open;
     if (foot.hidden === isLong) foot.hidden = !isLong;
   }
 }
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest?.('.msg-more');
+  if (!btn) return;
+  const li = btn.closest('.msg');
+  if (!li) return;
+  const id = li.dataset.id;
+  if (expandedMsgs.has(id)) expandedMsgs.delete(id); else expandedMsgs.add(id);
+  syncLongMessages(li);
+});
 
 function dedupWorkers(raw) {
   const byName = new Map();
