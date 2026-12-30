@@ -2800,6 +2800,18 @@ def test_scripts(stmp):
           json.dumps({"hl": nc_ops, "cap": cap_ops_io}, default=str)[:600])
     check("...but a real CPU-saturated cloud host is at cap, and a Mac on battery stays paused",
           nc_ops_sat["at_cap"] and not cap_ops_sat["has_headroom"] and nc_mac["paused"] and nc_mac["mode"] == "low_battery")
+    # #8344: homebase never pauses on low battery / weak charger, while a peer laptop with identical payload does.
+    hb_low_raw = {"cpus": 10, "p_cores": 8, "e_cores": 2, "load_1m": 4.0, "load_cap": 0.0, "cpu_busy_pct": 25.0,
+                  "cpu_idle_pct": 75.0, "cpu_cap_pct": 80.0, "has_battery": True, "on_battery": False,
+                  "not_charging": True, "battery_pct": 12, "mode": "low_battery", "paused": True}
+    nc_hb_low = bmod._normalize_host_load({**hb_low_raw, "is_homebase": True}, fallback_cpus=10)
+    cap_hb_low = bmod.evaluate_host_capacity("homebase", host_load=hb_low_raw, active_workers=2, disk_free_gb=80.0, is_local=True, overlord_active=True)
+    cap_lap_low = bmod.evaluate_host_capacity("peer-laptop", host_load=hb_low_raw, active_workers=0, disk_free_gb=80.0)
+    check("homebase never pauses on low battery (12%), while peer-laptop with identical state stays paused (#8344)",
+          nc_hb_low["mode"] == "full" and not nc_hb_low["paused"] and not nc_hb_low["not_charging"] and not nc_hb_low["at_cap"]
+          and cap_hb_low["eligible"] and cap_hb_low["has_headroom"] and cap_hb_low["free_worker_slots"] >= 1
+          and not cap_lap_low["eligible"],
+          json.dumps({"nc_hb": nc_hb_low, "cap_hb": cap_hb_low, "cap_lap": cap_lap_low}, default=str)[:600])
     check("derived at_cap on cloud ignores load_1m, while a Mac under memory pressure still honors it",
           (not nc_ops_nocap["at_cap"]) and nc_mac_nocap["at_cap"])
     nc_hl = {"simq_waiting": 3, "oldest_wait_sec": 75.5, "os": "linux", "cpus": 4}
@@ -8656,12 +8668,12 @@ sys.exit(0)
                   const keys = rows.map(r => r.dataset.ciMixKey);
                   const voc = rows.find(r => r.dataset.ciMixKey === 'voc');
                   const org = rows.find(r => r.dataset.ciMixKey === 'solo-org');
-                  const vocTakes = voc ? [...voc.querySelectorAll('.mix-take')].map(b => b.textContent.trim()) : [];
-                  const orgTakes = org ? [...org.querySelectorAll('.mix-take')].map(b => b.textContent.trim()) : [];
+                  const vocPlayer = voc ? (voc.querySelector('.ci-sentinel-player')?.textContent || '').trim() : '';
+                  const orgPlayer = org ? (org.querySelector('.ci-sentinel-player')?.textContent || '').trim() : '';
                   const leftBorders = rows.map(r => getComputedStyle(r).borderLeftWidth);
                   const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
                   const minTouch = rows.length ? Math.min(...[...rows[0].querySelectorAll('button')].map(b => b.getBoundingClientRect().height)) : 0;
-                  return JSON.stringify({ count: rows.length, keys, vocTakes, orgTakes, leftBorders, overflow, minTouch: Math.round(minTouch) });
+                  return JSON.stringify({ count: rows.length, keys, vocPlayer, orgPlayer, leftBorders, overflow, minTouch: Math.round(minTouch) });
                 })()"""
                 pe = subprocess.run(
                     [str(pageeval_bin), "-s", vp_size, f"{base_s}/#ci", js_probe],
@@ -8671,11 +8683,11 @@ sys.exit(0)
                 if isinstance(probe, str):
                     probe = json.loads(probe)
                 check(
-                    f"board.html/#ci renders all 4 laurens-cd sentinels inline + Mix/Solo/Residual on {vp_name} ({vp_size})",
+                    f"board.html/#ci renders all 4 laurens-cd sentinels inline + continuo.fm player slot on {vp_name} ({vp_size})",
                     probe.get("count") == 4
                     and probe.get("keys") == ["voc", "solo-org", "horn", "vln"]
-                    and probe.get("vocTakes") == ["Mix", "Solo", "Residual"]
-                    and probe.get("orgTakes") == []
+                    and bool(probe.get("vocPlayer"))
+                    and bool(probe.get("orgPlayer"))
                     and all(b == "0px" for b in (probe.get("leftBorders") or []))
                     and probe.get("overflow") is False
                     and (not is_mob or (probe.get("minTouch") or 0) >= 44),
@@ -9313,14 +9325,15 @@ def test_ci_slots(_copt_tmp_s):
               and len(sw_postfix["skipped_stale"]) >= 1,
               {"slots": slots_after_cancel, "postfix": {"rerun": sw_postfix.get("rerun_triggered"), "disp": sw_postfix["dispatched"], "stale": len(sw_postfix["skipped_stale"])}})
 
-        # Stage-scaled Mix CI phase timeouts (Stage C full-concert check/mix/deliver need larger budgets than 30s Stage A excerpts)
+        # Stage-scaled Mix CI phase timeouts (Stage C full-concert check/mix/deliver need larger budgets than 30s Stage A excerpts; #8362 >= 10h)
         check("Stage-scaled Mix CI phase timeouts expand for Stage B/C check, mix, and deliver",
               mci_opt._stage_phase_timeout("a", "check") == 300
               and mci_opt._stage_phase_timeout("b", "check") == 600
-              and mci_opt._stage_phase_timeout("c", "check") == 10800
+              and mci_opt._stage_phase_timeout("c", "check") == mci_opt.STAGE_C_TIMEOUT_S
+              and mci_opt.STAGE_C_TIMEOUT_S >= 36000
               and mci_opt._stage_phase_timeout("a", "mix") == 1800
-              and mci_opt._stage_phase_timeout("c", "mix") == 10800
-              and mci_opt._stage_phase_timeout("c", "deliver") == 10800,
+              and mci_opt._stage_phase_timeout("c", "mix") == mci_opt.STAGE_C_TIMEOUT_S
+              and mci_opt._stage_phase_timeout("c", "deliver") == mci_opt.STAGE_C_TIMEOUT_S,
               {s: {p: mci_opt._stage_phase_timeout(s, p) for p in ("mix", "check", "deliver")} for s in ("a", "b", "c")})
 
         # Stage C single-region inference: scopes single-piece sequences inside raw concert timelines, leaves multi-region/empty sequences whole

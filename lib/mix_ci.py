@@ -1533,8 +1533,8 @@ def _infer_single_region_stage_c(proj_path: Path | None, seq_name: str) -> str:
     return ""
 
 
-# A whole album re-separates and re-balances every song; 60 minutes stopped real albums mid-solve (#309).
-STAGE_C_TIMEOUT_S = 180 * 60
+# Whole-album Stage C mixes can run several hours; never abort a healthy album at 3h (#309, #8362).
+STAGE_C_TIMEOUT_S = 600 * 60
 
 
 def _stage_phase_timeout(stage: str, phase: str) -> int:

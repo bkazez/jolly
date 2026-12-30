@@ -3403,7 +3403,7 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                             sess = send_to_tmux_worker(str(payload.get("name") or ""), str(payload.get("text") or ""))
                             result = {"ok": True, "session": sess, "host": local_host()}
                         elif kind == "worker_spawn":
-                            if payload.get("overflow") and not is_cloud_compute_host(local_host()):
+                            if payload.get("overflow") and not is_cloud_compute_host(local_host()) and not _is_local_host("homebase"):
                                 live_hl = collect_simq_snapshot().get("host_load") or {}
                                 from laptop_policy import laptop_daytime_block_reason
                                 daytime_why = laptop_daytime_block_reason(live_hl) if not _is_local_host("homebase") else ""
@@ -3955,7 +3955,7 @@ def remind_worker_eta(
                 with contextlib.suppress(KeyError, ValueError, RuntimeError):
                     send_to_tmux_worker(
                         short,
-                        f'Quick ETA reminder (no rush, ignore if parked): when you resume work, please run `board worker eta "+Nm"` estimating the ENTIRE remaining job/order (not just the next step) so {NAME}\'s ETA list stays current.',
+                        f'Quick ETA reminder (no rush, ignore if parked): when you resume work, please run `board worker eta "+Nm"` estimating the ENTIRE remaining job/order (not just the next step) so {NAME}\'s ETA list stays current. An ETA is a forecast to update, never a reason to kill or abort a healthy running job (#8362).',
                     )
             method = "tmux_idle_and_hook"
         reminded.append({
@@ -6615,6 +6615,7 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
     # Linux cloud VMs (ops, ops-burst*): real CPU + memory only. Never load_1m (I/O wait inflates it)
     # and never battery/AC/user-presence heuristics (#293).
     is_cloud_src = str(src.get("os") or "").strip().lower() == "linux" or str(src.get("role") or "").strip().lower() == "cloud_worker"
+    is_hb_src = (not is_cloud_src) and (bool(src.get("is_homebase")) or str(src.get("role") or "").strip().lower() == "homebase")
     if is_cloud_src:
         src = {**src, "on_battery": False, "not_charging": False, "has_battery": False, "battery_pct": None,
                "user_active": False, "hid_idle_sec": None}
@@ -6641,7 +6642,7 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
     mem_p = int(src.get("memory_pressure") or 1)
     therm = max(10, min(100, int(src.get("thermal_speed_limit", 100))))
     on_batt = bool(src.get("on_battery", False))
-    not_chg = bool(src.get("not_charging", False)) and not on_batt
+    not_chg = False if is_hb_src else (bool(src.get("not_charging", False)) and not on_batt)
     bp_raw = src.get("battery_pct")
     battery_pct = max(0, min(100, int(bp_raw))) if isinstance(bp_raw, (int, float)) and not isinstance(bp_raw, bool) else None
     has_batt = bool(src.get("has_battery", False) or on_batt or not_chg or battery_pct is not None)
@@ -6654,7 +6655,7 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
     mode = str(src.get("mode") or "").strip().lower()
     reason = str(src.get("reason") or "").strip()
     if mode not in ("full", "quiet", "battery", "low_battery", "throttled"):
-        if has_batt and battery_pct is not None and battery_pct <= 20:
+        if not is_hb_src and has_batt and battery_pct is not None and battery_pct <= 20:
             mode, reason = "low_battery", f"low battery {battery_pct}%"
         elif mem_p >= 4:
             mode, reason = "throttled", "memory critical"
@@ -6662,9 +6663,9 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
             mode, reason = "throttled", "thermal throttle"
         elif mem_p >= 2:
             mode, reason = "throttled", "memory pressure"
-        elif on_batt:
+        elif not is_hb_src and on_batt:
             mode, reason = "battery", "on battery"
-        elif not_chg:
+        elif not is_hb_src and not_chg:
             mode, reason = "battery", "not charging"
         elif user_active:
             mode, reason = "quiet", "user active"
@@ -6672,7 +6673,11 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
             mode, reason = "full", ""
     if is_cloud_src and mode in ("battery", "low_battery", "quiet"):
         mode, reason = "full", ""
-    paused = bool(src.get("paused", False) or mode == "low_battery") and not is_cloud_src
+    if is_hb_src and mode in ("battery", "low_battery"):
+        mode, reason = "full", ""
+        if load_cap <= 0:
+            load_cap = base_cap
+    paused = bool(src.get("paused", False) or mode == "low_battery") and not is_cloud_src and not is_hb_src
     eff_cores = round(float(p_cores + 0.5 * (e_cores or 0)), 1) if p_cores else float(cpus)
     if isinstance(src.get("eff_cores"), (int, float)) and float(src["eff_cores"]) > 0:
         eff_cores = round(float(src["eff_cores"]), 1)
@@ -6703,7 +6708,7 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
     elif is_cloud_src:
         at_cap = cpu_busy_pct is not None and cpu_busy_pct >= cpu_cap_pct
     elif cpu_busy_pct is not None:
-        strict_rail = (mem_p >= 2 or therm < 95 or on_batt or load_1m >= load_hard_cap)
+        strict_rail = (mem_p >= 2 or therm < 95 or (on_batt and not is_hb_src) or load_1m >= load_hard_cap)
         at_cap = (cpu_busy_pct >= cpu_cap_pct) or (strict_rail and load_1m >= load_cap)
     else:
         at_cap = load_1m >= load_cap
@@ -6725,7 +6730,7 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
         util_pct = 100
     elif is_cloud_src:
         util_pct = max(0, int(round((cpu_busy_pct / cpu_cap_pct) * 100.0))) if (cpu_busy_pct is not None and cpu_cap_pct > 0) else 0
-    elif cpu_busy_pct is not None and cpu_cap_pct > 0 and mem_p < 2 and therm >= 95 and not on_batt and load_1m < load_hard_cap:
+    elif cpu_busy_pct is not None and cpu_cap_pct > 0 and mem_p < 2 and therm >= 95 and (is_hb_src or not on_batt) and load_1m < load_hard_cap:
         util_pct = max(0, int(round((cpu_busy_pct / cpu_cap_pct) * 100.0)))
     else:
         util_pct = int(round((load_1m / load_cap) * 100.0))
@@ -7788,8 +7793,9 @@ def evaluate_host_capacity(
     - Non-homebase laptops on battery / not-charging / low-battery are strictly ineligible (#5321).
     - Awake AC laptops reserve extra interactive CPU & worker headroom while Ben is active (#5612).
     """
-    hl = _normalize_host_load(host_load)
     is_homebase = host_name.strip().lower().startswith("homebase")
+    hl_input = {**(host_load if isinstance(host_load, dict) else {}), "is_homebase": True} if is_homebase else host_load
+    hl = _normalize_host_load(hl_input)
     is_cloud = (not is_homebase) and is_cloud_compute_host(host_name, hl)
     eff_cores = max(1.0, float(hl.get("eff_cores") or hl.get("cpus") or 4))
     on_batt = bool(hl.get("on_battery"))

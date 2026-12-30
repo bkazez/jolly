@@ -1012,15 +1012,17 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
 
     bp = info["battery_pct"]
     amp = info["instant_amperage_ma"]
+    # Homebase is an always-on server: never pause or battery-throttle work on homebase (#8344).
     net_discharging_ac = bool(
-        info["has_battery"] and not info["on_battery"]
+        not is_hb
+        and info["has_battery"] and not info["on_battery"]
         and amp is not None and amp <= NET_DISCHARGE_MA
         and (bp is None or bp < NOT_CHARGING_WARN_PCT)
     )
-    not_charging_eff = bool(info["not_charging"] or net_discharging_ac)
+    not_charging_eff = False if is_hb else bool(info["not_charging"] or net_discharging_ac)
     info["not_charging"] = not_charging_eff
-    low_battery = bool(info["has_battery"] and bp is not None and bp <= LOW_BATTERY_PCT)
-    battery_throttled = bool(info["on_battery"] or not_charging_eff)
+    low_battery = False if is_hb else bool(info["has_battery"] and bp is not None and bp <= LOW_BATTERY_PCT)
+    battery_throttled = False if is_hb else bool(info["on_battery"] or not_charging_eff)
     raw_user_active, user_factor = _user_active_factor(
         info["has_battery"], info["display_awake"], info["hid_idle_sec"], is_homebase=is_hb,
     )
@@ -1057,9 +1059,9 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
         mode, reason = "throttled", "thermal throttle"
     elif mem_p >= 2:
         mode, reason = "throttled", "memory pressure"
-    elif info["on_battery"]:
+    elif not is_hb and info["on_battery"]:
         mode, reason = "battery", "on battery"
-    elif not_charging_eff:
+    elif not is_hb and not_charging_eff:
         mode, reason = "battery", "draining on AC" if net_discharging_ac else "not charging"
     elif user_active:
         mode, reason = "quiet", "user active"
@@ -1076,7 +1078,7 @@ def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_co
     cpu_override_safe = bool(
         cpu_busy is not None
         and not low_battery
-        and not info["on_battery"]
+        and (is_hb or not info["on_battery"])
         and mem_p < 2
         and therm_lim >= THERM_THROTTLE_THRESHOLD
         and cur_load < load_hard_cap
@@ -1533,7 +1535,7 @@ def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_g
         strict_rail = (
             policy.get("memory_pressure", 1) >= 2
             or policy.get("thermal_speed_limit", 100) < THERM_THROTTLE_THRESHOLD
-            or policy.get("on_battery")
+            or (policy.get("on_battery") and not policy.get("is_homebase"))
             or policy.get("paused")
         )
         if strict_rail and load_1m + reserve >= effective_cap:
@@ -1550,7 +1552,7 @@ heavy_room = load_room
 def battery_pause_reason(job, policy, now=None):
     """Reason JOB is paused by laptop battery rails, or '' when allowed.
     Uses unaged base_priority so wait-time aging never bypasses battery protection."""
-    if policy.get("cloud"):
+    if policy.get("cloud") or policy.get("is_homebase"):
         return ""
     prio = base_priority(job, now=now) if isinstance(job, dict) else 0
     if policy["mode"] == "low_battery" and prio < PRIORITIES["urgent"]:
@@ -1824,7 +1826,7 @@ def run(argv):
     if os.environ.get("SIMQ") == "off" or os.environ.get("SIMQ_JOB") \
             or inside_held_slot(everyone, ancestors(os.getpid())):
         os.execvp(argv[0], argv)
-    if kind == "sim" and not cloud_linux() and on_battery(_run_probe(["pmset", "-g", "batt"]) or ""):
+    if kind == "sim" and not cloud_linux() and not HOST.lower().startswith("homebase") and on_battery(_run_probe(["pmset", "-g", "batt"]) or ""):
         sys.exit("simq: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\n"
                  "Push your branch and run it on homebase: ssh homebase '~/bin/simq run -- bash -c \"cd DIR && CMD\"'")
 

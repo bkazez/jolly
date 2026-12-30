@@ -208,21 +208,34 @@ with tempfile.TemporaryDirectory(prefix="simq-cap-unit-") as cap_tmp:
         check("homebase draining on a weak charger at 89% keeps full speed and still admits low-priority work",
               p_hb_60w["mode"] == "full"
               and simq.slot_available({"id": 16, "kind": "heavy", "priority": "low"}, run_old, 0, now=now_t, load_1m=12.0, cpu_idle_pct=50.0, disk_free_gb=100.0, hw=hw_hb_60w)[0])
-        # Weak AC charger at 66% with high macOS I/O load average (30 > 14) but idle CPU (25% < 70.2% scaled cap)
+        # Weak AC charger on a laptop at 66% with high macOS I/O load average (30 > 14) but idle CPU (25% < scaled cap)
         # must still admit normal & low-priority work, while blocking when real CPU hits scaled cap or battery < 35%.
-        hw_hb_66_drain = {**hw_homebase, "is_homebase": True, "battery_pct": 66, "instant_amperage_ma": -1201}
-        p_hb_66_idle = simq.hardware_load_policy(hw_hb_66_drain, load_1m=30.0, cpu_idle_pct=75.0)
-        p_hb_66_busy = simq.hardware_load_policy(hw_hb_66_drain, load_1m=30.0, cpu_idle_pct=25.0)
-        p_hb_66_hard = simq.hardware_load_policy(hw_hb_66_drain, load_1m=50.0, cpu_idle_pct=75.0)
-        hw_hb_30_drain = {**hw_homebase, "is_homebase": True, "battery_pct": 30, "instant_amperage_ma": -1201}
-        ok_hb66_norm, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=30.0, cpu_idle_pct=75.0, disk_free_gb=100.0, hw=hw_hb_66_drain)
-        ok_hb66_low, _ = simq.slot_available({"id": 17, "kind": "heavy", "priority": "low"}, run_old, 0, now=now_t, load_1m=30.0, cpu_idle_pct=75.0, disk_free_gb=100.0, hw=hw_hb_66_drain)
-        ok_hb66_busy, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=30.0, cpu_idle_pct=25.0, disk_free_gb=100.0, hw=hw_hb_66_drain)
-        ok_hb30_low, why_hb30_low = simq.slot_available({"id": 18, "kind": "heavy", "priority": "low"}, run_old, 0, now=now_t, load_1m=6.0, cpu_idle_pct=75.0, disk_free_gb=100.0, hw=hw_hb_30_drain)
-        check("weak AC charger (66%) uses scaled real CPU cap instead of stalling on I/O load_1m, while still blocking over CPU cap / hard load / low charge (<35%)",
-              not p_hb_66_idle["at_cap"] and p_hb_66_busy["at_cap"] and p_hb_66_hard["at_cap"]
-              and ok_hb66_norm and ok_hb66_low and not ok_hb66_busy
-              and not ok_hb30_low and "paused" in why_hb30_low)
+        hw_lap_66_drain = {**hw_laptop_idle, "on_battery": False, "battery_pct": 66, "instant_amperage_ma": -1201}
+        p_lap_66_idle = simq.hardware_load_policy(hw_lap_66_drain, load_1m=30.0, cpu_idle_pct=75.0)
+        p_lap_66_busy = simq.hardware_load_policy(hw_lap_66_drain, load_1m=30.0, cpu_idle_pct=20.0)
+        p_lap_66_hard = simq.hardware_load_policy(hw_lap_66_drain, load_1m=90.0, cpu_idle_pct=75.0)
+        hw_lap_30_drain = {**hw_laptop_idle, "on_battery": False, "battery_pct": 30, "instant_amperage_ma": -1201}
+        ok_lap66_norm, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=30.0, cpu_idle_pct=75.0, disk_free_gb=100.0, hw=hw_lap_66_drain)
+        ok_lap66_low, _ = simq.slot_available({"id": 17, "kind": "heavy", "priority": "low"}, run_old, 0, now=now_t, load_1m=30.0, cpu_idle_pct=75.0, disk_free_gb=100.0, hw=hw_lap_66_drain)
+        ok_lap66_busy, _ = simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=30.0, cpu_idle_pct=20.0, disk_free_gb=100.0, hw=hw_lap_66_drain)
+        ok_lap30_low, why_lap30_low = simq.slot_available({"id": 18, "kind": "heavy", "priority": "low"}, run_old, 0, now=now_t, load_1m=6.0, cpu_idle_pct=75.0, disk_free_gb=100.0, hw=hw_lap_30_drain)
+        check("laptop weak AC charger (66%) uses scaled real CPU cap instead of stalling on I/O load_1m, while still blocking over CPU cap / hard load / low charge (<35%)",
+              not p_lap_66_idle["at_cap"] and p_lap_66_busy["at_cap"] and p_lap_66_hard["at_cap"]
+              and ok_lap66_norm and ok_lap66_low and not ok_lap66_busy
+              and not ok_lap30_low and "paused" in why_lap30_low)
+        # #8344: Homebase NEVER pauses or throttles work for battery, weak charger, or low charge (bidirectional vs laptop).
+        hw_hb_low_12 = {**hw_homebase, "is_homebase": True, "on_battery": False, "battery_pct": 12, "not_charging": True, "instant_amperage_ma": -1500}
+        hw_hb_batt_5 = {**hw_homebase, "is_homebase": True, "on_battery": True, "battery_pct": 5}
+        p_hb_low12 = simq.hardware_load_policy(hw_hb_low_12, load_1m=4.0, cpu_idle_pct=70.0)
+        p_hb_batt5 = simq.hardware_load_policy(hw_hb_batt_5, load_1m=4.0, cpu_idle_pct=70.0)
+        ok_hb12_norm, _ = simq.slot_available(heavy_job, [], 0, now=now_t, load_1m=4.0, cpu_idle_pct=70.0, disk_free_gb=100.0, hw=hw_hb_low_12)
+        ok_hb12_low, _ = simq.slot_available({"id": 19, "kind": "heavy", "priority": "low"}, [], 0, now=now_t, load_1m=4.0, cpu_idle_pct=70.0, disk_free_gb=100.0, hw=hw_hb_low_12)
+        ok_hb5_low, _ = simq.slot_available({"id": 20, "kind": "heavy", "priority": "low"}, [], 0, now=now_t, load_1m=4.0, cpu_idle_pct=70.0, disk_free_gb=100.0, hw=hw_hb_batt_5)
+        check("homebase NEVER pauses or throttles work on low battery (12% weak AC or 5% battery) for normal or low priority (#8344)",
+              p_hb_low12["mode"] == "full" and not p_hb_low12["paused"] and p_hb_low12["load_cap"] == p_hb_60w["load_cap"]
+              and p_hb_batt5["mode"] == "full" and not p_hb_batt5["paused"] and p_hb_batt5["load_cap"] == p_hb_60w["load_cap"]
+              and simq.battery_pause_reason({"id": 19, "priority": "low"}, p_hb_low12) == ""
+              and ok_hb12_norm and ok_hb12_low and ok_hb5_low)
         ramp = [simq.hardware_load_policy({**hw_laptop_ac_drain, "battery_pct": b}, load_1m=4.0)["load_cap"] for b in (75, 74, 55, 42, 21, 20)]
         check("weak-charger budget falls steadily from full at 75% to a quarter just above 20%, then stops at 20%",
               ramp == sorted(ramp, reverse=True) and ramp[0] == 28.0 and ramp[1] > 27.0 and 7.0 <= ramp[4] < 7.5 and ramp[5] == 0.0)
