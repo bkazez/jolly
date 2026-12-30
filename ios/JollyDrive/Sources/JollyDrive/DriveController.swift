@@ -4,21 +4,18 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Reusable hands-free Driving Mode state machine for both **Full Jolly Mode**
-/// (all `for-ben` board items with full-duplex barge-in + blind gain-matched
-/// audio mixes) and **Mixes-Only Car Mode**.
+/// Hands-free Driving Mode state machine for both **Full Jolly** (all board items +
+/// replies + LUFS-normalized mixes + Talk to Overlord) and **Mixes Only**.
 ///
-/// Audio quality & podcast coexistence guarantees:
-/// 1. **Idle (`.waiting`)**: `AVAudioSession` is deactivated with
-///    `.notifyOthersOnDeactivation` so Apple Podcasts / Overcast / Spotify play
-///    at full volume untouched (and backgrounded idle uses `.mixWithOthers`
-///    silent keepalive without claiming Now Playing).
-/// 2. **Music clips (Option A / B / single mix)**: Always activates exclusive
-///    `.playback` / `.default` (full-fidelity stereo A2DP / CarPlay — NEVER
-///    16 kHz mono Bluetooth HFP SCO!).
-/// 3. **Jolly text items & spoken feedback**: Switches to `.playAndRecord` /
-///    `.voiceChat` (hardware AEC) for true full-duplex barge-in while reading
-///    text updates and capturing voice verdicts/replies.
+/// Audio & podcast coexistence guarantees:
+/// 1. **TTS & Music clips**: ALWAYS use exclusive `.playback` / `.default` (pauses
+///    podcasts reliably even from background, full-fidelity stereo A2DP for music,
+///    calm quiet TTS volume, calm beat before audio or mic).
+/// 2. **Voice capture (Whisper STT)**: ONLY activates `.playAndRecord` in the foreground
+///    STRICTLY AFTER TTS/music finishes, with 3.8s trailing pause tolerance.
+/// 3. **Idle (`.waiting`)**: stops all engines cleanly, retries `setActive(false, options:
+///    [.notifyOthersOnDeactivation])` until confirmed, and waits `>= 3.5s` before any
+///    background `.mixWithOthers` keepalive so podcasts auto-resume reliably.
 @MainActor
 public final class DriveController: ObservableObject {
 
@@ -26,7 +23,18 @@ public final class DriveController: ObservableObject {
         public var pollIntervalSeconds: Double = 12.0
         public var playFullThresholdSeconds: Double = 45.0
         public var maxClipSeconds: Double = 35.0
-        public var backgroundKeepaliveDelaySeconds: Double = 1.2
+        /// Must be >= 3.5s after confirmed deactivation so CarPlay/Bluetooth A2DP podcast
+        /// auto-resume completes cleanly before `.mixWithOthers` keepalive starts (#7876).
+        public var backgroundKeepaliveDelaySeconds: Double = 4.0
+        /// Calm silence after intro TTS before playing music or opening the mic (#7654, #7802).
+        public var calmBeatSeconds: Double = 0.85
+        /// Shorter calm beat after "Option A." / "Option B." or between music end and question.
+        public var optionBeatSeconds: Double = 0.45
+        /// Trailing pause tolerance after speech before sending to Whisper (#7858, #7860).
+        public var trailingSilenceSeconds: Double = 3.8
+        public var initialListenTimeoutSeconds: Double = 10.0
+        public var fyiListenTimeoutSeconds: Double = 4.5
+        public var maxUtteranceSeconds: Double = 45.0
         public var playbackPollIntervalSeconds: Double = 0.1
         public var managesIdleTimer: Bool = true
         public var defaultScope: DriveModeScope = .fullJolly
@@ -38,6 +46,7 @@ public final class DriveController: ObservableObject {
         case pick(String)
         case approve
         case dismiss
+        case reply
         case replay
         case skip
         case stop
@@ -46,11 +55,13 @@ public final class DriveController: ObservableObject {
     @Published public private(set) var state: DriveModeState = .inactive
     @Published public private(set) var isActive: Bool = false
     @Published public var scope: DriveModeScope
+    @Published public private(set) var alwaysListenWakeMode: Bool = false
     @Published public private(set) var activeLabels: [String] = []
     @Published public private(set) var isSingleTrackReview: Bool = false
     @Published public private(set) var isTextBriefReview: Bool = false
     @Published public private(set) var activeHighlightLabel: String? = nil
     @Published public private(set) var tapOnlyMode: Bool = false
+    @Published public private(set) var isMicRecording: Bool = false
     @Published public private(set) var pendingQueueCount: Int = 0
     @Published public private(set) var lastError: String? = nil
 
@@ -64,14 +75,26 @@ public final class DriveController: ObservableObject {
 
     private var runTask: Task<Void, Never>?
     private var pollSleepTask: Task<Void, Never>?
+    private var keepaliveDelayTask: Task<Void, Never>?
     private var immediatePollSignal: CheckedContinuation<Void, Never>?
     private var manualActionWaiter: CheckedContinuation<ManualAction, Never>?
     private var pendingManualAction: ManualAction?
+    private var pendingTalkToOverlord = false
+    private var cancelComposeRequested = false
     private var isInBackground = false
+    private var lastDeactivatedAt: ContinuousClock.Instant?
 
-    /// Maps `item.id` -> `revisionSignature` so answered, dismissed, or skipped
-    /// items never re-interrupt while fresh revisions do.
+    /// Maps `item.id` -> `revisionSignature` for answered, dismissed, or explicitly skipped items.
     private var handledSignatures: [String: String] = [:]
+    /// In-flight resolution keys (`item.id|revisionSignature`) preventing duplicate submissions (#7958).
+    private var inFlightResolutionKeys: Set<String> = []
+    /// Items whose TTS failed to play audibly (e.g. blocked in background) — auto-played on foreground (#7902).
+    private var deferredUnreadSignatures: [String: String] = [:]
+    /// Non-FYI items read aloud while backgrounded (mic could not open) — surfaced immediately on foreground.
+    private var backgroundAnnouncedSignatures: [String: String] = [:]
+    /// Items that were already read audibly in background (with revision signature + timestamp),
+    /// so switching to foreground quickly opens listening directly without double-reading.
+    private var alreadyReadInBackground: [String: (signature: String, at: ContinuousClock.Instant)] = [:]
 
     public init(audioSession: DriveAudioSessionControlling,
                 speech: DriveSpeechSynthesizing,
@@ -103,6 +126,13 @@ public final class DriveController: ObservableObject {
         self.lastError = nil
         self.tapOnlyMode = false
         self.pendingManualAction = nil
+        self.pendingTalkToOverlord = false
+        self.cancelComposeRequested = false
+        self.deferredUnreadSignatures.removeAll()
+        self.backgroundAnnouncedSignatures.removeAll()
+        self.alreadyReadInBackground.removeAll()
+        self.inFlightResolutionKeys.removeAll()
+        self.isMicRecording = false
         self.isActive = true
         self.state = .requestingPermissions
 
@@ -122,6 +152,7 @@ public final class DriveController: ObservableObject {
     public func continueWithTapButtonsOnly() {
         guard isActive else { return }
         tapOnlyMode = true
+        alwaysListenWakeMode = false
         lastError = nil
         runTask?.cancel()
         runTask = Task { [weak self] in
@@ -135,6 +166,42 @@ public final class DriveController: ObservableObject {
         triggerImmediatePollIfActive()
     }
 
+    public func setAlwaysListenWakeMode(_ enabled: Bool) {
+        let next = enabled && !tapOnlyMode
+        guard alwaysListenWakeMode != next else { return }
+        alwaysListenWakeMode = next
+        if !alwaysListenWakeMode {
+            recognizer.stopListening()
+            if isActive && !state.isReviewingItem && !state.isComposingToOverlord {
+                audioSession.deactivateAndNotifyOthersSync()
+            }
+        }
+        triggerImmediatePollIfActive()
+    }
+
+    /// One-tap push-to-talk to initiate a new message to Overlord in `#agent-ops` (#7920).
+    public func startTalkToOverlord() {
+        guard isActive, !state.isReviewingItem, !state.isComposingToOverlord else { return }
+        pendingTalkToOverlord = true
+        cancelComposeRequested = false
+        recognizer.stopListening()
+        triggerImmediatePollIfActive()
+    }
+
+    /// Finish recording early and send captured speech to Whisper right away.
+    public func tapSendNow() {
+        guard isActive else { return }
+        recognizer.finishEarlyAndTranscribe()
+    }
+
+    /// Abort composing a new message to Overlord and resume podcast.
+    public func tapCancelCompose() {
+        guard isActive, state.isComposingToOverlord else { return }
+        cancelComposeRequested = true
+        pendingTalkToOverlord = false
+        recognizer.stopListening()
+    }
+
     public func stop() {
         guard isActive || state != .inactive else { return }
         isActive = false
@@ -142,6 +209,8 @@ public final class DriveController: ObservableObject {
         runTask = nil
         pollSleepTask?.cancel()
         pollSleepTask = nil
+        keepaliveDelayTask?.cancel()
+        keepaliveDelayTask = nil
 
         let pollWaiter = immediatePollSignal
         immediatePollSignal = nil
@@ -151,11 +220,13 @@ public final class DriveController: ObservableObject {
         manualActionWaiter = nil
         actionWaiter?.resume(returning: .stop)
         pendingManualAction = nil
+        pendingTalkToOverlord = false
+        cancelComposeRequested = false
 
         speech.stopSpeaking()
         recognizer.stopListening()
         playback?.stopPlayback()
-        audioSession.deactivateAndNotifyOthers()
+        audioSession.deactivateAndNotifyOthersSync()
         onActivateChange?(false)
 
         #if os(iOS)
@@ -167,22 +238,41 @@ public final class DriveController: ObservableObject {
         activeLabels = []
         isSingleTrackReview = false
         isTextBriefReview = false
+        isMicRecording = false
         activeHighlightLabel = nil
         pendingQueueCount = 0
         state = .inactive
     }
 
     public func handleScenePhase(_ phase: ScenePhase) {
+        let wasBackground = isInBackground
         isInBackground = (phase == .background)
         guard isActive else { return }
         switch phase {
         case .background:
+            // Never keep mic hot while moving into background.
+            if alwaysListenWakeMode && (state == .waiting || isSentState(state)) {
+                recognizer.stopListening()
+            }
             if state == .waiting || isSentState(state) {
-                audioSession.startBackgroundKeepalive()
+                scheduleBackgroundKeepaliveRespectingResumeDelay()
             }
         case .active:
-            if state == .waiting || isSentState(state) {
-                audioSession.deactivateAndNotifyOthers()
+            keepaliveDelayTask?.cancel()
+            keepaliveDelayTask = nil
+            audioSession.endBackgroundTransitionAssertion()
+            #if os(iOS)
+            if config.managesIdleTimer {
+                UIApplication.shared.isIdleTimerDisabled = true
+            }
+            #endif
+            // Auto-play any unread deferred items (or items awaiting foreground reply)
+            // the instant Ben switches into the app instead of forcing Repeat (#7902).
+            let hadDeferred = !deferredUnreadSignatures.isEmpty || !backgroundAnnouncedSignatures.isEmpty
+            deferredUnreadSignatures.removeAll()
+            backgroundAnnouncedSignatures.removeAll()
+            if wasBackground && (state == .waiting || isSentState(state)) && !hadDeferred && !alwaysListenWakeMode {
+                audioSession.deactivateAndNotifyOthersSync()
             }
             triggerImmediatePollIfActive()
         case .inactive:
@@ -216,6 +306,11 @@ public final class DriveController: ObservableObject {
     public func tapDismiss() {
         guard isActive, state.isReviewingItem else { return }
         deliverManualAction(.dismiss)
+    }
+
+    public func tapReply() {
+        guard isActive, state.isReviewingItem else { return }
+        deliverManualAction(.reply)
     }
 
     public func tapReplay() {
@@ -261,7 +356,7 @@ public final class DriveController: ObservableObject {
                 await runMainLoop()
             } else {
                 state = .permissionDenied(message)
-                audioSession.deactivateAndNotifyOthers()
+                _ = await audioSession.deactivateAndNotifyOthers()
             }
         }
     }
@@ -276,9 +371,9 @@ public final class DriveController: ObservableObject {
             state = .waiting
             if (try? audioSession.activateForHighFidelityMusic()) != nil {
                 let intro = scope == .fullJolly
-                    ? "Jolly driving mode on. I'll interrupt when something needs you."
-                    : "Driving mode on. I'll interrupt when a new mix is ready."
-                await speech.speak(intro)
+                    ? "Jolly driving mode on."
+                    : "Driving mode on."
+                _ = await speech.speak(intro)
             }
             await releaseAudioForIdle()
         } else {
@@ -286,8 +381,25 @@ public final class DriveController: ObservableObject {
         }
 
         while isActive && !Task.isCancelled {
-            await sleepUntilNextPoll()
-            guard isActive && !Task.isCancelled else { break }
+            if pendingTalkToOverlord {
+                pendingTalkToOverlord = false
+                await runTalkToOverlord()
+                continue
+            }
+
+            if alwaysListenWakeMode && !isInBackground && !tapOnlyMode {
+                await runAlwaysListenStep()
+                guard isActive && !Task.isCancelled else { break }
+            } else {
+                await sleepUntilNextPoll()
+                guard isActive && !Task.isCancelled else { break }
+            }
+
+            if pendingTalkToOverlord {
+                pendingTalkToOverlord = false
+                await runTalkToOverlord()
+                continue
+            }
 
             let nextItems = await fetchUnhandledItems()
             guard isActive && !Task.isCancelled else { break }
@@ -305,6 +417,8 @@ public final class DriveController: ObservableObject {
             lastError = nil
             let unhandled = items.filter { item in
                 handledSignatures[item.id] != item.revisionSignature
+                    && deferredUnreadSignatures[item.id] != item.revisionSignature
+                    && backgroundAnnouncedSignatures[item.id] != item.revisionSignature
             }
             let ordered = unhandled.sorted { a, b in
                 if a.priorityRank != b.priorityRank { return a.priorityRank < b.priorityRank }
@@ -322,10 +436,11 @@ public final class DriveController: ObservableObject {
     private func processBatch(_ initial: [DriveItem], announceWaitingCount: Bool) async {
         var queue = initial
         var announcedIntro = false
+        var audioItemsReviewed = 0
 
         while isActive && !Task.isCancelled && !queue.isEmpty {
             let first = queue[0]
-            if announceWaitingCount && !announcedIntro {
+            if announceWaitingCount && !announcedIntro && (queue.count > 1 || first.isAudioItem) {
                 announcedIntro = true
                 let count = queue.count
                 let noun: String
@@ -335,15 +450,23 @@ public final class DriveController: ObservableObject {
                     noun = count == 1 ? "item" : "items"
                 }
                 let phrase = "\(count) \(noun) waiting."
-                try? audioSession.activateForHighFidelityMusic()
-                state = .announcing(itemTitle: first.title, detail: phrase, isAudio: first.isAudioItem)
-                await speech.speak(phrase)
+                if (try? audioSession.activateForHighFidelityMusic()) != nil {
+                    state = .announcing(itemTitle: first.title, detail: phrase, isAudio: first.isAudioItem)
+                    let spoke = await speech.speak(phrase)
+                    if spoke {
+                        await sleepCalmBeat(config.optionBeatSeconds)
+                    }
+                }
                 guard isActive && !Task.isCancelled else { break }
             }
 
             let item = queue.removeFirst()
             pendingQueueCount = queue.count + 1
-            let shouldContinue = await reviewItem(item)
+            let isAudioSeries = item.isAudioItem && audioItemsReviewed > 0
+            let shouldContinue = await reviewItem(item, isAudioSeriesContinuation: isAudioSeries)
+            if item.isAudioItem && deferredUnreadSignatures[item.id] == nil {
+                audioItemsReviewed += 1
+            }
             guard shouldContinue && isActive && !Task.isCancelled else { break }
 
             if queue.isEmpty {
@@ -355,6 +478,7 @@ public final class DriveController: ObservableObject {
         activeLabels = []
         isSingleTrackReview = false
         isTextBriefReview = false
+        isMicRecording = false
         activeHighlightLabel = nil
 
         if isActive && !Task.isCancelled {
@@ -363,229 +487,467 @@ public final class DriveController: ObservableObject {
     }
 
     private func releaseAudioForIdle() async {
+        keepaliveDelayTask?.cancel()
+        keepaliveDelayTask = nil
         speech.stopSpeaking()
         recognizer.stopListening()
         playback?.stopPlayback()
-        audioSession.deactivateAndNotifyOthers()
+        _ = await audioSession.deactivateAndNotifyOthers()
+        lastDeactivatedAt = ContinuousClock.now
+
         if !isSentState(state) {
             state = .waiting
         } else {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard let self, self.isActive, self.isSentState(self.state) else { return }
                 self.state = .waiting
             }
         }
+
         if isInBackground && isActive {
-            let ns = UInt64(max(0, config.backgroundKeepaliveDelaySeconds) * 1_000_000_000)
-            if ns > 0 { try? await Task.sleep(nanoseconds: ns) }
+            scheduleBackgroundKeepaliveRespectingResumeDelay()
+        }
+    }
+
+    private func scheduleBackgroundKeepaliveRespectingResumeDelay() {
+        keepaliveDelayTask?.cancel()
+        let requiredDelay = max(0, config.backgroundKeepaliveDelaySeconds)
+        let elapsedSinceDeact: Double
+        if let lastDeactivatedAt {
+            let dur = ContinuousClock.now - lastDeactivatedAt
+            elapsedSinceDeact = Double(dur.components.seconds) + Double(dur.components.attoseconds) / 1e18
+        } else {
+            elapsedSinceDeact = requiredDelay
+        }
+        let remaining = max(0, requiredDelay - elapsedSinceDeact)
+        if remaining <= 0 {
             if isInBackground && isActive && (state == .waiting || isSentState(state)) {
                 audioSession.startBackgroundKeepalive()
             }
+            return
+        }
+        // Hold an OS background task assertion across the 3.5-4.0s deactivation-to-keepalive gap
+        // so display sleep / screen lock cannot suspend the process before keepalive starts (#7992)!
+        audioSession.beginBackgroundTransitionAssertion()
+        keepaliveDelayTask = Task { @MainActor [weak self] in
+            let ns = UInt64(remaining * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard let self, !Task.isCancelled else {
+                self?.audioSession.endBackgroundTransitionAssertion()
+                return
+            }
+            if self.isInBackground && self.isActive && (self.state == .waiting || self.isSentState(self.state)) {
+                self.audioSession.startBackgroundKeepalive()
+            } else {
+                self.audioSession.endBackgroundTransitionAssertion()
+            }
+        }
+    }
+
+    // MARK: - Talk to Overlord & Always-Listening Wake Mode (#7920)
+
+    private func runTalkToOverlord() async {
+        guard isActive && !Task.isCancelled else { return }
+        cancelComposeRequested = false
+        activeLabels = []
+        isSingleTrackReview = false
+        isTextBriefReview = false
+        isMicRecording = false
+        activeHighlightLabel = nil
+        lastError = nil
+
+        if tapOnlyMode {
+            lastError = "Microphone permission is required to talk to Overlord."
+            return
+        }
+
+        // Pause podcast cleanly in `.playback` with a soft ready chime (no robotic "Go ahead.", #7972).
+        if (try? audioSession.activateForHighFidelityMusic()) != nil {
+            state = .composingToOverlord(liveTranscript: "")
+            await speech.playSoftChime(.ready)
+            guard isActive && !Task.isCancelled && !cancelComposeRequested else {
+                await releaseAudioForIdle()
+                return
+            }
+        }
+
+        do {
+            try audioSession.activateForVoiceCapture()
+        } catch {
+            lastError = "Microphone unavailable."
+            await releaseAudioForIdle()
+            return
+        }
+
+        state = .composingToOverlord(liveTranscript: "Listening…")
+        isMicRecording = true
+        let result = await recognizer.listen(
+            initialTimeoutSeconds: config.initialListenTimeoutSeconds,
+            trailingSilenceSeconds: config.trailingSilenceSeconds,
+            maxDurationSeconds: config.maxUtteranceSeconds,
+            onStatus: { [weak self] status in
+                guard let self, self.isActive, case .composingToOverlord = self.state else { return }
+                self.state = .composingToOverlord(liveTranscript: status)
+            }
+        )
+        isMicRecording = false
+
+        guard isActive && !Task.isCancelled else { return }
+        if cancelComposeRequested {
+            cancelComposeRequested = false
+            await releaseAudioForIdle()
+            return
+        }
+
+        switch result {
+        case .transcript(let text):
+            let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else {
+                await releaseAudioForIdle()
+                return
+            }
+            let parsed = DriveCommandParser.parse(clean, availableLabels: [], isBlindComparison: false, isTextBrief: true)
+            if case .stopDrivingMode = parsed {
+                try? audioSession.activateForHighFidelityMusic()
+                _ = await speech.speak("Ending driving mode.")
+                stop()
+                return
+            }
+            await submitMessageToOverlord(clean)
+
+        case .noSpeech, .cancelled:
+            break
+
+        case .error(let msg):
+            lastError = msg
+            try? audioSession.activateForHighFidelityMusic()
+            _ = await speech.speak("Couldn't reach Whisper.")
+        }
+
+        await releaseAudioForIdle()
+    }
+
+    private func runAlwaysListenStep() async {
+        guard isActive && !Task.isCancelled && alwaysListenWakeMode && !isInBackground && !tapOnlyMode else { return }
+
+        do {
+            try audioSession.activateForVoiceCapture()
+        } catch {
+            // Fall back to regular poll sleep if mic cannot open right now.
+            await sleepUntilNextPoll()
+            return
+        }
+
+        state = .waiting
+        isMicRecording = true
+        let result = await recognizer.listen(
+            initialTimeoutSeconds: config.pollIntervalSeconds,
+            trailingSilenceSeconds: config.trailingSilenceSeconds,
+            maxDurationSeconds: config.maxUtteranceSeconds,
+            onStatus: { [weak self] status in
+                guard let self, self.isActive, !self.state.isReviewingItem else { return }
+                if status == "Speaking…" || status == "Finishing…" || status == "Transcribing…" {
+                    self.state = .composingToOverlord(liveTranscript: status)
+                }
+            }
+        )
+        isMicRecording = false
+
+        guard isActive && !Task.isCancelled else { return }
+        if !alwaysListenWakeMode && !pendingTalkToOverlord {
+            await releaseAudioForIdle()
+            return
+        }
+        if pendingTalkToOverlord || cancelComposeRequested {
+            cancelComposeRequested = false
+            return
+        }
+
+        switch result {
+        case .transcript(let text):
+            let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, !DriveCommandParser.isLikelyWakeHallucination(clean) else {
+                state = .waiting
+                return
+            }
+            let parsed = DriveCommandParser.parse(clean, availableLabels: [], isBlindComparison: false, isTextBrief: true)
+            if case .stopDrivingMode = parsed {
+                try? audioSession.activateForHighFidelityMusic()
+                _ = await speech.speak("Ending driving mode.")
+                stop()
+                return
+            }
+            await submitMessageToOverlord(clean)
+            if !alwaysListenWakeMode || isInBackground {
+                await releaseAudioForIdle()
+            } else {
+                state = .waiting
+            }
+
+        case .noSpeech, .cancelled:
+            if case .composingToOverlord = state {
+                state = .waiting
+            }
+
+        case .error(let msg):
+            lastError = msg
+            state = .waiting
+            await sleepUntilNextPoll()
+        }
+    }
+
+    private func submitMessageToOverlord(_ body: String) async {
+        guard let provider else { return }
+        state = .submitting(itemTitle: "Overlord", summary: "Sending…")
+        do {
+            try await provider.postMessageToOverlord(body)
+            state = .sent(itemTitle: "Overlord", summary: "Sent")
+            try? audioSession.activateForHighFidelityMusic()
+            await speech.playSoftChime(.sent)
+        } catch {
+            lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            try? audioSession.activateForHighFidelityMusic()
+            _ = await speech.speak("Could not send that.")
         }
     }
 
     // MARK: - Dispatch by Item Kind
 
-    private func reviewItem(_ item: DriveItem) async -> Bool {
+    private func reviewItem(_ item: DriveItem, isAudioSeriesContinuation: Bool) async -> Bool {
         switch item.kind {
         case .blindComparison(let groups, let cueSeconds):
             guard !groups.isEmpty else {
                 handledSignatures[item.id] = item.revisionSignature
                 return true
             }
-            return await reviewComparisonItem(item, groups: groups, cueSeconds: cueSeconds)
+            return await reviewComparisonItem(
+                item,
+                groups: groups,
+                cueSeconds: cueSeconds,
+                isSeriesContinuation: isAudioSeriesContinuation
+            )
 
         case .singleAudio(let track, _, let cueSeconds):
-            return await reviewSingleAudioItem(item, track: track, cueSeconds: cueSeconds)
+            return await reviewSingleAudioItem(
+                item,
+                track: track,
+                cueSeconds: cueSeconds,
+                isSeriesContinuation: isAudioSeriesContinuation
+            )
 
-        case .textBrief(let sender, let channel, let body, _):
-            return await reviewTextBriefItem(item, sender: sender, channel: channel, body: body)
+        case .textBrief(let sender, let channel, let body, _, let isFYI):
+            return await reviewTextBriefItem(item, sender: sender, channel: channel, body: body, isFYI: isFYI)
         }
     }
 
-    // MARK: - Full-Duplex Barge-In for Jolly Text Items
+    // MARK: - Jolly Text Briefs & Replies (Exclusive .playback TTS -> Beat -> Foreground Whisper STT)
 
     private func reviewTextBriefItem(_ item: DriveItem,
                                      sender: String?,
                                      channel: String?,
-                                     body: String) async -> Bool {
+                                     body: String,
+                                     isFYI: Bool) async -> Bool {
         activeLabels = []
         isSingleTrackReview = false
         isTextBriefReview = true
         activeHighlightLabel = nil
         pendingManualAction = nil
 
-        let readoutPrefix: String
-        if let sender, !sender.isEmpty {
-            readoutPrefix = "From \(sender). "
-        } else if let channel, !channel.isEmpty {
-            readoutPrefix = "In \(channel). "
-        } else {
-            readoutPrefix = ""
+        // Speak directly like a real person talking — drop robotic "Message from Overlord" / "From Overlord" prefixes (#7972).
+        let fullReadout = body
+        var skipInitialRead = false
+        if let prev = alreadyReadInBackground.removeValue(forKey: item.id),
+           prev.signature == item.revisionSignature {
+            let age = ContinuousClock.now - prev.at
+            if age < .seconds(45) {
+                skipInitialRead = true
+            }
         }
-        let fullReadout = "\(readoutPrefix)\(body)"
-        let contextual = [
-            "Skip", "Next", "Dismiss", "Archive", "Done", "Repeat", "Read again",
-            "Yes", "No", "Approved", "Sounds good", "Send it", "Go ahead",
-            "Exit driving mode", "Stop driving mode"
-        ]
 
-        var retries = 0
         while isActive && !Task.isCancelled {
-            state = .readingBrief(itemTitle: item.title, sender: sender, bodyPreview: body, liveTranscript: "")
+            if !skipInitialRead {
+                state = .readingBrief(itemTitle: item.title, sender: sender, bodyPreview: body, liveTranscript: "")
 
-            if tapOnlyMode {
-                try? audioSession.activateForHighFidelityMusic()
-                await speech.speak(fullReadout)
+                // ALWAYS interrupt podcasts with exclusive `.playback` (NEVER `.playAndRecord`
+                // while speaking or in background, #7902, #7802).
+                let activated = (try? audioSession.activateForHighFidelityMusic()) != nil
+                let playedAudibly = activated ? await speech.speak(fullReadout) : false
+
                 if let action = consumePendingManualAction() {
                     switch await handleTextManualAction(action, item: item) {
                     case .done: return true
-                    case .replay: continue
+                    case .replay: skipInitialRead = false; continue
+                    case .replyNow: skipInitialRead = true; continue
                     case .stopAll: return false
                     }
                 }
+
+                guard isActive && !Task.isCancelled else { return false }
+
+                // If TTS did not play audibly (e.g. iOS blocked background audio), NEVER mark spoken
+                // or sit silently in `.listening` — defer so foreground plays it automatically (#7902)!
+                if !playedAudibly {
+                    deferredUnreadSignatures[item.id] = item.revisionSignature
+                    return true
+                }
+
+                await sleepCalmBeat(min(config.calmBeatSeconds, 0.25))
+                guard isActive && !Task.isCancelled else { return false }
+                if let action = consumePendingManualAction() {
+                    switch await handleTextManualAction(action, item: item) {
+                    case .done: return true
+                    case .replay: skipInitialRead = false; continue
+                    case .replyNow: skipInitialRead = true; continue
+                    case .stopAll: return false
+                    }
+                }
+            }
+            skipInitialRead = false
+
+            // Background rule (#7902): NEVER launch `.playAndRecord` / microphone capture in background!
+            if isInBackground {
+                if isFYI {
+                    await markFYIHearSilently(item: item)
+                    return true
+                }
+                _ = await speech.speak("Open Continuo to reply.")
+                backgroundAnnouncedSignatures[item.id] = item.revisionSignature
+                alreadyReadInBackground[item.id] = (item.revisionSignature, ContinuousClock.now)
+                return true
+            }
+
+            if tapOnlyMode {
                 state = .listening(itemTitle: item.title, labels: [], isAudio: false, liveTranscript: "")
                 let action = await waitForManualAction()
                 switch await handleTextManualAction(action, item: item) {
                 case .done: return true
                 case .replay: continue
+                case .replyNow: skipInitialRead = true; continue
                 case .stopAll: return false
                 }
             }
 
-            // Full-duplex `.playAndRecord` + `.voiceChat` (hardware AEC) so Ben can
-            // interrupt TTS mid-sentence with "skip", "next", "dismiss", or his reply!
-            do {
-                try audioSession.activateForFullDuplexVoice()
-            } catch {
-                // Fallback to playback-only readout if mic is temporarily unavailable.
-                try? audioSession.activateForHighFidelityMusic()
-                await speech.speak(fullReadout)
-                lastError = "Voice input unavailable — tap Skip or Dismiss."
-                handledSignatures[item.id] = item.revisionSignature
-                return true
-            }
-
-            let listenTask = Task<String?, Never> { [weak self] in
-                guard let self else { return nil }
-                return await self.recognizer.listenWithBargeIn(
-                    spokenText: fullReadout,
-                    isTextBrief: true,
-                    contextualStrings: contextual,
-                    onPartial: { [weak self] partial in
-                        guard let self, self.isActive else { return }
-                        if case .readingBrief(let t, let s, let p, _) = self.state {
-                            self.state = .readingBrief(itemTitle: t, sender: s, bodyPreview: p, liveTranscript: partial)
-                        } else {
-                            self.state = .listening(itemTitle: item.title, labels: [], isAudio: false, liveTranscript: partial)
-                        }
-                    },
-                    onBargeIn: { [weak self] in
-                        self?.speech.stopSpeaking()
-                    }
+            // TTS finished completely + calm beat passed -> NOW open Whisper STT in foreground.
+            var noSpeechAttempts = 0
+            listenLoop: while isActive && !Task.isCancelled {
+                state = .listening(itemTitle: item.title, labels: [], isAudio: false, liveTranscript: "")
+                let outcome = await captureWhisperInput(
+                    itemTitle: item.title,
+                    labels: [],
+                    isAudio: false,
+                    initialTimeout: isFYI ? config.fyiListenTimeoutSeconds : config.initialListenTimeoutSeconds
                 )
-            }
-
-            await speech.speak(fullReadout)
-            // If Ben didn't barge in during TTS, switch visual cue to listening and
-            // start the post-speech response timeout.
-            if isActive && !Task.isCancelled && pendingManualAction == nil {
-                if case .readingBrief = state {
-                    state = .listening(itemTitle: item.title, labels: [], isAudio: false, liveTranscript: "")
-                }
-                recognizer.markSpeechFinished()
-            }
-
-            let rawTranscript = await listenTask.value
-            guard isActive && !Task.isCancelled else { return false }
-
-            if let action = consumePendingManualAction() {
-                switch await handleTextManualAction(action, item: item) {
-                case .done: return true
-                case .replay: continue
-                case .stopAll: return false
-                }
-            }
-
-            let text = rawTranscript ?? ""
-            let cmd = DriveCommandParser.parse(text, availableLabels: [], isBlindComparison: false, isTextBrief: true)
-            switch cmd {
-            case .stopDrivingMode:
-                await speech.speak("Ending driving mode.")
-                stop()
-                return false
-
-            case .skip:
-                handledSignatures[item.id] = item.revisionSignature
-                await speech.speak("Skipped.")
-                return true
-
-            case .dismiss:
-                await performResolution(item: item, resolution: .dismiss(reason: "dismissed in driving mode"), confirmationSpeech: "Dismissed.")
-                return true
-
-            case .replayAll, .replayOption:
-                retries = 0
-                continue
-
-            case .unrecognized:
-                retries += 1
-                if retries >= 2 {
-                    handledSignatures[item.id] = item.revisionSignature
-                    await speech.speak("Skipping for now.")
-                    return true
-                }
-                await speech.speak("Say your reply, skip, or dismiss.")
-                let retryText = await recognizer.listen(contextualStrings: contextual) { [weak self] partial in
-                    guard let self, self.isActive else { return }
-                    self.state = .listening(itemTitle: item.title, labels: [], isAudio: false, liveTranscript: partial)
-                }
                 guard isActive && !Task.isCancelled else { return false }
-                if let action = consumePendingManualAction() {
+
+                switch outcome {
+                case .manual(let action):
                     switch await handleTextManualAction(action, item: item) {
                     case .done: return true
-                    case .replay: continue
+                    case .replay: break listenLoop
+                    case .replyNow: continue listenLoop
                     case .stopAll: return false
                     }
-                }
-                let retryCmd = DriveCommandParser.parse(retryText ?? "", availableLabels: [], isBlindComparison: false, isTextBrief: true)
-                switch retryCmd {
-                case .stopDrivingMode:
-                    await speech.speak("Ending driving mode.")
-                    stop()
-                    return false
-                case .skip, .unrecognized:
-                    handledSignatures[item.id] = item.revisionSignature
-                    await speech.speak("Skipped.")
-                    return true
-                case .dismiss:
-                    await performResolution(item: item, resolution: .dismiss(reason: "dismissed in driving mode"), confirmationSpeech: "Dismissed.")
-                    return true
-                case .replayAll, .replayOption:
-                    continue
-                case .feedback, .approve, .pick, .noPreference:
-                    if let sub = DriveCommandParser.buildSubmission(item: item, group: nil, command: retryCmd, rawTranscript: retryText ?? "") {
-                        await performResolution(item: item, resolution: .submit(sub), confirmationSpeech: sub.confirmationSpeech)
-                    }
-                    return true
-                }
 
-            case .feedback, .approve, .pick, .noPreference:
-                if let sub = DriveCommandParser.buildSubmission(item: item, group: nil, command: cmd, rawTranscript: text) {
-                    await performResolution(item: item, resolution: .submit(sub), confirmationSpeech: sub.confirmationSpeech)
+                case .noSpeech:
+                    if isFYI {
+                        await markFYIHearSilently(item: item)
+                        return true
+                    }
+                    // NEVER auto-skip on empty STT (#7796)!
+                    noSpeechAttempts += 1
+                    if noSpeechAttempts == 1 {
+                        try? audioSession.activateForHighFidelityMusic()
+                        _ = await speech.speak("Speak when ready, or tap below.")
+                        await sleepCalmBeat(0.15)
+                        if let action = consumePendingManualAction() {
+                            switch await handleTextManualAction(action, item: item) {
+                            case .done: return true
+                            case .replay: break listenLoop
+                            case .replyNow: continue listenLoop
+                            case .stopAll: return false
+                            }
+                        }
+                        continue listenLoop
+                    }
+                    // Release mic and wait patiently for manual tap (Reply / Repeat / Dismiss / Skip).
+                    _ = await audioSession.deactivateAndNotifyOthers()
+                    state = .listening(itemTitle: item.title, labels: [], isAudio: false, liveTranscript: "")
+                    let action = await waitForManualAction()
+                    switch await handleTextManualAction(action, item: item) {
+                    case .done: return true
+                    case .replay: break listenLoop
+                    case .replyNow: noSpeechAttempts = 0; continue listenLoop
+                    case .stopAll: return false
+                    }
+
+                case .error(let msg):
+                    // NEVER auto-skip on errored STT (#7796)!
+                    lastError = msg
+                    try? audioSession.activateForHighFidelityMusic()
+                    _ = await speech.speak("Couldn't reach Whisper. Tap below to retry or skip.")
+                    state = .listening(itemTitle: item.title, labels: [], isAudio: false, liveTranscript: "")
+                    let action = await waitForManualAction()
+                    switch await handleTextManualAction(action, item: item) {
+                    case .done: return true
+                    case .replay: break listenLoop
+                    case .replyNow: continue listenLoop
+                    case .stopAll: return false
+                    }
+
+                case .transcript(let text):
+                    let cmd = DriveCommandParser.parse(text, availableLabels: [], isBlindComparison: false, isTextBrief: true)
+                    switch cmd {
+                    case .stopDrivingMode:
+                        try? audioSession.activateForHighFidelityMusic()
+                        _ = await speech.speak("Ending driving mode.")
+                        stop()
+                        return false
+
+                    case .skip:
+                        handledSignatures[item.id] = item.revisionSignature
+                        try? audioSession.activateForHighFidelityMusic()
+                        await speech.playSoftChime(.dismissed)
+                        return true
+
+                    case .dismiss:
+                        await performResolution(item: item, resolution: .dismiss(reason: "dismissed in driving mode"), confirmationChime: .dismissed)
+                        return true
+
+                    case .replayAll, .replayOption:
+                        break listenLoop
+
+                    case .unrecognized:
+                        try? audioSession.activateForHighFidelityMusic()
+                        _ = await speech.speak("Say your reply, skip, or dismiss.")
+                        await sleepCalmBeat(0.15)
+                        continue listenLoop
+
+                    case .feedback, .approve, .pick, .noPreference:
+                        if let sub = DriveCommandParser.buildSubmission(item: item, group: nil, command: cmd, rawTranscript: text) {
+                            await performResolution(item: item, resolution: .submit(sub), confirmationChime: .sent)
+                        }
+                        return true
+                    }
                 }
-                return true
             }
         }
         return false
+    }
+
+    private func markFYIHearSilently(item: DriveItem) async {
+        handledSignatures[item.id] = item.revisionSignature
+        if let provider {
+            try? await provider.resolve(item: item, resolution: .dismiss(reason: "heard in driving mode"))
+        }
     }
 
     // MARK: - High-Fidelity Stereo A2DP Blind Comparison Mixes
 
     private func reviewComparisonItem(_ item: DriveItem,
                                       groups: [DriveComparisonGroup],
-                                      cueSeconds: Double?) async -> Bool {
+                                      cueSeconds: Double?,
+                                      isSeriesContinuation: Bool) async -> Bool {
         var collectedMulti: [(group: DriveComparisonGroup, label: String?, feedback: String?)] = []
         let multi = groups.count > 1
 
@@ -598,35 +960,57 @@ public final class DriveController: ObservableObject {
 
             var replayOnlyLabel: String? = nil
             var hasAnnounced = false
-            var retries = 0
 
             groupLoop: while isActive && !Task.isCancelled {
-                // CRITICAL AUDIO QUALITY RULE: Always switch to `.playback` (exclusive, full-fidelity
-                // stereo A2DP / CarPlay) before playing Option A / Option B — NEVER HFP `.playAndRecord`!
-                try? audioSession.activateForHighFidelityMusic()
+                // Exclusive `.playback` (full-fidelity stereo A2DP / CarPlay — NEVER HFP!).
+                let activated = (try? audioSession.activateForHighFidelityMusic()) != nil
 
                 let optionsToPlay: [DriveComparisonOption]
                 if let singleLabel = replayOnlyLabel, let opt = group.option(forLabel: singleLabel) {
                     optionsToPlay = [opt]
                 } else {
                     optionsToPlay = group.options
+                    let labelSpoken = group.labels.joined(separator: " ")
+                    let leadIn = isSeriesContinuation ? "Next mix" : "New"
                     let intro: String
                     if hasAnnounced {
                         intro = "Replaying."
                     } else if multi {
                         let part = group.title.isEmpty ? "Excerpt \(groupOffset + 1)" : group.title
-                        intro = groupOffset == 0 ? "New mix ready: \(item.title). \(part)." : "Next excerpt: \(part)."
+                        intro = groupOffset == 0
+                            ? "\(leadIn), \(labelSpoken) comparison: \(item.title). \(part)."
+                            : "Next excerpt: \(part)."
                     } else {
-                        intro = "New mix ready: \(item.title)."
+                        intro = "\(leadIn), \(labelSpoken) comparison: \(item.title)."
                     }
                     hasAnnounced = true
                     state = .announcing(itemTitle: item.title, detail: intro, isAudio: true)
-                    await speech.speak(intro)
+                    let playedAudibly = activated ? await speech.speak(intro) : false
+
                     if let action = consumePendingManualAction() {
                         switch await handleComparisonManualAction(action, item: item, group: group,
                                                                   multi: multi, collectedMulti: &collectedMulti) {
                         case .doneGroup: break groupLoop
                         case .replay: replayOnlyLabel = nil; continue groupLoop
+                        case .replyNow: break
+                        case .stopAll: return false
+                        case .skipItem: return true
+                        }
+                    }
+
+                    if !playedAudibly {
+                        deferredUnreadSignatures[item.id] = item.revisionSignature
+                        return true
+                    }
+
+                    // Calm beat after intro before playing audio (#7654, #7802).
+                    await sleepCalmBeat(min(config.calmBeatSeconds, 0.25))
+                    if let action = consumePendingManualAction() {
+                        switch await handleComparisonManualAction(action, item: item, group: group,
+                                                                  multi: multi, collectedMulti: &collectedMulti) {
+                        case .doneGroup: break groupLoop
+                        case .replay: replayOnlyLabel = nil; continue groupLoop
+                        case .replyNow: break
                         case .stopAll: return false
                         case .skipItem: return true
                         }
@@ -644,12 +1028,27 @@ public final class DriveController: ObservableObject {
                         optionCount: group.options.count,
                         groupTitle: group.title.isEmpty ? nil : group.title
                     )
-                    await speech.speak("Option \(option.label).")
+                    _ = await speech.speak("Option \(option.label).")
                     if let action = consumePendingManualAction() {
                         switch await handleComparisonManualAction(action, item: item, group: group,
                                                                   multi: multi, collectedMulti: &collectedMulti) {
                         case .doneGroup: break groupLoop
                         case .replay: continue groupLoop
+                        case .replyNow: break
+                        case .stopAll: return false
+                        case .skipItem: return true
+                        }
+                    }
+
+                    // Strictly wait for TTS + calm beat BEFORE starting music clip (#7802).
+                    await sleepCalmBeat(config.optionBeatSeconds)
+                    guard isActive && !Task.isCancelled else { return false }
+                    if let action = consumePendingManualAction() {
+                        switch await handleComparisonManualAction(action, item: item, group: group,
+                                                                  multi: multi, collectedMulti: &collectedMulti) {
+                        case .doneGroup: break groupLoop
+                        case .replay: continue groupLoop
+                        case .replyNow: break
                         case .stopAll: return false
                         case .skipItem: return true
                         }
@@ -670,119 +1069,138 @@ public final class DriveController: ObservableObject {
                                                                   multi: multi, collectedMulti: &collectedMulti) {
                         case .doneGroup: break groupLoop
                         case .replay: continue groupLoop
+                        case .replyNow: break
                         case .stopAll: return false
                         case .skipItem: return true
                         }
                     }
+
+                    await sleepCalmBeat(config.optionBeatSeconds)
                 }
 
                 activeHighlightLabel = nil
                 guard isActive && !Task.isCancelled else { return false }
 
                 let labelList = group.labels.joined(separator: ", ")
-                let question = "Which sounds better? Say \(labelList), replay, or your feedback."
+                let question = "Which sounds better? Say \(labelList), replay, or just tell me what you think."
                 state = .listening(itemTitle: item.title, labels: group.labels, isAudio: true, liveTranscript: "")
-                await speech.speak(question)
+                _ = await speech.speak(question)
 
                 if let action = consumePendingManualAction() {
                     switch await handleComparisonManualAction(action, item: item, group: group,
                                                               multi: multi, collectedMulti: &collectedMulti) {
                     case .doneGroup: break groupLoop
                     case .replay: continue groupLoop
+                    case .replyNow: break
                     case .stopAll: return false
                     case .skipItem: return true
                     }
                 }
 
-                // Music playback is completely stopped — NOW switch to `.playAndRecord` + `.voiceChat`
-                // to listen for Ben's spoken pick/feedback.
-                let spoken = await captureAudioVerdict(itemTitle: item.title, labels: group.labels)
-                guard isActive && !Task.isCancelled else { return false }
+                // Background rule: never open `.playAndRecord` mic in background (#7902).
+                if isInBackground {
+                    _ = await speech.speak("Open Continuo to answer.")
+                    backgroundAnnouncedSignatures[item.id] = item.revisionSignature
+                    return true
+                }
 
-                switch spoken {
-                case .manual(let action):
-                    switch await handleComparisonManualAction(action, item: item, group: group,
-                                                              multi: multi, collectedMulti: &collectedMulti) {
-                    case .doneGroup: break groupLoop
-                    case .replay: continue groupLoop
-                    case .stopAll: return false
-                    case .skipItem: return true
-                    }
+                await sleepCalmBeat(0.15)
 
-                case .transcript(let text):
-                    let command = DriveCommandParser.parse(text, availableLabels: group.labels, isBlindComparison: true)
-                    switch command {
-                    case .stopDrivingMode:
-                        await speech.speak("Ending driving mode.")
-                        stop()
-                        return false
+                var noSpeechAttempts = 0
+                verdictLoop: while isActive && !Task.isCancelled {
+                    let spoken = await captureWhisperInput(
+                        itemTitle: item.title,
+                        labels: group.labels,
+                        isAudio: true,
+                        initialTimeout: config.initialListenTimeoutSeconds
+                    )
+                    guard isActive && !Task.isCancelled else { return false }
 
-                    case .skip, .dismiss:
-                        handledSignatures[item.id] = item.revisionSignature
-                        await speech.speak("Skipped.")
-                        return true
+                    switch spoken {
+                    case .manual(let action):
+                        switch await handleComparisonManualAction(action, item: item, group: group,
+                                                                  multi: multi, collectedMulti: &collectedMulti) {
+                        case .doneGroup: break groupLoop
+                        case .replay: continue groupLoop
+                        case .replyNow: continue verdictLoop
+                        case .stopAll: return false
+                        case .skipItem: return true
+                        }
 
-                    case .replayAll:
-                        replayOnlyLabel = nil
-                        continue groupLoop
+                    case .noSpeech:
+                        // NEVER auto-skip on empty STT (#7796)!
+                        noSpeechAttempts += 1
+                        if noSpeechAttempts == 1 {
+                            try? audioSession.activateForHighFidelityMusic()
+                            _ = await speech.speak("Say \(labelList), replay, or tap below.")
+                            await sleepCalmBeat(0.15)
+                            continue verdictLoop
+                        }
+                        _ = await audioSession.deactivateAndNotifyOthers()
+                        state = .listening(itemTitle: item.title, labels: group.labels, isAudio: true, liveTranscript: "")
+                        let action = await waitForManualAction()
+                        switch await handleComparisonManualAction(action, item: item, group: group,
+                                                                  multi: multi, collectedMulti: &collectedMulti) {
+                        case .doneGroup: break groupLoop
+                        case .replay: continue groupLoop
+                        case .replyNow: noSpeechAttempts = 0; continue verdictLoop
+                        case .stopAll: return false
+                        case .skipItem: return true
+                        }
 
-                    case .replayOption(let target):
-                        replayOnlyLabel = target
-                        continue groupLoop
+                    case .error(let msg):
+                        // NEVER auto-skip on errored STT (#7796)!
+                        lastError = msg
+                        try? audioSession.activateForHighFidelityMusic()
+                        _ = await speech.speak("Couldn't reach Whisper. Tap your choice below.")
+                        state = .listening(itemTitle: item.title, labels: group.labels, isAudio: true, liveTranscript: "")
+                        let action = await waitForManualAction()
+                        switch await handleComparisonManualAction(action, item: item, group: group,
+                                                                  multi: multi, collectedMulti: &collectedMulti) {
+                        case .doneGroup: break groupLoop
+                        case .replay: continue groupLoop
+                        case .replyNow: continue verdictLoop
+                        case .stopAll: return false
+                        case .skipItem: return true
+                        }
 
-                    case .unrecognized:
-                        retries += 1
-                        if retries >= 2 {
+                    case .transcript(let text):
+                        let command = DriveCommandParser.parse(text, availableLabels: group.labels, isBlindComparison: true)
+                        switch command {
+                        case .stopDrivingMode:
+                            try? audioSession.activateForHighFidelityMusic()
+                            _ = await speech.speak("Ending driving mode.")
+                            stop()
+                            return false
+
+                        case .skip, .dismiss:
                             handledSignatures[item.id] = item.revisionSignature
-                            await speech.speak("Skipping for now.")
+                            try? audioSession.activateForHighFidelityMusic()
+                            await speech.playSoftChime(.dismissed)
                             return true
-                        }
-                        await speech.speak("I didn't catch that. Say \(labelList), replay, or skip.")
-                        let retrySpoken = await captureAudioVerdict(itemTitle: item.title, labels: group.labels)
-                        guard isActive && !Task.isCancelled else { return false }
-                        switch retrySpoken {
-                        case .manual(let action):
-                            switch await handleComparisonManualAction(action, item: item, group: group,
-                                                                      multi: multi, collectedMulti: &collectedMulti) {
-                            case .doneGroup: break groupLoop
-                            case .replay: continue groupLoop
-                            case .stopAll: return false
-                            case .skipItem: return true
-                            }
-                        case .transcript(let retryText):
-                            let retryCmd = DriveCommandParser.parse(retryText, availableLabels: group.labels, isBlindComparison: true)
-                            switch retryCmd {
-                            case .stopDrivingMode:
-                                await speech.speak("Ending driving mode.")
-                                stop()
-                                return false
-                            case .skip, .dismiss, .unrecognized:
-                                handledSignatures[item.id] = item.revisionSignature
-                                await speech.speak("Skipped.")
-                                return true
-                            case .replayAll:
-                                continue groupLoop
-                            case .replayOption(let target):
-                                replayOnlyLabel = target
-                                continue groupLoop
-                            case .pick, .noPreference, .approve, .feedback:
-                                if multi {
-                                    recordMultiPick(command: retryCmd, group: group, raw: retryText, into: &collectedMulti)
-                                    break groupLoop
-                                } else {
-                                    await submitAudioCommand(item: item, group: group, command: retryCmd, raw: retryText)
-                                    break groupLoop
-                                }
-                            }
-                        }
 
-                    case .pick, .noPreference, .approve, .feedback:
-                        if multi {
-                            recordMultiPick(command: command, group: group, raw: text, into: &collectedMulti)
-                            break groupLoop
-                        } else {
-                            await submitAudioCommand(item: item, group: group, command: command, raw: text)
-                            break groupLoop
+                        case .replayAll:
+                            replayOnlyLabel = nil
+                            continue groupLoop
+
+                        case .replayOption(let target):
+                            replayOnlyLabel = target
+                            continue groupLoop
+
+                        case .unrecognized:
+                            try? audioSession.activateForHighFidelityMusic()
+                            _ = await speech.speak("I didn't catch that. Say \(labelList), replay, or skip.")
+                            await sleepCalmBeat(0.15)
+                            continue verdictLoop
+
+                        case .pick, .noPreference, .approve, .feedback:
+                            if multi {
+                                recordMultiPick(command: command, group: group, raw: text, into: &collectedMulti)
+                                break groupLoop
+                            } else {
+                                await submitAudioCommand(item: item, group: group, command: command, raw: text)
+                                break groupLoop
+                            }
                         }
                     }
                 }
@@ -792,7 +1210,7 @@ public final class DriveController: ObservableObject {
         if multi && !collectedMulti.isEmpty && isActive && !Task.isCancelled {
             let isGainMatched = groups.allSatisfy(\.isGainMatched)
             if let sub = DriveCommandParser.buildMultiGroupSubmission(isGainMatched: isGainMatched, picks: collectedMulti) {
-                await performResolution(item: item, resolution: .submit(sub), confirmationSpeech: sub.confirmationSpeech)
+                await performResolution(item: item, resolution: .submit(sub), confirmationChime: .sent)
             }
         }
         return true
@@ -802,24 +1220,49 @@ public final class DriveController: ObservableObject {
 
     private func reviewSingleAudioItem(_ item: DriveItem,
                                        track: DriveAudioTrack,
-                                       cueSeconds: Double?) async -> Bool {
+                                       cueSeconds: Double?,
+                                       isSeriesContinuation: Bool) async -> Bool {
         activeLabels = []
         isSingleTrackReview = true
         isTextBriefReview = false
         activeHighlightLabel = nil
         pendingManualAction = nil
-        var retries = 0
+        var isReplay = false
 
         while isActive && !Task.isCancelled {
-            try? audioSession.activateForHighFidelityMusic()
-            let intro = retries == 0 ? "New mix ready: \(item.title)." : "Replaying \(item.title)."
+            let activated = (try? audioSession.activateForHighFidelityMusic()) != nil
+            let intro: String
+            if isReplay {
+                intro = "Replaying \(item.title)."
+            } else if isSeriesContinuation {
+                intro = "Next mix: \(item.title)."
+            } else {
+                intro = "New single mix: \(item.title)."
+            }
             state = .announcing(itemTitle: item.title, detail: intro, isAudio: true)
-            await speech.speak(intro)
+            let playedAudibly = activated ? await speech.speak(intro) : false
 
             if let action = consumePendingManualAction() {
                 switch await handleSingleAudioManualAction(action, item: item) {
                 case .done: return true
-                case .replay: continue
+                case .replay: isReplay = true; continue
+                case .replyNow: break
+                case .stopAll: return false
+                }
+            }
+
+            if !playedAudibly {
+                deferredUnreadSignatures[item.id] = item.revisionSignature
+                return true
+            }
+
+            // Calm beat after intro before starting audio (#7654, #7802).
+            await sleepCalmBeat(config.calmBeatSeconds)
+            if let action = consumePendingManualAction() {
+                switch await handleSingleAudioManualAction(action, item: item) {
+                case .done: return true
+                case .replay: isReplay = true; continue
+                case .replyNow: break
                 case .stopAll: return false
                 }
             }
@@ -833,58 +1276,112 @@ public final class DriveController: ObservableObject {
             if let action = consumePendingManualAction() {
                 switch await handleSingleAudioManualAction(action, item: item) {
                 case .done: return true
-                case .replay: continue
+                case .replay: isReplay = true; continue
+                case .replyNow: break
                 case .stopAll: return false
                 }
             }
 
+            await sleepCalmBeat(config.optionBeatSeconds)
+
             state = .listening(itemTitle: item.title, labels: [], isAudio: true, liveTranscript: "")
-            await speech.speak("How does it sound? Say approved, replay, or give feedback.")
+            // Clear, natural wording — never "give feedback" (#7624).
+            _ = await speech.speak("How does it sound? Say approved, replay, or just tell me what you hear.")
 
             if let action = consumePendingManualAction() {
                 switch await handleSingleAudioManualAction(action, item: item) {
                 case .done: return true
-                case .replay: continue
+                case .replay: isReplay = true; continue
+                case .replyNow: break
                 case .stopAll: return false
                 }
             }
 
-            let spoken = await captureAudioVerdict(itemTitle: item.title, labels: [])
-            guard isActive && !Task.isCancelled else { return false }
+            if isInBackground {
+                _ = await speech.speak("Open Continuo to answer.")
+                backgroundAnnouncedSignatures[item.id] = item.revisionSignature
+                return true
+            }
 
-            switch spoken {
-            case .manual(let action):
-                switch await handleSingleAudioManualAction(action, item: item) {
-                case .done: return true
-                case .replay: continue
-                case .stopAll: return false
-                }
-            case .transcript(let text):
-                let cmd = DriveCommandParser.parse(text, availableLabels: [], isBlindComparison: false)
-                switch cmd {
-                case .stopDrivingMode:
-                    await speech.speak("Ending driving mode.")
-                    stop()
-                    return false
-                case .skip, .dismiss:
-                    handledSignatures[item.id] = item.revisionSignature
-                    await speech.speak("Skipped.")
-                    return true
-                case .replayAll, .replayOption:
-                    retries += 1
-                    continue
-                case .unrecognized:
-                    retries += 1
-                    if retries >= 2 {
+            await sleepCalmBeat(0.35)
+
+            var noSpeechAttempts = 0
+            verdictLoop: while isActive && !Task.isCancelled {
+                let spoken = await captureWhisperInput(
+                    itemTitle: item.title,
+                    labels: [],
+                    isAudio: true,
+                    initialTimeout: config.initialListenTimeoutSeconds
+                )
+                guard isActive && !Task.isCancelled else { return false }
+
+                switch spoken {
+                case .manual(let action):
+                    switch await handleSingleAudioManualAction(action, item: item) {
+                    case .done: return true
+                    case .replay: isReplay = true; break verdictLoop
+                    case .replyNow: continue verdictLoop
+                    case .stopAll: return false
+                    }
+
+                case .noSpeech:
+                    // NEVER auto-skip on empty STT (#7796)!
+                    noSpeechAttempts += 1
+                    if noSpeechAttempts == 1 {
+                        try? audioSession.activateForHighFidelityMusic()
+                        _ = await speech.speak("Say approved, replay, or tap below.")
+                        await sleepCalmBeat(0.15)
+                        continue verdictLoop
+                    }
+                    _ = await audioSession.deactivateAndNotifyOthers()
+                    state = .listening(itemTitle: item.title, labels: [], isAudio: true, liveTranscript: "")
+                    let action = await waitForManualAction()
+                    switch await handleSingleAudioManualAction(action, item: item) {
+                    case .done: return true
+                    case .replay: isReplay = true; break verdictLoop
+                    case .replyNow: noSpeechAttempts = 0; continue verdictLoop
+                    case .stopAll: return false
+                    }
+
+                case .error(let msg):
+                    // NEVER auto-skip on errored STT (#7796)!
+                    lastError = msg
+                    try? audioSession.activateForHighFidelityMusic()
+                    _ = await speech.speak("Couldn't reach Whisper. Tap below to approve, replay, or skip.")
+                    state = .listening(itemTitle: item.title, labels: [], isAudio: true, liveTranscript: "")
+                    let action = await waitForManualAction()
+                    switch await handleSingleAudioManualAction(action, item: item) {
+                    case .done: return true
+                    case .replay: isReplay = true; break verdictLoop
+                    case .replyNow: continue verdictLoop
+                    case .stopAll: return false
+                    }
+
+                case .transcript(let text):
+                    let cmd = DriveCommandParser.parse(text, availableLabels: [], isBlindComparison: false)
+                    switch cmd {
+                    case .stopDrivingMode:
+                        try? audioSession.activateForHighFidelityMusic()
+                        _ = await speech.speak("Ending driving mode.")
+                        stop()
+                        return false
+                    case .skip, .dismiss:
                         handledSignatures[item.id] = item.revisionSignature
-                        await speech.speak("Skipping for now.")
+                        try? audioSession.activateForHighFidelityMusic()
+                        await speech.playSoftChime(.dismissed)
+                        return true
+                    case .replayAll, .replayOption:
+                        isReplay = true
+                        break verdictLoop
+                    case .unrecognized:
+                        try? audioSession.activateForHighFidelityMusic()
+                        _ = await speech.speak("I didn't catch that. Say approved, replay, or skip.")
+                        await sleepCalmBeat(0.15)
+                        continue verdictLoop
+                    case .approve, .feedback, .pick, .noPreference:
+                        await submitAudioCommand(item: item, group: nil, command: cmd, raw: text)
                         return true
                     }
-                    await speech.speak("I didn't catch that. Say approved, replay, or skip.")
-                    continue
-                case .approve, .feedback, .pick, .noPreference:
-                    await submitAudioCommand(item: item, group: nil, command: cmd, raw: text)
-                    return true
                 }
             }
         }
@@ -896,30 +1393,44 @@ public final class DriveController: ObservableObject {
     private enum CapturedInput {
         case manual(ManualAction)
         case transcript(String)
+        case noSpeech
+        case error(String)
     }
 
-    private func captureAudioVerdict(itemTitle: String, labels: [String]) async -> CapturedInput {
+    private func captureWhisperInput(itemTitle: String,
+                                     labels: [String],
+                                     isAudio: Bool,
+                                     initialTimeout: Double) async -> CapturedInput {
         if let action = consumePendingManualAction() { return .manual(action) }
         if tapOnlyMode { return .manual(await waitForManualAction()) }
 
         do {
-            try audioSession.activateForFullDuplexVoice()
+            try audioSession.activateForVoiceCapture()
         } catch {
-            lastError = "Voice input unavailable while locked — tap to answer."
-            return .transcript("")
+            return .error("Voice input unavailable.")
         }
 
-        let contextual = labels.flatMap { [$0, "Option \($0)", "Play \($0)", "Prefer \($0)"] }
-            + ["Replay", "Skip", "Approved", "Sounds good", "No preference", "Exit driving mode",
-               "reverb", "voice", "too loud", "too quiet", "bright", "warm", "dry", "wet"]
-
-        let raw = await recognizer.listen(contextualStrings: contextual) { [weak self] partial in
-            guard let self, self.isActive else { return }
-            self.state = .listening(itemTitle: itemTitle, labels: labels, isAudio: true, liveTranscript: partial)
-        }
+        isMicRecording = true
+        let result = await recognizer.listen(
+            initialTimeoutSeconds: initialTimeout,
+            trailingSilenceSeconds: config.trailingSilenceSeconds,
+            maxDurationSeconds: config.maxUtteranceSeconds,
+            onStatus: { [weak self] status in
+                guard let self, self.isActive else { return }
+                self.state = .listening(itemTitle: itemTitle, labels: labels, isAudio: isAudio, liveTranscript: status)
+            }
+        )
+        isMicRecording = false
 
         if let action = consumePendingManualAction() { return .manual(action) }
-        return .transcript(raw ?? "")
+        switch result {
+        case .transcript(let text): return .transcript(text)
+        case .noSpeech: return .noSpeech
+        case .error(let msg): return .error(msg)
+        case .cancelled:
+            if let action = consumePendingManualAction() { return .manual(action) }
+            return .noSpeech
+        }
     }
 
     private func waitForManualAction() async -> ManualAction {
@@ -929,7 +1440,7 @@ public final class DriveController: ObservableObject {
         }
     }
 
-    private enum ComparisonManualOutcome { case doneGroup, replay, skipItem, stopAll }
+    private enum ComparisonManualOutcome { case doneGroup, replay, replyNow, skipItem, stopAll }
 
     private func handleComparisonManualAction(
         _ action: ManualAction,
@@ -945,10 +1456,12 @@ public final class DriveController: ObservableObject {
         case .skip, .dismiss:
             handledSignatures[item.id] = item.revisionSignature
             try? audioSession.activateForHighFidelityMusic()
-            await speech.speak("Skipped.")
+            await speech.playSoftChime(.dismissed)
             return .skipItem
         case .replay:
             return .replay
+        case .reply:
+            return .replyNow
         case .pick(let label):
             let cmd = DriveCommand.pick(label: label, feedback: nil)
             if multi {
@@ -963,7 +1476,7 @@ public final class DriveController: ObservableObject {
         }
     }
 
-    private enum SimpleManualOutcome { case done, replay, stopAll }
+    private enum SimpleManualOutcome { case done, replay, replyNow, stopAll }
 
     private func handleSingleAudioManualAction(_ action: ManualAction, item: DriveItem) async -> SimpleManualOutcome {
         switch action {
@@ -973,10 +1486,12 @@ public final class DriveController: ObservableObject {
         case .skip, .dismiss:
             handledSignatures[item.id] = item.revisionSignature
             try? audioSession.activateForHighFidelityMusic()
-            await speech.speak("Skipped.")
+            await speech.playSoftChime(.dismissed)
             return .done
         case .replay:
             return .replay
+        case .reply:
+            return .replyNow
         case .approve, .pick:
             await submitAudioCommand(item: item, group: nil, command: .approve(feedback: nil), raw: "Approved")
             return .done
@@ -990,16 +1505,19 @@ public final class DriveController: ObservableObject {
             return .stopAll
         case .skip:
             handledSignatures[item.id] = item.revisionSignature
-            await speech.speak("Skipped.")
+            try? audioSession.activateForHighFidelityMusic()
+            await speech.playSoftChime(.dismissed)
             return .done
         case .dismiss:
-            await performResolution(item: item, resolution: .dismiss(reason: "dismissed in driving mode"), confirmationSpeech: "Dismissed.")
+            await performResolution(item: item, resolution: .dismiss(reason: "dismissed in driving mode"), confirmationChime: .dismissed)
             return .done
         case .replay:
             return .replay
+        case .reply:
+            return .replyNow
         case .approve, .pick:
             let sub = DriveSubmission(body: "Approved", choice: "Approved", markDone: true, confirmationSpeech: "Sent.")
-            await performResolution(item: item, resolution: .submit(sub), confirmationSpeech: "Sent.")
+            await performResolution(item: item, resolution: .submit(sub), confirmationChime: .sent)
             return .done
         }
     }
@@ -1029,25 +1547,41 @@ public final class DriveController: ObservableObject {
             handledSignatures[item.id] = item.revisionSignature
             return
         }
-        await performResolution(item: item, resolution: .submit(submission), confirmationSpeech: submission.confirmationSpeech)
+        await performResolution(item: item, resolution: .submit(submission), confirmationChime: .sent)
     }
 
     private func performResolution(item: DriveItem,
                                    resolution: DriveItemResolution,
-                                   confirmationSpeech: String) async {
+                                   confirmationChime: DriveChimeKind) async {
         guard let provider else { return }
+        let resKey = "\(item.id)|\(item.revisionSignature)"
+        // Strict idempotency guard: never double-submit the same item revision (#7958).
+        guard !inFlightResolutionKeys.contains(resKey),
+              handledSignatures[item.id] != item.revisionSignature else { return }
+        inFlightResolutionKeys.insert(resKey)
+        defer { inFlightResolutionKeys.remove(resKey) }
+
         state = .submitting(itemTitle: item.title, summary: "Sending…")
         handledSignatures[item.id] = item.revisionSignature
 
         do {
             try await provider.resolve(item: item, resolution: resolution)
-            state = .sent(itemTitle: item.title, summary: confirmationSpeech)
-            await speech.speak(confirmationSpeech)
+            state = .sent(itemTitle: item.title, summary: "Sent")
+            try? audioSession.activateForHighFidelityMusic()
+            // Subtle soft chime instead of robotic "Reply sent" narration (#7972).
+            await speech.playSoftChime(confirmationChime)
         } catch {
             lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            await speech.speak("Could not send that. I'll try again later.")
+            try? audioSession.activateForHighFidelityMusic()
+            _ = await speech.speak("Could not send that. I'll try again later.")
             handledSignatures.removeValue(forKey: item.id)
         }
+    }
+
+    private func sleepCalmBeat(_ seconds: Double) async {
+        guard seconds > 0, isActive, !Task.isCancelled, pendingManualAction == nil else { return }
+        let ns = UInt64(seconds * 1_000_000_000)
+        try? await Task.sleep(nanoseconds: ns)
     }
 
     private func preferredStartSeconds(cueSeconds: Double?, duration: Double?) -> Double {

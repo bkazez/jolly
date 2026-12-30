@@ -13195,8 +13195,12 @@ def cmd_serve(args) -> int:
                 kind_f = (qs.get("kind") or [None])[0]
                 src_f = (qs.get("source") or [None])[0]
                 own_f = (qs.get("owner") or [None])[0]
+                inc_fyi = (qs.get("include_fyi") or ["0"])[0].strip().lower() in ("1", "true", "yes")
                 with contextlib.closing(connect(readonly=True)) as c:
-                    items = attention.list_items(c, status=st_f, kind=kind_f, source_system=src_f, owner=own_f, limit=200)
+                    items = attention.list_items(
+                        c, status=st_f, kind=kind_f, source_system=src_f, owner=own_f,
+                        limit=200, include_fyi=inc_fyi,
+                    )
                 by_src: dict[str, int] = {}
                 for it in items:
                     if it.get("status") == "open":
@@ -13597,11 +13601,18 @@ def cmd_serve(args) -> int:
                         if existing_ext:
                             self.send_bytes(200, "application/json", json.dumps(row_to_dict(existing_ext)).encode())
                             return
-                    dedup_cut = (datetime.now(timezone.utc) - timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    dup = conn.execute(
-                        "SELECT * FROM posts WHERE channel = ? AND LOWER(author) = LOWER(?) AND body = ? AND created_at >= ? AND parent_id IS ? ORDER BY id DESC LIMIT 1",
-                        (ch_in, author_in, body_in, dedup_cut, data.get("reply")),
-                    ).fetchone()
+                    dedup_cut = (datetime.now(timezone.utc) - timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    reply_parent = data.get("reply")
+                    if reply_parent is not None:
+                        dup = conn.execute(
+                            "SELECT * FROM posts WHERE LOWER(author) = LOWER(?) AND body = ? AND created_at >= ? AND parent_id = ? ORDER BY id DESC LIMIT 1",
+                            (author_in, body_in, dedup_cut, int(reply_parent)),
+                        ).fetchone()
+                    else:
+                        dup = conn.execute(
+                            "SELECT * FROM posts WHERE channel = ? AND LOWER(author) = LOWER(?) AND body = ? AND created_at >= ? AND parent_id IS NULL ORDER BY id DESC LIMIT 1",
+                            (ch_in, author_in, body_in, dedup_cut),
+                        ).fetchone()
                     if dup:
                         self.send_bytes(200, "application/json", json.dumps(row_to_dict(dup)).encode())
                         return
@@ -13670,6 +13681,8 @@ def cmd_serve(args) -> int:
                         answer_txt = "Done"
                     try:
                         existing_item = attention.get_item(conn, auid)
+                        if not existing_item and auid.startswith("fyi-post-"):
+                            existing_item = attention.materialize_fyi_item(conn, auid)
                         if not existing_item:
                             self.send_bytes(404, "application/json", b'{"error":"attention item not found"}')
                             return
@@ -13685,10 +13698,18 @@ def cmd_serve(args) -> int:
                                     payload_obj,
                                 )
                             with contextlib.suppress(KeyError):
-                                reply_row = create_post_record(
-                                    conn, board=None, title="", body=reply_body, author=USER,
-                                    to=None, tags=None, reply_id=int(post_id_ref), project="web", host=host, session_id="",
-                                )
+                                dedup_cut = (datetime.now(timezone.utc) - timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                dup_reply = conn.execute(
+                                    "SELECT * FROM posts WHERE LOWER(author) = LOWER(?) AND body = ? AND created_at >= ? AND parent_id = ? ORDER BY id DESC LIMIT 1",
+                                    (USER, reply_body, dedup_cut, int(post_id_ref)),
+                                ).fetchone()
+                                if dup_reply:
+                                    reply_row = dup_reply
+                                else:
+                                    reply_row = create_post_record(
+                                        conn, board=None, title="", body=reply_body, author=USER,
+                                        to=None, tags=None, reply_id=int(post_id_ref), project="web", host=host, session_id="",
+                                    )
                         res_meta = {}
                         if reply_row:
                             res_meta["reply_post_id"] = int(reply_row["id"])
@@ -13726,6 +13747,8 @@ def cmd_serve(args) -> int:
                     actor_in = str(data.get("actor") or USER).strip() or USER
                     reason_in = str(data.get("reason") or "dismissed").strip()
                     try:
+                        if auid.startswith("fyi-post-") and not attention.get_item(conn, auid):
+                            attention.materialize_fyi_item(conn, auid)
                         item = attention.withdraw_item(conn, auid, actor=actor_in, reason=reason_in)
                         linked_pid = attention.linked_post_id(item)
                         if linked_pid > 0 and attention.is_human_actor(actor_in):

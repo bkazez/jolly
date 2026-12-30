@@ -1,6 +1,6 @@
 import Foundation
 
-/// One open attention item from Jolly's `/api/attention` endpoint.
+/// One open attention item (or unread FYI reply) from Jolly's `/api/attention` endpoint.
 public struct JollyAttentionItem: Codable, Equatable, Identifiable, Sendable {
     public struct Payload: Codable, Equatable, Sendable {
         public let post_id: Int?
@@ -11,10 +11,11 @@ public struct JollyAttentionItem: Codable, Equatable, Identifiable, Sendable {
         public let review_item_id: Int?
         public let question: String?
         public let choices: [String]?
+        public let fyi: Bool?
 
         public init(post_id: Int? = nil, thread_id: Int? = nil, channel: String? = nil,
                     tags: [String]? = nil, has_audio: Bool? = nil, review_item_id: Int? = nil,
-                    question: String? = nil, choices: [String]? = nil) {
+                    question: String? = nil, choices: [String]? = nil, fyi: Bool? = nil) {
             self.post_id = post_id
             self.thread_id = thread_id
             self.channel = channel
@@ -23,6 +24,7 @@ public struct JollyAttentionItem: Codable, Equatable, Identifiable, Sendable {
             self.review_item_id = review_item_id
             self.question = question
             self.choices = choices
+            self.fyi = fyi
         }
     }
 
@@ -83,7 +85,8 @@ public struct JollyAttentionItem: Codable, Equatable, Identifiable, Sendable {
                 sender: sender,
                 channel: payload?.channel,
                 body: bodyToSpeak,
-                choices: payload?.choices ?? []
+                choices: payload?.choices ?? [],
+                isFYI: payload?.fyi == true
             ),
             createdAt: created_at,
             priorityRank: priorityRank
@@ -96,8 +99,19 @@ public struct JollyAttentionResponse: Codable, Sendable {
     public let count: Int?
 }
 
-/// HTTP client for Jolly's live attention queue (`homebase` Tailnet HTTPS primary,
-/// with automatic `board.impulsearc.com` cookie fallback when away from Tailscale).
+public struct JollyTranscribeResult: Equatable, Sendable {
+    public let text: String
+    public let status: String
+
+    public init(text: String, status: String) {
+        self.text = text
+        self.status = status
+    }
+}
+
+/// HTTP client for Jolly's live attention queue, Whisper `/api/transcribe`, and `/api/posts`
+/// (`homebase` Tailnet HTTPS primary, with automatic `board.impulsearc.com` cookie fallback
+/// when away from Tailscale).
 public final class JollyBoardClient: @unchecked Sendable {
     public static let defaultTailnetBaseURL = URL(string: "https://homebase.tail14ee8d.ts.net")!
     public static let defaultPublicFrontURL = URL(string: "https://board.impulsearc.com")!
@@ -118,21 +132,30 @@ public final class JollyBoardClient: @unchecked Sendable {
             self.session = session
         } else {
             let cfg = URLSessionConfiguration.default
-            cfg.timeoutIntervalForRequest = 10
-            cfg.timeoutIntervalForResource = 20
+            cfg.timeoutIntervalForRequest = 15
+            cfg.timeoutIntervalForResource = 50
             cfg.httpCookieAcceptPolicy = .always
             self.session = URLSession(configuration: cfg)
         }
     }
 
-    /// Fetch open Jolly attention items (defaulting to `source=jolly` when the host
-    /// app handles `continuo.fm` audio reviews natively for full LUFS gain-matching).
-    public func fetchOpenItems(source: String? = "jolly") async throws -> [JollyAttentionItem] {
+    /// Fetch open Jolly attention items (including unread FYI replies in Ben's threads when `includeFYI` is true).
+    public func fetchOpenItems(source: String? = "jolly", includeFYI: Bool = true) async throws -> [JollyAttentionItem] {
         var query = "status=open"
         if let source, !source.isEmpty {
             query += "&source=\(source)"
         }
-        let data = try await sendWithFallback(method: "GET", pathAndQuery: "/api/attention?\(query)", jsonBody: nil)
+        if includeFYI {
+            query += "&include_fyi=1"
+        }
+        let (data, _) = try await sendWithFallback(
+            method: "GET",
+            pathAndQuery: "/api/attention?\(query)",
+            body: nil,
+            contentType: nil,
+            accept: "application/json",
+            timeout: 12
+        )
         let decoded = try JSONDecoder().decode(JollyAttentionResponse.self, from: data)
         return decoded.items.filter { $0.status == "open" }
     }
@@ -149,14 +172,73 @@ public final class JollyBoardClient: @unchecked Sendable {
         }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let encodedUID = uid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? uid
-        _ = try await sendWithFallback(method: "POST", pathAndQuery: "/api/attention/\(encodedUID)/resolve", jsonBody: body)
+        _ = try await sendWithFallback(
+            method: "POST",
+            pathAndQuery: "/api/attention/\(encodedUID)/resolve",
+            body: body,
+            contentType: "application/json",
+            accept: "application/json",
+            timeout: 15
+        )
     }
 
-    /// Dismiss a Jolly attention item from Ben's plate without posting a reply.
+    /// Dismiss a Jolly attention item (or mark an FYI reply heard) without posting a reply.
     public func dismissItem(uid: String, reason: String = "dismissed in driving mode") async throws {
         let body = try JSONSerialization.data(withJSONObject: ["reason": reason])
         let encodedUID = uid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? uid
-        _ = try await sendWithFallback(method: "POST", pathAndQuery: "/api/attention/\(encodedUID)/dismiss", jsonBody: body)
+        _ = try await sendWithFallback(
+            method: "POST",
+            pathAndQuery: "/api/attention/\(encodedUID)/dismiss",
+            body: body,
+            contentType: "application/json",
+            accept: "application/json",
+            timeout: 15
+        )
+    }
+
+    /// Start a new thread in a Jolly board room (default `#agent-ops` to `overlord`).
+    @discardableResult
+    public func postNewMessage(board: String = "agent-ops", body: String, to: String? = "overlord") async throws -> Int {
+        var payload: [String: Any] = [
+            "board": board,
+            "body": body,
+            "author": "ben",
+            "source": "continuo",
+        ]
+        if let to, !to.isEmpty {
+            payload["to"] = to
+        }
+        let jsonBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, _) = try await sendWithFallback(
+            method: "POST",
+            pathAndQuery: "/api/posts",
+            body: jsonBody,
+            contentType: "application/json",
+            accept: "application/json",
+            timeout: 20
+        )
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let id = obj["id"] as? Int {
+            return id
+        }
+        return 0
+    }
+
+    /// Transcribe 16 kHz mono WAV audio using homebase Whisper (`/api/transcribe`).
+    public func transcribe(wavData: Data) async throws -> JollyTranscribeResult {
+        let (data, http) = try await sendWithFallback(
+            method: "POST",
+            pathAndQuery: "/api/transcribe",
+            body: wavData,
+            contentType: "audio/wav",
+            accept: "text/plain, application/json",
+            timeout: 45
+        )
+        let text = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let status = (http.value(forHTTPHeaderField: "X-Dictation-Status") ?? (text.isEmpty ? "empty" : "ok"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return JollyTranscribeResult(text: text, status: status)
     }
 
     /// Opportunistically follow `https://homebase.tail14ee8d.ts.net/` -> `board.impulsearc.com/enter?k=...`
@@ -188,27 +270,64 @@ public final class JollyBoardClient: @unchecked Sendable {
 
     // MARK: - Transport
 
-    private func sendWithFallback(method: String, pathAndQuery: String, jsonBody: Data?) async throws -> Data {
+    private func sendWithFallback(
+        method: String,
+        pathAndQuery: String,
+        body: Data?,
+        contentType: String?,
+        accept: String,
+        timeout: TimeInterval
+    ) async throws -> (Data, HTTPURLResponse) {
         do {
-            let data = try await send(baseURL: primaryBaseURL, isPublicFront: false, method: method, pathAndQuery: pathAndQuery, jsonBody: jsonBody)
+            let result = try await send(
+                baseURL: primaryBaseURL,
+                isPublicFront: false,
+                method: method,
+                pathAndQuery: pathAndQuery,
+                body: body,
+                contentType: contentType,
+                accept: accept,
+                timeout: timeout
+            )
             warmPublicFrontCookieIfNeeded()
-            return data
+            return result
         } catch let primaryError {
             guard let fallbackBaseURL else { throw primaryError }
-            return try await send(baseURL: fallbackBaseURL, isPublicFront: true, method: method, pathAndQuery: pathAndQuery, jsonBody: jsonBody)
+            return try await send(
+                baseURL: fallbackBaseURL,
+                isPublicFront: true,
+                method: method,
+                pathAndQuery: pathAndQuery,
+                body: body,
+                contentType: contentType,
+                accept: accept,
+                timeout: timeout
+            )
         }
     }
 
-    private func send(baseURL: URL, isPublicFront: Bool, method: String, pathAndQuery: String, jsonBody: Data?) async throws -> Data {
+    private func send(
+        baseURL: URL,
+        isPublicFront: Bool,
+        method: String,
+        pathAndQuery: String,
+        body: Data?,
+        contentType: String?,
+        accept: String,
+        timeout: TimeInterval
+    ) async throws -> (Data, HTTPURLResponse) {
         guard let url = URL(string: pathAndQuery, relativeTo: baseURL)?.absoluteURL else {
             throw URLError(.badURL)
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let jsonBody {
-            req.httpBody = jsonBody
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = timeout
+        req.setValue(accept, forHTTPHeaderField: "Accept")
+        if let body {
+            req.httpBody = body
+            if let contentType {
+                req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            }
         }
         if isPublicFront {
             if let host = baseURL.host, let scheme = baseURL.scheme {
@@ -226,7 +345,7 @@ public final class JollyBoardClient: @unchecked Sendable {
                 NSLocalizedDescriptionKey: "Jolly board returned HTTP \(code)"
             ])
         }
-        return data
+        return (data, http)
     }
 
     private func savedFrontCookie() -> String? {

@@ -33,6 +33,10 @@ public enum DriveCommandParser {
         if tokens.allSatisfy({ fillers.contains($0) }) {
             return .unrecognized
         }
+        // Guard against a literal "give feedback" echo from an old prompt.
+        if normalized == "give feedback" {
+            return .unrecognized
+        }
 
         // 1. Exit Driving Mode (highest safety priority while driving).
         if matchesStop(normalized: normalized, tokens: tokens) {
@@ -102,7 +106,11 @@ public enum DriveCommandParser {
 
     public static func evaluateBargeIn(partial: String,
                                        spokenText: String,
-                                       isTextBrief: Bool) -> BargeInDecision {
+                                       isTextBrief: Bool,
+                                       deliveredRatio: Double = 1.0,
+                                       spokenDurationSeconds: Double = 2.0,
+                                       utteranceDurationSeconds: Double = 1.0,
+                                       isLoudSpeech: Bool = false) -> BargeInDecision {
         let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .ignore }
 
@@ -110,35 +118,66 @@ public enum DriveCommandParser {
         let partialTokens = normPartial.split(separator: " ").map(String.init)
         guard !partialTokens.isEmpty else { return .ignore }
 
-        // Explicit barge-in control words ALWAYS win immediately, even if a word
-        // happens to appear in the readout, provided the utterance is short.
+        // 1. Explicit control commands ("stop", "skip", "dismiss", "repeat").
         if partialTokens.count <= 4 {
             let cmd = parse(trimmed, availableLabels: [], isBlindComparison: false, isTextBrief: isTextBrief)
             switch cmd {
-            case .stopDrivingMode, .skip, .dismiss, .replayAll:
+            case .stopDrivingMode:
+                return .instantControl(cmd)
+            case .skip, .dismiss, .replayAll:
                 return .instantControl(cmd)
             default:
                 break
             }
         }
 
-        // Check if this partial is just acoustic bleed of the TTS readout.
+        // 2. Check if this partial is just acoustic bleed of the TTS readout.
         if isLikelyEcho(partial: normPartial, spokenText: spokenText) {
             return .ignore
         }
 
-        // Require at least 2 non-filler words (or an explicit stop/wait cue) before
-        // cutting off TTS for freeform speech, preventing single road-noise pops
-        // from interrupting a briefing.
-        let fillers: Set<String> = ["um", "uh", "uhh", "hmm", "hm", "er", "ah", "a", "the"]
-        let substantive = partialTokens.filter { !fillers.contains($0) }
-        if substantive.count >= 2 {
-            return .userSpeech
+        // 3. Conversational backchannels & brief reactions ("oh god", "yeah", "okay", < 0.6s bursts)
+        //    must NEVER cut off TTS — keep talking (#8000).
+        if isBackchannel(normalized: normPartial, tokens: partialTokens) && !isLoudSpeech && utteranceDurationSeconds < 0.8 {
+            return .ignore
         }
-        if let only = substantive.first, ["yes", "no", "wait", "hold", "reply", "approve", "approved"].contains(only) {
-            return .userSpeech
+        if utteranceDurationSeconds < 0.6 && !isLoudSpeech {
+            return .ignore
         }
+
+        // 4. Information-delivery gate (#8000): if TTS has barely started (before the listener
+        //    could know what the message is about), ignore incidental vocalizations unless
+        //    the listener speaks loudly or sustains turn-taking (>= 0.8s).
+        let barelyStarted = deliveredRatio < 0.15 && spokenDurationSeconds < 1.2
+        if barelyStarted && !isLoudSpeech && utteranceDurationSeconds < 0.8 {
+            return .ignore
+        }
+
+        // 5. Loud or sustained turn-taking (>= 0.8s) yields the floor immediately.
+        if isLoudSpeech || utteranceDurationSeconds >= 0.8 {
+            let fillers: Set<String> = ["um", "uh", "uhh", "hmm", "hm", "er", "ah", "a", "the"]
+            let substantive = partialTokens.filter { !fillers.contains($0) }
+            if substantive.count >= 2 || isLoudSpeech {
+                return .userSpeech
+            }
+            if let only = substantive.first, ["yes", "no", "wait", "hold", "reply", "approve", "approved"].contains(only) {
+                return .userSpeech
+            }
+        }
+
         return .ignore
+    }
+
+    private static func isBackchannel(normalized: String, tokens: [String]) -> Bool {
+        let exact: Set<String> = [
+            "oh", "oh god", "oh my god", "oh no", "oh man", "oh boy", "oh wow",
+            "yeah", "yep", "yes", "yup", "uh huh", "mhm", "mm", "hmm", "hm",
+            "ok", "okay", "right", "sure", "cool", "nice", "wow", "whoa",
+            "really", "interesting", "ah", "aha", "jeez", "geez", "ugh",
+            "got it", "i see", "fair enough", "makes sense", "true"
+        ]
+        if exact.contains(normalized) { return true }
+        return tokens.count <= 2 && tokens.allSatisfy { exact.contains($0) }
     }
 
     /// True if the partial transcript's words substantially overlap the TTS readout
@@ -193,7 +232,7 @@ public enum DriveCommandParser {
         case .approve(let feedback):
             let choices: [String]
             switch item.kind {
-            case .singleAudio(_, let c, _), .textBrief(_, _, _, let c): choices = c
+            case .singleAudio(_, let c, _), .textBrief(_, _, _, let c, _): choices = c
             case .blindComparison: choices = []
             }
             let matchedChoice = choices.first { c in
@@ -242,6 +281,25 @@ public enum DriveCommandParser {
         let body = "Blind test\(tag): " + parts.joined(separator: "; ")
         let choice = pickedTitles.count == 1 ? pickedTitles[0] : nil
         return DriveSubmission(body: body, choice: choice, markDone: true, confirmationSpeech: "Got it, sent all picks.")
+    }
+
+    /// True when passive always-listening wake mode catches common Whisper silence/noise hallucinations.
+    public static func isLikelyWakeHallucination(_ raw: String) -> Bool {
+        let norm = normalize(raw)
+        guard !norm.isEmpty else { return true }
+        let tokens = norm.split(separator: " ").map(String.init)
+        let fillers: Set<String> = ["um", "uh", "uhh", "hmm", "hm", "er", "ah", "oh", "mm", "mhm", "you", "bye", "okay", "ok"]
+        if tokens.allSatisfy({ fillers.contains($0) }) {
+            return true
+        }
+        let hallucinations: Set<String> = [
+            "thank you", "thanks", "thanks for watching", "thank you for watching",
+            "thanks for listening", "thank you for listening",
+            "please subscribe", "like and subscribe", "see you next time",
+            "bye bye", "goodbye", "mbc", "subtitles by", "blank audio",
+        ]
+        if hallucinations.contains(norm) { return true }
+        return false
     }
 
     // MARK: - Normalization & Matchers

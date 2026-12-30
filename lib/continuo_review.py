@@ -875,6 +875,10 @@ def _select_ci_project_audio(
         r_obj = runs_by_uid.get(uid)
         if not r_obj or r_obj.get("status") not in ("pass", "fail"):
             continue
+        # Only passing Mix CI builds enter Ben's evaluation queue (#7626):
+        # if the latest completed run failed, do not bother him with it or fall back to an older run.
+        if r_obj.get("status") != "pass":
+            return None, None, None, None
         wav = resolve_audio_fn(conn, uid)
         if wav and wav.is_file() and wav.stat().st_size > 0:
             primary_run = r_obj
@@ -884,14 +888,16 @@ def _select_ci_project_audio(
     if not primary_run or not primary_wav:
         return None, None, None, None
 
-    # Optional before/after comparison pair when a distinct prior baseline exists
+    # Optional before/after comparison pair when a distinct prior passing baseline exists
     prev_run = None
     prev_wav = None
     if base_uid and base_uid != primary_run["uid"] and primary_run.get("diff_notable"):
-        cand_wav = resolve_audio_fn(conn, base_uid)
-        if cand_wav and cand_wav.is_file() and cand_wav.stat().st_size > 0:
-            prev_run = runs_by_uid.get(base_uid)
-            prev_wav = cand_wav
+        cand_run = runs_by_uid.get(base_uid)
+        if cand_run and cand_run.get("status") == "pass":
+            cand_wav = resolve_audio_fn(conn, base_uid)
+            if cand_wav and cand_wav.is_file() and cand_wav.stat().st_size > 0:
+                prev_run = cand_run
+                prev_wav = cand_wav
 
     return primary_run, primary_wav, prev_run, prev_wav
 
@@ -928,7 +934,16 @@ def sync_mix_ci_project(
         conn, proj, resolve_audio_fn=resolve_audio_fn,
     )
     if not primary_run or not primary_wav:
-        return {"ok": True, "skipped": "no_audio", "slug": slug}
+        # Clear any previously synced failing Mix CI item from Ben's pending queue (#7626).
+        if existing_remote and existing_remote.get("status") == "pending" and existing_remote.get("id"):
+            _http_json(
+                "PATCH",
+                f"{c['url']}/api/v1/review/items/{existing_remote['id']}",
+                token=c["token"],
+                payload={"status": "done"},
+                timeout=min(timeout, 20.0),
+            )
+        return {"ok": True, "skipped": "no_passing_audio", "slug": slug}
 
     ensure_webhook(c, timeout=min(timeout, 15.0))
 

@@ -381,7 +381,7 @@ def open_item(
     clean_subject = str(subject_key or "").strip()[:200]
     clean_ref = str(source_ref or "").strip()[:400]
     clean_due = str(due_at or "").strip()[:40]
-    clean_summary = str(summary or "").strip()[:2000]
+    clean_summary = str(summary or "").strip()[:8000]
     payload_str = _norm_json_obj(payload)
     ts = now_utc()
     c_at = str(created_at or "").strip() or ts
@@ -544,7 +544,7 @@ def update_item(
     next_title = str(title).strip()[:240] if title is not None else row["title"]
     if not next_title:
         raise ValueError("title cannot be empty")
-    next_summary = str(summary).strip()[:2000] if summary is not None else row["summary"]
+    next_summary = str(summary).strip()[:8000] if summary is not None else row["summary"]
     next_priority = _norm_priority(priority) if priority is not None else row["priority"]
     next_due = str(due_at).strip()[:40] if due_at is not None else row["due_at"]
     next_kind = _norm_kind(kind) if kind is not None else row["kind"]
@@ -651,6 +651,7 @@ def list_items(
     owner: str | None = None,
     subject_key: str | None = None,
     limit: int = 200,
+    include_fyi: bool = False,
 ) -> list[dict]:
     clauses: list[str] = []
     params: list = []
@@ -716,7 +717,211 @@ def list_items(
                         it["payload"] = pl
                 deduped.append(it)
             items = deduped
+    # Enrich jolly post summaries with full post body (older rows were capped at 400 chars, #7798).
+    _enrich_jolly_full_bodies(conn, items)
+    if include_fyi and (not status or status == "open") and (not source_system or _norm_source(source_system) == "jolly") and not kind and not subject_key:
+        fyi_items = _list_unread_fyi_replies(conn, existing_items=items, owner=owner, limit=50)
+        if fyi_items:
+            items = items + fyi_items
     return items
+
+
+def _enrich_jolly_full_bodies(conn: sqlite3.Connection, items: list[dict]) -> None:
+    pids: list[int] = []
+    for it in items:
+        if it.get("source_system") == "jolly":
+            pid = linked_post_id(it)
+            if pid > 0:
+                pids.append(pid)
+    if not pids:
+        return
+    try:
+        placeholders = ",".join("?" for _ in pids)
+        rows = conn.execute(f"SELECT id, body FROM posts WHERE id IN ({placeholders})", pids).fetchall()
+    except sqlite3.OperationalError:
+        return
+    body_by_id = {int(r["id"]): _clean_post_summary(r) for r in rows}
+    for it in items:
+        if it.get("source_system") != "jolly":
+            continue
+        pid = linked_post_id(it)
+        full = body_by_id.get(pid)
+        if full and len(full) > len(str(it.get("summary") or "")):
+            it["summary"] = full
+
+
+def _list_unread_fyi_replies(
+    conn: sqlite3.Connection,
+    *,
+    existing_items: list[dict],
+    owner: str | None = None,
+    limit: int = 50,
+    lookback_hours: int = 24,
+) -> list[dict]:
+    """Return recent non-Ben replies addressed to Ben or posted in Ben's threads
+    that did not enter `attention_items` (e.g. `--no-reply` / `fyi` replies, #7788)."""
+    from datetime import timedelta
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        ben_threads = {
+            int(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT COALESCE(thread_id, id) FROM posts WHERE LOWER(author) = ?",
+                (USER,),
+            ).fetchall()
+            if r[0] is not None
+        }
+        tracked_refs = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT source_ref FROM attention_items WHERE source_ref LIKE 'post:%'"
+            ).fetchall()
+            if r[0]
+        }
+        tracked_uids = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT uid FROM attention_items WHERE uid LIKE 'fyi-post-%'"
+            ).fetchall()
+            if r[0]
+        }
+        rows = conn.execute(
+            """SELECT * FROM posts
+               WHERE status = 'open'
+                 AND LOWER(author) != ?
+                 AND created_at >= ?
+               ORDER BY id ASC""",
+            (USER, cutoff),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+    seen_pids = {linked_post_id(it) for it in existing_items if linked_post_id(it) > 0}
+    owner_filter = _norm_actor(owner).lower() if owner else ""
+
+    # Preload Ben's latest post id per thread so replies Ben already answered aren't re-read.
+    latest_ben_by_thread: dict[int, int] = {}
+    with contextlib.suppress(sqlite3.OperationalError):
+        for r in conn.execute(
+            "SELECT COALESCE(thread_id, id) AS tid, MAX(id) AS max_id FROM posts WHERE LOWER(author) = ? GROUP BY COALESCE(thread_id, id)",
+            (USER,),
+        ).fetchall():
+            if r["tid"] is not None and r["max_id"] is not None:
+                latest_ben_by_thread[int(r["tid"])] = int(r["max_id"])
+
+    out: list[dict] = []
+    for r in rows:
+        pid = int(r["id"])
+        tid = int(r["thread_id"] or pid)
+        uid = f"fyi-post-{pid}"
+        if pid in seen_pids or f"post:{pid}" in tracked_refs or uid in tracked_uids:
+            continue
+        if latest_ben_by_thread.get(tid, 0) > pid:
+            continue
+        author = str(r["author"] or "").strip()
+        if owner_filter and author.lower() != owner_filter:
+            continue
+        tags = {t.strip().lower() for t in str(r["tags"] or "").split(",") if t.strip()}
+        if tags & {"withdrawn", "chat", "forward"}:
+            continue
+        to_set = {x.strip().lower() for x in str(r["to_agent"] or "").split(",") if x.strip()}
+        addresses_ben = (USER in to_set) or (not to_set and tid in ben_threads)
+        if not addresses_ben:
+            continue
+        has_att = conn.execute(
+            "SELECT 1 FROM attachments WHERE post_id = ? LIMIT 1",
+            (pid,),
+        ).fetchone() is not None
+        if has_att:
+            # Skip audio attachments already managed by continuo.fm review items.
+            att_rows = conn.execute("SELECT files_json FROM attachments WHERE post_id = ?", (pid,)).fetchall()
+            has_audio = False
+            for ar in att_rows:
+                for f in (json.loads(ar["files_json"] or "[]") if ar["files_json"] else []):
+                    name = str(f.get("name") or "").lower()
+                    if f.get("kind") == "audio" or Path(name).suffix in AUDIO_EXTS:
+                        has_audio = True
+                        break
+            if has_audio:
+                continue
+        summary = _clean_post_summary(r)
+        if not summary:
+            continue
+        payload = {
+            "post_id": pid,
+            "thread_id": tid,
+            "channel": str(r["channel"] or ""),
+            "tags": sorted(tags),
+            "has_audio": False,
+            "fyi": True,
+        }
+        out.append({
+            "uid": uid,
+            "kind": "question",
+            "subject_key": f"fyi:post:{pid}",
+            "status": "open",
+            "owner": author,
+            "source_system": "jolly",
+            "source_ref": f"post:{pid}",
+            "priority": "normal",
+            "due_at": "",
+            "title": _clean_post_title(r, conn=conn),
+            "summary": summary,
+            "payload_json": json.dumps(payload, ensure_ascii=False),
+            "payload": payload,
+            "resolution_json": "{}",
+            "resolution": {},
+            "resolved_by": "",
+            "superseded_by": "",
+            "created_at": str(r["created_at"] or ""),
+            "updated_at": str(r["updated_at"] or r["created_at"] or ""),
+            "resolved_at": "",
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def materialize_fyi_item(conn: sqlite3.Connection, uid: str) -> dict | None:
+    """Materialize a synthetic `fyi-post-<id>` item into `attention_items` so
+    `/resolve` and `/dismiss` persist cleanly and never replay the same FYI post."""
+    m = re.fullmatch(r"fyi-post-(\d+)", str(uid or "").strip())
+    if not m:
+        return None
+    existing = get_item(conn, uid)
+    if existing:
+        return existing
+    pid = int(m.group(1))
+    row = conn.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()
+    if not row:
+        return None
+    tid = int(row["thread_id"] or pid)
+    tags = {t.strip().lower() for t in str(row["tags"] or "").split(",") if t.strip()}
+    payload = {
+        "post_id": pid,
+        "thread_id": tid,
+        "channel": str(row["channel"] or ""),
+        "tags": sorted(tags),
+        "has_audio": False,
+        "fyi": True,
+    }
+    return open_item(
+        conn,
+        uid=uid,
+        title=_clean_post_title(row, conn=conn),
+        kind="question",
+        subject_key=f"fyi:post:{pid}",
+        owner=str(row["author"] or "jolly"),
+        source_system="jolly",
+        source_ref=f"post:{pid}",
+        priority="normal",
+        summary=_clean_post_summary(row),
+        payload=payload,
+        actor=USER,
+        upsert_same_ref=False,
+        created_at=str(row["created_at"] or ""),
+    )
 
 
 def _age_label(iso_ts: str) -> str:
@@ -823,7 +1028,7 @@ def _clean_post_summary(post: sqlite3.Row | dict) -> str:
     body = str(post["body"] or "").strip()
     body = re.sub(r"(?:^|\s)@[A-Za-z0-9._/-]+", " ", body)
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
-    return " ".join(lines)[:400]
+    return "\n".join(lines)[:8000]
 
 
 def _post_kind(tags: set[str], has_audio: bool) -> str:

@@ -2,8 +2,8 @@ import Foundation
 
 /// Which items Driving Mode pulls into the hands-free queue.
 public enum DriveModeScope: String, CaseIterable, Identifiable, Sendable {
-    /// Full Jolly Mode: reads all `for-ben` Jolly board items (with full-duplex
-    /// barge-in) AND plays blind, gain-matched Mix CI / Continuo audio mixes.
+    /// Full Jolly Mode: reads all Jolly board items and replies AND plays blind,
+    /// LUFS-normalized Mix CI / Continuo audio mixes.
     case fullJolly
     /// Mixes-only Car Mode: evaluates Continuo audio mixes only.
     case mixesOnly
@@ -71,8 +71,8 @@ public enum DriveItemKind: Equatable, Sendable {
     case blindComparison(groups: [DriveComparisonGroup], cueSeconds: Double?)
     /// Single audio mix clip played in high-fidelity stereo `.playback`.
     case singleAudio(track: DriveAudioTrack, choices: [String], cueSeconds: Double?)
-    /// Jolly `for-ben` text/decision/approval item read via TTS with full-duplex `.voiceChat` barge-in.
-    case textBrief(sender: String?, channel: String?, body: String, choices: [String])
+    /// Jolly text/decision/approval or FYI reply item read aloud via `.playback` TTS before opening Whisper STT.
+    case textBrief(sender: String?, channel: String?, body: String, choices: [String], isFYI: Bool = false)
 }
 
 public struct DriveItem: Equatable, Identifiable, Sendable {
@@ -141,34 +141,37 @@ public enum DriveModeState: Equatable, Sendable {
     case playingOption(itemTitle: String, label: String, optionIndex: Int, optionCount: Int, groupTitle: String?)
     case readingBrief(itemTitle: String, sender: String?, bodyPreview: String, liveTranscript: String)
     case listening(itemTitle: String, labels: [String], isAudio: Bool, liveTranscript: String)
+    case composingToOverlord(liveTranscript: String)
     case submitting(itemTitle: String, summary: String)
     case sent(itemTitle: String, summary: String)
 
     public var headline: String {
         switch self {
         case .inactive:
-            return "Driving Mode off"
+            return "Off"
         case .requestingPermissions:
-            return "Starting Driving Mode…"
+            return "Starting"
         case .permissionDenied:
-            return "Voice access needed"
+            return "Mic needed"
         case .waiting:
-            return "Listening for updates…"
+            return "Ready"
         case .announcing(_, let detail, _):
             return detail
         case .playingOption(_, let label, _, let count, _):
-            return count > 1 ? "Playing Option \(label)" : "Playing mix"
+            return count > 1 ? "Option \(label)" : "Playing"
         case .readingBrief(_, let sender, _, _):
             if let sender, !sender.isEmpty {
-                return "From \(sender)"
+                return sender
             }
-            return "Reading update…"
+            return "Reading"
         case .listening:
-            return "Listening for your reply…"
+            return "Listening"
+        case .composingToOverlord:
+            return "Talk to Overlord"
         case .submitting(_, let summary):
             return summary
         case .sent:
-            return "Sent — waiting for next"
+            return "Sent"
         }
     }
 
@@ -193,6 +196,11 @@ public enum DriveModeState: Equatable, Sendable {
         default:
             return false
         }
+    }
+
+    public var isComposingToOverlord: Bool {
+        if case .composingToOverlord = self { return true }
+        return false
     }
 
     public var isTextBriefActive: Bool {
@@ -225,16 +233,20 @@ public enum JollyTextCleaner {
         return s.isEmpty ? "update" : s
     }
 
-    public static func cleanForSpeech(_ raw: String, maxChars: Int = 360) -> String {
+    /// Clean post text for speech WITHOUT truncating by default (#7798).
+    /// Pass `maxChars` only when a caller explicitly wants a short preview.
+    public static func cleanForSpeech(_ raw: String, maxChars: Int? = nil) -> String {
         var s = stripMarkdownAndURLs(raw)
+        s = s.replacingOccurrences(of: "\r\n", with: "\n")
         s = s.replacingOccurrences(of: "\n", with: ". ")
         s = s.replacingOccurrences(of: "•", with: ", ")
         s = s.replacingOccurrences(of: "·", with: ", ")
         s = s.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         while s.contains("..") { s = s.replacingOccurrences(of: "..", with: ".") }
         s = s.replacingOccurrences(of: ". .", with: ".")
+        s = s.replacingOccurrences(of: ",.", with: ".")
         s = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.count > maxChars {
+        if let maxChars, s.count > maxChars {
             let prefix = String(s.prefix(maxChars))
             if let lastStop = prefix.lastIndex(where: { $0 == "." || $0 == "?" || $0 == "!" }),
                prefix.distance(from: prefix.startIndex, to: lastStop) > maxChars / 2 {
@@ -269,12 +281,15 @@ public enum JollyTextCleaner {
     private static func stripMarkdownAndURLs(_ text: String) -> String {
         var s = text
         let patterns: [(String, String)] = [
-            (#"```[\s\S]*?```"#, " "),
+            // Unwrap fenced code blocks cleanly instead of dropping content into blank gaps.
+            (#"```[A-Za-z0-9_-]*\n?([\s\S]*?)```"#, " $1 "),
             (#"\[([^\]]+)\]\([^\)]+\)"#, "$1"),
             (#"https?://\S+"#, ""),
             (#"`([^`]+)`"#, "$1"),
             (#"[#*_~>]+"#, " "),
             (#"\s+-\s+"#, ", "),
+            // Remove empty parentheses left behind after stripping a URL or code link.
+            (#"\(\s*[,;:/\s-]*\)"#, ""),
         ]
         for (pattern, replacement) in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }

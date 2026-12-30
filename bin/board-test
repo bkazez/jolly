@@ -7677,6 +7677,78 @@ const sharePostId = {share_post_id};
         aud_srv.wait(timeout=5)
         stub_srv.shutdown()
 
+    # 31z. Full post body (>400 chars, #7798), include_fyi=1 replies (#7788), pass-only Mix CI (#7626), and reply dedup (#7958).
+    sys.path.insert(0, str(BOARD.resolve().parent.parent / "lib"))
+    import attention as _att_z
+    import continuo_review as _cr_z
+    long_tail = "Final Palo Alto timestamp 11:02 PM PST."
+    long_body = ("All five Palo Alto timestamps are outside her texting windows. " * 12) + long_tail
+    ben_q = json.loads(run(a_env, "post", "-b", "agent-ops", "--from", "ben", "Where is the Corolla mic?", "--json").stdout)
+    fyi_r = json.loads(run(
+        a_env, "reply", str(ben_q["id"]), "--from", "overlord", "--to", "ben", "--no-reply",
+        long_body, "--json",
+    ).stdout)
+    conn_z = sqlite3.connect(a_env["BOARD_DB"])
+    conn_z.row_factory = sqlite3.Row
+    try:
+        plain_items = _att_z.list_items(conn_z, status="open", source_system="jolly", include_fyi=False)
+        fyi_items = _att_z.list_items(conn_z, status="open", source_system="jolly", include_fyi=True)
+        fyi_uid = f"fyi-post-{fyi_r['id']}"
+        matched_fyi = next((it for it in fyi_items if it["uid"] == fyi_uid), None)
+        check(
+            "include_fyi=1 surfaces --no-reply answers with full untruncated body (#7788, #7798)",
+            all(it["uid"] != fyi_uid for it in plain_items)
+            and matched_fyi is not None
+            and matched_fyi["payload"].get("fyi") is True
+            and long_tail in matched_fyi["summary"]
+            and len(matched_fyi["summary"]) > 600,
+            {"matched": matched_fyi},
+        )
+        # Materialize and dismiss FYI item -> must never reappear.
+        _att_z.materialize_fyi_item(conn_z, fyi_uid)
+        _att_z.withdraw_item(conn_z, fyi_uid, actor="ben", reason="heard in driving mode")
+        fyi_after = _att_z.list_items(conn_z, status="open", source_system="jolly", include_fyi=True)
+        check(
+            "dismissed FYI reply does not reappear on subsequent include_fyi=1 polls",
+            all(it["uid"] != fyi_uid for it in fyi_after),
+            [it["uid"] for it in fyi_after],
+        )
+        # Pass-only Mix CI filter (#7626): failed latest run must return None, never enter evaluation queue.
+        fake_wav = a_dir / "fake-mix.wav"
+        fake_wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00")
+        conn_ci = sqlite3.connect(":memory:")
+        conn_ci.row_factory = sqlite3.Row
+        conn_ci.execute(
+            """CREATE TABLE ci_runs (
+                uid TEXT PRIMARY KEY, project_slug TEXT, status TEXT, stage TEXT,
+                diff_notable INTEGER DEFAULT 0, started_at TEXT, finished_at TEXT
+            )"""
+        )
+        conn_ci.execute(
+            "INSERT INTO ci_runs (uid, project_slug, status, stage, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ("run-pass-1", "test-proj", "pass", "a", "2026-12-29T10:00:00Z", "2026-12-29T10:01:00Z"),
+        )
+        conn_ci.execute(
+            "INSERT INTO ci_runs (uid, project_slug, status, stage, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ("run-fail-2", "test-proj", "fail", "a", "2026-12-29T11:00:00Z", "2026-12-29T11:01:00Z"),
+        )
+        r_fail, w_fail, _, _ = _cr_z._select_ci_project_audio(
+            conn_ci, {"slug": "test-proj", "last_run_uid": "run-fail-2", "baseline_run_uid": "run-pass-1"},
+            resolve_audio_fn=lambda _c, _u: fake_wav,
+        )
+        r_pass, w_pass, _, _ = _cr_z._select_ci_project_audio(
+            conn_ci, {"slug": "test-proj", "last_run_uid": "run-pass-1", "baseline_run_uid": ""},
+            resolve_audio_fn=lambda _c, _u: fake_wav,
+        )
+        conn_ci.close()
+        check(
+            "Mix CI review filter skips failed latest run and selects passing run (#7626)",
+            r_fail is None and w_fail is None and r_pass is not None and r_pass["uid"] == "run-pass-1" and w_pass == fake_wav,
+            {"fail": r_fail, "pass": r_pass},
+        )
+    finally:
+        conn_z.close()
+
 
 # 32. Deterministic Mix CI anti-duplication guard in `board order add` (#7086, #7092)
 def test_ci_guard(ci_guard_tmp):
