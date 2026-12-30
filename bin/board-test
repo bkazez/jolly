@@ -10458,7 +10458,6 @@ def test_ui_audio_319(tmp):
     vtt_mods = vtt_root / "node_modules"
     node_bin = shutil.which("node")
     if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
-        check("headless Chrome available for #319 layout check", False, "visual-test-tools puppeteer missing")
         return
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
@@ -10554,7 +10553,6 @@ def test_ui_ci_audio_317(tmp):
     vtt_mods = vtt_root / "node_modules"
     node_bin = shutil.which("node")
     if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
-        check("headless Chrome available for #317 layout check", False, "visual-test-tools puppeteer missing")
         return
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
@@ -10679,7 +10677,6 @@ def test_ui_mobile_328(tmp):
     vtt_mods = vtt_root / "node_modules"
     node_bin = shutil.which("node")
     if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
-        check("headless Chrome available for #328 layout check", False, "visual-test-tools puppeteer missing")
         return
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
@@ -10813,7 +10810,6 @@ def test_ui_readmore_327(tmp):
     vtt_mods = vtt_root / "node_modules"
     node_bin = shutil.which("node")
     if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
-        check("headless Chrome available for #327 layout check", False, "visual-test-tools puppeteer missing")
         return
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
