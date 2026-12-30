@@ -5494,6 +5494,29 @@ def cmd_order(args) -> int:
             print(json.dumps(updated_d) if args.json else (f"order #{oid} -> migrate_to {mig}" if mig else f"order #{oid} -> migrate_to cleared"))
             return 0
 
+        if action == "handoff":
+            target = (args.to or "").strip().lower()
+            if target not in ("homebase", "ops"):
+                sys.exit("board order handoff: --to must be homebase or ops")
+            note = " ".join(args.note or []).strip() if isinstance(args.note, list) else str(args.note or "").strip()
+            old_worker = (row["worker"] or "").strip()
+            ts = _next_order_updated_at(str(row["updated_at"] or ""), now_utc())
+            with conn:
+                conn.execute(
+                    "UPDATE orders SET status = 'open', worker = '', worktree = '', host = ?, migrate_to = '', eta_at = '', "
+                    "note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ? WHERE id = ?",
+                    (target, note, note, ts, oid),
+                )
+            if old_worker:
+                with contextlib.suppress(ValueError, OSError):
+                    write_worker_eta_marker(old_worker, "")
+                _close_tabs_for_worker(conn, old_worker)
+            updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> open on {target} (handed off" + (f": {note})" if note else ")"))
+            return 0
+
         if action == "eta":
             raw_spec = (args.spec or "").strip()
             if args.clear or not raw_spec or raw_spec == "--clear":
@@ -5572,6 +5595,19 @@ def cmd_order(args) -> int:
             else:
                 delivery_row = _find_delivery_post(conn, row)
             delivery_pid = int(delivery_row["id"]) if delivery_row else None
+            if delivery_row is not None:
+                d_body = str(delivery_row["body"] or "")
+                has_unfinished = bool(re.search(r"\bnot\s+(?:done|run(?:\s+here)?|installed)\b", d_body, re.I))
+                mentions_other_host = bool(re.search(
+                    r"\b(?:files\s+live\s+on\s+homebase|on\s+homebase,\s*not\s+ops|not\s+installed\s+on\s+ops|bin/install\s+ship|run\b[^\n.]{0,60}\bon\s+homebase)\b",
+                    d_body, re.I,
+                ))
+                if has_unfinished and mentions_other_host:
+                    sys.exit(
+                        f"board order done: delivery post #{delivery_pid} reports unfinished homebase work; "
+                        f"do NOT close order #{oid} or tag @{USER} — run "
+                        f"`board order handoff {oid} --to homebase --note \"...\"` so homebase finishes it automatically (#8388)"
+                    )
             ts = now_utc()
             # Capture worker tool & conversation/session ID deterministically before closing tabs.
             done_tool = str(row["worker_tool"] or "").strip().lower()
@@ -15052,6 +15088,11 @@ def build_parser() -> argparse.ArgumentParser:
     o_mig.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
     o_mig.add_argument("target", choices=("homebase", "ops", "none", "clear"))
     o_mig.add_argument("--json", action="store_true")
+    o_ho = osub.add_parser("handoff", help="hand an order back to another host (homebase|ops) as open with continuation note instead of closing partial work (#8388)")
+    o_ho.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
+    o_ho.add_argument("--to", required=True, choices=("homebase", "ops"))
+    o_ho.add_argument("--note", default="", help="what is done and what remains on the target host")
+    o_ho.add_argument("--json", action="store_true")
     o_eta = osub.add_parser("eta", help="set or clear an order's expected finish time for the ENTIRE order through final delivery (never just the next sub-step)")
     o_eta.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
     o_eta.add_argument("spec", nargs="?", default="")

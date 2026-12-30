@@ -737,6 +737,21 @@ def test_orders(tmp):
     o2_can = json.loads(run(ord_env, "order", "cancel", str(o2["id"]), "superseded", "--json").stdout)
     check("order cancel sets status=cancelled", o2_can["status"] == "cancelled")
 
+    # #8388: order done refuses partial ops delivery claiming unfinished homebase work; order handoff passes to homebase cleanly (bidirectional)
+    o3 = json.loads(run(ord_env, "order", "add", "Voice floor guard", "--deliverable", "cno guard + Mix CI audit + ship", "--room", "continuo-mix", "--json").stdout)
+    run(ord_env, "order", "assign", str(o3["id"]), "w-ops-worker")
+    p_partial = json.loads(run(ord_env, "post", "continuo-mix", "Guard pushed. Not done: auditing the other Mix CI projects because their files live on homebase, not ops. Not done: bin/install ship (nothing installed on ops).", "--from", "w-ops-worker", "--json").stdout)
+    done_partial = run(ord_env, "order", "done", str(o3["id"]), "--post", str(p_partial["id"]), expect_ok=False)
+    o3_after_refuse = [r for r in json.loads(run(ord_env, "order", "ls", "--all", "--json").stdout) if r["id"] == o3["id"]][0]
+    o3_ho = json.loads(run(ord_env, "order", "handoff", str(o3["id"]), "--to", "homebase", "--note", "Phase 1 pushed; run Mix CI audit and bin/install ship on homebase", "--json").stdout)
+    p_complete = json.loads(run(ord_env, "post", "continuo-mix", "Guard pushed, all 21 Mix CI projects audited (0 negatives), and cno shipped on homebase.", "--from", "w-hb-worker", "--json").stdout)
+    o3_done = json.loads(run(ord_env, "order", "done", str(o3["id"]), "--post", str(p_complete["id"]), "--json").stdout)
+    check("order done refuses unfinished ops->homebase delivery, handoff reopens on homebase cleanly, and complete delivery succeeds (#8388)",
+          done_partial.returncode != 0 and "handoff" in done_partial.stderr and o3_after_refuse["status"] != "delivered"
+          and o3_ho["status"] == "open" and o3_ho["host"] == "homebase" and o3_ho["worker"] == "" and "Mix CI audit" in o3_ho["note"]
+          and o3_done["status"] == "delivered" and o3_done["delivery_post_id"] == p_complete["id"],
+          {"err": done_partial.stderr, "ho": o3_ho, "done": o3_done})
+
 
 def test_workers(tmp):
     ord_env, ben_req = order_fixture(tmp)
