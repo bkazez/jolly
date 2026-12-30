@@ -9335,7 +9335,34 @@ const pid = {pid_multi};
             c_srv.wait(timeout=5)
 
 
+def test_sycophancy(tmp):
+    env = board_env(tmp)
+    run(env, "create", "ops", "Ops test")
+    r_ben = run(env, "post", "-b", "ops", "--from", "ben", "Love that mix, you're right about the hall.")
+    check("ben posts bypass sycophancy guard", r_ben.returncode == 0, r_ben.stderr)
+    ben_id = re.search(r"#(\d+)", r_ben.stdout).group(1)
+
+    for bad in (
+        "@ben Love that — folded into Order 291.",
+        "@ben You're right, that is broken.",
+        "@ben Great catch — fixed it.",
+        "@ben Awesome, pushed to main.",
+        "Good point, updating the code now.",
+        "Fixed the bug. You are totally right that it needed a guard.",
+    ):
+        r_bad = run(env, "reply", ben_id, "--from", "overlord", bad, expect_ok=False)
+        check(f"agent sycophancy refused: {bad[:30]}", r_bad.returncode != 0 and "sycophantic filler" in r_bad.stderr, r_bad.stderr)
+
+    for ok_msg in (
+        "@ben Folded into Order 291. Sending blind A/B pairs before locking weights.",
+        '@ben Updated the global prompt so agents never write "love that" or "you\'re right".',
+    ):
+        r_ok = run(env, "reply", ben_id, "--from", "overlord", ok_msg)
+        check(f"substantive/quoted agent reply passes: {ok_msg[:36]}", r_ok.returncode == 0, r_ok.stderr)
+
+
 GROUPS = {
+    "sycophancy": test_sycophancy,
     "core": test_core,
     "sync": test_sync,
     "sharing": test_sharing,

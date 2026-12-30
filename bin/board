@@ -2150,6 +2150,31 @@ def refuse_claimed_approval(author: str, *texts: str) -> None:
         sys.exit(f'board: not posted: "{m[0]}". Say what {NAME} said or cite the message (#123).')
 
 
+SYCOPHANCY_OPENER_RE = re.compile(
+    r"(?:^|\n)\s*(?:@[a-z0-9_.-]+[:,]?\s+)*"
+    r"(?:(?:i\s+)?love\s+that|great\s+(?:catch|point|idea|call|question)|good\s+(?:catch|point|call)"
+    r"|spot\s+on|nails?\s+it|brilliant|awesome|fantastic\s+(?:idea|catch|point)|totally\s+agree|fair\s+point|so\s+true)\b",
+    re.I,
+)
+SYCOPHANCY_ANYWHERE_RE = re.compile(
+    r"\byou(?:'re|\s+are)\s+(?:so\s+|totally\s+|completely\s+|absolutely\s+|100%\s+)?right\b"
+    r"|(?:^|[.!?\n]\s*|[—–-]\s*)(?:i\s+)?love\s+that\b",
+    re.I,
+)
+
+
+def refuse_sycophancy(author: str, *texts: str) -> None:
+    if author.lower() == USER:
+        return
+    raw = "\n".join(t for t in texts if t).replace("\u2019", "'")
+    # Strip double-quoted spans so quoting Ben or naming banned phrases in prose is allowed.
+    unquoted = re.sub(r'"[^"\n]*"', '""', raw)
+    m = SYCOPHANCY_OPENER_RE.search(unquoted) or SYCOPHANCY_ANYWHERE_RE.search(unquoted)
+    if m:
+        phrase = m.group(0).strip()
+        sys.exit(f'board: not posted: sycophantic filler ("{phrase}"). Start straight with the substance.')
+
+
 def _merge_post_tags(base: str | None, *extra: str, drop: set[str] | None = None) -> str:
     out: list[str] = []
     skip = drop or set()
@@ -9310,6 +9335,7 @@ def cmd_post(args) -> int:
     refuse_removed_room(conn, args.board, args.reply)
     author, project, host, session_id = detect_meta(args.author)
     refuse_claimed_approval(author, title, body, *map(file_names, attach_paths))
+    refuse_sycophancy(author, title, body)
     args.tags = ask_ben_once(conn, args, args.to, title, body, author, args.tags)
     refuse_mix_hold(conn, attach_paths, args.to, getattr(args, "not_a_mix", None))
     refuse_jargon_audio_names(attach_paths, author)
@@ -9966,6 +9992,7 @@ def cmd_share(args) -> int:
     refuse_jargon_audio_names(args.paths, author)
     said = refuse_hand_mixes(args.paths, args.not_a_mix)
     refuse_claimed_approval(author, args.title or "", note_raw, said, *map(file_names, args.paths))
+    refuse_sycophancy(author, args.title or "", note_raw)
     stage_name = args.name
     if is_blind and not stage_name:
         stage_name = (args.title or "").strip() or "blind-ab"
