@@ -239,6 +239,13 @@ c.execute(
     "UPDATE ci_projects SET last_cno_sha='8fe6e3bb', last_status='fail', last_run_uid='ci-demo-piano-a-fail1', baseline_run_uid='ci-demo-piano-a-base0', baseline_wav_path=?, last_summary='FAIL (1): verify_coverage_low', updated_at=? WHERE slug='demo-piano'",
     (str(renders / "ci-demo-piano-a-base0.wav"), now),
 )
+c.execute(
+    "INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, excerpt_title, wav_path, rendered_at, run_uid, status, sort_order, updated_at, "
+    "continuo_share_slug, continuo_share_url, continuo_embed_url) "
+    "VALUES ('demo-guitar', 'voice-guitar', 'Voice + guitar', 'Voice + guitar', 'Piece 2', ?, ?, 'ci-demo-guitar-a-pass1', 'pass', 0, ?, "
+    "'ci-abc123def456', 'https://continuo.fm/demo/ci-abc123def456', 'https://continuo.fm/embed/demo/ci-abc123def456?tracks=0')",
+    (str(renders / "ci-demo-guitar-a-pass1.wav"), now, now),
+)
 c.commit(); c.close()
 PY
 node "$root/test/page/ci.js" "http://127.0.0.1:$port/"

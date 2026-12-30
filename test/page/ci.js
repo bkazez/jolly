@@ -171,7 +171,7 @@ const check = (what, ok, detail) => {
       const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]');
       const adv = row.querySelector('[data-ci-advance="demo-guitar"]');
       const asserts = [...row.querySelectorAll('.ci-assert-id')].map((el) => el.textContent.trim());
-      const audioEl = row.querySelector('.ci-sentinel-player audio');
+      const frame = row.querySelector('.ci-sentinel-player iframe.ci-sentinel-embed');
       const audioBox = row.querySelector('.ci-sentinel-row');
       return {
         stage: row.querySelector('.ci-col-stage').textContent.trim(),
@@ -179,75 +179,59 @@ const check = (what, ok, detail) => {
         advTo: adv?.dataset.ciTo || '',
         asserts,
         detailLeftBorder: getComputedStyle(row.querySelector('.ci-detail')).borderLeftWidth,
-        audioSrc: audioEl?.getAttribute('src') || '',
-        audioCount: row.querySelectorAll('.ci-sentinel-player audio').length,
+        frameSrc: frame?.getAttribute('src') || '',
+        frameLoading: frame?.getAttribute('loading') || '',
+        frameAllow: frame?.getAttribute('allow') || '',
+        frameCount: row.querySelectorAll('.ci-sentinel-player iframe').length,
+        localAudioCount: row.querySelectorAll('.ci-sentinel-player audio').length,
         audioLeftBorder: audioBox ? getComputedStyle(audioBox).borderLeftWidth : '',
       };
     });
-    check('expanding green project shows inline CI audio player, assertions, zero left border, and enables Promote -> b (#6036)',
+    check('expanding green project shows a real continuo.fm embed widget (lazy, autoplay-allowed, theme=auto), no local /api/ci/audio player, assertions, zero left border, and enables Promote -> b (#6036, #8266)',
       demo_guitarBefore.stage === 'a · 30s' && demo_guitarBefore.advEnabled && demo_guitarBefore.advTo === 'b'
       && demo_guitarBefore.asserts.includes('true_peak_ceiling') && demo_guitarBefore.detailLeftBorder === '0px'
-      && demo_guitarBefore.audioSrc === '/api/ci/audio/ci-demo-guitar-a-pass1' && demo_guitarBefore.audioCount === 1
+      && demo_guitarBefore.frameSrc === 'https://continuo.fm/embed/demo/ci-abc123def456?tracks=0&theme=auto'
+      && demo_guitarBefore.frameLoading === 'lazy' && demo_guitarBefore.frameAllow === 'autoplay'
+      && demo_guitarBefore.frameCount === 1 && demo_guitarBefore.localAudioCount === 0
       && demo_guitarBefore.audioLeftBorder === '0px',
       demo_guitarBefore);
 
-    // Scroll #ci-view down, tap Play via real pointer click, run live poll ticks, and verify 0 px scroll jump + uninterrupted audio (#6172)
+    // Embed stays mounted (same iframe node, same height) across live /api/ci polls, with no scroll jump (#8266)
     await page.evaluate(() => {
       const cv = document.getElementById('ci-view');
       const row = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"]');
-      const btn = row.querySelector('.ci-sentinel-player .mix-play');
+      const fr = row.querySelector('.ci-sentinel-player iframe');
       const maxScroll = Math.max(0, cv.scrollHeight - cv.clientHeight);
-      cv.scrollTop = Math.min(maxScroll, Math.max(60, btn.offsetTop - 40));
-      window._ciTestAudio = row.querySelector('.ci-sentinel-player audio');
-      window._ciScrollBeforePlay = cv.scrollTop;
-      window._ciAudioBoxHBefore = Math.round(row.querySelector('.ci-sentinel-row').getBoundingClientRect().height);
+      cv.scrollTop = Math.min(maxScroll, Math.max(60, fr.offsetTop - 40));
+      window._ciTestFrame = fr;
+      window._ciScrollBefore = cv.scrollTop;
+      window._ciFrameHBefore = Math.round(fr.getBoundingClientRect().height);
     });
-    const playBox = await page.evaluate(() => {
-      const btn = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player .mix-play');
-      const r = btn.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-    });
-    await page.mouse.click(playBox.x, playBox.y);
-    await new Promise((r) => setTimeout(r, 450));
-    const afterPlayAndPoll = await page.evaluate(async () => {
+    const afterPoll = await page.evaluate(async () => {
       const cv = document.getElementById('ci-view');
-      const row = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"]');
-      const scrollAfterPlay = cv.scrollTop;
-      const a1 = row.querySelector('.ci-sentinel-player audio');
-      const t1 = a1 ? a1.currentTime : 0;
-      // Trigger live poll tick with changing runner/summary text while playing
       if (DATA.ci.runners && DATA.ci.runners.length) DATA.ci.runners[0].reason = `tick ${Date.now()} `.repeat(6);
-      const brian = DATA.ci.projects.find((p) => p.slug === 'demo-piano');
-      if (brian) brian.failure_reason = `live poll failure update ${Date.now()} `.repeat(5);
       renderCi();
       await refreshCi();
       await new Promise((r) => setTimeout(r, 350));
-      const a2 = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
+      const fr = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player iframe');
+      const rowEl = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-row');
+      const fr_r = fr.getBoundingClientRect();
+      const row_r = rowEl.getBoundingClientRect();
       return {
-        scrollBeforePlay: window._ciScrollBeforePlay,
-        scrollAfterPlay,
-        scrollAfterPoll: cv.scrollTop,
+        scrollBefore: window._ciScrollBefore,
+        scrollAfter: cv.scrollTop,
+        sameNode: fr === window._ciTestFrame && fr.isConnected,
+        hBefore: window._ciFrameHBefore,
+        hAfter: Math.round(fr_r.height),
+        inside: fr_r.left >= row_r.left - 1 && fr_r.right <= row_r.right + 1,
         winY: window.scrollY,
-        sameNode: a2 === window._ciTestAudio && !!a2?.isConnected,
-        paused: a2 ? a2.paused : true,
-        t1,
-        t2: a2 ? a2.currentTime : 0,
-        dur: a2 ? a2.duration : 0,
-        audioBoxHBefore: window._ciAudioBoxHBefore,
-        audioBoxHAfter: Math.round(document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-row').getBoundingClientRect().height),
       };
     });
-    check('tapping Play while scrolled down keeps scroll position fixed, keeps audio box height invariant, and survives live /api/ci polls without pausing (#6036, #6172)',
-      afterPlayAndPoll.scrollBeforePlay > 50
-      && Math.abs(afterPlayAndPoll.scrollAfterPlay - afterPlayAndPoll.scrollBeforePlay) <= 1
-      && Math.abs(afterPlayAndPoll.scrollAfterPoll - afterPlayAndPoll.scrollBeforePlay) <= 1
-      && afterPlayAndPoll.winY === 0
-      && afterPlayAndPoll.sameNode
-      && !afterPlayAndPoll.paused
-      && afterPlayAndPoll.t1 > 0.05 && afterPlayAndPoll.t2 > afterPlayAndPoll.t1 && afterPlayAndPoll.dur > 1.0
-      && afterPlayAndPoll.audioBoxHBefore === afterPlayAndPoll.audioBoxHAfter,
-      afterPlayAndPoll);
-    await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player .mix-play')?.click());
+    check('live /api/ci polls keep the continuo.fm embed iframe mounted with fixed compact height, inside its row, with 0 px scroll jump (#8266)',
+      afterPoll.scrollBefore > 50 && Math.abs(afterPoll.scrollAfter - afterPoll.scrollBefore) <= 1
+      && afterPoll.sameNode && afterPoll.hBefore === afterPoll.hAfter && afterPoll.hAfter >= 80 && afterPoll.hAfter <= 130
+      && afterPoll.inside && afterPoll.winY === 0,
+      afterPoll);
 
     await page.evaluate(() => document.querySelector('#ci-view [data-ci-advance="demo-guitar"]')?.click());
     await page.waitForFunction(() => {
@@ -289,21 +273,22 @@ const check = (what, ok, detail) => {
       const adv = row.querySelector('[data-ci-advance="demo-piano"]');
       const fix = row.querySelector('[data-ci-fix]');
       const failText = row.querySelector('.ci-assert-item.fail')?.innerText || '';
-      const audioSrcs = [...row.querySelectorAll('.ci-sentinel-player audio')].map((a) => a.getAttribute('src'));
-      const takes = [...row.querySelectorAll('.ci-sentinel-player .mix-take')].map((b) => b.textContent.trim());
+      const pending = row.querySelector('.ci-sentinel-player .ci-sentinel-pending')?.textContent.trim() || '';
+      const frames = row.querySelectorAll('.ci-sentinel-player iframe').length;
+      const localAudio = row.querySelectorAll('.ci-sentinel-player audio').length;
       return {
         advDisabled: !!adv && adv.disabled,
         hasFix: !!fix && !fix.disabled,
         failText,
-        audioSrcs,
-        takes,
+        pending,
+        frames,
+        localAudio,
       };
     });
-    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and renders Mix vs Baseline A/B audio (#6036)',
+    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and shows a clean "Syncing to continuo.fm" status (no local audio, no iframe) until its embed exists (#6036, #8266)',
       brianBefore.advDisabled && brianBefore.hasFix
       && brianBefore.failText.includes('verify_coverage_low') && brianBefore.failText.includes('cno mix')
-      && JSON.stringify(brianBefore.audioSrcs) === JSON.stringify(['/api/ci/audio/ci-demo-piano-a-fail1', '/api/ci/audio/ci-demo-piano-a-base0'])
-      && brianBefore.takes.length === 2 && brianBefore.takes[0] === 'Mix' && brianBefore.takes[1].startsWith('Baseline'),
+      && brianBefore.pending === 'Syncing to continuo.fm…' && brianBefore.frames === 0 && brianBefore.localAudio === 0,
       brianBefore);
 
     await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] [data-ci-fix]')?.click());
@@ -352,42 +337,32 @@ const check = (what, ok, detail) => {
       && mobile.btns.length > 0 && mobile.btns.every((b) => b.h >= 44 && b.right <= 390),
       mobile);
 
-    // Mobile scroll + Play + live refresh stability (#6172)
-    await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player .mix-play');
-    const mobilePlayScroll = await page.evaluate(async () => {
+    // Mobile: embed widget fits the 390px viewport with zero horizontal overflow and survives live refresh (#8266)
+    await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player iframe');
+    const mobileEmbed = await page.evaluate(async () => {
       const cv = document.getElementById('ci-view');
-      cv.scrollTop = Math.max(0, cv.scrollHeight - cv.clientHeight);
-      const beforeTop = cv.scrollTop;
-      const playBtn = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player .mix-play');
-      const playRect = playBtn.getBoundingClientRect();
-      const a0 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
-      playBtn.click();
-      await new Promise((r) => setTimeout(r, 350));
-      const afterPlayTop = cv.scrollTop;
+      const fr0 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player iframe');
+      fr0.scrollIntoView({ block: 'center' });
+      const before = cv.scrollTop;
       await refreshCi();
       await new Promise((r) => setTimeout(r, 250));
-      const afterPollTop = cv.scrollTop;
-      const a1 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
-      const playing = !!a1 && !a1.paused;
-      playBtn.click();
+      const fr1 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player iframe');
+      const r = fr1.getBoundingClientRect();
       return {
-        beforeTop,
-        afterPlayTop,
-        afterPollTop,
-        playH: Math.round(playRect.height),
-        playW: Math.round(playRect.width),
-        sameAudio: a0 === a1,
-        playing,
+        sameFrame: fr0 === fr1,
+        right: Math.round(r.right),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+        overflow: document.documentElement.scrollWidth > innerWidth || cv.scrollWidth > cv.clientWidth + 1,
+        scrollDelta: Math.abs(cv.scrollTop - before),
         winY: window.scrollY,
       };
     });
-    check('mobile 390px tapping Play while scrolled down keeps scroll position locked, >=44px play target, and audio playing across live /api/ci refresh (#6172)',
-      mobilePlayScroll.beforeTop > 100
-      && mobilePlayScroll.playH >= 44 && mobilePlayScroll.playW >= 44
-      && Math.abs(mobilePlayScroll.afterPlayTop - mobilePlayScroll.beforeTop) <= 1
-      && Math.abs(mobilePlayScroll.afterPollTop - mobilePlayScroll.beforeTop) <= 1
-      && mobilePlayScroll.sameAudio && mobilePlayScroll.playing && mobilePlayScroll.winY === 0,
-      mobilePlayScroll);
+    check('mobile 390px continuo.fm embed fits the viewport (no horizontal overflow), keeps a compact height, and stays mounted across live /api/ci refresh (#8266)',
+      mobileEmbed.sameFrame && mobileEmbed.right <= 390 && mobileEmbed.width >= 200
+      && mobileEmbed.height >= 80 && mobileEmbed.height <= 130 && !mobileEmbed.overflow
+      && mobileEmbed.scrollDelta <= 1 && mobileEmbed.winY === 0,
+      mobileEmbed);
 
     // 5. Two-font-size audit across entire page (chat, CI, Active, Rooms) + grey ETA check on desktop 1440x900 and mobile 390x844 (#6208, #6266)
     const auditFontSizes = async (label, viewport, primaryPx, compactPx) => {

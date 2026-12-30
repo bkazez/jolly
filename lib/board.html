@@ -2150,6 +2150,16 @@ button.media-ctx-pill:hover { color: var(--fg); }
   white-space: nowrap;
 }
 .ci-sentinel-pending { color: var(--dim); }
+.ci-sentinel-player { min-width: 0; }
+.ci-sentinel-embed {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color-scheme: light dark;
+}
 .ci-audio .mix-takes {
   flex-wrap: nowrap;
   height: 34px;
@@ -7190,6 +7200,16 @@ function ciSentinelLabelParts(s, isMultiMix) {
   return { primary, secondary };
 }
 
+function ciEmbedSrc(raw) {
+  const u = String(raw || '').trim();
+  if (!/^https:\/\/[^/]*continuo\.fm\/embed\/[^/?#]+\/[^/?#]+/.test(u)) return '';
+  return u + (u.includes('?') ? '&' : '?') + 'theme=auto';
+}
+
+function ciEmbedHeight(stemCount) {
+  return stemCount > 0 ? 150 + 40 * stemCount : 110;
+}
+
 function renderCiSentinelsSlot(slot, p) {
   const sentinels = Array.isArray(p.sentinels) ? p.sentinels : [];
   if (!sentinels.length || p.status === 'pending-remote') {
@@ -7216,17 +7236,9 @@ function renderCiSentinelsSlot(slot, p) {
       ? `<button type="button" class="ci-sentinel-approve${approved ? ' is-approved' : ''}" data-ci-approve-slug="${esc(p.slug)}" data-ci-approve-mix="${esc(s.mix_key)}" data-ci-approved="${approved ? '1' : '0'}" aria-pressed="${approved ? 'true' : 'false'}"${ciUi.busy ? ' disabled' : ''}>${approved ? '✓ Approved' : 'Approve'}</button>`
       : '';
 
-    const tracks = [];
-    if (s.audio_url) {
-      tracks.push({ label: 'Mix', url: s.audio_url });
-      if (s.stem_lead_url) tracks.push({ label: 'Solo', url: s.stem_lead_url });
-      if (s.stem_residual_url) tracks.push({ label: 'Residual', url: s.stem_residual_url });
-      if (s.baseline_audio_url && s.baseline_audio_url !== s.audio_url) {
-        const bTag = s.baseline_audio_cno_build ? ` (${s.baseline_audio_cno_build.split(' ')[1] || s.baseline_audio_cno_build})` : '';
-        tracks.push({ label: `Baseline${bTag}`, url: s.baseline_audio_url });
-      }
-    }
-    const audioSig = tracks.map((t) => `${t.label}=${t.url}`).join('|');
+    const embedSrc = ciEmbedSrc(s.continuo_embed_url);
+    const stemCount = (s.has_lead_stem ? 1 : 0) + (s.has_residual_stem ? 1 : 0);
+    const embedH = ciEmbedHeight(stemCount);
 
     let row = existing.get(sKey);
     if (!row) {
@@ -7244,20 +7256,20 @@ function renderCiSentinelsSlot(slot, p) {
     setHtmlIfChanged(headEl, headHtml);
 
     const playerEl = row.querySelector(':scope > .ci-sentinel-player');
-    const isPlaying = [...playerEl.querySelectorAll('audio')].some((a) => !a.paused);
-    if (!tracks.length) {
-      if (!isPlaying) {
-        playerEl.dataset.ciAudioSig = '';
-        setHtmlIfChanged(playerEl, `<span class="ci-sentinel-pending">${sStatus === 'running' ? 'Rendering…' : 'Pending'}</span>`);
+    if (embedSrc) {
+      // Real continuo.fm embed player (R2-backed). Keep the iframe untouched while it plays/loads.
+      if (playerEl.dataset.ciEmbed !== embedSrc) {
+        playerEl.dataset.ciEmbed = embedSrc;
+        playerEl._html = null;
+        playerEl.innerHTML = `<iframe class="ci-sentinel-embed" src="${esc(embedSrc)}" title="${esc(primary)} on continuo.fm" loading="lazy" allow="autoplay" allowtransparency="true" style="height:${embedH}px" referrerpolicy="origin"></iframe>`;
+      } else {
+        const fr = playerEl.querySelector('iframe');
+        if (fr) fr.style.height = `${embedH}px`;
       }
-    } else if (playerEl.dataset.ciAudioSig !== audioSig && !isPlaying) {
-      const takesHtml = tracks.length > 1
-        ? `<div class="mix-takes">${tracks.map((t, i) => `<button type="button" class="mix-take${i === 0 ? ' on' : ''}" data-take="${i}"><span>${esc(t.label)}</span></button>`).join('')}</div>`
-        : '';
-      const audioEls = tracks.map((t) => `<audio preload="none" src="${esc(t.url)}" data-clip-name="${esc(t.label)}" data-clip-label="${esc(t.label)}"></audio>`).join('');
-      const playerHtml = `<div class="mix ci-mix" data-on="0" data-media-source="ci" data-project-slug="${esc(p.slug)}" data-project-name="${esc(p.name || p.slug)}" data-mix-key="${esc(s.mix_key)}" data-sentinel-label="${esc(primary)}">${takesHtml}<div class="mix-bar"><button type="button" class="mix-play" aria-label="Play ${esc(primary)}"><span></span></button><input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Seek ${esc(primary)}"><span class="mix-time">0:00</span></div>${audioEls}</div>`;
-      playerEl.dataset.ciAudioSig = audioSig;
-      setHtmlIfChanged(playerEl, playerHtml);
+    } else {
+      delete playerEl.dataset.ciEmbed;
+      const pendingTxt = s.has_audio ? 'Syncing to continuo.fm…' : (sStatus === 'running' ? 'Rendering…' : 'Pending');
+      setHtmlIfChanged(playerEl, `<span class="ci-sentinel-pending">${pendingTxt}</span>`);
     }
 
     nextEls.push(row);

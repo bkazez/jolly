@@ -1239,6 +1239,104 @@ def _reconcile_sentinel_approval(conn, cfg, slug, mix_key, rec, rem, run_uid, *,
     return "in_sync"
 
 
+SENTINEL_SHARE_PREFIX = "ci-"
+
+
+def sentinel_share_slug(project_slug: str, mix_key: str) -> str:
+    """Deterministic, SLUG_RE-safe (3-30 chars) continuo.fm share slug for a sentinel."""
+    h = hashlib.sha1(f"{project_slug}|{mix_key}".encode("utf-8")).hexdigest()[:12]
+    return f"{SENTINEL_SHARE_PREFIX}{h}"
+
+
+def sentinel_embed_url(share_url: str, *, stems: bool = False) -> str:
+    """Turn `https://host/<user>/<share>` into the chromeless `/embed/<user>/<share>` player URL.
+
+    Single-track sentinels use the compact bar (`tracks=0`); sentinels with solo/residual
+    stems keep the track list so each take stays playable."""
+    parsed = urllib.parse.urlparse(str(share_url or ""))
+    parts = [x for x in parsed.path.split("/") if x]
+    if not parsed.scheme or not parsed.netloc or len(parts) != 2:
+        return ""
+    base = f"{parsed.scheme}://{parsed.netloc}/embed/{parts[0]}/{parts[1]}"
+    return base if stems else f"{base}?tracks=0"
+
+
+def sync_sentinel_embed_share(
+    c: dict[str, str],
+    conn: sqlite3.Connection,
+    project_slug: str,
+    mix_key: str,
+    *,
+    title: str,
+    files: list[tuple[str, Path]],
+    sig: str,
+    timeout: float = 120.0,
+    force: bool = False,
+) -> dict:
+    """Mirror a sentinel's audio into an unlisted continuo.fm share and persist its
+    share/embed URLs on the sentinel row, so the board can render the native R2-backed
+    continuo.fm embed player instead of local /api/ci/audio URLs."""
+    import mix_ci as _mix_ci
+    import mix_showcase as _ms
+
+    row = conn.execute(
+        "SELECT continuo_share_slug, continuo_share_url, continuo_embed_url, continuo_embed_sig "
+        "FROM ci_mix_sentinels WHERE project_slug = ? AND mix_key = ?",
+        (project_slug, mix_key),
+    ).fetchone()
+    if row is None or not files:
+        return {"ok": True, "skipped": "no_sentinel_or_audio"}
+    if not force and row["continuo_embed_url"] and row["continuo_embed_sig"] == sig:
+        return {"ok": True, "skipped": "unchanged", "embed_url": row["continuo_embed_url"]}
+
+    share_slug = sentinel_share_slug(project_slug, mix_key)
+    enc = urllib.parse.quote(share_slug, safe="")
+    st, resp = _http_json(
+        "POST", f"{c['url']}/api/v1/shares", token=c["token"],
+        payload={"slug": share_slug, "title": title, "is_public": False, "versions": "album", "auto_advance": False},
+        timeout=min(timeout, 30.0),
+    )
+    if not (200 <= st < 300 or st == 409):
+        return {"ok": False, "error": resp, "status": st}
+    for suffix, body in (("title", {"title": title}), ("visibility", {"is_public": False})):
+        _http_json("PUT", f"{c['url']}/api/v1/shares/{enc}/{suffix}", token=c["token"], payload=body, timeout=min(timeout, 30.0))
+    for fname, fpath in files:
+        ok, uresp = _ms.upload_share_file(c, share_slug, fname, fpath, timeout=timeout)
+        if not ok:
+            return {"ok": False, "error": uresp}
+    lst, links = _http_json("GET", f"{c['url']}/api/v1/shares/{enc}/links", token=c["token"], timeout=min(timeout, 30.0))
+    share_url = ""
+    if 200 <= lst < 300 and isinstance(links, dict):
+        share_url = str(links.get("url") or "")
+    if not share_url:
+        user_slug = os.environ.get("BOARD_CONTINUO_USER", "").strip().strip("/")
+        if user_slug:
+            share_url = f"{c['url']}/{user_slug}/{share_slug}"
+    embed_url = sentinel_embed_url(share_url, stems=len(files) > 1)
+    if not embed_url:
+        return {"ok": False, "error": "no share url from continuo.fm"}
+    _mix_ci.set_sentinel_continuo_embed(
+        conn, project_slug, mix_key,
+        share_slug=share_slug, share_url=share_url, embed_url=embed_url, sig=sig,
+    )
+    return {"ok": True, "uploaded": True, "share_url": share_url, "embed_url": embed_url}
+
+
+def _sentinel_embed_files(rec: dict, wav: Path | None) -> tuple[list[tuple[str, Path]], str]:
+    files: list[tuple[str, Path]] = []
+    if wav is not None and wav.is_file() and wav.stat().st_size > 0:
+        files.append(("Mix.wav", wav))
+    for fname, col in (("Solo.wav", "stem_lead_path"), ("Residual.wav", "stem_residual_path")):
+        raw = str((rec or {}).get(col) or "")
+        if raw and Path(raw).is_file() and Path(raw).stat().st_size > 0:
+            files.append((fname, Path(raw)))
+    sig = hashlib.sha1(
+        "|".join(f"{n}:{p.name}:{p.stat().st_size}" for n, p in files).encode("utf-8")
+        + f"|{(rec or {}).get('run_uid') or ''}|{(rec or {}).get('rendered_at') or ''}".encode("utf-8")
+    ).hexdigest()[:16] if files else ""
+    return files, sig
+
+
 def sync_project_sentinels(
     conn: sqlite3.Connection,
     *,
@@ -1461,6 +1559,22 @@ def sync_project_sentinels(
                     else:
                         # Older continuo-web deploys before stem support return 400 on unknown track; don't abort mix sync.
                         errors.append({"slug": slug, "mix_key": mix_key, "track": track_key, "error": sresp})
+
+            # Mirror into an unlisted continuo.fm share so the board embeds the native R2-backed player.
+            try:
+                efiles, esig = _sentinel_embed_files(rec or {}, wav)
+                if efiles:
+                    eres = sync_sentinel_embed_share(
+                        c, conn, slug, mix_key,
+                        title=f"{proj.get('name') or slug} · {mix_name}",
+                        files=efiles, sig=esig, timeout=max(timeout, 120.0), force=force_upload,
+                    )
+                    if eres.get("ok") and eres.get("uploaded"):
+                        synced.append({"slug": slug, "mix_key": mix_key, "embed": True})
+                    elif not eres.get("ok"):
+                        errors.append({"slug": slug, "mix_key": mix_key, "embed": True, "error": eres.get("error")})
+            except Exception as exc:  # embed mirroring must never abort sentinel sync
+                errors.append({"slug": slug, "mix_key": mix_key, "embed": True, "error": str(exc)})
 
         # Prune stale remote sentinels removed/filtered locally (e.g. scratch/duplicate sequences, #7256).
         if (proj_path is not None and proj_path.is_file()) or stored_rows:

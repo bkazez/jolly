@@ -145,6 +145,10 @@ CREATE TABLE IF NOT EXISTS ci_mix_sentinels (
     approved_wav_path  TEXT NOT NULL DEFAULT '',
     last_delta_db      REAL,
     approval_note      TEXT NOT NULL DEFAULT '',
+    continuo_share_slug TEXT NOT NULL DEFAULT '',
+    continuo_share_url  TEXT NOT NULL DEFAULT '',
+    continuo_embed_url  TEXT NOT NULL DEFAULT '',
+    continuo_embed_sig  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (project_slug, mix_key)
 );
 CREATE INDEX IF NOT EXISTS idx_ci_mix_sentinels_project ON ci_mix_sentinels(project_slug, sort_order);
@@ -366,6 +370,10 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
         ("approved_wav_path", "TEXT NOT NULL DEFAULT ''"),
         ("last_delta_db", "REAL"),
         ("approval_note", "TEXT NOT NULL DEFAULT ''"),
+        ("continuo_share_slug", "TEXT NOT NULL DEFAULT ''"),
+        ("continuo_share_url", "TEXT NOT NULL DEFAULT ''"),
+        ("continuo_embed_url", "TEXT NOT NULL DEFAULT ''"),
+        ("continuo_embed_sig", "TEXT NOT NULL DEFAULT ''"),
     ):
         if col not in sent_cols:
             conn.execute(f"ALTER TABLE ci_mix_sentinels ADD COLUMN {col} {ddl}")
@@ -6331,6 +6339,8 @@ def build_ci_state(
                 "stem_residual_url": res_u,
                 "baseline_audio_url": p["baseline_audio_url"] if is_primary else "",
                 "baseline_audio_cno_build": p["baseline_audio_cno_build"] if is_primary else "",
+                "continuo_share_url": str(s.get("continuo_share_url") or ""),
+                "continuo_embed_url": str(s.get("continuo_embed_url") or ""),
             })
         if not encoded_sents and p.get("status") != "pending-remote":
             seq_lbl = str(p.get("sequence") or "Mix")
@@ -6362,6 +6372,8 @@ def build_ci_state(
                 "stem_residual_url": "",
                 "baseline_audio_url": p["baseline_audio_url"],
                 "baseline_audio_cno_build": p["baseline_audio_cno_build"],
+                "continuo_share_url": "",
+                "continuo_embed_url": "",
             })
         p["sentinels"] = encoded_sents
 
@@ -6717,6 +6729,27 @@ def _dump_stems_dry_run(
         return "", ""
     finally:
         shutil.rmtree(stems_tmp, ignore_errors=True)
+
+
+def set_sentinel_continuo_embed(
+    conn: sqlite3.Connection,
+    project_slug: str,
+    mix_key: str,
+    *,
+    share_slug: str,
+    share_url: str,
+    embed_url: str,
+    sig: str = "",
+) -> None:
+    """Persist the continuo.fm share/embed URLs for a sentinel (survives re-renders)."""
+    ensure_ci_schema(conn)
+    conn.execute(
+        """UPDATE ci_mix_sentinels
+           SET continuo_share_slug = ?, continuo_share_url = ?, continuo_embed_url = ?, continuo_embed_sig = ?
+           WHERE project_slug = ? AND mix_key = ?""",
+        (share_slug, share_url, embed_url, sig, project_slug, mix_key),
+    )
+    conn.commit()
 
 
 def list_mix_sentinels(conn: sqlite3.Connection, project_slug: str = "", *, include_pruned: bool = False) -> list[dict[str, Any]]:

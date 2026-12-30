@@ -24,5 +24,6 @@ jobs:
           ./bin/worker-launch-test
           ./bin/simq-test
           ./bin/mix-showcase-test
+          ./bin/ci-embed-test
           ./bin/board-test
           ./bin/board-front-test

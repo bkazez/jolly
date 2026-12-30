@@ -5507,6 +5507,8 @@ def test_audio(ci_audio_tmp_s):
         "next_item_id": 1,
         "projects": {},
         "sentinels": {},
+        "shares": {},
+        "share_files": [],
     }
     stub_lock = _threading.Lock()
 
@@ -5538,6 +5540,12 @@ def test_audio(ci_audio_tmp_s):
             if self.path == "/api/v1/projects":
                 with stub_lock:
                     return self._send_json(200, list(stub_state["projects"].values()))
+            m_ln = re.match(r"^/api/v1/shares/([^/]+)/links$", self.path)
+            if m_ln:
+                sh = urllib.parse.unquote(m_ln.group(1))
+                if sh in stub_state["shares"]:
+                    return self._send_json(200, {"slug": sh, "url": f"https://continuo.fm/ben/{sh}"})
+                return self._send_json(404, {"error": "Share not found"})
             m_ps = re.match(r"^/api/v1/projects/([^/]+)/sentinels$", self.path)
             if m_ps:
                 slug = urllib.parse.unquote(m_ps.group(1))
@@ -5563,6 +5571,13 @@ def test_audio(ci_audio_tmp_s):
                     if iid in stub_state["items"]:
                         stub_state["items"][iid].setdefault("tracks", []).append(trk)
                 return self._send_json(201, {"ok": True, "track": trk})
+            m_shu = re.match(r"^/api/v1/shares/([^/]+)/upload/([^/?]+)", self.path)
+            if m_shu:
+                with stub_lock:
+                    stub_state["share_files"].append((urllib.parse.unquote(m_shu.group(1)), urllib.parse.unquote(m_shu.group(2)), len(raw)))
+                return self._send_json(200, {"ok": True})
+            if re.match(r"^/api/v1/shares/[^/]+/(title|visibility)$", self.path):
+                return self._send_json(200, {"ok": True})
             m_sa = re.match(r"^/api/v1/projects/([^/]+)/sentinels/([^/]+)/audio(?:\?(.*))?$", self.path)
             if m_sa:
                 slug = urllib.parse.unquote(m_sa.group(1))
@@ -5589,6 +5604,13 @@ def test_audio(ci_audio_tmp_s):
                 return self._send_json(401, {"error": "unauthorized"})
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             body = json.loads(raw.decode("utf-8")) if raw else {}
+            if self.path == "/api/v1/shares":
+                with stub_lock:
+                    sh = str(body.get("slug") or "")
+                    if sh in stub_state["shares"]:
+                        return self._send_json(409, {"error": "Share already exists"})
+                    stub_state["shares"][sh] = body
+                return self._send_json(200, {"ok": True, "slug": sh, "is_public": bool(body.get("is_public"))})
             if self.path == "/api/v1/projects":
                 with stub_lock:
                     slug = str(body.get("slug") or "").lower()
@@ -5992,6 +6014,20 @@ def test_audio(ci_audio_tmp_s):
                 and synced_s["voice-guitar"].get("has_audio") is True
                 and synced_s["voice-lute-from-front"].get("has_audio") is True,
                 json.dumps({"sync": multi_sync, "sentinels": synced_s}),
+            )
+            with stub_lock:
+                emb_shares = dict(stub_state["shares"])
+                emb_files = list(stub_state["share_files"])
+            with sqlite3.connect(str(rev_db)) as ec:
+                ec.row_factory = sqlite3.Row
+                emb_rows = {r["mix_key"]: dict(r) for r in ec.execute("SELECT * FROM ci_mix_sentinels WHERE project_slug='multi-mix-proj'")}
+            check(
+                "review-sync mirrors each sentinel into an unlisted continuo.fm share and stores its embed url (#8266)",
+                len(emb_shares) == 2 and all(b.get("is_public") is False for b in emb_shares.values())
+                and all(r["continuo_embed_url"].startswith("https://continuo.fm/embed/ben/ci-") for r in emb_rows.values())
+                and set(emb_rows) == {"voice-guitar", "voice-lute-from-front"}
+                and all(f[1] == "Mix.wav" or f[1] in ("Solo.wav", "Residual.wav") for f in emb_files) and len(emb_files) >= 2,
+                json.dumps({"shares": list(emb_shares), "rows": {k: v["continuo_embed_url"] for k, v in emb_rows.items()}, "files": emb_files}),
             )
             stop_bridge.set()
         finally:
