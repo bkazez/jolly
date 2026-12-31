@@ -63,20 +63,20 @@ const assert = require('assert');
       && collapsed.items[0].draggable === null && collapsed.items[1].draggable === 'true' && collapsed.items[2].draggable === 'true',
       `collapsed Tasks rows must be barren 3-column >=44px rows with wrapped unclipped titles, Running+ETA, and draggable waiting rows: ${JSON.stringify(collapsed)}`);
 
-    // Drag-to-reorder priority: dragging #103 (low) above #102 (normal) raises its priority and reorders it ahead (#5628)
+    // Drag-to-reorder queue: dragging #103 (low) above #102 (normal) persists exact order via /api/simq/reorder (#5628, #361)
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
+      page.waitForResponse((r) => r.url().endsWith('/api/simq/reorder') && r.status() === 200),
       page.evaluate(() => { reorderSimqByDrop('103', '102', 'before'); }),
     ]);
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
-      return ids.includes('103');
+      return ids.join(',') === '101,103,102';
     }, { timeout: 3000 });
-    // Restore #103 back to low via drag-after #102 so downstream select/bump tests run from clean low state
+    // Restore #103 back after #102 via drag-after #102 so downstream select/bump tests run cleanly
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
+      page.waitForResponse((r) => r.url().endsWith('/api/simq/reorder') && r.status() === 200),
       page.evaluate(() => { reorderSimqByDrop('103', '102', 'after'); }),
     ]);
     await page.waitForFunction(() => {

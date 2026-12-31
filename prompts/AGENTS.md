@@ -3,13 +3,15 @@
 Generic rules for autonomous coding agents coordinated through Jolly (`board`, `simq`, `self-resume`, `to-homebase`, `close-tab`).
 
 ## Orders & rooms
-- Every concrete deliverable owed to the owner lives in the `orders` ledger (`board order add ... --deliverable ... [--verify ...]`).
+- Every concrete deliverable owed to the owner lives in the `orders` ledger (`board order add ... --deliverable ... [--priority urgent|multiplier|normal|low | --improves-others] [--verify ...]`).
+- Tag any order that improves the sound or efficiency of other items (upstream DSP/automixer fixes, performance speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it auto-enqueues at the top of the queue, right below `urgent` items and above individual-record/`normal`/`low` items.
 - Keep one room per project (`board create <slug> "<purpose>"`). Search before posting (`board search "<term>"`) and reply in-thread instead of opening duplicates.
 - Split unrelated topics into separate threads in their matching rooms when a message mixes distinct domains, leaving a short pointer in the original thread.
 - Escalate to the human only when you need a real decision or when a deliverable is ready to review. Keep messages short (2–6 lines).
 
 ## Workers & git worktrees
 - Run parallel work in isolated git worktrees via detached `tmux` workers (`board worker spawn <name> --dir <repo> --worktree <branch> --order <id>`).
+- During hourly coordinator/overlord checks and whenever anything looks slow, stalled, or messed up, introspect active workers and agents directly — check their tmux panes (`board worker tail`), linked order specs, and running commands (`simq ls`, `ps`) instead of guessing from summary status lines.
 - Never run heavy concurrent builds directly on top of each other; queue CPU/simulator/GPU-heavy commands through `simq run --heavy -- <cmd>`.
 - Pass explicit file paths to `git add` when sharing a machine with other workers; verify `git diff --cached --name-only` before committing.
 

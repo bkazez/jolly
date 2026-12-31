@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS orders (
     room         TEXT NOT NULL DEFAULT '',
     note         TEXT NOT NULL DEFAULT '',
     migrate_to   TEXT NOT NULL DEFAULT '',
+    priority     TEXT NOT NULL DEFAULT 'normal',
     sort_order   INTEGER NOT NULL DEFAULT 0,
     eta_at           TEXT NOT NULL DEFAULT '',
     started_at       TEXT NOT NULL DEFAULT '',
@@ -252,6 +253,8 @@ def migrate_schema(conn: sqlite3.Connection, local_host: Callable[[], str]) -> N
             conn.execute("ALTER TABLE orders ADD COLUMN host TEXT NOT NULL DEFAULT ''")
         if "migrate_to" not in ocols:
             conn.execute("ALTER TABLE orders ADD COLUMN migrate_to TEXT NOT NULL DEFAULT ''")
+        if "priority" not in ocols:
+            conn.execute("ALTER TABLE orders ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'")
         if "sort_order" not in ocols:
             conn.execute("ALTER TABLE orders ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
         if "eta_at" not in ocols:
@@ -309,7 +312,7 @@ def connect(
         pcols = {r[1] for r in conn.execute("PRAGMA table_info(posts)")} if "posts" in tables else set()
         bcols = {r[1] for r in conn.execute("PRAGMA table_info(boards)")} if "boards" in tables else set()
         ocols = {r[1] for r in conn.execute("PRAGMA table_info(orders)")} if "orders" in tables else set()
-        if not needed.issubset(tables) or not {"uid", "arrived"} <= pcols or "moved_to" not in bcols or not {"note", "uid", "host", "migrate_to", "eta_at", "started_at", "delivery_post_id"} <= ocols:
+        if not needed.issubset(tables) or not {"uid", "arrived"} <= pcols or "moved_to" not in bcols or not {"note", "uid", "host", "migrate_to", "priority", "eta_at", "started_at", "delivery_post_id"} <= ocols:
             conn.close()
             connect(path, local_host=local_host, has_mention=has_mention).close()
             conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)

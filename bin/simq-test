@@ -998,6 +998,54 @@ if sys.platform == "linux" and shutil_which("systemd-run"):
                         "--", "sh", "-c", "cat /proc/self/cgroup"], capture_output=True, text=True)
     check("live: systemd-run --user --scope applies all four limits on this host (kernel enforced)", r.returncode == 0 and ".scope" in r.stdout)
 
+# 5. simq reorder: exact queue ordering within & across priority tiers, cleared on explicit priority change (#361)
+with sandbox() as d:
+    jobs_dir = d / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("SIMQ_JOB", "SIMQ")}
+    env.update(SIMQ_DIR=str(d), SIMQ_NO_REEXEC="1", SIMQ_SKIP_CNO_CHECK="1", SIMQ_TEST_CPUS="10", SIMQ_TEST_LOAD_1M="1.0")
+    now_t = time.time()
+    p_wait = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for j in (
+            {"id": 10, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "A", "cwd": "/tmp/a", "enqueued": now_t - 30},
+            {"id": 20, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "B", "cwd": "/tmp/b", "enqueued": now_t - 20},
+            {"id": 30, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "C", "cwd": "/tmp/c", "enqueued": now_t - 10},
+            {"id": 40, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "low", "label": "D", "cwd": "/tmp/d", "enqueued": now_t - 5},
+        ):
+            (jobs_dir / f"{j['id']}.json").write_text(json.dumps(j))
+        # Reorder within the same priority tier (normal): move #30 ahead of #10 & #20 without changing priority
+        r_same = subprocess.run([sys.executable, SIMQ, "reorder", "--moved", "30", "30", "10", "20", "40"], env=env, capture_output=True, text=True)
+        ls_same = json.loads(subprocess.run([sys.executable, SIMQ, "ls", "--json"], env=env, capture_output=True, text=True, check=True).stdout)["jobs"]
+        check("simq reorder reorders waiting jobs within same priority tier without bumping priority",
+              r_same.returncode == 0 and [j["id"] for j in ls_same] == [30, 10, 20, 40]
+              and all(j["priority"] == "normal" for j in ls_same[:3]) and ls_same[3]["priority"] == "low")
+        # Drag low job #40 ahead of normal #10 -> raises #40 to normal and places it between #30 and #10
+        r_up = subprocess.run([sys.executable, SIMQ, "reorder", "--moved", "40", "30", "40", "10", "20"], env=env, capture_output=True, text=True)
+        ls_up = json.loads(subprocess.run([sys.executable, SIMQ, "ls", "--json"], env=env, capture_output=True, text=True, check=True).stdout)["jobs"]
+        check("simq reorder elevates moved low job to match neighbor tier and places it at exact target slot",
+              r_up.returncode == 0 and [j["id"] for j in ls_up] == [30, 40, 10, 20]
+              and next(j["priority"] for j in ls_up if j["id"] == 40) == "normal")
+        # Bidirectional control: explicit simq priority 20 urgent jumps #20 to the very front ahead of sort_order=1 jobs
+        r_urg = subprocess.run([sys.executable, SIMQ, "priority", "20", "urgent"], env=env, capture_output=True, text=True)
+        ls_urg = json.loads(subprocess.run([sys.executable, SIMQ, "ls", "--json"], env=env, capture_output=True, text=True, check=True).stdout)["jobs"]
+        check("simq priority urgent jumps strictly ahead of manually-ordered normal jobs",
+              r_urg.returncode == 0 and [j["id"] for j in ls_urg] == [20, 30, 40, 10])
+        # Dragging urgent #20 below normal #30 lowers #20 to normal and places it after #30
+        r_dn = subprocess.run([sys.executable, SIMQ, "reorder", "--moved", "20", "30", "20", "40", "10"], env=env, capture_output=True, text=True)
+        ls_dn = json.loads(subprocess.run([sys.executable, SIMQ, "ls", "--json"], env=env, capture_output=True, text=True, check=True).stdout)["jobs"]
+        check("simq reorder lowers moved urgent job when dragged below normal job",
+              r_dn.returncode == 0 and [j["id"] for j in ls_dn] == [30, 20, 40, 10]
+              and next(j["priority"] for j in ls_dn if j["id"] == 20) == "normal")
+        # Rejects nonexistent ID
+        r_bad = subprocess.run([sys.executable, SIMQ, "reorder", "9999"], env=env, capture_output=True, text=True)
+        check("simq reorder rejects nonexistent job ID", r_bad.returncode != 0 and "no job #9999" in r_bad.stderr)
+    finally:
+        p_wait.terminate()
+        with contextlib.suppress(Exception):
+            p_wait.wait(timeout=3)
+
 from concurrent.futures import ThreadPoolExecutor
 ways = ("passes", "fails", "times out", "is stopped", "has its simq killed")
 with ThreadPoolExecutor() as pool:

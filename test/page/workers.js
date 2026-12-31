@@ -261,11 +261,16 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       const mobQueue = await page.evaluate(() => {
         const rows = [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')];
         const first = rows[0];
+        const gripEl = first.querySelector('.simq-grip');
+        const gripR = gripEl.getBoundingClientRect();
         const mainR = first.querySelector('.order-summary-main').getBoundingClientRect();
         const upR = first.querySelector('[data-order-move][data-dir="up"]').getBoundingClientRect();
         const downR = first.querySelector('[data-order-move][data-dir="down"]').getBoundingClientRect();
         return {
           heights: rows.map((r) => Math.round(r.getBoundingClientRect().height)),
+          gripVisible: getComputedStyle(gripEl).display !== 'none',
+          gripW: Math.round(gripR.width),
+          gripH: Math.round(gripR.height),
           upW: Math.round(upR.width),
           upH: Math.round(upR.height),
           downW: Math.round(downR.width),
@@ -275,8 +280,9 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
           overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
         };
       });
-      // Compact rows are min-height 44px with 8px block padding around the 44px reorder buttons (#339), identical for every row
+      // Compact rows are min-height 44px with 8px block padding around the 44px reorder buttons (#339) and visible touch drag grip (#361)
       assert(mobQueue.heights.every((h) => h >= 44 && h <= 60 && h === mobQueue.heights[0])
+        && mobQueue.gripVisible && mobQueue.gripW >= 24 && mobQueue.gripH >= 44
         && mobQueue.upW >= 44 && mobQueue.upH >= 44 && mobQueue.downW >= 44 && mobQueue.downH >= 44
         && mobQueue.gapMainUp >= 16 && mobQueue.gapUpDown >= 16 && !mobQueue.overflow,
         `mobile queue reorder geometry failed: ${JSON.stringify(mobQueue)}`);

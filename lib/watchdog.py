@@ -81,7 +81,9 @@ DEFAULT_OVERLORD_BOOTSTRAP_PROMPT = (
     "You are **overlord**, running as tmux worker `w-overlord` on homebase. Post as `--from overlord`.\n\n"
     "1. Answer every unanswered `@ben` post immediately.\n"
     "2. Arm background `board wait --as overlord --orders --ben --workers --hosts --interval 5 --timeout 3600`.\n"
-    "3. Coordinate active orders and respect homebase worker capacity."
+    "3. Coordinate active orders and respect homebase worker capacity.\n"
+    "4. **Queue priority & leverage**: Any order that improves the sound or efficiency of other items (upstream DSP/automixer fixes, performance speedups, CI/scheduler/tooling improvements) MUST be created or tagged with `--priority multiplier` (`--improves-others`) so it auto-enqueues at the top of the queue, strictly below `urgent` items and above individual-record/`normal`/`low` items.\n"
+    "5. **Hourly worker/agent introspection**: During every hourly investigation and whenever anything looks slow, stalled, or messed up, introspect active workers and agents directly — inspect their tmux panes (`board worker tail <name>`), linked order specs (`board sql`), and running commands/processes (`simq ls`, `ps`) before reporting or deciding next steps."
 )
 
 _SEV_RANK = {"ok": 0, "warn": 1, "degraded": 2}
@@ -405,9 +407,20 @@ def analyze_orders(
         ).fetchone()[0]
     )
 
+    ocols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+    sel_prio = "priority" if "priority" in ocols else "'normal' AS priority"
+    sel_sort = "sort_order" if "sort_order" in ocols else "0 AS sort_order"
+    order_clause = (
+        "ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END ASC, "
+        "CASE WHEN sort_order > 0 THEN sort_order ELSE 0 END ASC, "
+        "CASE priority WHEN 'urgent' THEN 0 WHEN 'multiplier' THEN 1 WHEN 'normal' THEN 2 WHEN 'low' THEN 3 ELSE 2 END ASC, "
+        "id ASC"
+        if ("priority" in ocols and "sort_order" in ocols)
+        else "ORDER BY id ASC"
+    )
     active_rows = conn.execute(
-        """SELECT id, title, status, worker, host, room, post_id, eta_at, started_at, created_at, updated_at
-           FROM orders WHERE status IN ('open', 'running', 'waiting') ORDER BY id ASC"""
+        f"""SELECT id, title, status, worker, host, room, post_id, {sel_prio}, {sel_sort}, eta_at, started_at, created_at, updated_at
+           FROM orders WHERE status IN ('open', 'running', 'waiting') {order_clause}"""
     ).fetchall()
 
     waiting_worker_sessions: set[str] = set()
@@ -463,7 +476,12 @@ def analyze_orders(
             created_dt = _parse_iso(o.get("created_at")) or last_act
             q_min = max(0.0, (now_dt - created_dt).total_seconds() / 60.0)
             if q_min >= DEFAULT_OPEN_ORDER_QUEUE_MIN:
-                open_unassigned_ready.append({"id": oid, "title": o["title"], "queued_min": round(q_min, 1)})
+                open_unassigned_ready.append({
+                    "id": oid,
+                    "title": o["title"],
+                    "priority": str(o.get("priority") or "normal"),
+                    "queued_min": round(q_min, 1),
+                })
 
         eta_overdue_s = (now_dt - eta_dt).total_seconds() if eta_dt else None
         if idle_s > stall_sec and (eta_overdue_s is None or eta_overdue_s > 1800.0):
@@ -1708,6 +1726,7 @@ def _select_eligible_open_orders(
     if not cols or "status" not in cols:
         return []
     has_sort = "sort_order" in cols
+    has_prio = "priority" in cols
     has_wt = "worktree" in cols
     has_note = "note" in cols
     has_verify = "verify_cmd" in cols
@@ -1723,6 +1742,7 @@ def _select_eligible_open_orders(
         "COALESCE(ben_words, '') AS ben_words" if has_ben else "'' AS ben_words",
         "COALESCE(verify_cmd, '') AS verify_cmd" if has_verify else "'' AS verify_cmd",
         "COALESCE(note, '') AS note" if has_note else "'' AS note",
+        "COALESCE(priority, 'normal') AS priority" if has_prio else "'normal' AS priority",
         "COALESCE(sort_order, 0) AS sort_order" if has_sort else "0 AS sort_order",
         "created_at",
     ]
@@ -1741,10 +1761,12 @@ def _select_eligible_open_orders(
         if _is_meta_or_ineligible_order(o):
             continue
         eligible.append(o)
+    _prio_rank = {"urgent": 0, "multiplier": 1, "normal": 2, "low": 3}
     eligible.sort(
         key=lambda o: (
             0 if int(o.get("sort_order") or 0) > 0 else 1,
             int(o.get("sort_order") or 0),
+            _prio_rank.get(str(o.get("priority") or "normal").strip().lower(), 2),
             str(o.get("created_at") or ""),
             int(o["id"]),
         )

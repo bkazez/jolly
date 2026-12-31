@@ -12,14 +12,18 @@ Minimal SQLite FTS5 message board (`~/.local/state/board/board.db`, live web UI 
 Record every concrete deliverable owed to the human with an optional deterministic `--verify` command:
 
 ```bash
-board order add "<title>" --deliverable "<what ships>" [--from-post <id>] [--verify "<shell cmd>"] [--room <room>]
+board order add "<title>" --deliverable "<what ships>" [--from-post <id>] [--priority urgent|multiplier|normal|low | --improves-others] [--verify "<shell cmd>"] [--room <room>]
 board order ls [--all] [--json]               # live-reconciles dead tmux workers -> flips running back to open
+board order priority <id> <urgent|multiplier|normal|low>  # update priority tier & auto-reposition in queue
+board order reorder <id...>                   # set explicit queue order for queued orders
 board order assign <id> <worker> [--worktree <path>]
 board order block <id> "<why>"
 board order migrate <id> <homebase|ops|none>  # auto-handoff on next self-resume rollover
 board order done <id>                         # runs verify_cmd and refuses to close unless exit 0
 board order cancel <id> ["<why>"]
 ```
+
+- **Priority & leverage**: Tag any order that improves the sound or efficiency of other items (upstream DSP/automixer fixes, speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it auto-enqueues right below `urgent` and above `normal`/`low` items.
 
 ## 2. Detached `tmux` workers (`board worker`)
 
@@ -35,6 +39,8 @@ board worker attach <name>                    # attach terminal to w-<name>
 board worker migrate <name> --to <homebase|ops|none>
 board worker kill <name> [--host <peer>]      # stops w-<name> and reopens any running order
 ```
+
+- **Hourly introspection**: During hourly investigations and whenever anything is slow, stalled, or messed up, introspect active workers and agents directly — inspect their tmux panes (`board worker tail <name>`), linked order specs, and running commands (`simq ls`, `ps`).
 
 ## 3. Rooms, search, and sync
 
@@ -57,6 +63,7 @@ board sql "SELECT ..."                         # read-only SQL (no query prints 
 
 ```bash
 simq run --heavy [--priority low|normal|high|urgent] [--due "+2h"] -- <cmd>
+simq reorder <id...>                           # reorder waiting jobs in place
 simq ls [--json]
 self-resume "<handoff prompt>"                 # clean rollover into fresh session + close old tab
 to-homebase --detach "<handoff note>"          # transfer live session to remote tmux host

@@ -899,8 +899,8 @@ h1 {
 .aud-btn.is-main { color: var(--acc); border-color: var(--acc); }
 .aud-btn.is-main:hover { background: var(--acc-bg); }
 @media (max-width: 720px), (pointer: coarse) {
-  .aud-actions { gap: 5px; margin: 0 -14px; padding: 10px 8px 12px; }
-  .aud-btn { height: 44px; padding: 0 8px; }
+  .aud-actions { gap: 4px; margin: 0 -14px; padding: 10px 6px 12px; }
+  .aud-btn { height: 44px; padding: 0 7px; }
 }
 .att-audio-label {
   font-size: var(--font-size-sm);
@@ -2607,9 +2607,13 @@ button.act-row:hover { background: var(--hover); }
 .simq-row.is-dragging,
 .order-row.is-dragging { opacity: .45; }
 .simq-row.simq-drop-before,
-.order-row.simq-drop-before { box-shadow: inset 0 2px 0 0 var(--acc); }
+.simq-row.is-drop-before,
+.order-row.simq-drop-before,
+.order-row.is-drop-before { box-shadow: inset 0 2px 0 0 var(--acc); }
 .simq-row.simq-drop-after,
-.order-row.simq-drop-after { box-shadow: inset 0 -2px 0 0 var(--acc); }
+.simq-row.is-drop-after,
+.order-row.simq-drop-after,
+.order-row.is-drop-after { box-shadow: inset 0 -2px 0 0 var(--acc); }
 .simq-summary,
 .order-summary {
   width: 100%;
@@ -2755,6 +2759,25 @@ button.act-row:hover { background: var(--hover); }
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+}
+.order-prio-badge {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  line-height: 1.4;
+  padding: 0 7px;
+  border-radius: 10px;
+  background: var(--hover);
+  color: var(--dim);
+}
+.order-prio-badge.is-urgent {
+  background: color-mix(in srgb, var(--bad) 12%, transparent);
+  color: var(--bad);
+}
+.order-prio-badge.is-multiplier {
+  background: color-mix(in srgb, var(--acc) 12%, transparent);
+  color: var(--acc);
 }
 .simq-summary:hover,
 .order-summary:hover,
@@ -3745,7 +3768,7 @@ button.act-row:hover { background: var(--hover); }
 .active-view { gap: 36px; }
 .active-body { gap: 36px; }
 #active-tasks .order-summary-lead, #active-tasks .order-summary-main, #active-tasks .order-reorder { height: auto; min-height: 0; }
-.simq-grip { width: 15px; margin-left: 0; height: 28px; }
+.simq-grip { width: 20px; margin-left: 0; height: 32px; opacity: .62; }
 .act-sec { gap: 0; }
 .act-sec-head, .simq-col-head {
   padding: 0 6px 6px;
@@ -3790,10 +3813,11 @@ button.act-row:hover { background: var(--hover); }
   .ci-audio-head { height: auto; line-height: 1.4; }
   .ci-audio .mix-takes { height: auto; min-height: 44px; max-height: none; gap: 12px; }
   .ci-detail, .ci-sentinels { padding-left: 17px; padding-right: 2px; }
-  .simq-grip { display: none; }
+  .simq-grip { display: inline-flex; width: 28px; min-width: 28px; height: 44px; min-height: 44px; margin-left: -4px; opacity: .72; }
+  .simq-summary-wrap { height: auto; min-height: 44px; max-height: none; }
+  .simq-summary-wrap > .simq-grip { margin-left: 0; }
   .simq-sort-btn.num { min-width: 44px; }
   #active-tasks .order-summary-main, #active-tasks .order-summary-lead { min-height: 44px; }
-  .order-summary-lead, .simq-summary-wrap > .simq-summary .simq-col-job { padding-left: 15px; }
   .act-sec-head, .simq-col-head { padding-inline: 2px; }
   .worker-summary { padding-block: 10px; min-height: 48px; }
   #active-workers .simq-col-head, .worker-summary, button.act-row.worker-summary { grid-template-columns: minmax(0, 1fr) 62px 64px; gap: 16px; }
@@ -6376,22 +6400,103 @@ function shortTitle(raw, maxWords = 8) {
   return words.slice(0, maxWords).join(' ') + '…';
 }
 
-function reorderSimqByDrop(dragId, targetId, position = 'before') {
-  if (!LIVE || !dragId || !targetId || String(dragId) === String(targetId)) return null;
+const QUEUED_ORDER_STATUSES = new Set(['open', 'waiting', 'blocked']);
+const ORDER_PRIOS = ['urgent', 'multiplier', 'normal', 'low'];
+const ORDER_PRIO_LABEL = { urgent: 'Urgent', multiplier: 'Multiplier', normal: 'Normal', low: 'Low' };
+const ORDER_PRIO_TIP = {
+  urgent: 'Urgent priority (top of queue)',
+  multiplier: 'Improves the sound or efficiency of other items (enqueued right below urgent)',
+  normal: 'Normal priority',
+  low: 'Low priority (bottom of queue)',
+};
+
+function currentDisplayedSimqIds(host = '') {
+  const wantHost = String(host || '').toLowerCase();
+  const domIds = [...document.querySelectorAll('#active-tasks .simq-row[data-state="waiting"]')]
+    .filter((el) => !wantHost || String(el.dataset.host || '').toLowerCase() === wantHost)
+    .map((el) => Number(el.dataset.simq))
+    .filter((id) => Number.isFinite(id) && id > 0);
+  if (domIds.length) return domIds;
+  return ((DATA.active_work || {}).simq || [])
+    .filter((j) => j && j.state === 'waiting' && (!wantHost || String(j.host || '').toLowerCase() === wantHost))
+    .map((j) => Number(j.id))
+    .filter((id) => Number.isFinite(id) && id > 0);
+}
+
+async function reorderSimqByDrop(dragId, targetId, position = 'before') {
+  const dId = Number(dragId);
+  const tId = Number(targetId);
+  if (!LIVE || !dId || !tId || dId === tId) return null;
   const jobs = (DATA.active_work || {}).simq || [];
-  const dragged = jobs.find((j) => String(j.id) === String(dragId));
-  const target = jobs.find((j) => String(j.id) === String(targetId));
+  const dragged = jobs.find((j) => Number(j.id) === dId);
+  const target = jobs.find((j) => Number(j.id) === tId);
   if (!dragged || !target || dragged.state === 'running' || target.state === 'running') return null;
-  const dIdx = Math.max(0, SIMQ_PRIOS.indexOf(SIMQ_PRIOS.includes(dragged.priority) ? dragged.priority : 'normal'));
-  const tIdx = Math.max(0, SIMQ_PRIOS.indexOf(SIMQ_PRIOS.includes(target.priority) ? target.priority : 'normal'));
-  let nextIdx = tIdx;
-  if (position === 'before') {
-    nextIdx = dIdx <= tIdx ? Math.min(SIMQ_PRIOS.length - 1, tIdx + (dIdx === tIdx ? 1 : 0)) : tIdx;
-  } else {
-    nextIdx = dIdx >= tIdx ? Math.max(0, tIdx - (dIdx === tIdx ? 1 : 0)) : tIdx;
+  const host = String(dragged.host || '');
+  if (String(target.host || '').toLowerCase() !== host.toLowerCase()) return null;
+  const ids = currentDisplayedSimqIds(host);
+  const fromIdx = ids.indexOf(dId);
+  if (fromIdx < 0 || !ids.includes(tId)) return null;
+  const next = ids.filter((id) => id !== dId);
+  const toIdx = next.indexOf(tId) + (position === 'after' ? 1 : 0);
+  next.splice(toIdx, 0, dId);
+  if (next.every((id, i) => id === ids[i])) return null;
+  if (simqUi.busy) return null;
+  simqUi.taskSortCol = '';
+  simqUi.error = '';
+  setSimqNotice('');
+  simqUi.busy = true;
+  const epoch = ++simqUi.epoch;
+  const prevAw = DATA.active_work ? structuredClone(DATA.active_work) : null;
+  const rankMap = new Map(next.map((id, i) => [id, i + 1]));
+  const wantHost = host.toLowerCase();
+  const prevJobs = Array.isArray(DATA.active_work?.simq) ? [...DATA.active_work.simq] : [];
+  const waitBucket = prevJobs
+    .filter((j) => j && j.state === 'waiting' && String(j.host || '').toLowerCase() === wantHost)
+    .map((j) => (rankMap.has(Number(j.id)) ? { ...j, sort_order: rankMap.get(Number(j.id)) } : j))
+    .sort((a, b) => (rankMap.get(Number(a.id)) ?? 1e9) - (rankMap.get(Number(b.id)) ?? 1e9));
+  let cur = 0;
+  if (DATA.active_work && Array.isArray(DATA.active_work.simq)) {
+    DATA.active_work = {
+      ...DATA.active_work,
+      simq: prevJobs.map((j) => (j && j.state === 'waiting' && String(j.host || '').toLowerCase() === wantHost ? waitBucket[cur++] : j)),
+    };
+    renderWorkers();
   }
-  const nextPrio = SIMQ_PRIOS[nextIdx];
-  return simqPost('priority', { id: Number(dragged.id), priority: nextPrio, host: dragged.host || '' });
+  try {
+    const r = await fetch('/api/simq/reorder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: next, moved_id: dId, host }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      if (simqUi.epoch === epoch) {
+        if (prevAw) DATA.active_work = prevAw;
+        simqUi.error = d.error || `Queue reorder failed (${r.status})`;
+        renderWorkers();
+      }
+      return null;
+    }
+    if (simqUi.epoch === epoch) {
+      if (d.active_work) DATA.active_work = d.active_work;
+      if (d.queued) {
+        const targetHost = hostLabel(d.host || host || 'remote');
+        setSimqNotice(`Queued for ${targetHost} (syncs in ~5s)`);
+        setTimeout(() => { if (state.view === 'active') refreshActive(); }, 5500);
+      }
+      renderWorkers();
+    }
+    return d;
+  } catch {
+    if (simqUi.epoch === epoch) {
+      if (prevAw) DATA.active_work = prevAw;
+      simqUi.error = 'Could not reach board server';
+      renderWorkers();
+    }
+    return null;
+  } finally {
+    if (simqUi.epoch === epoch) simqUi.busy = false;
+  }
 }
 
 function setSimqNotice(text) {
@@ -6408,7 +6513,7 @@ function setSimqNotice(text) {
 
 let lastActiveInteractAt = 0;
 let activePointerDown = false;
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   const markActiveInteract = (e) => {
     const av = $('active-view');
     if (av && (e.target === av || av.contains(e.target))) lastActiveInteractAt = Date.now();
@@ -6484,14 +6589,51 @@ async function simqPost(action, payload) {
   }
 }
 
-function currentDisplayedOpenOrderIds() {
-  const domIds = [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')]
+function currentDisplayedQueuedOrderIds() {
+  const domIds = [...document.querySelectorAll('#active-tasks .order-row[data-queue-reorderable="1"]')]
     .map((el) => Number(el.dataset.order))
     .filter((id) => Number.isFinite(id) && id > 0);
   if (domIds.length) return domIds;
   return (DATA.orders || [])
-    .filter((o) => o && o.status === 'open' && Number.isFinite(Number(o.id)))
+    .filter((o) => o && QUEUED_ORDER_STATUSES.has(o.status) && Number.isFinite(Number(o.id)))
     .map((o) => Number(o.id));
+}
+
+async function setOrderPriority(orderId, priority) {
+  if (!LIVE || !orderId || !priority) return null;
+  simqUi.error = '';
+  simqUi.busy = true;
+  const epoch = ++simqUi.epoch;
+  try {
+    const r = await fetch(`/api/orders/${Number(orderId)}/priority`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ priority }),
+    });
+    const d = await r.json().catch(() => null);
+    if (!r.ok || !d) {
+      if (simqUi.epoch === epoch) {
+        simqUi.error = String(d?.error || `Priority update failed (${r.status})`);
+        renderWorkers();
+      }
+      return null;
+    }
+    if (simqUi.epoch === epoch) {
+      if (Array.isArray(d.orders)) DATA.orders = d.orders;
+      if (Array.isArray(d.workers)) DATA.workers = d.workers;
+      simqUi.error = '';
+      renderWorkers();
+    }
+    return d;
+  } catch {
+    if (simqUi.epoch === epoch) {
+      simqUi.error = 'Could not reach board server';
+      renderWorkers();
+    }
+    return null;
+  } finally {
+    if (simqUi.epoch === epoch) simqUi.busy = false;
+  }
 }
 
 async function submitOrderReorder(nextIds, { retried = false } = {}) {
@@ -6504,12 +6646,12 @@ async function submitOrderReorder(nextIds, { retried = false } = {}) {
   const epoch = ++simqUi.epoch;
   const prevOrders = Array.isArray(DATA.orders) ? [...DATA.orders] : [];
   const rankMap = new Map(cleanIds.map((id, i) => [id, i + 1]));
-  const openBucket = prevOrders
-    .filter((o) => o && o.status === 'open')
+  const queuedBucket = prevOrders
+    .filter((o) => o && QUEUED_ORDER_STATUSES.has(o.status))
     .map((o) => (rankMap.has(Number(o.id)) ? { ...o, sort_order: rankMap.get(Number(o.id)) } : o))
     .sort((a, b) => (rankMap.get(Number(a.id)) ?? 1e9) - (rankMap.get(Number(b.id)) ?? 1e9));
-  let openCursor = 0;
-  DATA.orders = prevOrders.map((o) => (o && o.status === 'open' ? openBucket[openCursor++] : o));
+  let queuedCursor = 0;
+  DATA.orders = prevOrders.map((o) => (o && QUEUED_ORDER_STATUSES.has(o.status) ? queuedBucket[queuedCursor++] : o));
   renderWorkers();
   try {
     const r = await fetch('/api/orders/reorder', {
@@ -6520,17 +6662,17 @@ async function submitOrderReorder(nextIds, { retried = false } = {}) {
     const d = await r.json().catch(() => null);
     if (!r.ok || !d) {
       const errMsg = String(d?.error || `Reorder failed (${r.status})`);
-      // If an open order was claimed right before this drag/tap, refresh once and retry with still-open IDs.
-      if (!retried && r.status === 400 && /not open|not found/i.test(errMsg)) {
+      // If a queued order was claimed right before this drag/tap, refresh once and retry with still-queued IDs.
+      if (!retried && r.status === 400 && /not open|not queued|not found/i.test(errMsg)) {
         const wr = await fetch('/api/workers', { headers: activeHeaders() }).catch(() => null);
         const wd = wr && wr.ok ? await wr.json().catch(() => null) : null;
         if (wd && Array.isArray(wd.orders)) {
           DATA.orders = wd.orders;
           if (Array.isArray(wd.workers)) DATA.workers = wd.workers;
-          const openSet = new Set(wd.orders.filter((o) => o && o.status === 'open').map((o) => Number(o.id)));
-          const filtered = cleanIds.filter((id) => openSet.has(id));
+          const queuedSet = new Set(wd.orders.filter((o) => o && QUEUED_ORDER_STATUSES.has(o.status)).map((o) => Number(o.id)));
+          const filtered = cleanIds.filter((id) => queuedSet.has(id));
           for (const o of wd.orders) {
-            if (o && o.status === 'open' && !filtered.includes(Number(o.id))) filtered.push(Number(o.id));
+            if (o && QUEUED_ORDER_STATUSES.has(o.status) && !filtered.includes(Number(o.id))) filtered.push(Number(o.id));
           }
           if (filtered.length >= 2) {
             simqUi.busy = false;
@@ -6565,7 +6707,7 @@ async function submitOrderReorder(nextIds, { retried = false } = {}) {
 }
 
 function moveOrderByStep(orderId, dir) {
-  const ids = currentDisplayedOpenOrderIds();
+  const ids = currentDisplayedQueuedOrderIds();
   const idx = ids.indexOf(Number(orderId));
   if (idx < 0) return null;
   const target = dir === 'up' ? idx - 1 : idx + 1;
@@ -6580,7 +6722,7 @@ function reorderOrderByDrop(dragId, targetId, position = 'before') {
   const dId = Number(dragId);
   const tId = Number(targetId);
   if (!LIVE || !dId || !tId || dId === tId) return null;
-  const ids = currentDisplayedOpenOrderIds();
+  const ids = currentDisplayedQueuedOrderIds();
   const fromIdx = ids.indexOf(dId);
   if (fromIdx < 0 || !ids.includes(tId)) return null;
   const next = ids.filter((id) => id !== dId);
@@ -7305,7 +7447,7 @@ function renderWorkers() {
     const elapsedSec = isStarted && !oWaiting && Number.isFinite(oRefMs) ? Math.max(0, (nowMs - oRefMs) / 1000) : -1;
     const oEta = isStarted ? orderEtaMs(o, nowMs, workers) : { ms: NaN, estimated: false, overdue: false, parked: oParked };
     const etaMs = isStarted && !oParked && Number.isFinite(oEta.ms) && oEta.ms > nowMs ? oEta.ms : Number.POSITIVE_INFINITY;
-    const groupRank = effStatus === 'running' ? 1 : (effStatus === 'waiting' ? 2 : (effStatus === 'open' ? 3 : 4));
+    const groupRank = o.status === 'running' ? (effStatus === 'waiting' ? 2 : 1) : 3;
     taskItems.push({
       kind: 'order',
       groupRank,
@@ -7353,8 +7495,15 @@ function renderWorkers() {
       const arrow = active ? `<span class="simq-sort-dir" aria-hidden="true">${simqUi.taskSortDir === 'desc' ? '↓' : '↑'}</span>` : '';
       return `<button type="button" class="simq-sort-btn${isNum ? ' num' : ''}${active ? ' is-sorted' : ''}" data-task-sort="${col}" aria-sort="${ariaSort}">${label}${arrow}</button>`;
     };
-    const openOrderIds = taskItems.filter((it) => it.kind === 'order' && it.o.status === 'open').map((it) => it.o.id);
-    const canReorderQueue = LIVE && openOrderIds.length >= 2;
+    const queuedOrderIds = taskItems.filter((it) => it.kind === 'order' && QUEUED_ORDER_STATUSES.has(it.o.status)).map((it) => it.o.id);
+    const canReorderQueue = LIVE && queuedOrderIds.length >= 2;
+    const simqWaitingByHost = new Map();
+    for (const it of taskItems) {
+      if (it.kind === 'simq' && !it.running) {
+        const hk = String(it.j.host || '').toLowerCase();
+        simqWaitingByHost.set(hk, (simqWaitingByHost.get(hk) || 0) + 1);
+      }
+    }
     const rows = taskItems.map((item) => {
       if (item.kind === 'ops') {
         const { j, isRun, refIso, refMs } = item;
@@ -7386,14 +7535,14 @@ function renderWorkers() {
         const etaDetail = Number.isFinite(etaMs) && etaMs > nowMs
           ? `ETA ${etaEst ? '~' : ''}${esc(fmtCountdown(Math.ceil((etaMs - nowMs) / 1000)))} (${esc(fmtTimeTz(new Date(etaMs).toISOString()))})`
           : '';
-        const canDragSimq = LIVE && !running;
+        const canDragSimq = LIVE && !running && (simqWaitingByHost.get(String(jobHost).toLowerCase()) || 0) >= 2;
         const titleBrief = shortTitle(j.label || 'simq job', 8);
         const simqSinceAttr = Number.isFinite(sinceMs) ? ` data-elapsed-since="${esc(sinceIso)}"` : '';
         const simqEtaAttr = Number.isFinite(etaMs) && etaMs > nowMs ? ` data-eta-ms="${etaMs}" data-eta-est="${etaEst ? '1' : '0'}"` : '';
         const jHostBadge = hostBadge(jobHost);
         const simqSummaryHtml = canDragSimq
           ? `<div class="simq-summary-wrap">
-              <span class="simq-grip" data-drag-handle="simq" draggable="true" title="Drag to reorder priority" aria-hidden="true">${gripSvg}</span>
+              <span class="simq-grip" data-drag-handle="simq" title="Drag to reorder queue" aria-hidden="true">${gripSvg}</span>
               <button type="button" class="simq-summary" data-open-job="simq" data-job-id="${esc(j.id)}" data-host="${esc(jobHost)}" title="${esc(`#${j.id} ${j.label || 'simq job'}`)}">
                 <span class="simq-col-job">
                   <span class="simq-summary-title">${esc(titleBrief)}</span>
@@ -7412,7 +7561,7 @@ function renderWorkers() {
               <span class="simq-col-elapsed ${running ? 'running' : ''}"${simqSinceAttr} title="${esc(j.state)} ${esc(elapsed)}">${esc(elapsed)}</span>
               <span class="simq-col-eta"${simqEtaAttr} title="${etaDetail ? esc(etaDetail) : 'ETA'}">${esc(etaCell)}</span>
             </button>`;
-        return `<li class="act-item"><div class="act-row simq-row" data-simq="${esc(j.id)}" data-host="${esc(jobHost)}" data-state="${esc(j.state)}"${canDragSimq ? ' draggable="true"' : ''}>
+        return `<li class="act-item"><div class="act-row simq-row" data-simq="${esc(j.id)}" data-host="${esc(jobHost)}" data-state="${esc(j.state)}"${canDragSimq ? ' data-queue-reorderable="1" draggable="true"' : ''}>
           ${simqSummaryHtml}
         </div></li>`;
       }
@@ -7441,6 +7590,13 @@ function renderWorkers() {
       const oMig = o.migrate_to || '';
       const oMigBadge = oMig ? `<span class="migrate-badge" data-migrate-badge="order:${esc(o.id)}">→ ${esc(oMig)}</span>` : '';
       const oSimq = ownedSimqByOrder.get(o.id) || [];
+      const oPrio = ORDER_PRIOS.includes(o.priority) ? o.priority : 'normal';
+      const oPrioBadge = (oPrio === 'urgent' || oPrio === 'multiplier')
+        ? `<span class="order-prio-badge is-${oPrio}" data-order-priority-badge="${oPrio}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${esc(ORDER_PRIO_LABEL[oPrio])}</span>`
+        : '';
+      const oPrioSelect = LIVE && o.status !== 'delivered' && o.status !== 'cancelled'
+        ? `<select class="simq-prio" data-order-priority="${esc(o.id)}" aria-label="Priority for order #${esc(o.id)}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${ORDER_PRIOS.map((lvl) => `<option value="${lvl}"${lvl === oPrio ? ' selected' : ''}>${esc(ORDER_PRIO_LABEL[lvl])}</option>`).join('')}</select>`
+        : (oPrio !== 'normal' ? `<span class="order-prio-badge is-${oPrio}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${esc(ORDER_PRIO_LABEL[oPrio])}</span>` : '');
       const oNoteInline = o.note
         ? `<span class="order-note-inline${oWaiting ? ' is-waiting' : ''}" data-order-note="${esc(o.id)}" title="${esc(o.note)}">${esc(shortTitle(o.note, 5))}</span>`
         : (oWaiting && !oSimq.length && oWaitReason
@@ -7449,6 +7605,7 @@ function renderWorkers() {
       const noteDetailCls = effStatus === 'blocked' ? 'act-status blocked' : (oWaiting ? 'act-status waiting' : '');
       const detailReason = oWaiting ? (oWaitReason || o.note || '') : (o.note || '');
       const footBits = [
+        oPrioSelect,
         o.deliverable ? `<span>${esc(o.deliverable)}</span>` : '',
         roomPart,
         hostBadge(o.host),
@@ -7492,31 +7649,33 @@ function renderWorkers() {
             ${orderReplyHtml}
           </div>`
         : `<div class="order-detail" id="order-detail-${esc(o.id)}" hidden></div>`;
-      const openIdx = o.status === 'open' ? openOrderIds.indexOf(o.id) : -1;
-      const reorderable = canReorderQueue && openIdx >= 0;
+      const qIdx = QUEUED_ORDER_STATUSES.has(o.status) ? queuedOrderIds.indexOf(o.id) : -1;
+      const reorderable = canReorderQueue && qIdx >= 0;
       const summaryHtml = reorderable
         ? `<div class="order-summary-row">
             <span class="order-summary-lead">
-              <span class="simq-grip" data-drag-handle="order" draggable="true" title="Drag to reorder queue" aria-hidden="true">${gripSvg}</span>
+              <span class="simq-grip" data-drag-handle="order" title="Drag to reorder queue" aria-hidden="true">${gripSvg}</span>
               <button type="button" class="order-summary-main" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
                 <span class="simq-col-job">
                   <span class="simq-summary-title">${esc(oTitleShort)}</span>
+                  ${oPrioBadge}
                   ${oSimqInline}
                   ${oNoteInline}
                   ${oMigBadge}
                 </span>
               </button>
             </span>
-            <span class="simq-col-elapsed order-status-col">queued</span>
+            <span class="simq-col-elapsed order-status-col ${oAgeCls}"${oAgeTip}>${esc(oAge)}</span>
             <span class="order-reorder">
-              <button type="button" class="order-move-btn" data-order-move="${esc(o.id)}" data-dir="up" title="Move up in queue" aria-label="Move order #${esc(o.id)} up"${openIdx === 0 ? ' disabled' : ''}>${upArrowSvg}</button>
-              <button type="button" class="order-move-btn" data-order-move="${esc(o.id)}" data-dir="down" title="Move down in queue" aria-label="Move order #${esc(o.id)} down"${openIdx === openOrderIds.length - 1 ? ' disabled' : ''}>${downArrowSvg}</button>
+              <button type="button" class="order-move-btn" data-order-move="${esc(o.id)}" data-dir="up" title="Move up in queue" aria-label="Move order #${esc(o.id)} up"${qIdx === 0 ? ' disabled' : ''}>${upArrowSvg}</button>
+              <button type="button" class="order-move-btn" data-order-move="${esc(o.id)}" data-dir="down" title="Move down in queue" aria-label="Move order #${esc(o.id)} down"${qIdx === queuedOrderIds.length - 1 ? ' disabled' : ''}>${downArrowSvg}</button>
             </span>
           </div>`
         : `<button type="button" class="order-summary" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
             <span class="simq-col-job">
               <span class="dot ${dotCls}"></span>
               <span class="simq-summary-title">${esc(oTitleShort)}</span>
+              ${oPrioBadge}
               ${oSimqInline}
               ${oNoteInline}
               ${oMigBadge}
@@ -7524,7 +7683,7 @@ function renderWorkers() {
             <span class="simq-col-elapsed ${oAgeCls}"${oSinceAttr}${oAgeTip}>${esc(oAge)}</span>
             <span class="simq-col-eta"${oEtaAttr} title="${esc(oEtaTip)}">${esc(oEtaCell)}</span>
           </button>`;
-      return `<li class="act-item"><div class="act-row order-row${isExpanded ? ' is-expanded' : ''}" data-order="${esc(o.id)}" data-status="${esc(o.status)}" data-effective-status="${esc(effStatus)}" data-host="${esc(o.host || '')}"${reorderable ? ' draggable="true"' : ''}>
+      return `<li class="act-item"><div class="act-row order-row${isExpanded ? ' is-expanded' : ''}" data-order="${esc(o.id)}" data-status="${esc(o.status)}" data-effective-status="${esc(effStatus)}" data-priority="${esc(oPrio)}" data-host="${esc(o.host || '')}"${reorderable ? ' data-queue-reorderable="1" draggable="true"' : ''}>
         ${summaryHtml}
         ${detailHtml}
       </div></li>`;
@@ -9513,24 +9672,41 @@ document.addEventListener('click', async (e) => {
   }
 });
 
-// Suppress accidental row expand/collapse click right after a pointer drag-to-reorder.
+// Suppress accidental row expand/collapse click on grip handles or right after a pointer drag-to-reorder.
 document.addEventListener('click', (e) => {
-  if (Date.now() < suppressTaskClickUntil && e.target.closest('#active-tasks')) {
+  if (e.target.closest('#active-tasks [data-drag-handle]') || (Date.now() < suppressTaskClickUntil && e.target.closest('#active-tasks'))) {
     e.preventDefault();
     e.stopPropagation();
   }
 }, true);
 
-// Prevent room-swipe touch handler from stealing touch drags on task reorder grip handles.
+// Prevent room-swipe touch handler & iOS Safari vertical scroll from stealing touch drags on task reorder grip handles.
 document.addEventListener('touchstart', (e) => {
   if (e.target.closest('#active-tasks [data-drag-handle]')) {
     e.stopPropagation();
   }
 }, { capture: true, passive: true });
+document.addEventListener('touchmove', (e) => {
+  if (ptrDrag.id && (ptrDrag.fromHandle || ptrDrag.active)) {
+    e.preventDefault();
+  }
+}, { capture: true, passive: false });
+
+function clearDropClasses(el) {
+  el.classList.remove('simq-drop-before', 'simq-drop-after', 'is-drop-before', 'is-drop-after');
+}
+
+function setDropPos(el, pos) {
+  el.classList.toggle('simq-drop-before', pos === 'before');
+  el.classList.toggle('is-drop-before', pos === 'before');
+  el.classList.toggle('simq-drop-after', pos === 'after');
+  el.classList.toggle('is-drop-after', pos === 'after');
+}
 
 function clearPtrDragVisuals() {
   for (const el of document.querySelectorAll('#active-tasks .simq-row, #active-tasks .order-row')) {
-    el.classList.remove('is-dragging', 'simq-drop-before', 'simq-drop-after');
+    el.classList.remove('is-dragging');
+    clearDropClasses(el);
   }
 }
 
@@ -9553,9 +9729,11 @@ function resetPtrDrag() {
 
 function updatePtrDropTarget(clientY) {
   const sel = ptrDrag.kind === 'order'
-    ? '#active-tasks .order-row[data-status="open"]'
-    : '#active-tasks .simq-row[data-state="waiting"]';
-  const rows = [...document.querySelectorAll(sel)];
+    ? '#active-tasks .order-row[data-queue-reorderable="1"]'
+    : '#active-tasks .simq-row[data-state="waiting"][data-queue-reorderable="1"]';
+  const dragHost = String(ptrDrag.host || '').toLowerCase();
+  const rows = [...document.querySelectorAll(sel)]
+    .filter((r) => ptrDrag.kind !== 'simq' || String(r.dataset.host || '').toLowerCase() === dragHost);
   let best = null;
   let bestDist = Infinity;
   for (const r of rows) {
@@ -9568,7 +9746,7 @@ function updatePtrDropTarget(clientY) {
     }
   }
   for (const r of rows) {
-    if (!best || r !== best.el) r.classList.remove('simq-drop-before', 'simq-drop-after');
+    if (!best || r !== best.el) clearDropClasses(r);
   }
   if (!best) {
     ptrDrag.targetId = '';
@@ -9576,13 +9754,12 @@ function updatePtrDropTarget(clientY) {
   }
   const tid = ptrDrag.kind === 'order' ? String(best.el.dataset.order || '') : String(best.el.dataset.simq || '');
   if (!tid || tid === ptrDrag.id) {
-    best.el.classList.remove('simq-drop-before', 'simq-drop-after');
+    clearDropClasses(best.el);
     ptrDrag.targetId = '';
     return;
   }
   const pos = (clientY - best.rect.top) < best.rect.height / 2 ? 'before' : 'after';
-  best.el.classList.toggle('simq-drop-before', pos === 'before');
-  best.el.classList.toggle('simq-drop-after', pos === 'after');
+  setDropPos(best.el, pos);
   ptrDrag.targetId = tid;
   ptrDrag.pos = pos;
 }
@@ -9592,8 +9769,8 @@ document.addEventListener('pointerdown', (e) => {
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   if (e.target.closest('.order-move-btn, .order-detail, .simq-detail, input, select, textarea, a')) return;
   const handle = e.target.closest('#active-tasks [data-drag-handle]');
-  const orow = e.target.closest('#active-tasks .order-row[draggable="true"]');
-  const srow = e.target.closest('#active-tasks .simq-row[draggable="true"]');
+  const orow = e.target.closest('#active-tasks .order-row[data-queue-reorderable="1"]');
+  const srow = e.target.closest('#active-tasks .simq-row[data-queue-reorderable="1"]');
   const row = orow || srow;
   if (!row) return;
   // On touch, require the explicit grip handle so vertical page scrolling stays natural.
@@ -9663,7 +9840,7 @@ document.addEventListener('dragstart', (e) => {
     e.preventDefault();
     return;
   }
-  const row = e.target.closest('#active-tasks .simq-row[draggable="true"]');
+  const row = e.target.closest('#active-tasks .simq-row[data-queue-reorderable="1"]');
   if (row) {
     simqDrag.id = String(row.dataset.simq || '');
     simqDrag.host = String(row.dataset.host || '');
@@ -9674,7 +9851,7 @@ document.addEventListener('dragstart', (e) => {
     }
     return;
   }
-  const orow = e.target.closest('#active-tasks .order-row[draggable="true"]');
+  const orow = e.target.closest('#active-tasks .order-row[data-queue-reorderable="1"]');
   if (orow) {
     orderDrag.id = String(orow.dataset.order || '');
     orow.classList.add('is-dragging');
@@ -9686,55 +9863,58 @@ document.addEventListener('dragstart', (e) => {
 });
 document.addEventListener('dragover', (e) => {
   if (simqDrag.id) {
-    const row = e.target.closest('#active-tasks .simq-row[data-state="waiting"]');
+    const row = e.target.closest('#active-tasks .simq-row[data-state="waiting"][data-queue-reorderable="1"]');
     if (!row || String(row.dataset.simq || '') === simqDrag.id) return;
+    if (String(row.dataset.host || '').toLowerCase() !== String(simqDrag.host || '').toLowerCase()) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
     const r = row.getBoundingClientRect();
     const pos = (e.clientY - r.top) < r.height / 2 ? 'before' : 'after';
-    for (const el of document.querySelectorAll('#active-tasks .simq-row.simq-drop-before, #active-tasks .simq-row.simq-drop-after')) {
-      if (el !== row) el.classList.remove('simq-drop-before', 'simq-drop-after');
+    for (const el of document.querySelectorAll('#active-tasks .simq-row')) {
+      if (el !== row) clearDropClasses(el);
     }
-    row.classList.toggle('simq-drop-before', pos === 'before');
-    row.classList.toggle('simq-drop-after', pos === 'after');
+    setDropPos(row, pos);
     return;
   }
   if (orderDrag.id) {
-    const row = e.target.closest('#active-tasks .order-row[data-status="open"]');
+    const row = e.target.closest('#active-tasks .order-row[data-queue-reorderable="1"]');
     if (!row || String(row.dataset.order || '') === orderDrag.id) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
     const r = row.getBoundingClientRect();
     const pos = (e.clientY - r.top) < r.height / 2 ? 'before' : 'after';
-    for (const el of document.querySelectorAll('#active-tasks .order-row.simq-drop-before, #active-tasks .order-row.simq-drop-after')) {
-      if (el !== row) el.classList.remove('simq-drop-before', 'simq-drop-after');
+    for (const el of document.querySelectorAll('#active-tasks .order-row')) {
+      if (el !== row) clearDropClasses(el);
     }
-    row.classList.toggle('simq-drop-before', pos === 'before');
-    row.classList.toggle('simq-drop-after', pos === 'after');
+    setDropPos(row, pos);
   }
 });
 document.addEventListener('drop', (e) => {
   if (simqDrag.id) {
-    const row = e.target.closest('#active-tasks .simq-row[data-state="waiting"]');
+    const row = e.target.closest('#active-tasks .simq-row[data-state="waiting"][data-queue-reorderable="1"]');
     const dragId = simqDrag.id;
+    const dragHost = simqDrag.host;
     simqDrag.id = '';
     simqDrag.host = '';
-    const pos = row && row.classList.contains('simq-drop-after') ? 'after' : 'before';
+    const pos = row && (row.classList.contains('simq-drop-after') || row.classList.contains('is-drop-after')) ? 'after' : 'before';
     for (const el of document.querySelectorAll('#active-tasks .simq-row')) {
-      el.classList.remove('is-dragging', 'simq-drop-before', 'simq-drop-after');
+      el.classList.remove('is-dragging');
+      clearDropClasses(el);
     }
     if (!row || String(row.dataset.simq || '') === dragId) return;
+    if (String(row.dataset.host || '').toLowerCase() !== String(dragHost || '').toLowerCase()) return;
     e.preventDefault();
     reorderSimqByDrop(dragId, String(row.dataset.simq || ''), pos);
     return;
   }
   if (orderDrag.id) {
-    const row = e.target.closest('#active-tasks .order-row[data-status="open"]');
+    const row = e.target.closest('#active-tasks .order-row[data-queue-reorderable="1"]');
     const dragId = orderDrag.id;
     orderDrag.id = '';
-    const pos = row && row.classList.contains('simq-drop-after') ? 'after' : 'before';
+    const pos = row && (row.classList.contains('simq-drop-after') || row.classList.contains('is-drop-after')) ? 'after' : 'before';
     for (const el of document.querySelectorAll('#active-tasks .order-row')) {
-      el.classList.remove('is-dragging', 'simq-drop-before', 'simq-drop-after');
+      el.classList.remove('is-dragging');
+      clearDropClasses(el);
     }
     if (!row || String(row.dataset.order || '') === dragId) return;
     e.preventDefault();
@@ -9745,12 +9925,15 @@ document.addEventListener('dragend', () => {
   simqDrag.id = '';
   simqDrag.host = '';
   orderDrag.id = '';
-  for (const el of document.querySelectorAll('#active-tasks .simq-row, #active-tasks .order-row')) {
-    el.classList.remove('is-dragging', 'simq-drop-before', 'simq-drop-after');
-  }
+  clearPtrDragVisuals();
 });
 
 $('active-pane').addEventListener('change', (e) => {
+  const osel = e.target.closest('select[data-order-priority]');
+  if (osel && LIVE) {
+    setOrderPriority(Number(osel.dataset.orderPriority), osel.value);
+    return;
+  }
   const sel = e.target.closest('select[data-simq-priority]');
   if (!sel || !LIVE) return;
   simqPost('priority', { id: Number(sel.dataset.simqPriority), priority: sel.value, host: sel.dataset.host || '' });

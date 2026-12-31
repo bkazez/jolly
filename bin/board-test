@@ -13771,6 +13771,299 @@ def test_zero_sec_dead_jobs_363(tmp):
         c_ci.close()
 
 
+def test_order_priority_dnd_361(tmp: str):
+    """Order #361: order priority tiers (urgent > multiplier > normal > low), auto-enqueue, JSONL sync, simq reorder, and browser desktop+touch DnD."""
+    from datetime import datetime, timezone
+    env = board_env(tmp)
+    # 1. Auto-enqueue ordering: urgent > multiplier (--priority multiplier / --improves-others / --enabler) > normal > low
+    n1 = json.loads(run(env, "order", "add", "Individual track mix", "--deliverable", "Track 1", "--json").stdout)
+    l1 = json.loads(run(env, "order", "add", "Low cleanup", "--deliverable", "Cleanup", "--priority", "low", "--json").stdout)
+    u1 = json.loads(run(env, "order", "add", "Urgent client delivery", "--deliverable", "Client WAV", "--priority", "urgent", "--json").stdout)
+    m1 = json.loads(run(env, "order", "add", "Upstream automixer DSP fix", "--deliverable", "DSP", "--priority", "multiplier", "--json").stdout)
+    m2 = json.loads(run(env, "order", "add", "CI speedup phase", "--deliverable", "Fast CI", "--improves-others", "--json").stdout)
+    m3 = json.loads(run(env, "order", "add", "Scheduler enabler", "--deliverable", "Sched", "--enabler", "--json").stdout)
+    n2 = json.loads(run(env, "order", "add", "Second normal track", "--deliverable", "Track 2", "--json").stdout)
+
+    listed = json.loads(run(env, "order", "ls", "--json").stdout)
+    listed_ids = [o["id"] for o in listed]
+    check("order add auto-enqueues urgent > multiplier (improves-others/enabler) > normal > low",
+          listed_ids == [u1["id"], m1["id"], m2["id"], m3["id"], n2["id"], n1["id"], l1["id"]]
+          and [o["priority"] for o in listed] == ["urgent", "multiplier", "multiplier", "multiplier", "normal", "normal", "low"],
+          json.dumps([(o["id"], o["priority"], o["sort_order"]) for o in listed]))
+
+    # CLI output shows [urgent], [multiplier], [low] badges cleanly and omits badge for normal
+    ls_txt = run(env, "order", "ls").stdout
+    check("board order ls shows priority badges for urgent/multiplier/low and omits normal",
+          f"#{u1['id']} [open] [urgent]" in ls_txt
+          and f"#{m1['id']} [open] [multiplier]" in ls_txt
+          and f"#{l1['id']} [open] [low]" in ls_txt
+          and f"#{n1['id']} [open] [" not in ls_txt,
+          ls_txt)
+
+    # Validation: invalid priority & conflicting --improves-others + --priority low fail cleanly
+    bad_p = run(env, "order", "add", "Bad", "--priority", "bogus", expect_ok=False)
+    bad_c = run(env, "order", "add", "Conflict", "--priority", "low", "--improves-others", expect_ok=False)
+    check("board order add rejects invalid priority and conflicting --improves-others + --priority low",
+          bad_p.returncode != 0 and bad_c.returncode != 0)
+
+    # 2. board order priority <id> <tier> updates tier and auto-repositions in queue
+    run(env, "order", "priority", str(n2["id"]), "improves-others")
+    after_prom = [o["id"] for o in json.loads(run(env, "order", "ls", "--json").stdout)]
+    check("board order priority promotes normal -> multiplier right below urgent and ahead of normal",
+          after_prom == [u1["id"], m1["id"], m2["id"], m3["id"], n2["id"], n1["id"], l1["id"]],
+          str(after_prom))
+
+    run(env, "order", "priority", str(m1["id"]), "low")
+    after_dem = [o["id"] for o in json.loads(run(env, "order", "ls", "--json").stdout)]
+    check("board order priority demotes multiplier -> low below normal in the low tier",
+          after_dem.index(m1["id"]) > after_dem.index(n1["id"]) and after_dem[0] == u1["id"],
+          str(after_dem))
+
+    # 3. Manual reorder overrides priority tiers AND allows reordering blocked + open orders together
+    run(env, "order", "block", str(l1["id"]), "Waiting on upstream")
+    run(env, "order", "reorder", str(l1["id"]), str(n1["id"]), str(u1["id"]))
+    after_manual = [o["id"] for o in json.loads(run(env, "order", "ls", "--json").stdout)]
+    check("manual board order reorder persists blocked and normal orders ahead of urgent when explicitly reordered",
+          after_manual[:3] == [l1["id"], n1["id"], u1["id"]],
+          str(after_manual))
+
+    # 4. JSONL export & import preserves priority across hosts
+    peer_dir = Path(tmp) / "peer361"
+    peer_dir.mkdir(parents=True, exist_ok=True)
+    peer_env = {**board_env(str(peer_dir)), "BOARD_HOST": "peer-mac"}
+    exported = run(env, "export").stdout
+    run(peer_env, "import", stdin=exported)
+    peer_orders = {o["title"]: o for o in json.loads(run(peer_env, "order", "ls", "--json").stdout)}
+    check("JSONL export/import preserves order priority across hosts",
+          peer_orders["Urgent client delivery"]["priority"] == "urgent"
+          and peer_orders["CI speedup phase"]["priority"] == "multiplier"
+          and peer_orders["Second normal track"]["priority"] == "multiplier"
+          and peer_orders["Upstream automixer DSP fix"]["priority"] == "low",
+          json.dumps({k: v.get("priority") for k, v in peer_orders.items()}))
+
+    # 5. Watchdog analyze_orders surfaces open_unassigned_ready in queue priority order with priority field
+    wconn = sqlite3.connect(env["BOARD_DB"])
+    wconn.row_factory = sqlite3.Row
+    old_ts = "2026-01-01T00:00:00Z"
+    wconn.execute("UPDATE orders SET created_at = ?", (old_ts,))
+    wconn.commit()
+    sys.path.insert(0, str(BOARD.parent.parent / "lib"))
+    import watchdog as wd_mod
+    om, _ = wd_mod.analyze_orders(wconn, now_dt=datetime(2026, 1, 2, tzinfo=timezone.utc))
+    wconn.close()
+    ready_ids = [r["id"] for r in om["open_unassigned_ready"]]
+    check("watchdog analyze_orders respects queue sort_order/priority and includes priority field",
+          ready_ids[:2] == [n1["id"], u1["id"]]
+          and any(r["id"] == m2["id"] and r.get("priority") == "multiplier" for r in om["open_unassigned_ready"]),
+          json.dumps(om["open_unassigned_ready"]))
+
+    # 6. HTTP API + Puppeteer desktop & mobile touch drag-and-drop for both orders (open+blocked) and simq (same-tier)
+    simq_dir = Path(tmp) / "simq361"
+    jobs_dir = simq_dir / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    p_wait = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    now_t = time.time()
+    for j in (
+        {"id": 501, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Simq alpha", "cwd": "/tmp/a", "enqueued": now_t - 60},
+        {"id": 502, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Simq beta", "cwd": "/tmp/b", "enqueued": now_t - 40},
+        {"id": 503, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Simq gamma", "cwd": "/tmp/c", "enqueued": now_t - 20},
+    ):
+        (jobs_dir / f"{j['id']}.json").write_text(json.dumps(j))
+
+    srv_env = {**env, "SIMQ_DIR": str(simq_dir), "SIMQ_NO_REEXEC": "1", "SIMQ_SKIP_CNO_CHECK": "1",
+               "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_LOAD_1M": "1.0"}
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    srv = subprocess.Popen([str(BOARD), "serve", "--port", str(port), "--no-open"],
+                           env=srv_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(base + "/api/orders", timeout=1).read()
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        def post_api(path: str, body: dict):
+            req = urllib.request.Request(
+                base + path,
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json", "Origin": base, "Sec-Fetch-Site": "same-origin"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+
+        st_p, d_p = post_api(f"/api/orders/{n1['id']}/priority", {"priority": "multiplier"})
+        check("POST /api/orders/<id>/priority updates priority and returns refreshed orders",
+              st_p == 200 and d_p.get("ok") and d_p["order"]["priority"] == "multiplier")
+
+        st_sr, d_sr = post_api("/api/simq/reorder", {"ids": [503, 501, 502], "moved_id": 503})
+        simq_after_api = [j["id"] for j in d_sr.get("active_work", {}).get("simq", [])]
+        check("POST /api/simq/reorder reorders same-tier waiting simq jobs cleanly",
+              st_sr == 200 and d_sr.get("ok") and simq_after_api == [503, 501, 502],
+              json.dumps(simq_after_api))
+
+        # Remote simq reorder queues remote_action kind=simq_reorder
+        st_rem, d_rem = post_api("/api/simq/reorder", {"ids": [777, 778], "moved_id": 777, "host": "peer-mac"})
+        ra_rows = json.loads(run(env, "sql", "--json", "SELECT kind, target_host FROM remote_actions WHERE kind='simq_reorder'").stdout)
+        check("POST /api/simq/reorder for remote host queues simq_reorder remote_action",
+              st_rem == 200 and d_rem.get("queued") is True and len(ra_rows) == 1 and ra_rows[0]["target_host"] == "peer-mac")
+
+        # Headless Puppeteer DnD test: desktop HTML5 + PointerEvent + mobile touch grip visibility & drag for both orders & simq
+        pup_modules = os.environ.get("PUPPETEER_MODULES") or str(Path.home() / "Projects/visual-test-tools/node_modules")
+        if Path(pup_modules, "puppeteer").exists() and shutil.which("node"):
+            js_test = r"""
+const puppeteer = require('puppeteer');
+const assert = require('assert');
+(async () => {
+  const browser = await puppeteer.launch({ headless: 'shell' });
+  try {
+    const page = await browser.newPage();
+    page.on('pageerror', (e) => { throw e; });
+    await page.setViewport({ width: 1280, height: 800 });
+    await page.goto(process.argv[process.argv.length - 1], { waitUntil: 'load' });
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/workers') && r.status() === 200),
+      page.click('#active-tab'),
+    ]);
+    await page.waitForSelector('#active-tasks .order-row[data-queue-reorderable="1"]', { timeout: 5000 });
+    await page.waitForSelector('#active-tasks .simq-row[data-queue-reorderable="1"]', { timeout: 5000 });
+
+    const init = await page.evaluate(() => {
+      const ordRows = [...document.querySelectorAll('#active-tasks .order-row[data-queue-reorderable="1"]')];
+      const simqRows = [...document.querySelectorAll('#active-tasks .simq-row[data-queue-reorderable="1"]')];
+      const urgentBadge = document.querySelector('#active-tasks [data-order-priority-badge="urgent"]');
+      const multBadge = document.querySelector('#active-tasks [data-order-priority-badge="multiplier"]');
+      const leftBorders = [...document.querySelectorAll('#active-tasks .order-row, #active-tasks .order-prio-badge')]
+        .map((el) => getComputedStyle(el).borderLeftWidth);
+      return {
+        ordIds: ordRows.map((r) => Number(r.dataset.order)),
+        hasBlockedReorderable: ordRows.some((r) => r.dataset.status === 'blocked'),
+        simqIds: simqRows.map((r) => Number(r.dataset.simq)),
+        urgentText: urgentBadge?.textContent.trim() || '',
+        multText: multBadge?.textContent.trim() || '',
+        zeroLeftBorders: leftBorders.every((b) => b === '0px'),
+      };
+    });
+    assert(init.ordIds.length >= 4 && init.hasBlockedReorderable, `expected blocked+open orders reorderable: ${JSON.stringify(init)}`);
+    assert.deepStrictEqual(init.simqIds, [503, 501, 502], `expected simq order 503,501,502: ${JSON.stringify(init)}`);
+    assert(init.urgentText === 'Urgent' && init.multText === 'Multiplier' && init.zeroLeftBorders, `badges/no-left-border failed: ${JSON.stringify(init)}`);
+
+    // Desktop mouse pointer drag on simq grip: drag #502 above #503 -> persists via /api/simq/reorder
+    const sPts = await page.evaluate(() => {
+      const g = document.querySelector('#active-tasks .simq-row[data-simq="502"] .simq-grip');
+      const t = document.querySelector('#active-tasks .simq-row[data-simq="503"]');
+      g.scrollIntoView({ block: 'center' });
+      const gr = g.getBoundingClientRect();
+      const tr = t.getBoundingClientRect();
+      return { gx: gr.left + gr.width / 2, gy: gr.top + gr.height / 2, tx: tr.left + 20, ty: tr.top + 6 };
+    });
+    await page.mouse.move(sPts.gx, sPts.gy);
+    await page.mouse.down();
+    await page.mouse.move(sPts.tx, sPts.ty, { steps: 8 });
+    const dropIndicator = await page.evaluate(() => document.querySelector('#active-tasks .simq-row[data-simq="503"]')?.classList.contains('is-drop-before'));
+    assert(dropIndicator, 'expected is-drop-before visual indicator during drag');
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/simq/reorder') && r.status() === 200),
+      page.mouse.up(),
+    ]);
+    await page.waitForFunction(() => {
+      const ids = [...document.querySelectorAll('#active-tasks .simq-row[data-queue-reorderable="1"]')].map((r) => Number(r.dataset.simq));
+      return ids.join(',') === '502,503,501';
+    }, { timeout: 3000 });
+
+    // Desktop HTML5 drag-and-drop on orders: drag last queued order before first queued order
+    const firstOrd = init.ordIds[0];
+    const lastOrd = init.ordIds[init.ordIds.length - 1];
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/orders/reorder') && r.status() === 200),
+      page.evaluate((dId, tId) => {
+        const src = document.querySelector(`#active-tasks .order-row[data-order="${dId}"]`);
+        const dst = document.querySelector(`#active-tasks .order-row[data-order="${tId}"]`);
+        const tr = dst.getBoundingClientRect();
+        const dt = new DataTransfer();
+        src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: tr.left + 20, clientY: tr.top + 4 }));
+        dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: tr.left + 20, clientY: tr.top + 4 }));
+        src.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      }, lastOrd, firstOrd),
+    ]);
+    await page.waitForFunction((wantFirst) => {
+      const first = document.querySelector('#active-tasks .order-row[data-queue-reorderable="1"]');
+      return first && Number(first.dataset.order) === wantFirst;
+    }, { timeout: 3000 }, lastOrd);
+
+    // Mobile 390x844: .simq-grip MUST be visible (not display:none) and touch drag reorders simq #501 to top
+    await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const mobVis = await page.evaluate(() => {
+      const og = document.querySelector('#active-tasks .order-row[data-queue-reorderable="1"] .simq-grip');
+      const sg = document.querySelector('#active-tasks .simq-row[data-queue-reorderable="1"] .simq-grip');
+      const ogr = og.getBoundingClientRect();
+      const sgr = sg.getBoundingClientRect();
+      return {
+        ogDisplay: getComputedStyle(og).display,
+        sgDisplay: getComputedStyle(sg).display,
+        ogW: Math.round(ogr.width), ogH: Math.round(ogr.height),
+        sgW: Math.round(sgr.width), sgH: Math.round(sgr.height),
+        overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+      };
+    });
+    assert(mobVis.ogDisplay !== 'none' && mobVis.sgDisplay !== 'none' && mobVis.ogW >= 24 && mobVis.ogH >= 44 && mobVis.sgW >= 24 && mobVis.sgH >= 44 && !mobVis.overflow,
+      `mobile drag grips must be visible >=44px tall with zero overflow: ${JSON.stringify(mobVis)}`);
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/simq/reorder') && r.status() === 200),
+      page.evaluate(() => {
+        const g = document.querySelector('#active-tasks .simq-row[data-simq="501"] .simq-grip');
+        const t = document.querySelector('#active-tasks .simq-row[data-simq="502"]');
+        const gr = g.getBoundingClientRect();
+        const tr = t.getBoundingClientRect();
+        g.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 11, pointerType: 'touch', isPrimary: true, clientX: gr.left + gr.width / 2, clientY: gr.top + gr.height / 2 }));
+        document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 11, pointerType: 'touch', isPrimary: true, clientX: tr.left + 12, clientY: tr.top + 4 }));
+        document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 11, pointerType: 'touch', isPrimary: true, clientX: tr.left + 12, clientY: tr.top + 4 }));
+      }),
+    ]);
+    await page.waitForFunction(() => {
+      const ids = [...document.querySelectorAll('#active-tasks .simq-row[data-queue-reorderable="1"]')].map((r) => Number(r.dataset.simq));
+      return ids.join(',') === '501,502,503';
+    }, { timeout: 3000 });
+
+    // Full reload persists both reordered order queue and reordered simq queue
+    await page.reload({ waitUntil: 'load' });
+    await page.click('#active-tab');
+    await page.waitForSelector('#active-tasks .simq-row[data-simq="501"]', { timeout: 5000 });
+    const afterReload = await page.evaluate(() => ({
+      firstOrd: Number(document.querySelector('#active-tasks .order-row[data-queue-reorderable="1"]')?.dataset.order),
+      simqIds: [...document.querySelectorAll('#active-tasks .simq-row[data-queue-reorderable="1"]')].map((r) => Number(r.dataset.simq)),
+    }));
+    assert(afterReload.firstOrd === lastOrd && afterReload.simqIds.join(',') === '501,502,503',
+      `expected persisted order + simq order after reload: ${JSON.stringify(afterReload)}`);
+  } finally {
+    await browser.close();
+  }
+})().catch((e) => { console.error(e.stack || e.message); process.exit(1); });
+"""
+            pr = subprocess.run(
+                ["node", "-e", js_test, base + "/"],
+                env={**os.environ, "NODE_PATH": pup_modules},
+                capture_output=True, text=True, timeout=60,
+            )
+            check("browser desktop+touch drag-and-drop reorders queued orders (open+blocked) and simq jobs and persists across reload",
+                  pr.returncode == 0, pr.stderr or pr.stdout)
+    finally:
+        srv.terminate()
+        p_wait.terminate()
+        with contextlib.suppress(Exception):
+            srv.wait(timeout=3)
+        with contextlib.suppress(Exception):
+            p_wait.wait(timeout=3)
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -13819,6 +14112,7 @@ GROUPS = {
     "bare_cmd_output_362": test_bare_cmd_output_362,
     "jobs_usage_364": test_jobs_usage_364,
     "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,
+    "order_priority_dnd_361": test_order_priority_dnd_361,
 }
 
 

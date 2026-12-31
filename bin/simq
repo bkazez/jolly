@@ -21,6 +21,7 @@
   simq log ID [--tail N]                   show live/recent stdout+stderr output for a job
   simq status [--json]                     show automatic hardware load policy and live status
   simq priority ID LEVEL                   change a waiting job's priority in place (low|normal|high|urgent)
+  simq reorder [--moved ID] ID...          reorder waiting jobs explicitly in place (first = next up)
   simq due ID... SPEC|--clear              set or clear a job's deadline in place
   simq rm ID...                            take a job out: a waiting one never
                                            runs, a running one is stopped
@@ -1645,7 +1646,7 @@ def age(since):
 
 
 def describe(job, now=None):
-    who = job["session"] or f"pid {job['pid']}"
+    who = job.get("session") or f"pid {job.get('pid', '?')}"
     prio = f" [{job['priority']}]" if job.get("priority") in ("urgent", "high", "low") else ""
     aged = aging_note(job, now=now)
     aged_tag = f" [{aged}]" if aged else ""
@@ -2316,7 +2317,10 @@ def _in_line_sort_key(job, now):
     dm = _deadline_info(job, now=now)
     band = dm["simq_band"] if dm else 0
     due_ts = dm["due_ts"] if (dm and dm["due_ts"] is not None) else float("inf")
-    return (-prio, -band, due_ts, sjf_score(job, now), job["id"])
+    so = job.get("sort_order")
+    has_so = 0 if (isinstance(so, (int, float)) and not isinstance(so, bool) and so > 0) else 1
+    so_val = int(so) if has_so == 0 else 0
+    return (-prio, -band, has_so, so_val, due_ts, sjf_score(job, now), job["id"])
 
 
 def in_line(everyone, now=None):
@@ -2968,8 +2972,62 @@ def set_priority(args):
                 print(f"simq: no job #{i}", file=sys.stderr)
                 continue
             j["priority"] = level
+            j.pop("sort_order", None)
             write(j)
             print(f"simq: {describe(j)} -> {level}")
+
+
+def reorder(args):
+    moved_id = None
+    raw_ids = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--moved":
+            if i + 1 >= len(args):
+                sys.exit("simq reorder: --moved requires a job ID")
+            moved_id = args[i + 1].lstrip("#")
+            i += 2
+            continue
+        raw_ids.append(args[i].lstrip("#"))
+        i += 1
+    if not raw_ids:
+        sys.exit("simq reorder: usage: simq reorder [--moved ID] ID...")
+    req_ids = []
+    seen = set()
+    for rid in raw_ids:
+        if not rid.isdigit() or int(rid) <= 0:
+            sys.exit(f"simq reorder: invalid job ID: {rid!r}")
+        if rid in seen:
+            sys.exit(f"simq reorder: duplicate job ID: #{rid}")
+        seen.add(rid)
+        req_ids.append(rid)
+    with locked():
+        everyone = jobs()
+        all_by_id = {str(j["id"]): j for j in everyone}
+        waiting = in_line(everyone)
+        waiting_by_id = {str(j["id"]): j for j in waiting}
+        for rid in req_ids:
+            if rid not in all_by_id:
+                sys.exit(f"simq: no job #{rid}")
+            if rid not in waiting_by_id:
+                sys.exit(f"simq reorder: job #{rid} is {all_by_id[rid].get('state')}, not waiting")
+        final_ids = req_ids + [str(j["id"]) for j in waiting if str(j["id"]) not in seen]
+        levels = [PRIORITIES.get(str(waiting_by_id[jid].get("priority") or "normal"), 0) for jid in final_ids]
+        if moved_id and moved_id in final_ids:
+            mi = final_ids.index(moved_id)
+            if mi + 1 < len(levels) and levels[mi] < levels[mi + 1]:
+                levels[mi] = levels[mi + 1]
+            if mi - 1 >= 0 and levels[mi] > levels[mi - 1]:
+                levels[mi] = levels[mi - 1]
+        for idx in range(len(levels) - 2, -1, -1):
+            if levels[idx] < levels[idx + 1]:
+                levels[idx] = levels[idx + 1]
+        for rank_idx, jid in enumerate(final_ids, start=1):
+            j = waiting_by_id[jid]
+            j["priority"] = PRIORITY_NAMES[levels[rank_idx - 1]]
+            j["sort_order"] = rank_idx
+            write(j)
+    print("simq: queue -> " + " ".join(f"#{jid}" for jid in final_ids))
 
 
 def set_cap(args):
@@ -3180,7 +3238,7 @@ def log_cmd(args):
     print(f"simq: no log found for job #{jid}")
 
 
-COMMANDS = {"run": run, "hold": hold, "ls": ls, "log": log_cmd, "status": status_cmd, "rm": rm, "priority": set_priority, "due": set_due, "cap": set_cap, "slots": set_slots, "reap": reap, "calm": calm}
+COMMANDS = {"run": run, "hold": hold, "ls": ls, "log": log_cmd, "status": status_cmd, "rm": rm, "priority": set_priority, "reorder": reorder, "due": set_due, "cap": set_cap, "slots": set_slots, "reap": reap, "calm": calm}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
