@@ -7172,6 +7172,8 @@ function renderWorkers() {
     return o ? (rawOrders.find((x) => x && x.id === o.id) || o) : null;
   };
   const looseWorkers = workers.filter((w) => !taskOf(w));
+  // The overlord oversees every Order, so it always has its own row, first, even while it works on one.
+  const listedWorkers = workers.filter((w) => isOverlord(w.name) || !taskOf(w));
   const hostsList = aw.hosts || DATA.hosts || [];
   const localHost = (aw.local_host || '').toLowerCase();
   const seenHosts = new Set([
@@ -7283,10 +7285,10 @@ function renderWorkers() {
   };
 
   // 1. Single unified Workers list (tmux workers + standalone live subagents)
-  const workerCount = looseWorkers.length + subs.length;
+  const workerCount = listedWorkers.length + subs.length;
   if (workerCount > 0) {
     const workerItems = [
-      ...looseWorkers.map((w) => {
+      ...listedWorkers.map((w) => {
         const owned = ownedByWorker.get(w) || { orders: [], simq: [], subs: [] };
         const rawOrd = owned.orders[0] || ((w.order && w.order.status !== 'open' && w.order.status !== 'blocked') ? w.order : null);
         const linkedOrd = rawOrd ? (rawOrders.find((o) => o.id === rawOrd.id) || rawOrd) : null;
@@ -7319,6 +7321,7 @@ function renderWorkers() {
         return 0;
       });
     }
+    workerItems.sort((a, b) => isOverlord(b.w?.name) - isOverlord(a.w?.name));
     const wSortBtn = (col, label, isNum = false) => {
       const active = simqUi.workerSortCol === col;
       const ariaSort = active ? (simqUi.workerSortDir === 'desc' ? 'descending' : 'ascending') : 'none';
@@ -8852,9 +8855,11 @@ function renderCi() {
   if (Math.abs(window.scrollY - prevWinY) > 1) window.scrollTo(window.scrollX, prevWinY);
 }
 
+function isOverlord(name) {
+  return String(name || '').replace(/^w-/, '').toLowerCase() === 'overlord';
+}
 function canDeleteWorker(name) {
-  const n = String(name || '').replace(/^w-/, '').toLowerCase();
-  return !!n && n !== 'overlord';
+  return !!name && !isOverlord(name);
 }
 let delTimer = null;
 function resetDeleteBtn(btn) {

@@ -12956,6 +12956,18 @@ def test_waiting_status_359(tmp):
     cls_ord_wait = bmod.classify_worker_state(plain_active_pane, order={"id": 292, "status": "waiting", "note": "waiting on #251"})
     cls_pane_bw = bmod.classify_worker_state(["● [06:00:00] board wait --orders running", "? for shortcuts · 1 task(s)"])
     cls_pane_cloud = bmod.classify_worker_state(["audio-route: job #99 queued on ops-cno-worker", "● [06:00:00] audio-route mix running"])
+    overlord_waits = [
+        bmod.classify_worker_state(plain_active_pane, order={"id": 374, "status": "running"}, worker_session="w-overlord", worker_host="homebase",
+                                   simq_jobs=[{"id": 5185, "state": "waiting", "label": "tests for #374", "host": "homebase"}]),
+        bmod.classify_worker_state(plain_active_pane, order={"id": 374, "status": "waiting", "note": "waiting on #251"}, worker_session="w-overlord"),
+        bmod.classify_worker_state(["simq #5185 waiting for slot", *plain_active_pane], worker_session="w-overlord"),
+        bmod.classify_worker_state(["simq #5185 waiting for slot"], worker_session="w-overlord"),
+    ]
+    check("the overlord is never marked as waiting on a queue it watches, and still reads as parked at its prompt",
+          overlord_waits == [("active", "")] * 4
+          and bmod.classify_worker_state(["simq #5185 waiting for slot", *plain_active_pane], worker_session="w-emma")[0] == "waiting"
+          and bmod.classify_worker_state(parked_pane, worker_session="w-overlord")[0] == "parked",
+          repr(overlord_waits))
     cls_parked_ctrl = bmod.classify_worker_state(["simq #5185 waiting for slot", *parked_pane])
     cls_blocked_ctrl = bmod.classify_worker_state(["Waiting on upstream build"], order={"status": "blocked"})
     cls_exited_ctrl = bmod.classify_worker_state(plain_active_pane, exited=True)

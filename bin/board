@@ -6482,6 +6482,10 @@ def _simq_waiting_reason(waiting_jobs: list[dict]) -> str:
     return "simq (waiting for slot)"
 
 
+def _is_overlord_worker(name: str) -> bool:
+    return (name or "").strip().lower().removeprefix("w-") == "overlord"
+
+
 def classify_worker_state(
     pane_lines: list[str],
     *,
@@ -6502,14 +6506,16 @@ def classify_worker_state(
       or blocked order with no active work. Never counts against compute slots.
     - 'waiting': linked order has status='waiting', or worker is queued in simq/cloud queue
       or blocked on a wait command (without an actively running simq job).
+      Never the overlord: the queues it watches and prints are other workers'.
     - 'active': actively executing work.
     """
     if exited:
         return "exited", "process exited"
+    never_waits = _is_overlord_worker(worker_session)
     nonempty = [ln.strip() for ln in (pane_lines or ()) if ln and ln.strip()]
     ord_status = str(order.get("status") or "").strip().lower() if isinstance(order, dict) else ""
     ord_blocked = ord_status == "blocked"
-    ord_waiting = ord_status == "waiting"
+    ord_waiting = ord_status == "waiting" and not never_waits
     ord_note = str(order.get("note") or "").strip() if isinstance(order, dict) else ""
 
     if nonempty and net_resume.is_auth_prompt(nonempty):
@@ -6524,7 +6530,7 @@ def classify_worker_state(
         unique_cwd=unique_cwd,
     )
     simq_running = [j for j in matched_simq if str(j.get("state") or "").lower() == "running"]
-    simq_waiting = [j for j in matched_simq if str(j.get("state") or "").lower() == "waiting"]
+    simq_waiting = [] if never_waits else [j for j in matched_simq if str(j.get("state") or "").lower() == "waiting"]
 
     if simq_running and not ord_blocked:
         return "active", ""
@@ -6541,7 +6547,7 @@ def classify_worker_state(
         return ("parked", "order blocked") if ord_blocked else ("active", "")
     tail = nonempty[-12:]
     if any(WORKER_ACTIVE_SIGNAL_RE.search(ln) for ln in tail):
-        if not ord_blocked:
+        if not ord_blocked and not never_waits:
             pane_wait = _detect_pane_waiting_reason(tail)
             if pane_wait:
                 return "waiting", pane_wait
@@ -6559,7 +6565,7 @@ def classify_worker_state(
         return "parked", "waiting at prompt"
     if ord_blocked:
         return "parked", "order blocked"
-    pane_wait = _detect_pane_waiting_reason(tail)
+    pane_wait = "" if never_waits else _detect_pane_waiting_reason(tail)
     if pane_wait:
         return "waiting", pane_wait
     return "active", ""
@@ -6802,11 +6808,12 @@ def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None
             item["waiting"] = st_cls == "waiting"
             item["waiting_reason"] = st_reason if st_cls == "waiting" else ""
         else:
-            if item["state"] == "active" and ord_fresh and str(ord_fresh.get("status") or "").lower() == "waiting":
+            can_wait = item["state"] == "active" and not _is_overlord_worker(sess)
+            if can_wait and ord_fresh and str(ord_fresh.get("status") or "").lower() == "waiting":
                 item["state"] = "waiting"
                 item["waiting"] = True
                 item["waiting_reason"] = str(ord_fresh.get("note") or "").strip() or "order waiting"
-            elif item["state"] == "active" and host_simq:
+            elif can_wait and host_simq:
                 m_sq = _match_worker_simq_jobs(
                     host_simq,
                     worker_session=sess,
@@ -16074,7 +16081,7 @@ def cmd_serve(args) -> int:
                 try:
                     data = self.read_json()
                     req_host = str(data.get("host") or "").strip()
-                    if _worker_short_name(m.group(1)).lower() == "overlord":
+                    if _is_overlord_worker(m.group(1)):
                         raise ValueError("w-overlord cannot be deleted")
                     with contextlib.closing(connect()) as c:
                         res = kill_worker(c, m.group(1), host=req_host)
