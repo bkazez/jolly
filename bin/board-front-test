@@ -472,8 +472,12 @@ with tempfile.TemporaryDirectory() as tmp:
         front_served_or_local = {"/api/open-finder", "/api/state", "/api/version"}
         expected_proxied = [
             "POST /api/orders/reorder",
+            "POST /api/orders/1/priority",
             "POST /api/read",
             "GET /api/read",
+            "GET /api/usage",
+            "GET /api/job-log?kind=simq&id=1",
+            "GET /api/simq/log?id=1",
             "POST /api/push/register",
             "POST /api/push/unregister",
             "POST /api/attention/u1/resolve",
@@ -486,6 +490,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "POST /api/simq/due",
             "POST /api/simq/rm",
             "POST /api/simq/slots",
+            "POST /api/simq/reorder",
             "POST /api/ci/sentinels/approve",
             "POST /api/ci/sweep",
         ]
