@@ -547,6 +547,9 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
 .act-item.has-del > .worker-del { min-width: 44px; padding: 0; opacity: .5; }
 .act-item.has-del:hover > .worker-del, .act-item.has-del > .worker-del:focus-visible, .act-item.has-del > .worker-del.confirming { opacity: 1; }
 .act-item.has-del > .worker-del.confirming { padding: 0 12px; }
+/* Every Other-workers row reserves the 44px delete column (rows without a delete button leave it empty), so Running/ETA stay under their headers */
+#active-workers .simq-col-head { padding-right: 50px; }
+#active-workers .act-item:not(.has-del) > .act-row { margin-right: 44px; }
 @media (hover: none) { .act-item.has-del > .worker-del { opacity: .7; } }
 .subbar h1 {
   font-weight: 600;
@@ -2712,10 +2715,10 @@ button.act-row:hover { background: var(--hover); }
 .order-move-btn:hover:not(:disabled) { background: var(--line); color: var(--fg); }
 .order-move-btn:disabled { opacity: .24; cursor: default; }
 .order-note-inline {
-  flex: 0 1 auto;
-  max-width: 42%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: 0 0 auto;
+  max-width: none;
+  overflow: visible;
+  text-overflow: clip;
   white-space: nowrap;
   font-size: var(--font-size-sm);
   font-weight: 400;
@@ -2723,7 +2726,7 @@ button.act-row:hover { background: var(--hover); }
   color: var(--dim);
   background: var(--hover);
   padding: 0 7px;
-  border-radius: 999px;
+  border-radius: 10px;
 }
 .simq-summary:hover,
 .order-summary:hover,
@@ -3223,7 +3226,6 @@ button.act-row:hover { background: var(--hover); }
   .att-reply-input { min-height: 44px; }
   .att-media-ctx { padding: 2px 4px 2px 10px; gap: 12px; }
   .att-media-ctx-dismiss { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
-  .order-note-inline { max-width: 36%; }
   .ben-filter-btn {
     min-height: 44px;
     min-width: 44px;
@@ -3378,6 +3380,7 @@ button.act-row:hover { background: var(--hover); }
   #active-tasks .simq-summary > .simq-col-elapsed { grid-row: 1; grid-column: 2; }
   #active-tasks .order-summary > .simq-col-eta,
   #active-tasks .simq-summary > .simq-col-eta { grid-row: 2; grid-column: 2; }
+  #active-tasks .order-summary-row { column-gap: 16px; }
   #active-tasks .order-note-inline { display: none; }
   #active-tasks .simq-col-head { grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; }
   .order-reply-input { min-height: 44px; }
@@ -3756,7 +3759,8 @@ button.act-row:hover { background: var(--hover); }
   .order-summary-lead, .simq-summary-wrap > .simq-summary .simq-col-job { padding-left: 15px; }
   .act-sec-head, .simq-col-head { padding-inline: 2px; }
   .worker-summary { padding-block: 10px; min-height: 48px; }
-  #active-workers .simq-col-head, .worker-summary, button.act-row.worker-summary { grid-template-columns: minmax(0, 1fr) 64px 44px; gap: 10px; }
+  #active-workers .simq-col-head, .worker-summary, button.act-row.worker-summary { grid-template-columns: minmax(0, 1fr) 62px 64px; gap: 16px; }
+  #active-workers .simq-col-head { padding-right: 46px; }
   .worker-col-sub-row { display: block; }
   .worker-col-sub-row > * { display: inline; }
   .worker-col-sub-row .worker-col-sub { white-space: normal; }

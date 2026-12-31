@@ -43,6 +43,7 @@ const assert = require('assert');
           expanded: btn.getAttribute('aria-expanded'),
           detailHidden: detail.hidden,
           title: row.querySelector('.simq-summary-title')?.textContent.trim() || '',
+          titleClipped: (() => { const t = row.querySelector('.simq-summary-title'); return !t || t.scrollWidth > t.clientWidth + 1 || t.getBoundingClientRect().right > row.getBoundingClientRect().right + 1; })(),
           hasHostBadgeInSummary: !!btn.querySelector('.host-badge'),
           elapsedText: row.querySelector('.simq-col-elapsed')?.textContent.trim() || '',
           etaText: row.querySelector('.simq-col-eta')?.textContent.trim() || '',
@@ -53,14 +54,17 @@ const assert = require('assert');
     });
     assert(JSON.stringify(collapsed.headers) === JSON.stringify(['title', 'elapsed', 'eta'])
       && collapsed.items.length === 3
-      && collapsed.minH === 44 && collapsed.maxH === 44
-      && collapsed.items.every((i) => i.btnH === 44 && i.expanded === 'false' && i.detailHidden
+      // Rows are min 44px and never clip text (#339): a short title is exactly 44px; a long unbroken filename wraps onto a second line instead of being cut off
+      && collapsed.minH === 44 && collapsed.maxH <= 80
+      && collapsed.items.every((i) => i.btnH === i.rowH && (i.title.length > 40 ? i.rowH > 44 : i.rowH === 44) && !i.titleClipped
+        && i.expanded === 'false' && i.detailHidden
         && !i.hasHostBadgeInSummary && i.title.split(/\s+/).length <= 8
         && i.elapsedText && i.etaText)
       && collapsed.items[0].draggable === null && collapsed.items[1].draggable === 'true' && collapsed.items[2].draggable === 'true',
-      `collapsed Tasks rows must be barren 3-column 44px rows with short titles, Running+ETA, and draggable waiting rows: ${JSON.stringify(collapsed)}`);
+      `collapsed Tasks rows must be barren 3-column >=44px rows with wrapped unclipped titles, Running+ETA, and draggable waiting rows: ${JSON.stringify(collapsed)}`);
 
     // Drag-to-reorder priority: dragging #103 (low) above #102 (normal) raises its priority and reorders it ahead (#5628)
+    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
       page.evaluate(() => { reorderSimqByDrop('103', '102', 'before'); }),
@@ -70,6 +74,7 @@ const assert = require('assert');
       return ids.includes('103');
     }, { timeout: 3000 });
     // Restore #103 back to low via drag-after #102 so downstream select/bump tests run from clean low state
+    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
       page.evaluate(() => { reorderSimqByDrop('103', '102', 'after'); }),
@@ -225,7 +230,8 @@ const assert = require('assert');
         DATA.workers = [{ name: 'past-w', session: 'w-past-w', host: 'homebase', state: 'active', parked: false, eta_at: pastExpIso, created_at: start3hAgo, order: { id: 907, title: 'Past explicit eta' } }];
         DATA.orders = [{ id: 907, title: 'Past explicit eta', status: 'running', worker: 'w-past-w', eta_at: pastExpIso, est_eta_at: '', eta_overdue: true, started_at: start3hAgo, host: 'homebase' }];
         renderWorkers();
-        const pastExpWorkerRow = document.querySelector('#active-workers .worker-btn[data-worker="past-w"] .simq-col-eta')?.textContent.trim() || '';
+        // The worker is attached to its running Order, so its timing is the Order row's ETA cell (no separate worker row)
+        const pastExpWorkerRow = document.querySelector('#active-workers .worker-btn[data-worker="past-w"]') ? 'standalone worker row' : (document.querySelector('#active-tasks [data-order="907"] .simq-col-eta')?.textContent.trim() || '');
         const activeHasOverdue = /\boverdue\b/i.test(document.getElementById('active-view')?.innerText || '');
         // Parked worker's order (even with future eta_at and recent start) is excluded from header next-ETA and shows no fake countdown
         const futureIso = new Date(now0 + 600_000).toISOString();
@@ -234,7 +240,7 @@ const assert = require('assert');
         DATA.active_work = { ...savedAw, simq: [], next_eta: null };
         renderWorkers();
         const parkedHidesHeader = el.hidden;
-        const parkedWorkerText = document.querySelector('.worker-btn[data-worker="parked-w"] .simq-col-eta')?.textContent || '';
+        const parkedWorkerText = document.querySelector('.worker-btn[data-worker="parked-w"]') ? 'standalone worker row' : (document.querySelector('#active-tasks [data-order="908"] .simq-col-eta')?.textContent || '');
         // Bidirectional: unparking that same worker restores its future ETA in header
         DATA.workers = [{ name: 'parked-w', session: 'w-parked-w', host: 'homebase', state: 'active', parked: false, created_at: start5mAgo, order: { id: 908, title: 'Parked work' } }];
         DATA.orders = [{ id: 908, title: 'Parked work', status: 'running', worker: 'w-parked-w', worker_parked: false, eta_at: futureIso, started_at: start5mAgo, host: 'homebase' }];
@@ -340,6 +346,7 @@ const assert = require('assert');
     // Expand #103, change priority via native select (low -> high) and verify it reorders ahead of #102
     await page.click('#active-tasks [data-simq-toggle="103"]');
     await page.waitForSelector('#active-tasks select[data-simq-priority="103"]', { timeout: 3000 });
+    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
       page.select('#active-tasks select[data-simq-priority="103"]', 'high'),
@@ -351,6 +358,7 @@ const assert = require('assert');
     }, { timeout: 3000 });
 
     // Quick bump #103 (high -> urgent); bump button becomes disabled
+    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
       page.click('#active-tasks [data-simq-bump="103"]'),
@@ -367,6 +375,7 @@ const assert = require('assert');
     await page.click('#active-tasks [data-simq-due-edit="102"]');
     await page.waitForSelector('#active-tasks form[data-simq-due-form="102"] .simq-due-input', { timeout: 3000 });
     await page.type('#active-tasks form[data-simq-due-form="102"] .simq-due-input', '+90m');
+    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 200),
       page.click('#active-tasks form[data-simq-due-form="102"] button[type="submit"]'),
@@ -377,6 +386,7 @@ const assert = require('assert');
     }, { timeout: 3000 });
 
     // Clear due deadline on #102
+    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 200),
       page.click('#active-tasks [data-simq-due-clear="102"]'),
@@ -390,6 +400,7 @@ const assert = require('assert');
     await page.click('#active-tasks [data-simq-due-edit="102"]');
     await page.waitForSelector('#active-tasks form[data-simq-due-form="102"] .simq-due-input', { timeout: 3000 });
     await page.type('#active-tasks form[data-simq-due-form="102"] .simq-due-input', 'not-a-real-time');
+    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 400),
       page.click('#active-tasks form[data-simq-due-form="102"] button[type="submit"]'),
@@ -399,6 +410,7 @@ const assert = require('assert');
     await page.waitForFunction(() => !document.querySelector('#active-tasks .simq-due-form'), { timeout: 3000 });
 
     // Cancel waiting job #103 (already expanded)
+    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
       page.click('#active-tasks [data-simq-rm="103"]'),
@@ -408,6 +420,7 @@ const assert = require('assert');
     // Expand running job #101 and stop it
     await page.click('#active-tasks [data-simq-toggle="101"]');
     await page.waitForSelector('#active-tasks [data-simq-rm="101"]', { timeout: 3000 });
+    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
       page.click('#active-tasks [data-simq-rm="101"]'),
@@ -426,10 +439,12 @@ const assert = require('assert');
         rowH: Math.round(row.getBoundingClientRect().height),
         summaryH: Math.round(row.querySelector('.simq-summary').getBoundingClientRect().height),
         expanded: row.querySelector('.simq-summary').getAttribute('aria-expanded'),
+        titleClipped: (() => { const t = row.querySelector('.simq-summary-title'); return t.scrollWidth > t.clientWidth + 1 || t.getBoundingClientRect().right > window.innerWidth; })(),
       };
     });
-    assert(phoneCollapsed.rowH === 44 && phoneCollapsed.summaryH === 44 && phoneCollapsed.expanded === 'false',
-      `phone collapsed row must be exact 44px: ${JSON.stringify(phoneCollapsed)}`);
+    // #102 has a long unbroken filename: the row is at least a 44px touch target and wraps it (never clips it, #339) with no hidden extra height
+    assert(phoneCollapsed.rowH >= 44 && phoneCollapsed.rowH <= 90 && phoneCollapsed.summaryH === phoneCollapsed.rowH && phoneCollapsed.expanded === 'false' && !phoneCollapsed.titleClipped,
+      `phone collapsed row must be a >=44px touch target with wrapped, unclipped title: ${JSON.stringify(phoneCollapsed)}`);
     await page.click('#active-tasks [data-simq-toggle="102"]');
     await page.waitForSelector('#active-tasks select[data-simq-priority="102"]', { timeout: 3000 });
     const phone = await page.evaluate(() => {
@@ -478,8 +493,8 @@ const assert = require('assert');
     });
     assert(!phone.viewOverflow && !phone.secOverflow && !phone.docOverflow && !phone.barOverflow, `phone horizontal overflow: ${JSON.stringify(phone)}`);
     assert(phone.etaHiddenOnPhone && phone.tabsSingleRow && phone.tabH >= 44 && phone.tabW >= 44 && phone.gearW >= 44 && phone.gearH >= 44, `phone single-row topbar failed: ${JSON.stringify(phone)}`);
-    assert(phone.summaryH === 44 && phone.ctrls.length >= 5 && phone.ctrls.every((c) => c.h >= 44), `phone fixed 44px row or touch targets < 44px: ${JSON.stringify(phone)}`);
+    assert(phone.summaryH >= 44 && phone.summaryH <= 90 && phone.ctrls.length >= 5 && phone.ctrls.every((c) => c.h >= 44), `phone fixed 44px row or touch targets < 44px: ${JSON.stringify(phone)}`);
 
-    console.log('ok   Active queue panel has fixed 44px collapsed row heights, tap-to-expand details/controls, plain-English hardware status, zero overflow (desktop+phone), and >=44px phone touch targets');
+    console.log('ok   Active queue panel has >=44px collapsed rows (long titles wrap, never clip), tap-to-expand details/controls, plain-English hardware status, zero overflow (desktop+phone), and >=44px phone touch targets');
   } finally { await browser.close(); }
 })().catch((e) => { console.error('FAIL', e.stack || e.message); process.exit(1); });

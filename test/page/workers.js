@@ -1,23 +1,54 @@
 // Front-and-center Active view (live tmux workers, live agy subagents, orders, excluding retired) and 1:1 tmux worker chat.
 const puppeteer = require('puppeteer');
 const assert = require('assert');
+const { execFileSync } = require('child_process');
+const path = require('path');
+const boardBin = path.resolve(__dirname, '../../bin/board');
 (async () => {
+  // The unified Active view (#339): Orders sit at the top of #active-tasks with their live attached workers inside
+  // (expand the Order to reach them); only workers with NO running Order appear under "Other workers" in #active-workers.
+  // `loose` is a real tmux worker with no Order, so it is the "Other workers" row; `demo` (Order #1) and `lap-demo`
+  // (synced from peer-laptop, Order #88) are attached.
+  execFileSync(boardBin, ['worker', 'spawn', 'loose', '--dir', require('os').tmpdir()], {
+    env: { ...process.env, BOARD_WORKER_CMD: "sh -c 'echo IDLE; while IFS= read -r line; do echo ECHO:$line; done'" },
+  });
   const browser = await puppeteer.launch({ headless: 'shell' });
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => { throw e; });
+    // Open a worker from the Active view the way a person does: an attached worker lives inside its Order (expand it, then
+    // click the worker link); a loose worker is its own row under "Other workers".
+    const openWorker = async (name) => {
+      const loose = `#active-workers .worker-btn[data-worker="${name}"]`;
+      const orderId = await page.evaluate((n) => (DATA.orders.find((o) => o && o.worker === `w-${n}` && o.status === 'running') || {}).id || 0, name);
+      if (!orderId) {
+        await page.waitForSelector(loose, { timeout: 5000 });
+        await page.click(loose);
+        return;
+      }
+      const link = `#active-tasks [data-order="${orderId}"] .act-link[data-worker="${name}"]`;
+      await page.waitForSelector(`#active-tasks [data-order="${orderId}"] [data-order-toggle]`, { timeout: 5000 });
+      if (!(await page.$(link))) await page.click(`#active-tasks [data-order="${orderId}"] [data-order-toggle]`);
+      // The Active list re-renders on every live poll, so retry a click that lands on a node that was just replaced
+      for (let attempt = 0; ; attempt++) {
+        try { await page.waitForSelector(link, { visible: true, timeout: 5000 }); await page.click(link); break; } catch (e) { if (attempt >= 3) throw e; }
+      }
+    };
     await page.setViewport({ width: 1280, height: 800 });
     await page.goto(process.argv[2], { waitUntil: 'load' });
     await page.waitForFunction(() => Number(document.getElementById('active-count').textContent) >= 2, { timeout: 5000 });
 
     await page.click('#active-tab');
-    await page.waitForSelector('.worker-btn[data-worker="demo"]', { timeout: 5000 });
+    await page.waitForSelector('#active-workers .worker-btn[data-worker="loose"]', { timeout: 5000 });
+    await page.waitForSelector('#active-tasks [data-order="1"]', { timeout: 5000 });
     const dash = await page.evaluate(() => ({
       activeHidden: document.getElementById('active-view').hidden,
       streamHidden: document.getElementById('stream').hidden,
       badge: document.getElementById('active-count').textContent.trim(),
       text: document.getElementById('active-view').innerText,
       workersText: document.getElementById('active-workers')?.innerText || '',
+      tasksText: document.getElementById('active-tasks')?.innerText || '',
+      workerBtnsInTasks: document.querySelectorAll('#active-tasks .worker-btn').length,
       ordersIds: [...document.querySelectorAll('#active-tasks [data-order]')].map((el) => el.dataset.order),
       subagents: [...document.querySelectorAll('#active-workers [data-subagent] .act-title')].map((el) => el.textContent.trim()),
       hasTalkGraph: !!document.querySelector('#talk, .talk-map, .talk-dot'),
@@ -25,26 +56,41 @@ const assert = require('assert');
     }));
     assert(!dash.activeHidden && !dash.streamHidden, JSON.stringify(dash));
     assert(!dash.hasTalkGraph, `communication graph must be removed: ${JSON.stringify(dash)}`);
-    assert.deepStrictEqual(dash.sectionIds, ['active-workers', 'active-tasks', 'active-hosts'], JSON.stringify(dash));
-    // Active running orders appear inline on their live Workers and do NOT duplicate in #active-tasks (#5750)
-    assert(dash.workersText.includes('w-demo') && dash.workersText.includes('Demo deliverable'), JSON.stringify(dash));
-    assert(dash.workersText.includes('w-lap-demo') && dash.workersText.includes('Laptop Remote Order') && dash.workersText.includes('laptop'), JSON.stringify(dash));
-    assert(dash.ordersIds.includes('90') && !dash.ordersIds.includes('88') && !dash.ordersIds.includes('1'),
-      `running orders owned by live workers must not duplicate in #active-tasks: ${JSON.stringify(dash.ordersIds)}`);
+    assert.deepStrictEqual(dash.sectionIds, ['active-tasks', 'active-hosts', 'active-workers'], JSON.stringify(dash));
+    // Orders lead the view; each running Order owns its live attached worker (no duplicate worker rows) and the loose worker is an "Other workers" row
+    assert(dash.workersText.includes('Other workers') && dash.workersText.includes('w-loose') && !dash.workersText.includes('w-demo') && !dash.workersText.includes('w-lap-demo'),
+      `only workers without an Order belong under Other workers: ${JSON.stringify(dash)}`);
+    assert(dash.tasksText.includes('Demo deliverable') && dash.tasksText.includes('Laptop Remote Order') && dash.tasksText.includes('Queued Laptop Order'), JSON.stringify(dash));
+    assert(dash.ordersIds.join(',') === '88,1,90' || (dash.ordersIds.slice(0, 2).sort().join(',') === '1,88' && dash.ordersIds[2] === '90'),
+      `running Orders (own workers) come before queued ones in #active-tasks: ${JSON.stringify(dash.ordersIds)}`);
+    assert(dash.workerBtnsInTasks === 0, `attached workers must not render as standalone rows: ${JSON.stringify(dash)}`);
+    // Attached workers are reached through their Order: expand it to see the worker, its age and (for a synced worker) its host
+    for (const id of ['1', '88']) await page.click(`#active-tasks [data-order="${id}"] [data-order-toggle]`);
+    const attached = await page.evaluate(() => ({
+      demo: document.querySelector('#active-tasks [data-order="1"] .order-worker')?.innerText.replace(/\s+/g, ' ').trim() || '',
+      lap: document.querySelector('#active-tasks [data-order="88"] .order-worker')?.innerText.replace(/\s+/g, ' ').trim() || '',
+      demoLink: document.querySelectorAll('#active-tasks [data-order="1"] .act-link[data-worker="demo"]').length,
+      lapLink: document.querySelectorAll('#active-tasks [data-order="88"] .act-link[data-worker="lap-demo"]').length,
+      lapHost: document.querySelector('#active-tasks [data-order="88"] .act-link[data-worker="lap-demo"]')?.dataset.host || '',
+    }));
+    assert(attached.demo.includes('w-demo') && attached.lap.includes('w-lap-demo') && /laptop/i.test(attached.lap) && attached.demoLink === 1 && attached.lapLink === 1 && attached.lapHost === 'peer-laptop', JSON.stringify(attached));
+    for (const id of ['1', '88']) await page.click(`#active-tasks [data-order="${id}"] [data-order-toggle]`);
     assert(dash.subagents.includes('Chamber Mix Engineer') && dash.subagents.includes('Laptop Subagent') && dash.text.includes('Mixing Chamber T4 at 25% room.'), JSON.stringify(dash));
     assert(!dash.text.includes('Old Retired Agent') && !dash.text.includes('retired at 6:18'), JSON.stringify(dash));
-    // Deduplication & delivered-zombie exclusion in Active
+    // Deduplication & delivered-zombie exclusion in Active (the stale peer-laptop copy of `demo` must not show up anywhere)
+    await page.click('#active-tasks [data-order="1"] [data-order-toggle]');
     const dedupCheck = await page.evaluate(() => ({
-      demoCount: document.querySelectorAll('.worker-btn[data-worker="demo"]').length,
-      demoHost: document.querySelector('.worker-btn[data-worker="demo"]')?.dataset.host || '',
-      hasFinished: !!document.querySelector('.worker-btn[data-worker="lap-finished"]'),
+      demoRows: document.querySelectorAll('[data-worker="demo"]').length,
+      demoHost: document.querySelector('#active-tasks .act-link[data-worker="demo"]')?.dataset.host || '',
+      hasFinished: !!document.querySelector('[data-worker="lap-finished"]'),
       text: document.getElementById('active-view').innerText,
     }));
-    assert(dedupCheck.demoCount === 1 && dedupCheck.demoHost === 'homebase'
+    await page.click('#active-tasks [data-order="1"] [data-order-toggle]');
+    assert(dedupCheck.demoRows === 1 && dedupCheck.demoHost === 'homebase'
       && !dedupCheck.hasFinished && !dedupCheck.text.includes('w-lap-finished') && !dedupCheck.text.includes('STALE_DUP_LAPTOP'),
       JSON.stringify(dedupCheck));
-    // Consolidated unique count: 2 live workers + 2 unowned subagents + 1 unstarted open order = 5 (owned orders #1 & #88 are NOT double-counted)
-    assert(Number(dash.badge) === 5, `expected consolidated active badge === 5, got ${dash.badge}`);
+    // Consolidated unique count: 1 loose worker + 2 unowned subagents + 3 orders (2 running with their own workers + 1 queued) = 6 (attached workers are NOT double-counted)
+    assert(Number(dash.badge) === 6, `expected consolidated active badge === 6, got ${dash.badge}`);
 
     // Compact tabular Workers & unified Tasks with sortable Running/ETA columns (never 'overdue'); Orders show '—' for ETA (#5736, #6840)
     const tableCheck = await page.evaluate(() => {
@@ -58,21 +104,21 @@ const assert = require('assert');
       const futureIso = new Date(Date.now() + 900 * 1000).toISOString();
       const pastIso = new Date(Date.now() - 300 * 1000).toISOString();
       // Bidirectional: future ETA on a worker shows countdown; past ETA shows '—' (never 'overdue'); Orders show '—' (no fake ETA)
-      const demoW = DATA.workers.find((w) => w.name === 'demo');
-      const prevEta = demoW ? demoW.eta_at : '';
-      if (demoW) demoW.eta_at = futureIso;
+      const looseW = DATA.workers.find((w) => w.name === 'loose');
+      const prevEta = looseW ? looseW.eta_at : '';
+      if (looseW) looseW.eta_at = futureIso;
       DATA.orders.push({ id: 999, title: 'Unstarted queued order', status: 'open', eta_at: pastIso, created_at: new Date().toISOString(), host: 'homebase', room: 'team' });
       renderWorkers();
-      const futureWorkerEta = document.querySelector('#active-workers .worker-btn[data-worker="demo"] .simq-col-eta')?.textContent.trim();
-      if (demoW) demoW.eta_at = pastIso;
+      const futureWorkerEta = document.querySelector('#active-workers .worker-btn[data-worker="loose"] .simq-col-eta')?.textContent.trim();
+      if (looseW) looseW.eta_at = pastIso;
       renderWorkers();
-      const pastWorkerEtaEl = document.querySelector('#active-workers .worker-btn[data-worker="demo"] .simq-col-eta');
+      const pastWorkerEtaEl = document.querySelector('#active-workers .worker-btn[data-worker="loose"] .simq-col-eta');
       const pastWorkerEta = pastWorkerEtaEl?.textContent.trim();
       const pastWorkerOverdueCls = !!pastWorkerEtaEl?.classList.contains('overdue');
       const tasksText = document.getElementById('active-tasks')?.innerText || '';
       const twoOpenH = Math.round(document.querySelector('#active-tasks [data-order="999"]')?.getBoundingClientRect().height || 999);
       const hasReorderBtns = document.querySelectorAll('#active-tasks [data-order="999"] [data-order-move]').length;
-      if (demoW) demoW.eta_at = prevEta;
+      if (looseW) looseW.eta_at = prevEta;
       DATA.orders = DATA.orders.filter((o) => o.id !== 999);
       renderWorkers();
       return { wH, wHeaders, tHeaders, singleOpenEta, singleOpenAge, singleOpenH, twoOpenH, hasReorderBtns, futureWorkerEta, pastWorkerEta, pastWorkerOverdueCls, tasksHasOverdue: /overdue/i.test(tasksText) };
@@ -99,20 +145,20 @@ const assert = require('assert');
     // "Move to homebase on handoff" UI button/row is completely removed from worker and order cards (#6518, #6548)
     const noMigUi = await page.evaluate(() => {
       const avText = document.getElementById('active-view')?.innerText || '';
-      const lapWorkerItem = document.querySelector('.worker-btn[data-worker="lap-demo"]')?.closest('.act-item');
-      const lapWorkerBtn = document.querySelector('.worker-btn[data-worker="lap-demo"]');
+      const looseWorkerItem = document.querySelector('.worker-btn[data-worker="loose"]')?.closest('.act-item');
+      const looseWorkerBtn = document.querySelector('.worker-btn[data-worker="loose"]');
       const lapOrderItem = document.querySelector('#active-tasks [data-order="90"]')?.closest('.act-item');
       const lapOrderSummary = document.querySelector('#active-tasks [data-order="90"] .order-summary');
       return {
         hasText: /Move to homebase/i.test(avText),
         migRows: document.querySelectorAll('.act-migrate-row, [data-worker-migrate], [data-order-migrate]').length,
-        lapWorkerDeltaH: lapWorkerItem && lapWorkerBtn ? Math.round(lapWorkerItem.getBoundingClientRect().height - lapWorkerBtn.getBoundingClientRect().height) : 999,
+        looseWorkerDeltaH: looseWorkerItem && looseWorkerBtn ? Math.round(looseWorkerItem.getBoundingClientRect().height - looseWorkerBtn.getBoundingClientRect().height) : 999,
         lapOrderH: lapOrderItem ? Math.round(lapOrderItem.getBoundingClientRect().height) : 999,
         lapOrderSummaryH: lapOrderSummary ? Math.round(lapOrderSummary.getBoundingClientRect().height) : 999,
       };
     });
     assert(!noMigUi.hasText && noMigUi.migRows === 0
-      && noMigUi.lapWorkerDeltaH <= 2 && noMigUi.lapOrderH <= 46 && noMigUi.lapOrderSummaryH === 44,
+      && noMigUi.looseWorkerDeltaH <= 2 && noMigUi.lapOrderH <= 46 && noMigUi.lapOrderSummaryH === 44,
       `Move to homebase row must be removed with zero added cell height: ${JSON.stringify(noMigUi)}`);
 
     // Compact zero-added-cell-height inline queue reordering (up/down buttons + drag-and-drop) persisted to SQLite (#6518)
@@ -229,7 +275,8 @@ const assert = require('assert');
           overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
         };
       });
-      assert(mobQueue.heights.every((h) => h === 44)
+      // Compact rows are min-height 44px with 8px block padding around the 44px reorder buttons (#339), identical for every row
+      assert(mobQueue.heights.every((h) => h >= 44 && h <= 60 && h === mobQueue.heights[0])
         && mobQueue.upW >= 44 && mobQueue.upH >= 44 && mobQueue.downW >= 44 && mobQueue.downH >= 44
         && mobQueue.gapMainUp >= 16 && mobQueue.gapUpDown >= 16 && !mobQueue.overflow,
         `mobile queue reorder geometry failed: ${JSON.stringify(mobQueue)}`);
@@ -274,10 +321,11 @@ const assert = require('assert');
       const savedAw = structuredClone(DATA.active_work);
       try {
         const nowIso = new Date().toISOString();
-        const demoW = DATA.workers.find((w) => w.name === 'demo');
-        if (demoW) demoW.session_id = 'sid-demo-1';
+        const looseW = DATA.workers.find((w) => w.name === 'loose');
+        if (looseW) looseW.session_id = 'sid-demo-1';
 
-        // 1. Owned simq job + owned subagent attach inline onto w-demo; unowned ones stay in Queue/Live agents; blocked order stays in Open orders
+        // 1. Owned simq job + owned subagent attach inline onto the Order-less w-loose ("Other workers"); a job owned by w-demo (attached to Order #1)
+        //    shows inside that Order; unowned ones stay in Tasks/Other workers; blocked order stays in Tasks
         DATA.orders = [
           ...savedOrders.filter((o) => o.id !== 90),
           { id: 901, title: 'Blocked mix review', status: 'blocked', note: 'Needs Ben pick', host: 'homebase', room: 'team', created_at: nowIso },
@@ -285,7 +333,8 @@ const assert = require('assert');
         DATA.active_work = {
           ...savedAw,
           simq: [
-            { id: 701, state: 'running', label: 'cno render owned by demo', worker: 'w-demo', host: 'homebase', started_at: nowIso },
+            { id: 701, state: 'running', label: 'cno render owned by loose', worker: 'w-loose', host: 'homebase', started_at: nowIso },
+            { id: 703, state: 'waiting', label: 'cno attached queued job', worker: 'w-demo', host: 'homebase', enqueued_at: nowIso },
             { id: 702, state: 'waiting', label: 'cno standalone queued job', worker: '', cwd: '/tmp/unowned', host: 'homebase', enqueued_at: nowIso },
           ],
           subagents: [
@@ -309,15 +358,20 @@ const assert = require('assert');
             },
           },
         };
+        simqUi.expandedOrders.add('1');
+        renderWorkers();
+        const attachedJob = document.querySelector('#active-tasks [data-order="1"] .order-worker')?.innerText.replace(/\s+/g, ' ') || '';
+        simqUi.expandedOrders.delete('1');
         renderWorkers();
         const stateA = {
+          attachedJob,
           sectionIds: [...document.querySelectorAll('#active-view section.act-sec')].map((s) => s.id),
           hasSummaryClutter: !!document.querySelector('#active-view .act-summary'),
           hasWorkersHeading: !!document.querySelector('#active-workers .act-sec-head'),
           hasTasksHeading: !!document.querySelector('#active-tasks .act-sec-head'),
           hasTalk: !!document.querySelector('#talk, .talk-map, .talk-dot'),
-          ownedSimqOnWorker: !!document.querySelector('#active-workers [data-worker="demo"] [data-worker-simq="701"]'),
-          ownedSubBadge: document.querySelector('#active-workers [data-worker="demo"] [data-worker-subs]')?.textContent.trim() || '',
+          ownedSimqOnWorker: !!document.querySelector('#active-workers [data-worker="loose"] [data-worker-simq="701"]'),
+          ownedSubBadge: document.querySelector('#active-workers [data-worker="loose"] [data-worker-subs]')?.textContent.trim() || '',
           queueIds: [...document.querySelectorAll('#active-tasks [data-simq]')].map((e) => e.dataset.simq),
           subTitles: [...document.querySelectorAll('#active-workers [data-subagent] .act-title')].map((e) => e.textContent.trim()),
           openOrderIds: [...document.querySelectorAll('#active-tasks [data-order]')].map((e) => e.dataset.order),
@@ -333,8 +387,9 @@ const assert = require('assert');
             .map((el) => getComputedStyle(el).borderLeftWidth),
         };
 
-        // 2. Empty Tasks section collapses completely + ops-cno-worker current/idle state
-        DATA.orders = savedOrders.filter((o) => o.id !== 90);
+        // 2. With no Orders at all, the Tasks section collapses completely and every live worker is an "Other workers" row + ops-cno-worker current/idle state
+        DATA.orders = [];
+        DATA.workers.forEach((w) => { w.order = null; });
         DATA.active_work = {
           ...DATA.active_work,
           simq: [DATA.active_work.simq[0]],
@@ -353,6 +408,7 @@ const assert = require('assert');
           opsCnoState: document.querySelector('#active-hosts [data-host-row="ops-cno-worker"] [data-cno-state]')?.dataset.cnoState || '',
           opsCnoWarn: !!document.querySelector('#active-hosts [data-host-row="ops-cno-worker"] .host-cno.warn'),
           opsJobsCount: document.querySelectorAll('#active-view [data-ops-job]').length,
+          looseNames: [...document.querySelectorAll('#active-workers .worker-btn')].map((e) => e.dataset.worker).sort().join(','),
           hostsText: document.getElementById('active-hosts')?.innerText || '',
           badgeB: Number(document.getElementById('active-count').textContent.trim()),
         };
@@ -376,7 +432,7 @@ const assert = require('assert');
       }
     });
     assert(opsAndConsolidation.stateA.ownedSimqOnWorker
-      && JSON.stringify(opsAndConsolidation.stateA.sectionIds) === JSON.stringify(['active-workers', 'active-tasks', 'active-hosts'])
+      && JSON.stringify(opsAndConsolidation.stateA.sectionIds) === JSON.stringify(['active-tasks', 'active-hosts', 'active-workers'])
       && !opsAndConsolidation.stateA.hasSummaryClutter
       && !opsAndConsolidation.stateA.hasWorkersHeading
       && !opsAndConsolidation.stateA.hasTasksHeading
@@ -384,25 +440,27 @@ const assert = require('assert');
       && opsAndConsolidation.stateA.ownedSubBadge === '+1 agent'
       && opsAndConsolidation.stateA.queueIds.join(',') === '702'
       && opsAndConsolidation.stateA.subTitles.join(',') === 'Standalone Agent'
-      && opsAndConsolidation.stateA.openOrderIds.join(',') === '901'
+      && opsAndConsolidation.stateA.attachedJob.includes('w-demo') && /queued.*attached/.test(opsAndConsolidation.stateA.attachedJob)
+      && [...opsAndConsolidation.stateA.openOrderIds].sort().join(',') === '1,88,901'
       && opsAndConsolidation.stateA.opsJobInTasks && !opsAndConsolidation.stateA.opsJobInHosts
       && opsAndConsolidation.stateA.hostsText.includes('ops-cno-worker')
       && opsAndConsolidation.stateA.hostsText.includes('cno 4013 · behind 4147')
       && opsAndConsolidation.stateA.opsCnoState === 'behind' && opsAndConsolidation.stateA.opsCnoWarn
       && opsAndConsolidation.stateA.hbCnoState === 'behind'
-      && opsAndConsolidation.stateA.badgeA === 6
+      && opsAndConsolidation.stateA.badgeA === 7
       && opsAndConsolidation.stateA.leftBorders.every((w) => w === '0px'),
       `stateA failed: ${JSON.stringify(opsAndConsolidation.stateA)}`);
     assert(!opsAndConsolidation.stateB.hasTasksSec
-      && JSON.stringify(opsAndConsolidation.stateB.sectionIds) === JSON.stringify(['active-workers', 'active-hosts'])
+      && JSON.stringify(opsAndConsolidation.stateB.sectionIds) === JSON.stringify(['active-hosts', 'active-workers'])
+      && opsAndConsolidation.stateB.looseNames === 'demo,lap-demo,loose'
       && opsAndConsolidation.stateB.opsCnoState === 'current' && !opsAndConsolidation.stateB.opsCnoWarn
       && opsAndConsolidation.stateB.opsJobsCount === 0 && opsAndConsolidation.stateB.hostsText.includes('cno 4147 · current')
-      && opsAndConsolidation.stateB.badgeB === 2,
+      && opsAndConsolidation.stateB.badgeB === 3,
       `stateB failed: ${JSON.stringify(opsAndConsolidation.stateB)}`);
     assert(opsAndConsolidation.stateC.reachableAttr === '0' && opsAndConsolidation.stateC.unreachEl === 'unreachable',
       `stateC failed: ${JSON.stringify(opsAndConsolidation.stateC)}`);
 
-    // Mobile 375x812 + 390x844 check (#7250): Active tab renders both ETA and live running time cleanly without clipping, hiding, or header misalignment, plus live worker-meta timing
+    // Mobile 375x812 + 390x844 check (#7250): Active tab (one 12/13px size, #339) renders both ETA and live running time cleanly without clipping, hiding, or header misalignment, plus live worker-meta timing
     for (const vp of [{ width: 375, height: 812, isMobile: true, hasTouch: true }, { width: 390, height: 844, isMobile: true, hasTouch: true }]) {
       await page.setViewport(vp);
       const mobActive = await page.evaluate(() => {
@@ -428,6 +486,9 @@ const assert = require('assert');
             if (demoW.order) demoW.order.started_at = longAgoIso;
           }
           const demoOrd = DATA.orders.find((o) => o && (o.worker === 'w-demo' || o.id === demoW?.order?.id));
+          // The Order-less worker's own row (under "Other workers") carries the same timing columns
+          const looseW = DATA.workers.find((w) => w.name === 'loose');
+          if (looseW) { looseW.created_at = longAgoIso; looseW.eta_at = futureLongIso; }
           if (demoOrd) demoOrd.started_at = longAgoIso;
           const lapW = DATA.workers.find((w) => w.name === 'lap-demo');
           if (lapW) {
@@ -452,19 +513,10 @@ const assert = require('assert');
           const avEl = document.getElementById('active-view');
           const wHead = [...document.querySelectorAll('#active-workers .simq-col-head > *')].map((c) => c.getBoundingClientRect());
           const tHead = [...document.querySelectorAll('#active-tasks .simq-col-head > *')].map((c) => c.getBoundingClientRect());
-          const demoRow = document.querySelector('#active-workers .worker-btn[data-worker="demo"]');
+          const demoRow = document.querySelector('#active-workers .worker-btn[data-worker="loose"]');
+          const demoOrdRow = document.querySelector('#active-tasks [data-order="1"] .order-summary');
           const demoEl = demoRow.querySelector('.simq-col-elapsed');
           const demoEta = demoRow.querySelector('.simq-col-eta');
-          const lapRow = document.querySelector('#active-workers .worker-btn[data-worker="lap-demo"]');
-          const lapElBefore = lapRow.querySelector('.simq-col-elapsed').textContent.trim();
-          const lapEtaBefore = lapRow.querySelector('.simq-col-eta').textContent.trim();
-          tickActiveTimes(now + 2000);
-          const lapElAfter = lapRow.querySelector('.simq-col-elapsed').textContent.trim();
-          const lapEtaAfter = lapRow.querySelector('.simq-col-eta').textContent.trim();
-          const ordRow = document.querySelector('#active-tasks [data-order="955"] .order-summary');
-          const ordEl = ordRow.querySelector('.simq-col-elapsed');
-          const ordEta = ordRow.querySelector('.simq-col-eta');
-          const openEta = document.querySelector('#active-tasks [data-order="90"] .simq-col-eta')?.textContent.trim() || '';
           const checkCell = (node, headR) => {
             const r = node.getBoundingClientRect();
             return {
@@ -476,6 +528,25 @@ const assert = require('assert');
               headDelta: Math.abs(Math.round(r.right) - Math.round(headR.right)),
             };
           };
+          const demoElC = checkCell(demoEl, wHead[1]);
+          const demoOrdElC = checkCell(demoOrdRow.querySelector('.simq-col-elapsed'), tHead[2]);
+          const demoEtaC = checkCell(demoEta, wHead[2]);
+          const demoElFs = parseFloat(getComputedStyle(demoEl).fontSize);
+          const demoEtaFs = parseFloat(getComputedStyle(demoEta).fontSize);
+          // A second worker mid-run: 20s old with a 45s ETA ticks live (both the Order-less worker row and its elapsed/ETA cells)
+          if (looseW) { looseW.created_at = new Date(now - 20 * 1000).toISOString(); looseW.eta_at = futureShortIso; }
+          renderWorkers();
+          const lapRow = document.querySelector('#active-workers .worker-btn[data-worker="loose"]');
+          const lapElBefore = lapRow.querySelector('.simq-col-elapsed').textContent.trim();
+          const lapEtaBefore = lapRow.querySelector('.simq-col-eta').textContent.trim();
+          tickActiveTimes(now + 2000);
+          const lapElAfter = lapRow.querySelector('.simq-col-elapsed').textContent.trim();
+          const lapEtaAfter = lapRow.querySelector('.simq-col-eta').textContent.trim();
+          // Mobile Tasks stack Running above ETA in one right-aligned column (#328), so both line up under the last header
+          const ordRow = document.querySelector('#active-tasks [data-order="955"] .order-summary');
+          const ordEl = ordRow.querySelector('.simq-col-elapsed');
+          const ordEta = ordRow.querySelector('.simq-col-eta');
+          const openEta = document.querySelector('#active-tasks [data-order="90"] .simq-col-eta')?.textContent.trim() || '';
           return {
             hostsOverflow: hostsEl.scrollWidth > hostsEl.clientWidth + 1,
             viewOverflow: avEl.scrollWidth > avEl.clientWidth + 1,
@@ -483,9 +554,10 @@ const assert = require('assert');
             wHeadH: Math.min(...wHead.map((r) => Math.round(r.height))),
             wHeadGap1: Math.round(wHead[1].left - wHead[0].right),
             wHeadGap2: Math.round(wHead[2].left - wHead[1].right),
-            demoEl: checkCell(demoEl, wHead[1]),
-            demoEta: checkCell(demoEta, wHead[2]),
-            ordEl: checkCell(ordEl, tHead[1]),
+            demoEl: demoElC,
+            demoOrdEl: demoOrdElC,
+            demoEta: demoEtaC,
+            ordEl: checkCell(ordEl, tHead[2]),
             ordEta: checkCell(ordEta, tHead[2]),
             openEta,
             lapElBefore,
@@ -493,7 +565,7 @@ const assert = require('assert');
             lapEtaBefore,
             lapEtaAfter,
             hostPlacement: (() => {
-              const row = document.querySelector('#active-workers .worker-btn[data-worker="demo"]');
+              const row = document.querySelector('#active-workers .worker-btn[data-worker="loose"]');
               const topHost = row?.querySelector('.worker-col-top .host-badge');
               const subRow = row?.querySelector('.worker-col-sub-row');
               const subHost = subRow?.querySelector('.host-badge');
@@ -506,8 +578,8 @@ const assert = require('assert');
                 inSubRow: !!subHost,
                 leftOfSub: !!(hr && sr && hr.right <= sr.left + 14 && Math.abs(hr.top - sr.top) < 6),
                 titleFs: titleEl ? parseFloat(getComputedStyle(titleEl).fontSize) : 0,
-                elFs: demoEl ? parseFloat(getComputedStyle(demoEl).fontSize) : 0,
-                etaFs: demoEta ? parseFloat(getComputedStyle(demoEta).fontSize) : 0,
+                elFs: demoElFs,
+                etaFs: demoEtaFs,
               };
             })(),
           };
@@ -522,6 +594,7 @@ const assert = require('assert');
         && mobActive.wHeadH >= 44 && mobActive.wHeadGap1 >= 16 && mobActive.wHeadGap2 >= 16
         && mobActive.demoEl.disp !== 'none' && !mobActive.demoEl.clipped && mobActive.demoEl.headDelta <= 1 && mobActive.demoEl.txt === '19h 35m'
         && mobActive.demoEta.disp !== 'none' && !mobActive.demoEta.clipped && mobActive.demoEta.headDelta <= 1 && mobActive.demoEta.txt === '1h 32m'
+        && !mobActive.demoOrdEl.clipped && mobActive.demoOrdEl.headDelta <= 1 && mobActive.demoOrdEl.txt === '19h 35m'
         && mobActive.ordEl.disp !== 'none' && !mobActive.ordEl.clipped && mobActive.ordEl.headDelta <= 1 && mobActive.ordEl.txt === '14h 22m'
         && mobActive.ordEta.disp !== 'none' && !mobActive.ordEta.clipped && mobActive.ordEta.headDelta <= 1 && mobActive.ordEta.txt === '35m'
         && mobActive.openEta === '—'
@@ -529,14 +602,14 @@ const assert = require('assert');
         && !mobActive.lapEtaBefore.includes(':')
         && mobActive.lapElBefore !== mobActive.lapElAfter && mobActive.lapEtaBefore !== mobActive.lapEtaAfter
         && !mobActive.hostPlacement.inTop && mobActive.hostPlacement.inSubRow && mobActive.hostPlacement.leftOfSub
-        && mobActive.hostPlacement.elFs < mobActive.hostPlacement.titleFs
-        && mobActive.hostPlacement.etaFs < mobActive.hostPlacement.titleFs,
+        && mobActive.hostPlacement.elFs === mobActive.hostPlacement.titleFs
+        && mobActive.hostPlacement.etaFs === mobActive.hostPlacement.titleFs && mobActive.hostPlacement.titleFs <= 13,
         `mobile ${vp.width}px Active ETA/running time check failed: ${JSON.stringify(mobActive)}`);
     }
     await page.setViewport({ width: 1440, height: 900 });
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     const desk7402 = await page.evaluate(() => {
-      const row = document.querySelector('#active-workers .worker-btn[data-worker="demo"]');
+      const row = document.querySelector('#active-workers .worker-btn[data-worker="loose"]');
       const topHost = row?.querySelector('.worker-col-top .host-badge');
       const subRow = row?.querySelector('.worker-col-sub-row');
       const subHost = subRow?.querySelector('.host-badge');
@@ -559,15 +632,14 @@ const assert = require('assert');
       };
     });
     assert(!desk7402.inTop && desk7402.inSubRow && desk7402.leftOfSub
-      && desk7402.elFs < desk7402.titleFs && desk7402.etaFs < desk7402.titleFs
+      && desk7402.elFs === desk7402.titleFs && desk7402.etaFs === desk7402.titleFs && desk7402.titleFs <= 13
       && !desk7402.elClipped && !desk7402.etaClipped && !desk7402.docOverflow,
       `desktop 1440px #7402 worker host/duration check failed: ${JSON.stringify(desk7402)}`);
     await page.setViewport({ width: 1280, height: 800 });
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
     // Clicking remote synced worker opens its synced tail and queues sends cleanly
-    await page.waitForSelector('.worker-btn[data-worker="lap-demo"]', { timeout: 5000 });
-    await page.click('.worker-btn[data-worker="lap-demo"]');
+    await openWorker('lap-demo');
     await page.waitForFunction(() => !document.getElementById('worker-view').hidden && document.getElementById('worker-tail').textContent.includes('REMOTE_TAIL_READY'), { timeout: 5000 });
     await page.type('#msg-input', 'queued ping for laptop');
     await Promise.all([
@@ -576,9 +648,7 @@ const assert = require('assert');
     ]);
     await page.waitForFunction(() => document.getElementById('said').textContent.includes('Queued for peer-laptop'), { timeout: 5000 });
     await page.click('#worker-back');
-    await page.waitForSelector('.worker-btn[data-worker="demo"]', { timeout: 5000 });
-
-    await page.click('.worker-btn[data-worker="demo"]');
+    await openWorker('demo');
     await page.waitForFunction(() => !document.getElementById('worker-view').hidden && document.getElementById('worker-tail').textContent.includes('READY'), { timeout: 5000 });
 
     // Integrated breadcrumb nav hierarchy on worker/order view: compact borderless Active back link + separator + Active tab stays selected
@@ -780,8 +850,7 @@ const assert = require('assert');
       page.click('#active-tab'),
     ]);
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-    await page.waitForSelector('.worker-btn[data-worker="demo"]', { timeout: 5000 });
-    await page.click('.worker-btn[data-worker="demo"]');
+    await openWorker('demo');
     await page.waitForSelector('#worker-back:not([hidden])', { timeout: 5000 });
     await page.click('#worker-back');
     const backActive = await page.evaluate(() => ({
@@ -827,8 +896,7 @@ const assert = require('assert');
     ]);
     await page.waitForFunction(() => location.hash === '#active' && !document.getElementById('active-view').hidden);
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-    await page.waitForSelector('.worker-btn[data-worker="demo"]', { timeout: 5000 });
-    await page.click('.worker-btn[data-worker="demo"]');
+    await openWorker('demo');
     await page.waitForFunction(() => location.hash === '#w-demo' && !document.getElementById('worker-view').hidden);
     await page.click('#ci-tab');
     await page.waitForFunction(() => location.hash === '#ci' && !document.getElementById('ci-view').hidden);
@@ -861,6 +929,51 @@ const assert = require('assert');
       && hFwd3.view === 'ci' && !hFwd3.ciHidden,
       `browser Back/Forward history failed: ${JSON.stringify({ hBack1, hBack2, hBack3, hFwd1, hFwd2, hFwd3 })}`);
 
+    // A worker with no Order is its own "Other workers" row: it opens to its live tail and 1:1 chat just like an attached one
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/workers') && r.status() === 200),
+      page.click('#active-tab'),
+    ]);
+    await openWorker('loose');
+    await page.waitForFunction(() => location.hash === '#w-loose' && !document.getElementById('worker-view').hidden && document.getElementById('worker-tail').textContent.includes('IDLE'), { timeout: 5000 });
+    await page.type('#msg-input', 'hello loose worker');
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/workers/loose/send') && r.status() === 200),
+      page.click('#compose-bar [type=submit]'),
+    ]);
+    await page.waitForFunction(() => document.getElementById('worker-tail').textContent.includes('ECHO:hello loose worker'), { timeout: 5000 });
+    await page.click('#worker-back');
+    await page.waitForSelector('#active-workers .worker-btn[data-worker="loose"]', { timeout: 5000 });
+
+    // Giving that worker an Order moves it out of "Other workers" and into the Order; taking the Order away moves it back (no duplicate rows either way)
+    const moved = await page.evaluate(() => {
+      const snap = () => ({
+        other: !!document.querySelector('#active-workers .worker-btn[data-worker="loose"]'),
+        rows: document.querySelectorAll('[data-worker="loose"]:not([data-worker-delete])').length,
+        inOrder: !!document.querySelector('#active-tasks [data-order="777"]'),
+        otherHeader: document.querySelector('#active-workers .simq-col-head')?.innerText.replace(/\s+/g, ' ').trim() || '',
+        badge: Number(document.getElementById('active-count').textContent),
+      });
+      const before = snap();
+      DATA.orders.push({ id: 777, title: 'Attach the loose worker', status: 'running', worker: 'w-loose', started_at: new Date().toISOString(), host: 'homebase', room: 'team' });
+      simqUi.expandedOrders.add('777');
+      renderWorkers();
+      const attached = snap();
+      attached.link = document.querySelectorAll('#active-tasks [data-order="777"] .act-link[data-worker="loose"]').length;
+      simqUi.expandedOrders.delete('777');
+      DATA.orders = DATA.orders.filter((o) => o.id !== 777);
+      renderWorkers();
+      return { before, attached, after: snap() };
+    });
+    assert(moved.before.other && moved.before.rows === 1 && !moved.before.inOrder
+      && !moved.attached.other && moved.attached.inOrder && moved.attached.link === 1 && moved.attached.rows === 1
+      && moved.attached.badge === moved.before.badge
+      && moved.after.other && moved.after.rows === 1 && !moved.after.inOrder && moved.after.badge === moved.before.badge,
+      `worker must move between Other workers and its Order without duplicating: ${JSON.stringify(moved)}`);
+
     console.log('ok   Active view shows live workers, live agy subagents (zero retired), and orders; clicking a worker opens 1:1 live tail & chat; browser Back/Forward works across all views');
-  } finally { await browser.close(); }
+  } finally {
+    await browser.close();
+    try { execFileSync(boardBin, ['worker', 'kill', 'loose'], { stdio: 'ignore' }); } catch (e) { /* already gone */ }
+  }
 })().catch((e) => { console.error('FAIL', e.stack || e.message); process.exit(1); });

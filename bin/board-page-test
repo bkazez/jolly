@@ -4,7 +4,7 @@ set -euo pipefail
 root="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")"; work="$(mktemp -d)"; server=
 trap 'rc=$?; [ -z "$server" ] || { kill -9 "$server"; wait "$server" || true; } 2>/dev/null; [ -z "${simq_pids:-}" ] || kill -9 $simq_pids 2>/dev/null || true; [ -z "${TMUX_TMPDIR:-}" ] || tmux kill-server 2>/dev/null || true; rm -rf "$work" 2>/dev/null || true; exit "$rc"' EXIT
 mkdir -p "$work/tmux" "$work/agy/brain" "$work/simq/jobs"
-export BOARD_DB="$work/board.db" BOARD_SHARE_DIR="$work/shared" BOARD_CI_CACHE_DIR="$work/ci-cache" BOARD_HOST="homebase" BOARD_WAKE=off BOARD_NO_OS_SCAN=1 BOARD_NO_OPEN=1 TRANSCRIBE_CMD="$work/hear" TMUX_TMPDIR="$work/tmux" AGY_BRAIN_DIR="$work/agy/brain" SIMQ_DIR="$work/simq" SIMQ_TEST_CPUS=10 SIMQ_TEST_P_CORES=8 SIMQ_TEST_E_CORES=2 SIMQ_TEST_HAS_BATTERY=0 SIMQ_TEST_ON_BATTERY=0 SIMQ_TEST_MEM_PRESSURE=1 SIMQ_TEST_THERMAL_LIMIT=100 SIMQ_TEST_LOAD_1M=9.4
+export BOARD_DB="$work/board.db" BOARD_SHARE_DIR="$work/shared" BOARD_CI_CACHE_DIR="$work/ci-cache" BOARD_HOST="homebase" BOARD_WAKE=off BOARD_NO_OS_SCAN=1 BOARD_NO_OPEN=1 TRANSCRIBE_CMD="$work/hear" TMUX_TMPDIR="$work/tmux" AGY_BRAIN_DIR="$work/agy/brain" SIMQ_DIR="$work/simq" SIMQ_TEST_CPUS=10 SIMQ_TEST_P_CORES=8 SIMQ_TEST_E_CORES=2 SIMQ_TEST_HAS_BATTERY=0 SIMQ_TEST_ON_BATTERY=0 SIMQ_TEST_MEM_PRESSURE=1 SIMQ_TEST_THERMAL_LIMIT=100 SIMQ_TEST_LOAD_1M=9.4 SIMQ_TEST_PLATFORM=darwin
 unset TMUX TMUX_PANE BOARD_WORKER BOARD_CAPTURE_CHAT
 # Hears a word for each second it can decode, so a recording cut short or unreadable shows.
 printf '%s\n' '#!/bin/bash' 'n=$(ffmpeg -nostdin -v error -i "$1" -f s16le -ar 8000 -ac 1 - | wc -c)' 'for _ in $(seq $((n / 16000))); do echo la; done' >"$work/hear"; chmod +x "$work/hear"
@@ -241,10 +241,8 @@ c.execute(
     (str(renders / "ci-demo-piano-a-base0.wav"), now),
 )
 c.execute(
-    "INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, excerpt_title, wav_path, rendered_at, run_uid, status, sort_order, updated_at, "
-    "continuo_share_slug, continuo_share_url, continuo_embed_url) "
-    "VALUES ('demo-guitar', 'voice-guitar', 'Voice + guitar', 'Voice + guitar', 'Piece 2', ?, ?, 'ci-demo-guitar-a-pass1', 'pass', 0, ?, "
-    "'ci-abc123def456', 'https://continuo.fm/demo/ci-abc123def456', 'https://continuo.fm/embed/demo/ci-abc123def456?tracks=0')",
+    "INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, excerpt_title, wav_path, rendered_at, run_uid, status, sort_order, updated_at) "
+    "VALUES ('demo-guitar', 'voice-guitar', 'Voice + guitar', 'Voice + guitar', 'Piece 2', ?, ?, 'ci-demo-guitar-a-pass1', 'pass', 0, ?)",
     (str(renders / "ci-demo-guitar-a-pass1.wav"), now, now),
 )
 c.commit(); c.close()

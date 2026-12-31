@@ -163,48 +163,99 @@ const check = (what, ok, detail) => {
       && untouched(desktopStability.before.rowHs, desktopStability.afterFlip.rowHs),
       desktopStability);
 
-    // 2. Expand green project (demo-guitar), verify assertions + inline sentinel audio player + Promote -> b -> c works live
+    // 2. Expand green project (demo-guitar): assertions + Jolly's own native Listen player over /api/ci (no continuo.fm iframe, #342) + Promote -> b -> c works live
     await page.evaluate(() => document.querySelector('#ci-view .ci-summary[data-ci-toggle="demo-guitar"]')?.click());
     await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-detail');
     const demo_guitarBefore = await page.evaluate(() => {
       const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]');
       const adv = row.querySelector('[data-ci-advance="demo-guitar"]');
       const asserts = [...row.querySelectorAll('.ci-assert-id')].map((el) => el.textContent.trim());
-      const frame = row.querySelector('.ci-sentinel-player iframe.ci-sentinel-embed');
       const audioBox = row.querySelector('.ci-sentinel-row');
+      const listen = row.querySelector('.ci-sentinel-row [data-ci-listen]');
+      const player = row.querySelector('.ci-sentinel-row .ci-sentinel-player');
       return {
         stage: row.querySelector('.ci-col-stage').textContent.trim(),
         advEnabled: !!adv && !adv.disabled,
         advTo: adv?.dataset.ciTo || '',
         asserts,
         detailLeftBorder: getComputedStyle(row.querySelector('.ci-detail')).borderLeftWidth,
-        frameSrc: frame?.getAttribute('src') || '',
-        frameLoading: frame?.getAttribute('loading') || '',
-        frameAllow: frame?.getAttribute('allow') || '',
-        frameCount: row.querySelectorAll('.ci-sentinel-player iframe').length,
-        localAudioCount: row.querySelectorAll('.ci-sentinel-player audio').length,
+        listenText: listen?.textContent.trim() || '',
+        listenExpanded: listen?.getAttribute('aria-expanded') || '',
+        playerHidden: !!player && player.hidden,
+        audioElsClosed: row.querySelectorAll('audio').length,
+        iframesInPage: document.querySelectorAll('iframe').length,
+        embedMarkup: !!document.querySelector('.ci-sentinel-embed, [src*="continuo.fm"], [href*="continuo.fm/embed"]'),
         audioLeftBorder: audioBox ? getComputedStyle(audioBox).borderLeftWidth : '',
       };
     });
-    check('expanding green project shows a real continuo.fm embed widget (lazy, autoplay-allowed, theme=auto), no local /api/ci/audio player, assertions, zero left border, and enables Promote -> b (#6036, #8266)',
+    check('expanding green project shows a quiet Listen pill (player closed: no <audio>, nothing loaded), zero iframes and no continuo.fm embed anywhere, assertions, zero left border, and enables Promote -> b (#6036, #342)',
       demo_guitarBefore.stage === 'a · 30s' && demo_guitarBefore.advEnabled && demo_guitarBefore.advTo === 'b'
       && demo_guitarBefore.asserts.includes('true_peak_ceiling') && demo_guitarBefore.detailLeftBorder === '0px'
-      && demo_guitarBefore.frameSrc === 'https://continuo.fm/embed/demo/ci-abc123def456?tracks=0&theme=auto'
-      && demo_guitarBefore.frameLoading === 'lazy' && demo_guitarBefore.frameAllow === 'autoplay'
-      && demo_guitarBefore.frameCount === 1 && demo_guitarBefore.localAudioCount === 0
+      && demo_guitarBefore.listenText === 'Listen' && demo_guitarBefore.listenExpanded === 'false'
+      && demo_guitarBefore.playerHidden && demo_guitarBefore.audioElsClosed === 0
+      && demo_guitarBefore.iframesInPage === 0 && !demo_guitarBefore.embedMarkup
       && demo_guitarBefore.audioLeftBorder === '0px',
       demo_guitarBefore);
 
-    // Embed stays mounted (same iframe node, same height) across live /api/ci polls, with no scroll jump (#8266)
+    // Listen opens the native player over Jolly's own /api/ci audio endpoint; the file is really served, loads and plays (no iframe, no continuo.fm share)
+    const audioReqs = [];
+    const onReq = (r) => { if (/\/api\/ci\/(audio|sentinels)\b/.test(r.url()) && /audio/.test(r.url())) audioReqs.push(r.url()); };
+    page.on('request', onReq);
+    await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] [data-ci-listen]').click());
+    await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio', { timeout: 3000 });
+    const listenOpen = await page.evaluate(async () => {
+      const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]');
+      const player = row.querySelector('.ci-sentinel-player');
+      const audio = player.querySelector('audio');
+      const src = audio.getAttribute('src');
+      const res = await fetch(src, { headers: { Range: 'bytes=0-1023' } });
+      const buf = await res.arrayBuffer();
+      return {
+        listenExpanded: row.querySelector('[data-ci-listen]').getAttribute('aria-expanded'),
+        playerHidden: player.hidden,
+        src,
+        preload: audio.getAttribute('preload'),
+        hasMixPlay: !!player.querySelector('.mix-play'),
+        hasSeek: !!player.querySelector('.mix-seek'),
+        iframes: document.querySelectorAll('iframe').length,
+        status: res.status,
+        type: res.headers.get('content-type') || '',
+        bytes: buf.byteLength,
+      };
+    });
+    check('Listen opens Jolly\'s native player (play button + seek) whose <audio> points at /api/ci audio that really serves audio bytes; zero iframes (#342)',
+      listenOpen.listenExpanded === 'true' && !listenOpen.playerHidden
+      && /^\/api\/ci\/(sentinels\/demo-guitar\/voice-guitar\/audio|audio\/ci-demo-guitar-a-pass1)/.test(listenOpen.src)
+      && listenOpen.preload === 'none' && listenOpen.hasMixPlay && listenOpen.hasSeek && listenOpen.iframes === 0
+      && (listenOpen.status === 200 || listenOpen.status === 206) && /^audio\//.test(listenOpen.type) && listenOpen.bytes > 0,
+      listenOpen);
+    await page.click('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player .mix-play');
+    await page.waitForFunction(() => {
+      const a = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
+      return a && !a.paused && a.readyState >= 2 && a.currentTime > 0;
+    }, { timeout: 8000 });
+    const playing = await page.evaluate(() => {
+      const a = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
+      return { err: a.error ? a.error.code : 0, dur: Math.round(a.duration), t: a.currentTime, requested: true };
+    });
+    page.off('request', onReq);
+    check('Play loads and plays the CI audio natively (decodes, no media error, ~2s tone) with the request going to /api/ci, never to continuo.fm (#342)',
+      playing.err === 0 && playing.dur === 2 && playing.t > 0
+      && audioReqs.length > 0 && audioReqs.every((u) => new URL(u).origin === new URL(url).origin),
+      { playing, audioReqs });
+
+    // The playing native player stays mounted (same <audio> node, still playing, same height) across live /api/ci polls, with no scroll jump (#342)
     await page.evaluate(() => {
       const cv = document.getElementById('ci-view');
       const row = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"]');
-      const fr = row.querySelector('.ci-sentinel-player iframe');
+      const pl = row.querySelector('.ci-sentinel-player');
       const maxScroll = Math.max(0, cv.scrollHeight - cv.clientHeight);
-      cv.scrollTop = Math.min(maxScroll, Math.max(60, fr.offsetTop - 40));
-      window._ciTestFrame = fr;
+      cv.scrollTop = Math.min(maxScroll, Math.max(60, pl.offsetTop - 40));
+      window._ciTestAudio = pl.querySelector('audio');
+      window._ciTestPlayer = pl;
       window._ciScrollBefore = cv.scrollTop;
-      window._ciFrameHBefore = Math.round(fr.getBoundingClientRect().height);
+      window._ciPlayerHBefore = Math.round(pl.getBoundingClientRect().height);
+      window._ciTimeBefore = window._ciTestAudio.currentTime;
     });
     const afterPoll = await page.evaluate(async () => {
       const cv = document.getElementById('ci-view');
@@ -212,25 +263,29 @@ const check = (what, ok, detail) => {
       renderCi();
       await refreshCi();
       await new Promise((r) => setTimeout(r, 350));
-      const fr = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player iframe');
+      const pl = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player');
+      const au = pl.querySelector('audio');
       const rowEl = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-row');
-      const fr_r = fr.getBoundingClientRect();
+      const pl_r = pl.getBoundingClientRect();
       const row_r = rowEl.getBoundingClientRect();
       return {
         scrollBefore: window._ciScrollBefore,
         scrollAfter: cv.scrollTop,
-        sameNode: fr === window._ciTestFrame && fr.isConnected,
-        hBefore: window._ciFrameHBefore,
-        hAfter: Math.round(fr_r.height),
-        inside: fr_r.left >= row_r.left - 1 && fr_r.right <= row_r.right + 1,
+        sameNode: au === window._ciTestAudio && pl === window._ciTestPlayer && au.isConnected,
+        stillPlaying: !au.paused && au.currentTime >= window._ciTimeBefore,
+        hBefore: window._ciPlayerHBefore,
+        hAfter: Math.round(pl_r.height),
+        inside: pl_r.left >= row_r.left - 1 && pl_r.right <= row_r.right + 1,
+        iframes: document.querySelectorAll('iframe').length,
         winY: window.scrollY,
       };
     });
-    check('live /api/ci polls keep the continuo.fm embed iframe mounted with fixed compact height, inside its row, with 0 px scroll jump (#8266)',
+    check('live /api/ci polls keep the playing native player mounted (same <audio>, still playing, same height), inside its row, with 0 px scroll jump and zero iframes (#342)',
       afterPoll.scrollBefore > 50 && Math.abs(afterPoll.scrollAfter - afterPoll.scrollBefore) <= 1
-      && afterPoll.sameNode && afterPoll.hBefore === afterPoll.hAfter && afterPoll.hAfter >= 80 && afterPoll.hAfter <= 130
-      && afterPoll.inside && afterPoll.winY === 0,
+      && afterPoll.sameNode && afterPoll.stillPlaying && afterPoll.hBefore === afterPoll.hAfter && afterPoll.hAfter >= 20 && afterPoll.hAfter <= 130
+      && afterPoll.inside && afterPoll.iframes === 0 && afterPoll.winY === 0,
       afterPoll);
+    await page.evaluate(() => { const a = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio'); if (a) a.pause(); });
 
     await page.evaluate(() => document.querySelector('#ci-view [data-ci-advance="demo-guitar"]')?.click());
     await page.waitForFunction(() => {
@@ -272,23 +327,66 @@ const check = (what, ok, detail) => {
       const adv = row.querySelector('[data-ci-advance="demo-piano"]');
       const fix = row.querySelector('[data-ci-fix]');
       const failText = row.querySelector('.ci-assert-item.fail')?.innerText || '';
-      const pending = row.querySelector('.ci-sentinel-player .ci-sentinel-pending')?.textContent.trim() || '';
-      const frames = row.querySelectorAll('.ci-sentinel-player iframe').length;
-      const localAudio = row.querySelectorAll('.ci-sentinel-player audio').length;
       return {
         advDisabled: !!adv && adv.disabled,
         hasFix: !!fix && !fix.disabled,
         failText,
-        pending,
-        frames,
-        localAudio,
+        listen: row.querySelector('.ci-sentinel-row [data-ci-listen]')?.textContent.trim() || '',
+        status: row.querySelector('.ci-sentinel-status')?.textContent.trim() || '',
+        frames: document.querySelectorAll('iframe').length,
+        localAudio: row.querySelectorAll('audio').length,
+        syncingText: /continuo\.fm/i.test(row.querySelector('.ci-sentinels')?.innerText || ''),
       };
     });
-    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and shows a clean "Syncing to continuo.fm" status (no local audio, no iframe) until its embed exists (#6036, #8266)',
+    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and its failed render is a plain Fail row with a Listen pill (no iframe, no "Syncing to continuo.fm", no audio loaded while closed) (#6036, #342)',
       brianBefore.advDisabled && brianBefore.hasFix
       && brianBefore.failText.includes('verify_coverage_low') && brianBefore.failText.includes('cno mix')
-      && brianBefore.pending === 'Syncing to continuo.fm…' && brianBefore.frames === 0 && brianBefore.localAudio === 0,
+      && brianBefore.listen === 'Listen' && brianBefore.status === 'Fail'
+      && brianBefore.frames === 0 && brianBefore.localAudio === 0 && !brianBefore.syncingText,
       brianBefore);
+
+    // Red project with audio: Listen offers Mix + Previous takes natively; a red project WITHOUT audio shows a plain "Pending" line, no iframe and no broken player
+    await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] [data-ci-listen]').click());
+    await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-piano"] .ci-sentinel-player audio');
+    const redOpen = await page.evaluate(() => {
+      const pl = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] .ci-sentinel-player');
+      return {
+        takes: [...pl.querySelectorAll('.mix-take')].map((b) => b.textContent.trim()),
+        srcs: [...pl.querySelectorAll('audio')].map((a) => a.getAttribute('src')),
+        iframes: document.querySelectorAll('iframe').length,
+      };
+    });
+    await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] [data-ci-listen]').click());
+    const redNoAudio = await page.evaluate(() => {
+      const proj = DATA.ci.projects.find((p) => p.slug === 'demo-piano');
+      const saved = JSON.parse(JSON.stringify(proj.sentinels));
+      try {
+        for (const s of proj.sentinels) { s.has_audio = false; s.audio_url = ''; s.baseline_audio_url = ''; s.stem_lead_url = ''; s.stem_residual_url = ''; }
+        renderCi();
+        const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"]');
+        const sRow = row.querySelector('.ci-sentinel-row');
+        const pl = sRow.querySelector('.ci-sentinel-player');
+        const r = sRow.getBoundingClientRect();
+        return {
+          pending: pl.querySelector('.ci-sentinel-pending')?.textContent.trim() || '',
+          playerHidden: pl.hidden,
+          audioEls: row.querySelectorAll('audio').length,
+          playBtns: row.querySelectorAll('.mix-play, [data-ci-listen]').length,
+          iframes: document.querySelectorAll('iframe').length,
+          overflow: sRow.scrollWidth > sRow.clientWidth + 1,
+          h: Math.round(r.height),
+          status: sRow.querySelector('.ci-sentinel-status')?.textContent.trim() || '',
+        };
+      } finally {
+        proj.sentinels = saved;
+        renderCi();
+      }
+    });
+    check('red project: with audio Listen offers native Mix + Previous takes over /api/ci; without audio only a plain Pending line (no iframe, no player, no Listen, no overflow) (#342)',
+      redOpen.takes.join(',') === 'Mix,Previous' && redOpen.srcs.length === 2 && redOpen.srcs.every((u) => u.startsWith('/api/ci/')) && redOpen.iframes === 0
+      && redNoAudio.pending === 'Pending' && !redNoAudio.playerHidden && redNoAudio.audioEls === 0 && redNoAudio.playBtns === 0
+      && redNoAudio.iframes === 0 && !redNoAudio.overflow && redNoAudio.status === 'Fail',
+      { redOpen, redNoAudio });
 
     await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] [data-ci-fix]')?.click());
     await page.waitForFunction(() => {
@@ -310,8 +408,12 @@ const check = (what, ok, detail) => {
     const mobile = await page.evaluate(() => {
       const view = document.getElementById('ci-view');
       const collapsedRowHs = [...view.querySelectorAll('.ci-row')]
-        .filter((r) => !r.querySelector('.ci-detail'))
+        // demo-piano carries the long "Queued: #N ..." fix status that wraps in full (#339); it is checked separately below
+        .filter((r) => !r.querySelector('.ci-detail') && r.dataset.ciSlug !== 'demo-piano')
         .map((r) => Math.round(r.querySelector(':scope > .ci-summary').getBoundingClientRect().height));
+      const pianoSum = view.querySelector('.ci-row[data-ci-slug="demo-piano"] > .ci-summary');
+      const pianoH = pianoSum ? Math.round(pianoSum.getBoundingClientRect().height) : 0;
+      const pianoClipped = pianoSum ? [...pianoSum.querySelectorAll('*')].some((el) => el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflow !== 'visible') || pianoSum.scrollHeight > pianoSum.clientHeight + 1 : true;
       const hasRunners = !!document.querySelector('#ci-runners, .ci-runner-row');
       const btns = [...view.querySelectorAll('button:not([disabled])')].map((b) => {
         const r = b.getBoundingClientRect();
@@ -325,41 +427,51 @@ const check = (what, ok, detail) => {
         overflow: document.documentElement.scrollWidth > innerWidth || view.scrollWidth > view.clientWidth + 1,
         hasRunners,
         collapsedRowHs,
+        pianoH,
+        pianoClipped,
         btns,
         topTabs,
       };
     });
-    check('mobile 390px CI view has zero overflow, zero runners list, uniform 2-line-max row heights (<=58px), and keeps all interactive targets >= 44px (#6870)',
+    check('mobile 390px CI view has zero overflow, zero runners list, uniform 2-line-max row heights (<=58px; the row with a long fix status wraps it in full, unclipped), and keeps all interactive targets >= 44px (#6870)',
       !mobile.overflow && !mobile.hasRunners
       && allSame(mobile.collapsedRowHs) && mobile.collapsedRowHs[0] <= 58
+      && mobile.pianoH >= mobile.collapsedRowHs[0] && mobile.pianoH <= 130 && !mobile.pianoClipped
       && mobile.topTabs.every((t) => t.h >= 44 && t.right <= 390)
       && mobile.btns.length > 0 && mobile.btns.every((b) => b.h >= 44 && b.right <= 390),
       mobile);
 
-    // Mobile: embed widget fits the 390px viewport with zero horizontal overflow and survives live refresh (#8266)
-    await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player iframe');
+    // Mobile: the native player fits the 390px viewport with zero horizontal overflow and zero iframes, and survives a live refresh (#342)
+    await page.evaluate(() => { const l = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] [data-ci-listen]'); if (l && l.getAttribute('aria-expanded') !== 'true') l.click(); });
+    await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
     const mobileEmbed = await page.evaluate(async () => {
       const cv = document.getElementById('ci-view');
-      const fr0 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player iframe');
-      fr0.scrollIntoView({ block: 'center' });
+      const pl0 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player');
+      const au0 = pl0.querySelector('audio');
+      pl0.scrollIntoView({ block: 'center' });
       const before = cv.scrollTop;
       await refreshCi();
       await new Promise((r) => setTimeout(r, 250));
-      const fr1 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player iframe');
-      const r = fr1.getBoundingClientRect();
+      const pl1 = cv.querySelector('.ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player');
+      const r = pl1.getBoundingClientRect();
+      const bar = pl1.querySelector('.mix-bar')?.getBoundingClientRect();
+      const play = pl1.querySelector('.mix-play')?.getBoundingClientRect();
       return {
-        sameFrame: fr0 === fr1,
+        sameNode: pl0 === pl1 && au0 === pl1.querySelector('audio'),
         right: Math.round(r.right),
         width: Math.round(r.width),
         height: Math.round(r.height),
+        barRight: bar ? Math.round(bar.right) : 999,
+        playH: play ? Math.round(play.height) : 0,
+        iframes: document.querySelectorAll('iframe').length,
         overflow: document.documentElement.scrollWidth > innerWidth || cv.scrollWidth > cv.clientWidth + 1,
         scrollDelta: Math.abs(cv.scrollTop - before),
         winY: window.scrollY,
       };
     });
-    check('mobile 390px continuo.fm embed fits the viewport (no horizontal overflow), keeps a compact height, and stays mounted across live /api/ci refresh (#8266)',
-      mobileEmbed.sameFrame && mobileEmbed.right <= 390 && mobileEmbed.width >= 200
-      && mobileEmbed.height >= 80 && mobileEmbed.height <= 130 && !mobileEmbed.overflow
+    check('mobile 390px native CI player fits the viewport (no horizontal overflow, no iframe), keeps a compact height with a >=44px play target, and stays mounted across live /api/ci refresh (#342)',
+      mobileEmbed.sameNode && mobileEmbed.right <= 390 && mobileEmbed.barRight <= 390 && mobileEmbed.width >= 200
+      && mobileEmbed.height >= 20 && mobileEmbed.height <= 130 && mobileEmbed.playH >= 44 && mobileEmbed.iframes === 0 && !mobileEmbed.overflow
       && mobileEmbed.scrollDelta <= 1 && mobileEmbed.winY === 0,
       mobileEmbed);
 
