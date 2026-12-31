@@ -135,6 +135,17 @@ CREATE TABLE IF NOT EXISTS orders (
     delivered_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS active_metrics (
+    ts            INTEGER PRIMARY KEY,
+    running       INTEGER NOT NULL,
+    queued        INTEGER NOT NULL,
+    blocked       INTEGER NOT NULL,
+    simq_running  INTEGER NOT NULL DEFAULT 0,
+    simq_waiting  INTEGER NOT NULL DEFAULT 0,
+    ops_running   INTEGER NOT NULL DEFAULT 0,
+    ops_queued    INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS host_state (
     host         TEXT PRIMARY KEY,
     payload_json TEXT NOT NULL,
@@ -280,7 +291,7 @@ def connect(
     readonly: bool = False,
 ) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "host_state", "remote_actions", "external_replies", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "active_metrics", "host_state", "remote_actions", "external_replies", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"}
     if readonly:
         if not path.exists():
             connect(path, local_host=local_host, has_mention=has_mention).close()

@@ -4752,6 +4752,7 @@ def cmd_watchdog(args) -> int:
             return 0 if ores["status"] == "ok" else 2
 
         aw = merged_active_work(conn, include_live=True)
+        maybe_record_active_metrics(conn, list_orders(conn, reconcile=False), aw)
         me = local_host()
 
         def _post_alert(title: str, body: str) -> int | None:
@@ -13410,6 +13411,125 @@ def _find_ci_sentinel_audio_for_publisher(slug: str, mix_key: str, track: str = 
         return wav
 
 
+# ---- Active metrics (sampled queue/running/blocked history for the Active graph)
+
+ACTIVE_METRICS_MIN_GAP_SEC = 60
+ACTIVE_METRICS_KEEP_SEC = 7 * 86400
+ACTIVE_METRICS_WINDOW_SEC = 24 * 3600
+ACTIVE_METRICS_FIELDS = ("running", "queued", "blocked", "simq_running", "simq_waiting", "ops_running", "ops_queued")
+
+
+def active_metrics_counts(orders: list[dict], active_work: dict | None) -> dict[str, int]:
+    """Counts for one sample: order states, merged simq jobs, and ops cloud jobs."""
+    aw = active_work if isinstance(active_work, dict) else {}
+    simq = [j for j in (aw.get("simq") or []) if isinstance(j, dict)]
+    jobs = (((aw.get("ops_worker") or {}).get("jobs") or {}).get("active")) or []
+    jobs = [j for j in jobs if isinstance(j, dict)]
+    st = [str(o.get("status") or "") for o in orders if isinstance(o, dict)]
+    return {
+        "running": st.count("running"),
+        "queued": st.count("open"),
+        "blocked": st.count("blocked"),
+        "simq_running": sum(1 for j in simq if j.get("state") == "running"),
+        "simq_waiting": sum(1 for j in simq if j.get("state") == "waiting"),
+        "ops_running": sum(1 for j in jobs if j.get("state") == "running"),
+        "ops_queued": sum(1 for j in jobs if j.get("state") == "queued"),
+    }
+
+
+def record_active_metrics(conn: sqlite3.Connection, counts: dict[str, int], *, now: float | None = None) -> bool:
+    """Insert one sample unless the last is under 60s old; prune rows older than 7 days. Returns True if inserted."""
+    ts = int(time.time() if now is None else now)
+    last = conn.execute("SELECT MAX(ts) FROM active_metrics").fetchone()[0]
+    if last is not None and 0 <= ts - int(last) < ACTIVE_METRICS_MIN_GAP_SEC:
+        return False
+    vals = [max(0, int(counts.get(k) or 0)) for k in ACTIVE_METRICS_FIELDS]
+    with conn:
+        conn.execute(
+            f"INSERT OR REPLACE INTO active_metrics(ts, {', '.join(ACTIVE_METRICS_FIELDS)}) VALUES (?{', ?' * len(vals)})",
+            (ts, *vals),
+        )
+        conn.execute("DELETE FROM active_metrics WHERE ts < ?", (ts - ACTIVE_METRICS_KEEP_SEC,))
+    return True
+
+
+def maybe_record_active_metrics(conn: sqlite3.Connection, orders: list[dict], active_work: dict | None) -> bool:
+    """Throttled sampler usable from a read-only connection: opens its own writer only when a sample is due."""
+    if os.environ.get("BOARD_NO_ACTIVE_METRICS") == "1":
+        return False
+    try:
+        last = conn.execute("SELECT MAX(ts) FROM active_metrics").fetchone()[0]
+        if last is not None and 0 <= time.time() - int(last) < ACTIVE_METRICS_MIN_GAP_SEC:
+            return False
+        with contextlib.closing(connect()) as wc:
+            return record_active_metrics(wc, active_metrics_counts(orders, active_work))
+    except (sqlite3.Error, OSError):
+        return False
+
+
+def _backfill_active_metrics(conn: sqlite3.Connection, start: float, end: float, step: int = 900) -> list[list[int]]:
+    """Reconstruct running/queued history from order timestamps (blocked and simq are not recoverable: 0)."""
+    spans: list[tuple[float, float, float]] = []
+    for r in conn.execute(
+        "SELECT created_at, started_at, delivered_at, status FROM orders WHERE status IN ('open','running','blocked','delivered')"
+    ):
+        created = _parse_iso_ts(r["created_at"])
+        started = _parse_iso_ts(r["started_at"])
+        done = _parse_iso_ts(r["delivered_at"]) if r["status"] == "delivered" else 0.0
+        if not created or (done and done < start):
+            continue
+        spans.append((created, started, done))
+    rows: list[list[int]] = []
+    t = int(start // step * step) + step
+    while t <= end:
+        run = que = 0
+        for created, started, done in spans:
+            if created > t or (done and done <= t):
+                continue
+            if started and started <= t:
+                run += 1
+            else:
+                que += 1
+        rows.append([t, run, que, 0, 0, 0, 0, 0])
+        t += step
+    return rows
+
+
+def active_metrics_series(conn: sqlite3.Connection, *, now: float | None = None) -> list[list[int]]:
+    """Last 24h as [ts, running, queued, blocked, simq_running, simq_waiting, ops_running, ops_queued] rows.
+
+    Older data is bucketed (10m beyond 6h, 2m from 1h to 6h, native in the last hour: ~320 points). Wherever sampling
+    has not yet covered the 24h window, the earlier part is reconstructed from orders (running/queued only) and joined
+    to the first real sample, so the chart is never empty or lopsided right after deploy."""
+    end = time.time() if now is None else float(now)
+    start = end - ACTIVE_METRICS_WINDOW_SEC
+    try:
+        raw = [list(map(int, r)) for r in conn.execute(
+            f"SELECT ts, {', '.join(ACTIVE_METRICS_FIELDS)} FROM active_metrics WHERE ts >= ? ORDER BY ts", (int(start),))]
+    except sqlite3.Error:
+        raw = []
+    out: list[list[int]] = []
+    buckets: dict[tuple[int, int], list[int]] = {}
+    for row in raw:
+        age = end - row[0]
+        size = 600 if age > 6 * 3600 else (120 if age > 3600 else 0)
+        if not size:
+            out.append(row)
+            continue
+        key = (size, int(row[0] // size))
+        cur = buckets.get(key)
+        buckets[key] = list(row) if cur is None else [row[0]] + [max(a, b) for a, b in zip(cur[1:], row[1:])]
+    out = sorted(out + list(buckets.values()), key=lambda r: r[0])
+    first = out[0][0] if out else end
+    if first > start + 900:
+        try:
+            fill = _backfill_active_metrics(conn, start, end)
+        except sqlite3.Error:
+            fill = []
+        out = [r for r in fill if r[0] < first - 450] + out
+    return out
+
+
 def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, after: int = 0, since: str = "") -> dict:
     which, args = ("(arrived > ? OR updated_at >= ?) AND ',' || LOWER(tags) || ',' NOT LIKE '%,chat,%'", (after, since)) if since else ("status != 'archived' AND ',' || LOWER(tags) || ',' NOT LIKE '%,chat,%'", ())
     boards = [row_to_dict(r) for r in conn.execute("SELECT * FROM boards WHERE archived = 0 ORDER BY name")]
@@ -13441,6 +13561,8 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
     workers = merged_workers(conn, local_workers=local_w)
     active_work = merged_active_work(conn, local_workers=local_w, workers=workers, include_live=include_os_scan)
     orders_enriched = enrich_orders_with_est_eta(conn, list_orders(conn, reconcile=False), workers=workers)
+    if include_os_scan:
+        maybe_record_active_metrics(conn, orders_enriched, active_work)
     return {
         "user": USER, "display_name": NAME,
         "generated_at": now_utc(),
@@ -13460,6 +13582,7 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
         "active_work": active_work,
         "orders": orders_enriched,
         "hosts": active_work["hosts"],
+        "active_metrics": active_metrics_series(conn),
         "ci": _build_ci_state(conn, workers=workers, orders=orders_enriched, active_work=active_work, include_live=include_os_scan),
         "limits": {k: {"value": limit(conn, k), "original": o, "min": lo, "max": hi} for k, (o, lo, hi) in LIMITS.items()},
         "computers": computer_names(conn),

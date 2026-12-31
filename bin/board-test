@@ -11258,6 +11258,78 @@ const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"]
             srv.kill()
 
 
+def test_active_metrics_345(tmp):
+    """Order #345: sampled queue/running/blocked history for the Active graph."""
+    env = board_env(tmp)
+    saved = os.environ.get("BOARD_DB")
+    os.environ["BOARD_DB"] = env["BOARD_DB"]
+    try:
+        mod = load_board_module()
+        conn = mod.connect()
+        base = 1_800_000_000
+        c1 = {"running": 2, "queued": 3, "blocked": 1, "simq_running": 1, "simq_waiting": 5, "ops_running": 0, "ops_queued": 4}
+        check("active_metrics table exists with 7-day keys", conn.execute("SELECT 1 FROM sqlite_master WHERE name='active_metrics'").fetchone() is not None)
+        check("first sample is stored", mod.record_active_metrics(conn, c1, now=base) is True)
+        check("sample under 60s later is throttled", mod.record_active_metrics(conn, c1, now=base + 59) is False)
+        check("sample at 60s is stored", mod.record_active_metrics(conn, {**c1, "queued": 9}, now=base + 60) is True)
+        row = conn.execute("SELECT * FROM active_metrics WHERE ts = ?", (base,)).fetchone()
+        check("sample keeps every count", tuple(row) == (base, 2, 3, 1, 1, 5, 0, 4), tuple(row))
+        mod.record_active_metrics(conn, c1, now=base + 8 * 86400)
+        left = [r[0] for r in conn.execute("SELECT ts FROM active_metrics ORDER BY ts")]
+        check("rows older than 7 days are pruned", left == [base + 8 * 86400], left)
+
+        counts = mod.active_metrics_counts(
+            [{"status": "running"}, {"status": "running"}, {"status": "open"}, {"status": "blocked"}, {"status": "delivered"}],
+            {"simq": [{"state": "running"}, {"state": "waiting"}, {"state": "waiting"}],
+             "ops_worker": {"jobs": {"active": [{"state": "running"}, {"state": "queued"}]}}},
+        )
+        check("counts classify orders, simq and ops jobs", counts == {"running": 2, "queued": 1, "blocked": 1, "simq_running": 1, "simq_waiting": 2, "ops_running": 1, "ops_queued": 1}, counts)
+
+        # Backfill: fewer than 6 samples -> 24h curve rebuilt from orders
+        now = time.time()
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+        conn.execute("DELETE FROM active_metrics")
+        for title, created, started, delivered, status in (
+            ("a", now - 20 * 3600, now - 19 * 3600, now - 10 * 3600, "delivered"),
+            ("b", now - 5 * 3600, now - 4 * 3600, "", "running"),
+            ("c", now - 2 * 3600, "", "", "open"),
+        ):
+            conn.execute(
+                "INSERT INTO orders(title, status, created_at, started_at, delivered_at, updated_at) VALUES (?,?,?,?,?,?)",
+                (title, status, iso(created), iso(started) if started else "", iso(delivered) if delivered else "", iso(now)),
+            )
+        conn.commit()
+        series = mod.active_metrics_series(conn, now=now)
+        at = lambda t: min(series, key=lambda r: abs(r[0] - t))
+        check("backfill gives a real 24h curve with no samples", len(series) >= 90 and series[0][0] >= now - 86400 and series[-1][0] <= now, len(series))
+        check("backfill shows order a running then done", at(now - 15 * 3600)[1] == 1 and at(now - 8 * 3600)[1] == 0, (at(now - 15 * 3600), at(now - 8 * 3600)))
+        check("backfill shows order b running and order c queued", at(now - 1800)[1] == 1 and at(now - 1800)[2] == 1, at(now - 1800))
+        for i in range(8):
+            mod.record_active_metrics(conn, {"running": 1, "queued": 0, "blocked": 2}, now=now - 600 + i * 60)
+        series = mod.active_metrics_series(conn, now=now)
+        real = [r for r in series if r[3] == 2]
+        synth = [r for r in series if r[3] == 0]
+        check("real samples keep their counts", len(real) == 8 and all(r[1] == 1 for r in real), len(real))
+        check("backfill joins seamlessly before the first real sample", bool(synth) and max(r[0] for r in synth) < min(r[0] for r in real) and len(synth) >= 80, (len(synth), len(real)))
+        check("series stays within ~360 points", len(series) <= 360, len(series))
+        conn.execute("DELETE FROM active_metrics")
+        for i in range(24 * 60):
+            conn.execute("INSERT INTO active_metrics VALUES (?,1,1,0,0,0,0,0)", (int(now) - i * 60,))
+        conn.commit()
+        full = mod.active_metrics_series(conn, now=now)
+        check("a full day of samples needs no backfill and is downsampled", all(r[3] == 0 for r in full) and len(full) <= 360 and full[-1][0] >= now - 60, len(full))
+        conn.close()
+        page = Path(tmp) / "m.html"
+        run(env, "web", "--no-open", "-o", str(page))
+        data = json.loads(page.read_text().split('<script id="board-data" type="application/json">')[1].split("</script>")[0])
+        check("snapshot JSON carries DATA.active_metrics rows of 8 numbers", bool(data.get("active_metrics")) and all(len(r) == 8 for r in data["active_metrics"]))
+    finally:
+        if saved is None:
+            os.environ.pop("BOARD_DB", None)
+        else:
+            os.environ["BOARD_DB"] = saved
+
+
 def test_auto_project_room(tmp):
     """Order #337 (#8516): board order add auto-creates project rooms and moves inbox threads."""
     proj_root = Path(tmp) / "fake_projects"
@@ -11470,6 +11542,7 @@ GROUPS = {
     "ui_readmore_327": test_ui_readmore_327,
     "ui_font_sizes_333": test_ui_font_sizes_333,
     "auto_project_room": test_auto_project_room,
+    "active_metrics_345": test_active_metrics_345,
     "continuo_two_way_sync": test_continuo_two_way_sync,
 }
 
