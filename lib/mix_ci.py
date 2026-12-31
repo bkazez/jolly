@@ -942,6 +942,9 @@ def get_continuo_head_info(continuo_dir: Path | None = None, *, fetch: bool = Fa
 def preflight_cno(continuo_dir: Path | None = None) -> dict[str, Any]:
     """Run lightweight pre-flight latest-cno check reusing audio-route when installed."""
     info = get_continuo_head_info(continuo_dir, fetch=False)
+    if info["up_to_date"] is False:
+        # The installed cno may be ahead of an origin/main this checkout has not fetched yet.
+        info = get_continuo_head_info(continuo_dir, fetch=True)
     ar = shutil.which("audio-route") or str(Path("~/bin/audio-route").expanduser())
     if os.path.exists(ar):
         with contextlib.suppress(Exception):

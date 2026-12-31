@@ -395,6 +395,31 @@ class RunCheckouts(unittest.TestCase):
         self.assertEqual(list(found.values()), ["Media/a.wav", "Media/a.wav", ""])
 
 
+class InstalledCno(unittest.TestCase):
+    def test_a_build_newer_than_the_last_fetch_is_not_called_old(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def git(where, *args):
+            return subprocess.run(["git", "-C", str(where), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        (tmp / "up").mkdir()
+        git(tmp / "up", "init", "-q", "-b", "main")
+        git(tmp / "up", "commit", "-q", "--allow-empty", "-m", "1")
+        old = git(tmp / "up", "rev-parse", "HEAD")
+        git(tmp, "clone", "-q", str(tmp / "up"), str(tmp / "here"))
+        git(tmp / "up", "commit", "-q", "--allow-empty", "-m", "2")
+        new = git(tmp / "up", "rev-parse", "HEAD")
+        cno = tmp / "cno"
+        for sha, current in ((new, True), (old, False)):
+            cno.write_text(f"#!/bin/sh\necho 'commit: \"{sha[:7]}\"'\n")
+            cno.chmod(0o755)
+            git(tmp / "here", "update-ref", "refs/remotes/origin/main", old if sha == new else new)
+            with mock.patch.object(mix_ci.shutil, "which", side_effect=lambda n: str(cno) if n == "cno" else None), \
+                    mock.patch.object(mix_ci.os.path, "exists", side_effect=lambda p: str(p) == str(cno)):
+                self.assertIs(mix_ci.preflight_cno(tmp / "here")["up_to_date"], current)
+
+
 class Queueing(unittest.TestCase):
     """A stand-in simq that dies like an evicted one: before (or after) it starts the job."""
     def setUp(self):
