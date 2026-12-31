@@ -12187,20 +12187,23 @@ def test_ui_font_sizes_333(tmp):
     import urllib.request as _ureq
     html = (BOARD.parent.parent / "lib" / "board.html").read_text()
     # Static (runs on CI without a browser)
-    check("font-size tokens only: --font-size, --font-size-sm, and --font-size-axis",
-          len(re.findall(r"^\s*--font-size[\w-]*:", html, re.M)) == 5
+    check("font-size tokens only: --font-size, --font-size-sm, --font-size-nav, and --font-size-axis",
+          len(re.findall(r"^\s*--font-size[\w-]*:", html, re.M)) == 6
           and "--font-size: 14px;" in html
           and "--font-size-sm: 14px;" in html
+          and "--font-size-nav: 17px;" in html
           and "--font-size-axis: 11px;" in html)
     check("Jobs queue poll interval >= 20s and skips unchanged/interacting re-renders (#8860)",
           "}, 20000);" in html and "sig === lastActiveRenderSig" in html and "activePointerDown" in html)
     check("Mix CI sorts finished projects needing approval to top (#8846)",
           "function ciProjectNeedsApproval" in html and "sortCiProjects(ci.projects || [])" in html)
+    check("Navbar tabs use 17px --font-size-nav (#8886)",
+          "font-size: var(--font-size-nav);" in html)
     check("Jobs queue graph axes use small --font-size-axis (#8876)",
           ".active-view .ag-ytick," in html and ".active-view .usage-svg .axis { font-size: var(--font-size-axis) !important; }" in html)
     bad = [m for m in re.findall(r"font-size:\s*([^;}\n]+)", html)
-           if not re.match(r"(var\(--font-size(-sm|-axis)?\)|inherit)(\s*!important)?$", m.strip())]
-    bad = [b for b in bad if b.strip() not in ("14px", "16px", "13px", "12px", "11px")]  # only the token definitions
+           if not re.match(r"(var\(--font-size(-sm|-nav|-axis)?\)|inherit)(\s*!important)?$", m.strip())]
+    bad = [b for b in bad if b.strip() not in ("14px", "16px", "17px", "13px", "12px", "11px")]  # only the token definitions
     check("no stray literal font-size values in CSS", not bad, str(bad[:5]))
     check("Active and CI views force one inherited font size", ".active-view *, .ci-view * { font-size: inherit !important; }" in html)
     vtt_root = Path.home() / "Projects/visual-test-tools"
@@ -12288,15 +12291,18 @@ const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"]
         check("rendered every view at desktop + 375px", cp.returncode == 0 and len(out) == 10, detail)
         for key, v in out.items():
             n = len(v["sizes"])
-            if key == "mobile:active":
-                # 14px standardized site UI + 11px Jobs graph axes (#8876) + 16px iOS-safe search input
-                only_inputs_16 = all(s.startswith(("input", "textarea", "select")) for s in v["sizes"].get("16", []))
-                check(f"{key}: <= 3 computed sizes (14px UI + 11px graph axes + 16px mobile inputs only)",
-                      v["hasText"] > 0 and n <= 3 and only_inputs_16,
-                      {"sizes": {k: x[:6] for k, x in v["sizes"].items()}})
-            else:
-                check(f"{key}: <= 2 distinct computed font sizes on the whole page",
-                      v["hasText"] > 0 and n <= 2, {"sizes": {k: x[:6] for k, x in v["sizes"].items()}})
+            # Allowed intentional sizes: 14px standardized site UI, 17px navbar (#8886),
+            # 11px Jobs graph axes (#8876), 16px iOS-safe mobile form inputs only.
+            allowed = {"14", "17"}
+            if key.endswith(":active"):
+                allowed.add("11")
+            if key.startswith("mobile:"):
+                allowed.add("16")
+            unexpected = set(v["sizes"]) - allowed
+            only_inputs_16 = all(s.startswith(("input", "textarea", "select")) for s in v["sizes"].get("16", []))
+            check(f"{key}: only intentional font sizes ({sorted(allowed)}) with 16px inputs-only",
+                  v["hasText"] > 0 and not unexpected and only_inputs_16 and "17" in v["sizes"],
+                  {"sizes": {k: x[:6] for k, x in v["sizes"].items()}})
             check(f"{key}: planted 3rd font size is detected (control)", v["plantedCount"] == n + (0 if "19" in v["sizes"] else 1))
             if v["paneSizes"] is not None:
                 pn = len(v["paneSizes"])
