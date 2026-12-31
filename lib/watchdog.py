@@ -64,9 +64,13 @@ DEFAULT_ORDER_STALL_HOURS = 2.0
 DEFAULT_OPEN_ORDER_QUEUE_MIN = 15.0
 DEFAULT_OPS_IDLE_CPU_PCT = 15
 DEFAULT_SIMQ_STALE_MIN = 45.0
+DEFAULT_SIMQ_STAGE_C_MAX_MIN = 360.0
 DEFAULT_HOMEBASE_MIN_DISK_GB = 22.0
 DEFAULT_CNO_DRIFT_MIN = 30.0
 DEFAULT_ALERT_DEDUP_HOURS = 4.0
+DEFAULT_REMEDIATION_COOLDOWN_HOURS = 4.0
+DEFAULT_MAX_SPAWNS_PER_RUN = 2
+DEFAULT_HOMEBASE_MAX_CPP_WORKERS = 3
 DEFAULT_BEN_UNANSWERED_MIN = 5.0
 DEFAULT_BEN_RELAUNCH_MIN = 10.0
 DEFAULT_OVERLORD_RELAUNCH_COOLDOWN_S = 180.0
@@ -87,6 +91,29 @@ _CI_PROC_RE = re.compile(
     re.I,
 )
 _TARGETED_CI_RUN_RE = re.compile(r"(?:^|\s)(?:--project|-p|--stage|--deliver)\b", re.I)
+_STAGE_C_JOB_RE = re.compile(r"(?:--stage[\s=]+c\b|\bstage[-_\s]?c\b|\bfull[-_\s]?album\b)", re.I)
+PROTECTED_WORKERS = frozenset({"w-nessie-archive", "nessie-archive", "w-overlord", "overlord"})
+META_ORDER_IDS = frozenset({57, 202})
+_META_ORDER_RE = re.compile(r"\b(?:background\s+ticket\s+sweeper|meta[- ]order|nessie\s+archive)\b", re.I)
+_CI_PERF_WORKER_RE = re.compile(r"(?:wd-fix-ci-perf|ci[-_]perf|mix[-_]perf|ci[-_]fix)", re.I)
+_MAC_ONLY_ORDER_RE = re.compile(
+    r"\b(?:xcode|ios|macos|videotoolbox|coreaudio|vst3|audio\s*unit|dropbox|imessage|maestro|concert\s+video|color\s+grade|local\s+media|recital|stage\s*c|mix\s+ci\s+stage\s*c)\b",
+    re.I,
+)
+_CPP_REPO_NAMES = frozenset({"continuo"})
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_HEAVY_SPEC_RE = re.compile(
+    r"\b(?:full[- ]album|benchmark\s+mix(?:es)?|heavy\s+mix\s+job|queue\s+heavy|all\s+projects|full[- ]catalog|re-?mix\s+all)\b",
+    re.I,
+)
+_LOOP_TAIL_RE = re.compile(
+    r"\b(?:retrying|retry\s+#?\d|error:|traceback|timed?\s*out|waiting\s+(?:for|on)\s+simq|command\s+not\s+found|unrecognized\s+arguments|syntaxerror|no\s+such\s+file)\b",
+    re.I,
+)
+_BROKEN_TAIL_RE = re.compile(
+    r"\b(?:command\s+not\s+found|unrecognized\s+arguments|syntaxerror|no\s+such\s+file\s+or\s+directory|modulenotfounderror)\b",
+    re.I,
+)
 
 
 def now_utc() -> str:
@@ -1273,6 +1300,1249 @@ def format_fleet_table(rows: list[dict[str, Any]]) -> str:
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------------------
+# Deterministic fix-worker auto-spawning (#358)
+# ---------------------------------------------------------------------------
+
+
+def _conn_db_path(conn: sqlite3.Connection | None) -> str:
+    if conn is None:
+        return ""
+    with contextlib.suppress(sqlite3.Error):
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            name = row[1] if len(row) > 1 else ""
+            path = row[2] if len(row) > 2 else ""
+            if name == "main" and path and path != ":memory:":
+                return str(path)
+    return ""
+
+
+def _effective_cpp_cap(override: int | None = None) -> int:
+    if override is not None:
+        return max(1, int(override))
+    raw = (os.environ.get("BOARD_MAX_CPP_WORKERS") or "").strip()
+    if raw:
+        with contextlib.suppress(ValueError):
+            v = int(raw)
+            if v > 0:
+                return v
+    return DEFAULT_HOMEBASE_MAX_CPP_WORKERS
+
+
+def _is_worker_live(w: dict[str, Any]) -> bool:
+    if not isinstance(w, dict):
+        return False
+    if w.get("alive") is False:
+        return False
+    if w.get("parked"):
+        return False
+    st = str(w.get("state") or "").strip().lower()
+    if st in ("parked", "exited", "dead"):
+        return False
+    return bool(str(w.get("session") or w.get("name") or "").strip())
+
+
+def _worker_norm_names(w: dict[str, Any]) -> set[str]:
+    out: set[str] = set()
+    for k in ("session", "name"):
+        v = str(w.get(k) or "").strip().lower()
+        if not v:
+            continue
+        out.add(v)
+        if v.startswith("w-"):
+            out.add(v[2:])
+        else:
+            out.add(f"w-{v}")
+    return out
+
+
+def _worker_order_id(w: dict[str, Any]) -> int | None:
+    raw = w.get("order_id")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    ord_obj = w.get("order")
+    if isinstance(ord_obj, dict) and isinstance(ord_obj.get("id"), int):
+        return int(ord_obj["id"])
+    return None
+
+
+def _cwd_matches_repo(cwd: str, repo_name: str) -> bool:
+    raw = (cwd or "").strip()
+    if not raw or not repo_name:
+        return False
+    rlow = repo_name.lower()
+    parts = [p.lower() for p in Path(raw).parts if p]
+    for seg in parts:
+        if seg == rlow or seg.startswith(f"{rlow}-") or seg.startswith(f"{rlow}_"):
+            return True
+    return False
+
+
+def _count_host_cpp_workers(
+    workers: list[dict[str, Any]],
+    host_name: str,
+    repo_name: str,
+    *,
+    local_host: str = "homebase",
+) -> int:
+    want = host_name.strip().lower()
+    count = 0
+    for w in workers:
+        if not _is_worker_live(w):
+            continue
+        wh = str(w.get("host") or local_host).strip().lower()
+        if wh != want:
+            continue
+        cwd = str(w.get("cwd") or w.get("worktree") or w.get("dir") or "")
+        if _cwd_matches_repo(cwd, repo_name):
+            count += 1
+            continue
+        repo_f = str(w.get("repo") or "").strip().lower()
+        if repo_f and (repo_f == repo_name.lower() or repo_f.endswith(f"/{repo_name.lower()}")):
+            count += 1
+    return count
+
+
+def _is_meta_or_ineligible_order(order: dict[str, Any]) -> bool:
+    oid = int(order.get("id") or 0)
+    if oid in META_ORDER_IDS:
+        return True
+    status = str(order.get("status") or "").strip().lower()
+    if status != "open":
+        return True
+    if str(order.get("worker") or "").strip():
+        return True
+    title = str(order.get("title") or "").strip()
+    deliverable = str(order.get("deliverable") or "").strip()
+    ben_words = str(order.get("ben_words") or "").strip()
+    note = str(order.get("note") or "").strip()
+    if not title or (not deliverable and not ben_words):
+        return True
+    if note.lower().startswith(("blocked", "[blocked]", "waiting on ben", "paused")):
+        return True
+    combined = f"{title} {deliverable}"
+    if _META_ORDER_RE.search(combined):
+        return True
+    return False
+
+
+def _infer_order_target(
+    order: dict[str, Any],
+    *,
+    continuo_dir: Path | None = None,
+    jolly_dir: Path | None = None,
+    projects_dir: Path | None = None,
+) -> dict[str, Any]:
+    oid = int(order.get("id") or 0)
+    wt_existing = str(order.get("worktree") or "").strip()
+    room = str(order.get("room") or "").strip().lower()
+    text = " ".join(
+        str(order.get(k) or "") for k in ("title", "deliverable", "ben_words", "room")
+    )
+    tlow = text.lower()
+    needs_mac = bool(_MAC_ONLY_ORDER_RE.search(text))
+
+    c_dir = str(continuo_dir) if continuo_dir is not None else "~/Projects/continuo"
+    j_dir = str(jolly_dir) if jolly_dir is not None else "~/Projects/jolly"
+    p_dir = str(projects_dir) if projects_dir is not None else "~/Projects"
+
+    if wt_existing:
+        is_cpp = _cwd_matches_repo(wt_existing, "continuo")
+        return {
+            "dir": wt_existing,
+            "worktree": "",
+            "is_cpp": is_cpp,
+            "repo_name": "continuo" if is_cpp else Path(wt_existing).name,
+            "needs_mac": needs_mac,
+        }
+    if "jolly" in tlow or "board watchdog" in tlow or "bin/board" in tlow or room == "jolly":
+        return {
+            "dir": j_dir,
+            "worktree": f"wd-order-{oid}",
+            "is_cpp": False,
+            "repo_name": "jolly",
+            "needs_mac": needs_mac,
+        }
+    if (
+        room in ("continuo", "continuo-mix")
+        or "continuo" in tlow
+        or "automixer" in tlow
+        or "mix ci" in tlow
+        or re.search(r"\bcno\b", tlow)
+    ):
+        return {
+            "dir": c_dir,
+            "worktree": f"wd-order-{oid}",
+            "is_cpp": True,
+            "repo_name": "continuo",
+            "needs_mac": needs_mac,
+        }
+    return {
+        "dir": p_dir,
+        "worktree": "",
+        "is_cpp": False,
+        "repo_name": "",
+        "needs_mac": needs_mac,
+    }
+
+
+def _select_remediation_host(
+    hosts: list[dict[str, Any]],
+    *,
+    needs_mac: bool,
+    is_cpp: bool,
+    repo_name: str,
+    workers: list[dict[str, Any]],
+    local_host: str,
+    cpp_cap: int,
+    extra_cpp_by_host: dict[str, int],
+    prefer_auto: bool = False,
+) -> tuple[str | None, str, str]:
+    """Choose a host with free capacity while honoring homebase C++ cap & daytime laptop guard.
+
+    Returns (host_arg_for_spawn, resolved_host_name, skip_reason_if_none).
+    """
+    from laptop_policy import is_non_laptop_host, laptop_daytime_block_reason
+
+    valid_hosts = [
+        h for h in (hosts or [])
+        if isinstance(h, dict) and str(h.get("host") or "").strip()
+        and str(h.get("host") or "").strip().lower() != OPS_CNO_WORKER
+    ]
+    if not valid_hosts:
+        if is_cpp and local_host.lower() == "homebase":
+            cur_cpp = _count_host_cpp_workers(workers, "homebase", repo_name or "continuo", local_host=local_host)
+            cur_cpp += extra_cpp_by_host.get("homebase", 0)
+            if cur_cpp >= cpp_cap:
+                return None, "", "cpp_worker_cap"
+        return ("auto" if prefer_auto else local_host), local_host, ""
+
+    cloud_ready: list[tuple[float, str]] = []
+    homebase_ready: str | None = None
+    laptop_ready: list[tuple[float, str]] = []
+    saw_cpp_cap = False
+    saw_daytime_laptop = False
+
+    for h in valid_hosts:
+        hname = str(h.get("host") or "").strip()
+        hlow = hname.lower()
+        hl_raw = h.get("host_load") if isinstance(h.get("host_load"), dict) else {}
+        hl = {**hl_raw, "host": hname}
+        for k in ("on_battery", "not_charging", "at_cap", "headroom_pct", "cpu_busy_pct", "memory_pressure", "local_hour", "os", "role", "is_cloud", "is_homebase"):
+            if k not in hl and k in h:
+                hl[k] = h[k]
+
+        is_hb = hlow == "homebase" or bool(hl.get("is_homebase"))
+        is_cloud = (
+            hlow == "ops"
+            or hlow.startswith("ops-burst")
+            or bool(hl.get("is_cloud"))
+            or str(hl.get("role") or "").lower() == "cloud_worker"
+            or str(hl.get("os") or "").lower() == "linux"
+        )
+        is_laptop = not is_hb and not is_cloud and not is_non_laptop_host(hl)
+
+        if is_laptop:
+            if laptop_daytime_block_reason(hl):
+                saw_daytime_laptop = True
+                continue
+            if hl.get("on_battery") or hl.get("not_charging"):
+                continue
+
+        if hl.get("at_cap"):
+            continue
+        mem_p = hl.get("memory_pressure")
+        if isinstance(mem_p, (int, float)):
+            if (is_laptop and mem_p >= 2) or (not is_laptop and mem_p >= 3):
+                continue
+        disk_gb = h.get("disk_free_gb")
+        if isinstance(disk_gb, (int, float)) and float(disk_gb) < 10.0:
+            continue
+        headroom = _num(hl.get("headroom_pct"))
+        min_hr = 20.0 if is_laptop else 15.0
+        if headroom is not None and headroom < min_hr:
+            continue
+        cpu_busy = _num(hl.get("cpu_busy_pct"))
+        max_cpu = 80.0 if is_laptop else 85.0
+        if cpu_busy is not None and cpu_busy >= max_cpu:
+            continue
+
+        if is_hb and is_cpp:
+            cur_cpp = _count_host_cpp_workers(workers, hname, repo_name or "continuo", local_host=local_host)
+            cur_cpp += extra_cpp_by_host.get("homebase", 0)
+            if cur_cpp >= cpp_cap:
+                saw_cpp_cap = True
+                continue
+
+        score = float(headroom) if headroom is not None else (100.0 - float(cpu_busy or 0.0))
+        if is_cloud:
+            if not needs_mac:
+                cloud_ready.append((-score, hname))
+        elif is_hb:
+            homebase_ready = hname
+        else:
+            laptop_ready.append((-score, hname))
+
+    if cloud_ready:
+        cloud_ready.sort()
+        picked = cloud_ready[0][1]
+        return ("auto" if prefer_auto else picked), picked, ""
+    if homebase_ready is not None:
+        return homebase_ready, homebase_ready, ""
+    if laptop_ready:
+        laptop_ready.sort()
+        picked = laptop_ready[0][1]
+        return picked, picked, ""
+    if saw_cpp_cap:
+        return None, "", "cpp_worker_cap"
+    if saw_daytime_laptop:
+        return None, "", "daytime_laptop_blocked"
+    return None, "", "no_eligible_host"
+
+
+def recent_remediation_spawns(
+    conn: sqlite3.Connection | None,
+    *,
+    now_dt: datetime,
+    cooldown_hours: float = DEFAULT_REMEDIATION_COOLDOWN_HOURS,
+) -> dict[str, str]:
+    """Return {remediation_key: checked_at} for fix workers successfully spawned within cooldown_hours."""
+    if conn is None or cooldown_hours <= 0:
+        return {}
+    cutoff = (now_dt - timedelta(hours=float(cooldown_hours))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    found: dict[str, str] = {}
+    with contextlib.suppress(sqlite3.Error):
+        rows = conn.execute(
+            "SELECT checked_at, actions_json FROM watchdog_runs "
+            "WHERE checked_at > ? AND checked_at <= ? ORDER BY checked_at DESC LIMIT 200",
+            (cutoff, now_iso),
+        ).fetchall()
+        for r in rows:
+            try:
+                acts = json.loads(r["actions_json"] or "[]")
+            except ValueError:
+                continue
+            if not isinstance(acts, list):
+                continue
+            for a in acts:
+                if not isinstance(a, dict):
+                    continue
+                if a.get("action") == "spawn_fix_worker" and a.get("spawned") is True:
+                    k = str(a.get("key") or "").strip()
+                    if k and k not in found:
+                        found[k] = str(r["checked_at"] or "")
+    return found
+
+
+def _has_matching_live_worker(
+    key: str,
+    worker_name: str,
+    *,
+    order_id: int | None,
+    workers: list[dict[str, Any]],
+    conn: sqlite3.Connection | None = None,
+) -> str | None:
+    """Return the matching active worker session/name if a remediation is already being worked on."""
+    want_w = worker_name.strip().lower()
+    want_variants = {want_w, want_w[2:] if want_w.startswith("w-") else f"w-{want_w}"}
+    live_workers = [w for w in (workers or []) if _is_worker_live(w)]
+    known_dead_sessions = {
+        n
+        for w in (workers or [])
+        if isinstance(w, dict) and not _is_worker_live(w)
+        for n in _worker_norm_names(w)
+    }
+
+    for w in live_workers:
+        names = _worker_norm_names(w)
+        sess_label = str(w.get("session") or w.get("name") or "")
+        if names & want_variants:
+            return sess_label
+        w_oid = _worker_order_id(w)
+        if order_id is not None:
+            if w_oid == order_id:
+                return sess_label
+            if any(n.endswith(f"-{order_id}") or n == f"order-{order_id}" for n in names):
+                return sess_label
+        if key == "ci_perf":
+            if any(_CI_PERF_WORKER_RE.search(n) for n in names):
+                return sess_label
+            ord_obj = w.get("order") if isinstance(w.get("order"), dict) else {}
+            ord_txt = f"{ord_obj.get('title') or ''} {ord_obj.get('deliverable') or ''}"
+            if _CI_PERF_WORKER_RE.search(ord_txt) or "ci_runtime_regression" in ord_txt.lower() or "ci_budget_exceeded" in ord_txt.lower():
+                return sess_label
+        elif key == "cloud_media":
+            if any(("cloud-media" in n or "cloud_media" in n or "sync-cloud" in n) for n in names):
+                return sess_label
+        elif key == "stale_simq":
+            if any(("stale-simq" in n or "stale_simq" in n) for n in names):
+                return sess_label
+
+    if conn is not None:
+        with contextlib.suppress(sqlite3.Error):
+            running_rows = conn.execute(
+                "SELECT id, title, worker FROM orders WHERE status IN ('running', 'waiting') AND COALESCE(worker, '') != ''"
+            ).fetchall()
+            for r in running_rows:
+                rw = str(r["worker"] or "").strip()
+                if not rw or rw.lower() in known_dead_sessions:
+                    continue
+                if order_id is not None and int(r["id"]) == order_id:
+                    return rw
+                if key == "ci_perf":
+                    rtxt = f"{rw} {r['title'] or ''}"
+                    if _CI_PERF_WORKER_RE.search(rtxt) or ("stage a" in rtxt.lower() and "perf" in rtxt.lower()):
+                        return rw
+    return None
+
+
+def _select_eligible_open_orders(
+    conn: sqlite3.Connection | None,
+    *,
+    workers: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if conn is None:
+        return []
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+    if not cols or "status" not in cols:
+        return []
+    has_sort = "sort_order" in cols
+    has_wt = "worktree" in cols
+    has_note = "note" in cols
+    has_verify = "verify_cmd" in cols
+    has_ben = "ben_words" in cols
+    has_deliv = "deliverable" in cols
+    has_room = "room" in cols
+    sel = [
+        "id", "title", "status",
+        "COALESCE(worker, '') AS worker",
+        "COALESCE(worktree, '') AS worktree" if has_wt else "'' AS worktree",
+        "COALESCE(room, '') AS room" if has_room else "'' AS room",
+        "COALESCE(deliverable, '') AS deliverable" if has_deliv else "'' AS deliverable",
+        "COALESCE(ben_words, '') AS ben_words" if has_ben else "'' AS ben_words",
+        "COALESCE(verify_cmd, '') AS verify_cmd" if has_verify else "'' AS verify_cmd",
+        "COALESCE(note, '') AS note" if has_note else "'' AS note",
+        "COALESCE(sort_order, 0) AS sort_order" if has_sort else "0 AS sort_order",
+        "created_at",
+    ]
+    rows = conn.execute(
+        f"SELECT {', '.join(sel)} FROM orders WHERE status = 'open' AND COALESCE(worker, '') = '' ORDER BY id ASC"
+    ).fetchall()
+    live_order_ids = {
+        oid for w in (workers or []) if _is_worker_live(w)
+        for oid in (_worker_order_id(w),) if oid is not None
+    }
+    eligible: list[dict[str, Any]] = []
+    for r in rows:
+        o = dict(r)
+        if int(o["id"]) in live_order_ids:
+            continue
+        if _is_meta_or_ineligible_order(o):
+            continue
+        eligible.append(o)
+    eligible.sort(
+        key=lambda o: (
+            0 if int(o.get("sort_order") or 0) > 0 else 1,
+            int(o.get("sort_order") or 0),
+            str(o.get("created_at") or ""),
+            int(o["id"]),
+        )
+    )
+    return eligible
+
+
+def _capture_local_tmux_tail(session: str, lines: int = 20) -> str:
+    if os.environ.get("BOARD_NO_TMUX") == "1" or not session:
+        return ""
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        return ""
+    try:
+        res = subprocess.run(
+            [tmux_bin, "capture-pane", "-p", "-t", session, "-S", f"-{max(5, int(lines))}"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if res.returncode == 0:
+            return res.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _clean_tail_lines(raw: str) -> list[str]:
+    if not raw:
+        return []
+    cleaned = _ANSI_RE.sub("", raw)
+    return [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+
+
+def introspect_active_workers(
+    conn: sqlite3.Connection | None,
+    *,
+    active_work: dict[str, Any] | None = None,
+    local_host: str = "homebase",
+    now_dt: datetime | None = None,
+    tail_fn: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
+    """Deterministically introspect active workers, subagents, order specs, live tmux tails, and running simq/ops commands (#8826)."""
+    now = now_dt or datetime.now(timezone.utc)
+    aw = active_work or {}
+    raw_workers = aw.get("workers") if isinstance(aw.get("workers"), list) else []
+    raw_subs = aw.get("subagents") if isinstance(aw.get("subagents"), list) else []
+    simq_jobs = aw.get("simq") if isinstance(aw.get("simq"), list) else []
+    ops_worker = aw.get("ops_worker") if isinstance(aw.get("ops_worker"), dict) else {}
+    ops_raw = ops_worker.get("ops") if isinstance(ops_worker.get("ops"), dict) else {}
+    ops_jobs = ops_worker.get("jobs") if isinstance(ops_worker.get("jobs"), dict) else {}
+
+    orders_by_id: dict[int, dict[str, Any]] = {}
+    orders_by_worker: dict[str, dict[str, Any]] = {}
+    if conn is not None:
+        with contextlib.suppress(sqlite3.Error):
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+            if cols and "status" in cols:
+                sel = [
+                    "id", "title", "status",
+                    "COALESCE(worker, '') AS worker" if "worker" in cols else "'' AS worker",
+                    "COALESCE(deliverable, '') AS deliverable" if "deliverable" in cols else "'' AS deliverable",
+                    "COALESCE(ben_words, '') AS ben_words" if "ben_words" in cols else "'' AS ben_words",
+                    "COALESCE(verify_cmd, '') AS verify_cmd" if "verify_cmd" in cols else "'' AS verify_cmd",
+                    "COALESCE(note, '') AS note" if "note" in cols else "'' AS note",
+                ]
+                for r in conn.execute(f"SELECT {', '.join(sel)} FROM orders WHERE status IN ('open', 'running', 'waiting', 'blocked')"):
+                    d = dict(r)
+                    orders_by_id[int(d["id"])] = d
+                    wname = str(d.get("worker") or "").strip().lower()
+                    if wname:
+                        orders_by_worker[wname] = d
+                        if wname.startswith("w-"):
+                            orders_by_worker[wname[2:]] = d
+
+    running_commands: list[dict[str, Any]] = []
+    heavy_active_count = 0
+    for j in simq_jobs:
+        if not isinstance(j, dict):
+            continue
+        st = str(j.get("state") or "").strip().lower()
+        if st not in ("running", "waiting"):
+            continue
+        cmd_text = str(j.get("command") or j.get("cmd") or j.get("label") or j.get("project") or "").strip()
+        heavy = is_heavy_simq_job(j)
+        if heavy:
+            heavy_active_count += 1
+        el_s = j.get("elapsed_s")
+        if el_s is None and j.get("started_at"):
+            sdt = _parse_iso(j.get("started_at"))
+            if sdt is not None:
+                el_s = max(0.0, (now - sdt).total_seconds())
+        el_min = round(float(el_s) / 60.0, 1) if isinstance(el_s, (int, float)) else None
+        running_commands.append({
+            "source": "simq",
+            "id": j.get("id"),
+            "host": str(j.get("host") or local_host),
+            "state": st,
+            "heavy": heavy,
+            "elapsed_min": el_min,
+            "command": cmd_text[:140],
+        })
+
+    ops_proc = str(ops_raw.get("active_proc") or "").strip()
+    ops_running_jobs = ops_jobs.get("running") if isinstance(ops_jobs.get("running"), list) else []
+    if ops_running_jobs:
+        for oj in ops_running_jobs[:8]:
+            if isinstance(oj, dict):
+                cmd_text = str(oj.get("command") or oj.get("cmd") or oj.get("label") or oj.get("project") or ops_proc or "cno job").strip()
+                running_commands.append({
+                    "source": OPS_CNO_WORKER,
+                    "id": oj.get("id"),
+                    "host": OPS_CNO_WORKER,
+                    "state": "running",
+                    "heavy": True,
+                    "elapsed_min": round(float(oj["elapsed_s"]) / 60.0, 1) if isinstance(oj.get("elapsed_s"), (int, float)) else None,
+                    "command": cmd_text[:140],
+                })
+                heavy_active_count += 1
+    elif ops_proc:
+        running_commands.append({
+            "source": OPS_CNO_WORKER,
+            "id": None,
+            "host": OPS_CNO_WORKER,
+            "state": "running",
+            "heavy": True,
+            "elapsed_min": None,
+            "command": ops_proc[:140],
+        })
+        heavy_active_count += 1
+
+    workers_out: list[dict[str, Any]] = []
+    anomalies: list[dict[str, Any]] = []
+    for w in raw_workers:
+        if not _is_worker_live(w):
+            continue
+        sess = str(w.get("session") or w.get("name") or "").strip()
+        if not sess:
+            continue
+        whost = str(w.get("host") or local_host).strip()
+        oid = _worker_order_id(w)
+        ord_info: dict[str, Any] = {}
+        if isinstance(w.get("order"), dict):
+            ord_info = dict(w["order"])
+        if oid is not None and oid in orders_by_id:
+            ord_info = {**orders_by_id[oid], **ord_info}
+        elif sess.lower() in orders_by_worker:
+            ord_info = {**orders_by_worker[sess.lower()], **ord_info}
+        if oid is None and ord_info.get("id") is not None:
+            with contextlib.suppress(ValueError, TypeError):
+                oid = int(ord_info["id"])
+
+        raw_tail = str(w.get("tail") or w.get("last_line") or "").strip()
+        if not raw_tail:
+            if tail_fn is not None:
+                with contextlib.suppress(Exception):
+                    raw_tail = str(tail_fn(sess) or "").strip()
+            elif whost.lower() == local_host.lower():
+                raw_tail = _capture_local_tmux_tail(sess)
+        tail_lines = _clean_tail_lines(raw_tail)
+        tail_snippet = " | ".join(tail_lines[-4:])[:300]
+
+        order_title = str(ord_info.get("title") or "").strip()
+        deliverable = str(ord_info.get("deliverable") or ord_info.get("ben_words") or "").strip()
+        verify_cmd = str(ord_info.get("verify_cmd") or "").strip()
+        spec_text = " ".join(x for x in (order_title, deliverable, verify_cmd) if x)
+
+        flags: list[str] = []
+        if sess.lower() not in PROTECTED_WORKERS:
+            if spec_text and _HEAVY_SPEC_RE.search(spec_text) and (
+                heavy_active_count > 0 or any(("simq" in ln.lower() or "cno mix" in ln.lower()) for ln in tail_lines[-8:])
+            ):
+                flags.append("heavy_queue_spec")
+                anomalies.append({
+                    "worker": sess,
+                    "host": whost,
+                    "order_id": oid,
+                    "kind": "heavy_queue_spec",
+                    "detail": f"{sess} (order #{oid or '?'}) spec schedules heavy mix/benchmark jobs while queue is active: {deliverable[:140] or order_title[:140]}",
+                })
+            loop_hits = sum(1 for ln in tail_lines[-12:] if _LOOP_TAIL_RE.search(ln))
+            if loop_hits >= 3:
+                flags.append("heavy_loop")
+                anomalies.append({
+                    "worker": sess,
+                    "host": whost,
+                    "order_id": oid,
+                    "kind": "heavy_loop",
+                    "detail": f"{sess} pane tail shows {loop_hits} repeated error/retry/wait lines: {tail_snippet[:160]}",
+                })
+            if any(_BROKEN_TAIL_RE.search(ln) for ln in tail_lines[-8:]):
+                flags.append("broken_spec")
+                anomalies.append({
+                    "worker": sess,
+                    "host": whost,
+                    "order_id": oid,
+                    "kind": "broken_spec",
+                    "detail": f"{sess} pane tail hit command/arg/file failure: {tail_snippet[:160]}",
+                })
+
+        workers_out.append({
+            "session": sess,
+            "host": whost,
+            "state": str(w.get("state") or "active"),
+            "cwd": str(w.get("cwd") or w.get("worktree") or ""),
+            "order_id": oid,
+            "order_title": order_title[:120],
+            "deliverable": deliverable[:220],
+            "verify_cmd": verify_cmd[:140],
+            "tail": tail_snippet,
+            "flags": flags,
+        })
+
+    subs_out: list[dict[str, Any]] = []
+    for sa in raw_subs:
+        if not isinstance(sa, dict):
+            continue
+        if str(sa.get("state") or "").strip().lower() in ("exited", "dead", "done", "completed"):
+            continue
+        subs_out.append({
+            "id": str(sa.get("short_id") or sa.get("id") or "")[:24],
+            "host": str(sa.get("host") or local_host),
+            "state": str(sa.get("state") or "running"),
+            "role": str(sa.get("role") or sa.get("title") or sa.get("task") or sa.get("name") or "")[:100],
+            "cwd": str(sa.get("cwd") or sa.get("project") or "")[:100],
+        })
+
+    return {
+        "workers": workers_out,
+        "subagents": subs_out,
+        "running_commands": running_commands,
+        "anomalies": anomalies,
+    }
+
+
+def format_worker_introspection_brief(introspection: dict[str, Any] | None, *, max_workers: int = 8) -> str:
+    """Format compact, deterministic worker/spec/tail/command introspection for alerts and fix-worker prompts."""
+    if not isinstance(introspection, dict):
+        return ""
+    workers = introspection.get("workers") or []
+    subs = introspection.get("subagents") or []
+    cmds = introspection.get("running_commands") or []
+    anomalies = introspection.get("anomalies") or []
+    if not workers and not subs and not cmds and not anomalies:
+        return ""
+
+    lines: list[str] = []
+    if anomalies:
+        lines.append("Detected worker/spec anomalies:")
+        for an in anomalies[:6]:
+            lines.append(f"  * [{an.get('kind')}] {an.get('detail')}")
+    shown_workers = [
+        w for w in workers
+        if str(w.get("session") or "").lower() not in ("w-overlord", "overlord") or w.get("flags")
+    ]
+    if shown_workers:
+        lines.append(f"Active workers ({len(shown_workers)}):")
+        for w in shown_workers[:max_workers]:
+            oid_bit = f" #{w['order_id']}" if w.get("order_id") is not None else ""
+            flag_bit = f" [FLAGS: {','.join(w['flags'])}]" if w.get("flags") else ""
+            spec_bit = w.get("deliverable") or w.get("order_title") or ""
+            tail_bit = w.get("tail") or ""
+            parts = [f"  * `{w['session']}@{w['host']}`{oid_bit}{flag_bit}"]
+            if spec_bit:
+                parts.append(f"spec: {spec_bit[:140]}")
+            if w.get("verify_cmd"):
+                parts.append(f"verify: {w['verify_cmd'][:80]}")
+            if tail_bit:
+                parts.append(f"tail: {tail_bit[:160]}")
+            lines.append(" | ".join(parts))
+    if subs:
+        sub_bits = [
+            f"{s.get('id') or '?'}@{s.get('host') or '?'}" + (f" ({s['role']})" if s.get("role") else "")
+            for s in subs[:6]
+        ]
+        lines.append("Active subagents: " + ", ".join(sub_bits))
+    if cmds:
+        lines.append(f"Running/queued simq & ops commands ({len(cmds)}):")
+        for c in cmds[:8]:
+            el_bit = f" {c['elapsed_min']}m" if c.get("elapsed_min") is not None else ""
+            id_bit = f" #{c['id']}" if c.get("id") is not None else ""
+            lines.append(f"  * [{c['source']}:{c['state']}@{c['host']}{id_bit}{el_bit}] {c.get('command') or ''}")
+    return "\n".join(lines)
+
+
+def plan_remediation_spawns(
+    findings: list[dict[str, Any]],
+    *,
+    conn: sqlite3.Connection | None = None,
+    active_work: dict[str, Any] | None = None,
+    local_host: str = "homebase",
+    now_dt: datetime | None = None,
+    inline_resolved_codes: set[str] | None = None,
+    recent_spawn_keys: dict[str, str] | None = None,
+    cooldown_hours: float = DEFAULT_REMEDIATION_COOLDOWN_HOURS,
+    max_spawns: int = DEFAULT_MAX_SPAWNS_PER_RUN,
+    continuo_dir: Path | None = None,
+    jolly_dir: Path | None = None,
+    projects_dir: Path | None = None,
+    cpp_cap: int | None = None,
+    worker_introspection: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically map degraded/actionable findings into deduplicated fix-worker spawn specs."""
+    now = now_dt or datetime.now(timezone.utc)
+    if not findings:
+        return [], []
+
+    aw = active_work or {}
+    hosts = aw.get("hosts") if isinstance(aw.get("hosts"), list) else []
+    workers = aw.get("workers") if isinstance(aw.get("workers"), list) else []
+    resolved = set(inline_resolved_codes or set())
+    # Overlord health codes are always handled directly by check_overlord_health.
+    resolved.update({"overlord_missing", "ben_posts_unanswered", "order_eta_overdue"})
+    recent = (
+        dict(recent_spawn_keys)
+        if recent_spawn_keys is not None
+        else recent_remediation_spawns(conn, now_dt=now, cooldown_hours=cooldown_hours)
+    )
+    eff_cpp_cap = _effective_cpp_cap(cpp_cap)
+    ts_tag = now.strftime("%Y%m%d-%H%M")
+
+    c_dir = str(continuo_dir) if continuo_dir is not None else "~/Projects/continuo"
+    j_dir = str(jolly_dir) if jolly_dir is not None else "~/Projects/jolly"
+    introspection = (
+        worker_introspection
+        if worker_introspection is not None
+        else introspect_active_workers(conn, active_work=aw, local_host=local_host, now_dt=now)
+    )
+    introspection_brief = format_worker_introspection_brief(introspection)
+
+    candidates: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    handled_codes: set[str] = set()
+
+    # 1. Combined Mix CI performance regression / budget exceeded -> single wd-fix-ci-perf
+    ci_perf_findings = [
+        f for f in findings
+        if f.get("code") in ("ci_runtime_regression", "ci_budget_exceeded")
+    ]
+    if ci_perf_findings:
+        handled_codes.update({"ci_runtime_regression", "ci_budget_exceeded"})
+        if any(f.get("severity") == "degraded" for f in ci_perf_findings):
+            lines = [
+                "Watchdog auto-spawned fix worker for Mix CI Stage A performance degradation.",
+                "Diagnose and fix the hot path on this isolated worktree, verify with benchmarks/tests, push cleanly, and report results in #agent-ops.",
+                "Guardrail: NEVER kill or touch w-nessie-archive (Order #202).",
+                "",
+                "Findings:",
+            ]
+            for f in ci_perf_findings:
+                lines.append(f"- [{str(f.get('severity') or '').upper()}] {f.get('code')}: {f.get('summary')}")
+                det = f.get("details") if isinstance(f.get("details"), dict) else {}
+                for r in (det.get("regressions") or [])[:8]:
+                    lines.append(
+                        f"  * regression: {r.get('slug')} {r.get('latest_s')}s vs {r.get('prior_median_s')}s "
+                        f"({r.get('ratio')}x, top_phase={r.get('top_phase') or '?'})"
+                    )
+                for ob in (det.get("over_budget") or [])[:8]:
+                    lines.append(
+                        f"  * over_budget: {ob.get('slug')} {ob.get('wall_s')}s "
+                        f"({ob.get('rtf')}x RT, top_phase={ob.get('top_phase') or '?'})"
+                    )
+                if det.get("top_phase"):
+                    lines.append(f"  * overall slowest phase: {det['top_phase']}")
+            candidates.append({
+                "key": "ci_perf",
+                "worker": "wd-fix-ci-perf",
+                "dir": c_dir,
+                "worktree": f"wd-fix-ci-perf-{ts_tag}",
+                "order_id": None,
+                "finding_codes": sorted({str(f["code"]) for f in ci_perf_findings}),
+                "priority": 10,
+                "needs_mac": False,
+                "is_cpp": True,
+                "repo_name": "continuo",
+                "prefer_auto": True,
+                "prompt": "\n".join(lines),
+            })
+
+    # 2. Missing cloud media -> wd-fix-cloud-media
+    missing_slugs: list[str] = []
+    cloud_media_codes: set[str] = set()
+    for f in findings:
+        code = str(f.get("code") or "")
+        det = f.get("details") if isinstance(f.get("details"), dict) else {}
+        if code == "missing_cloud_media":
+            handled_codes.add(code)
+            cloud_media_codes.add(code)
+            for s in det.get("slugs") or det.get("missing_cloud_media") or []:
+                if s and str(s) not in missing_slugs:
+                    missing_slugs.append(str(s))
+        elif code == "ops_idle_with_work" and det.get("missing_cloud_media"):
+            handled_codes.add(code)
+            cloud_media_codes.add(code)
+            for s in det.get("missing_cloud_media") or []:
+                if s and str(s) not in missing_slugs:
+                    missing_slugs.append(str(s))
+    if missing_slugs:
+        slug_str = ", ".join(missing_slugs[:12])
+        candidates.append({
+            "key": "cloud_media",
+            "worker": "wd-fix-cloud-media",
+            "dir": j_dir,
+            "worktree": "",
+            "order_id": None,
+            "finding_codes": sorted(cloud_media_codes or {"missing_cloud_media"}),
+            "priority": 20,
+            "needs_mac": True,
+            "is_cpp": False,
+            "repo_name": "jolly",
+            "prefer_auto": False,
+            "prompt": (
+                "Watchdog auto-spawned fix worker for missing cloud media on ops-cno-worker.\n"
+                f"0-file cloud project(s): {slug_str}\n\n"
+                "Sync the missing project audio/media to ops-cno-worker using `audio-route` / `cloud-run`, "
+                "verify each project reports file_count > 0 on ops, and post a short summary in #agent-ops.\n"
+                "Guardrail: NEVER kill or touch w-nessie-archive (Order #202)."
+            ),
+        })
+
+    # 3. Stale heavy simq -> wd-fix-stale-simq (ONLY when older_cno or genuinely wedged non-Stage-C)
+    simq_findings = [f for f in findings if f.get("code") == "simq_stale_heavy"]
+    if simq_findings:
+        handled_codes.add("simq_stale_heavy")
+        actionable_jobs: list[dict[str, Any]] = []
+        for f in simq_findings:
+            det = f.get("details") if isinstance(f.get("details"), dict) else {}
+            for j in det.get("jobs") or []:
+                if not isinstance(j, dict):
+                    continue
+                is_sc = bool(j.get("is_stage_c")) or bool(_STAGE_C_JOB_RE.search(str(j.get("label") or "")))
+                older = bool(j.get("older_cno"))
+                elapsed_m = float(j.get("elapsed_min") or 0.0)
+                if is_sc and not older and elapsed_m <= DEFAULT_SIMQ_STAGE_C_MAX_MIN:
+                    continue
+                actionable_jobs.append(j)
+        if actionable_jobs:
+            job_lines = [
+                f"- simq #{j.get('id') or '?'} on {j.get('host') or local_host} "
+                f"({j.get('elapsed_min')}m, older_cno={bool(j.get('older_cno'))}, sha={j.get('cno_sha') or '?'}): {j.get('label') or ''}"
+                for j in actionable_jobs[:8]
+            ]
+            candidates.append({
+                "key": "stale_simq",
+                "worker": "wd-fix-stale-simq",
+                "dir": j_dir,
+                "worktree": "",
+                "order_id": None,
+                "finding_codes": ["simq_stale_heavy"],
+                "priority": 30,
+                "needs_mac": True,
+                "is_cpp": False,
+                "repo_name": "jolly",
+                "prefer_auto": False,
+                "prompt": (
+                    "Watchdog auto-spawned fix worker for genuinely stale/outdated heavy simq job(s).\n"
+                    "Inspect the following simq job(s), check live process progress & logs, and cancel/requeue cleanly "
+                    "if truly wedged or running an older cno SHA:\n"
+                    + "\n".join(job_lines)
+                    + "\n\nGuardrails: NEVER kill a healthy current-SHA Stage C full-album mix, and NEVER kill or touch w-nessie-archive (Order #202). "
+                    "Report actions taken in #agent-ops."
+                ),
+            })
+        else:
+            skipped.append({
+                "key": "stale_simq",
+                "worker": "wd-fix-stale-simq",
+                "finding_codes": ["simq_stale_heavy"],
+                "skipped_reason": "not_actionable",
+                "detail": "healthy Stage C full-album mix on current cno SHA",
+            })
+
+    # 4. Stalled open orders / idle capacity (orders_stalled, laptop_ac_underutilized, ops_underutilized)
+    dispatch_findings = [
+        f for f in findings
+        if f.get("code") in ("orders_stalled", "laptop_ac_underutilized", "ops_underutilized")
+    ]
+    if dispatch_findings:
+        handled_codes.update({"orders_stalled", "laptop_ac_underutilized", "ops_underutilized"})
+        dispatch_codes = sorted({str(f["code"]) for f in dispatch_findings})
+        eligible_orders = _select_eligible_open_orders(conn, workers=workers)
+        if eligible_orders:
+            picked_order: dict[str, Any] | None = None
+            picked_target: dict[str, Any] | None = None
+            for cand_order in eligible_orders:
+                c_oid = int(cand_order["id"])
+                c_key = f"order_{c_oid}"
+                c_worker = f"wd-order-{c_oid}"
+                if _has_matching_live_worker(c_key, c_worker, order_id=c_oid, workers=workers, conn=conn):
+                    continue
+                if c_key in recent:
+                    continue
+                c_target = _infer_order_target(
+                    cand_order, continuo_dir=continuo_dir, jolly_dir=jolly_dir, projects_dir=projects_dir,
+                )
+                h_arg, _rh, _hskip = _select_remediation_host(
+                    hosts,
+                    needs_mac=bool(c_target["needs_mac"]),
+                    is_cpp=bool(c_target["is_cpp"]),
+                    repo_name=str(c_target["repo_name"] or ""),
+                    workers=workers,
+                    local_host=local_host,
+                    cpp_cap=eff_cpp_cap,
+                    extra_cpp_by_host={},
+                    prefer_auto=False,
+                )
+                if h_arg:
+                    picked_order = cand_order
+                    picked_target = c_target
+                    break
+            if picked_order is None:
+                # Fall back to the top-priority order so the guardrail loop records the exact skip reason
+                # (already_running / cooldown / daytime_laptop_blocked / cpp_worker_cap / no_eligible_host).
+                picked_order = eligible_orders[0]
+                picked_target = _infer_order_target(
+                    picked_order, continuo_dir=continuo_dir, jolly_dir=jolly_dir, projects_dir=projects_dir,
+                )
+            oid = int(picked_order["id"])
+            target = picked_target
+            candidates.append({
+                "key": f"order_{oid}",
+                "worker": f"wd-order-{oid}",
+                "dir": target["dir"],
+                "worktree": target["worktree"],
+                "order_id": oid,
+                "finding_codes": dispatch_codes,
+                "priority": 40,
+                "needs_mac": bool(target["needs_mac"]),
+                "is_cpp": bool(target["is_cpp"]),
+                "repo_name": str(target["repo_name"] or ""),
+                "prefer_auto": False,
+                "prompt": (
+                    f"Watchdog auto-dispatched worker for stalled open Order #{oid}: {picked_order['title']}\n"
+                    f"Room: {picked_order.get('room') or 'agent-ops'}\n"
+                    f"Deliverable: {picked_order.get('deliverable') or picked_order.get('ben_words') or picked_order['title']}\n"
+                    + (f"Verify command: `{picked_order['verify_cmd']}`\n" if picked_order.get("verify_cmd") else "")
+                    + "\nExecute Order #" + str(oid) + " end-to-end, verify cleanly, post your plain-English result, "
+                    f"and mark it done (`board order done {oid} --post <POST_ID>`).\n"
+                    "Guardrail: NEVER kill or touch w-nessie-archive (Order #202)."
+                ),
+            })
+        elif any(f.get("code") == "orders_stalled" and f.get("severity") == "degraded" for f in dispatch_findings):
+            stalled_items: list[dict[str, Any]] = []
+            for f in dispatch_findings:
+                if f.get("code") == "orders_stalled":
+                    det = f.get("details") if isinstance(f.get("details"), dict) else {}
+                    for s in det.get("stalled") or []:
+                        if isinstance(s, dict) and int(s.get("id") or 0) not in META_ORDER_IDS:
+                            stalled_items.append(s)
+            if stalled_items:
+                stalled_lines = [
+                    f"- Order #{s.get('id')} ({s.get('status')}, worker={s.get('worker') or 'none'}, {s.get('idle_hours')}h idle): {s.get('title') or ''}"
+                    for s in stalled_items[:8]
+                ]
+                candidates.append({
+                    "key": "orders_stalled",
+                    "worker": "wd-fix-orders-stalled",
+                    "dir": j_dir,
+                    "worktree": "",
+                    "order_id": None,
+                    "finding_codes": dispatch_codes,
+                    "priority": 45,
+                    "needs_mac": False,
+                    "is_cpp": False,
+                    "repo_name": "jolly",
+                    "prefer_auto": True,
+                    "prompt": (
+                        "Watchdog auto-spawned fix worker for stalled order(s):\n"
+                        + "\n".join(stalled_lines)
+                        + "\n\nInspect why these orders are stalled, unblock/dispatch or update their status cleanly, "
+                        "and report in #agent-ops. Guardrail: NEVER kill or touch w-nessie-archive (Order #202)."
+                    ),
+                })
+
+    # 4c. Active worker / broken spec / heavy loop anomaly (#8826) -> wd-fix-worker-spec
+    spec_findings = [f for f in findings if f.get("code") == "worker_spec_anomaly"]
+    if spec_findings:
+        handled_codes.add("worker_spec_anomaly")
+        an_lines: list[str] = []
+        for f in spec_findings:
+            det = f.get("details") if isinstance(f.get("details"), dict) else {}
+            for an in (det.get("anomalies") or [])[:8]:
+                an_lines.append(f"- [{an.get('kind')}] {an.get('detail')}")
+        candidates.append({
+            "key": "worker_spec",
+            "worker": "wd-fix-worker-spec",
+            "dir": j_dir,
+            "worktree": "",
+            "order_id": None,
+            "finding_codes": ["worker_spec_anomaly"],
+            "priority": 15,
+            "needs_mac": False,
+            "is_cpp": False,
+            "repo_name": "jolly",
+            "prefer_auto": True,
+            "prompt": (
+                "Watchdog auto-spawned fix worker for active worker spec / heavy-loop anomaly (#8826).\n"
+                + ("\n".join(an_lines) + "\n\n" if an_lines else "")
+                + "Inspect each flagged worker's live tmux pane (`board worker tail <name>`), order spec/deliverable, "
+                "and running simq/ops commands. Strip broken heavy-queue specs or stop/unblock looping commands so "
+                "the fleet unblocks fast, and report actions taken in #agent-ops.\n"
+                "Guardrail: NEVER kill or touch w-nessie-archive (Order #202)."
+            ),
+        })
+
+    # 5. Deterministic fallback for any other degraded finding not resolved inline
+    for f in findings:
+        code = str(f.get("code") or "").strip()
+        if not code or code in handled_codes or code in resolved:
+            continue
+        if f.get("severity") != "degraded":
+            continue
+        handled_codes.add(code)
+        slug = re.sub(r"[^a-z0-9]+", "-", code.lower()).strip("-")[:28] or "finding"
+        det = f.get("details") if isinstance(f.get("details"), dict) else {}
+        candidates.append({
+            "key": f"finding_{slug}",
+            "worker": f"wd-fix-{slug}",
+            "dir": j_dir,
+            "worktree": "",
+            "order_id": None,
+            "finding_codes": [code],
+            "priority": 80,
+            "needs_mac": False,
+            "is_cpp": False,
+            "repo_name": "jolly",
+            "prefer_auto": True,
+            "prompt": (
+                f"Watchdog auto-spawned fix worker for degraded finding `{code}`.\n"
+                f"Summary: {f.get('summary') or code}\n"
+                f"Details: {json.dumps(det, sort_keys=True)[:1200]}\n\n"
+                "Diagnose the root cause, apply a deterministic fix + tests if applicable, verify health, "
+                "and post a brief summary in #agent-ops. Guardrail: NEVER kill or touch w-nessie-archive (Order #202)."
+            ),
+        })
+
+    # Sort deterministically by priority then key, and apply guardrails
+    candidates.sort(key=lambda c: (int(c.get("priority") or 99), str(c.get("key") or "")))
+    to_spawn: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    extra_cpp_by_host: dict[str, int] = {}
+    cap_per_run = max(0, int(max_spawns))
+
+    for spec in candidates:
+        key = str(spec["key"])
+        worker_name = str(spec["worker"])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+
+        if worker_name.lower() in PROTECTED_WORKERS or f"w-{worker_name.lower()}" in PROTECTED_WORKERS:
+            skipped.append({
+                "key": key, "worker": worker_name, "finding_codes": spec["finding_codes"],
+                "skipped_reason": "protected_worker", "detail": worker_name,
+            })
+            continue
+
+        live_match = _has_matching_live_worker(
+            key, worker_name, order_id=spec.get("order_id"), workers=workers, conn=conn,
+        )
+        if live_match:
+            skipped.append({
+                "key": key, "worker": worker_name, "finding_codes": spec["finding_codes"],
+                "skipped_reason": "already_running", "detail": live_match,
+            })
+            continue
+
+        if key in recent:
+            skipped.append({
+                "key": key, "worker": worker_name, "finding_codes": spec["finding_codes"],
+                "skipped_reason": "cooldown", "detail": f"last spawned at {recent[key]}",
+            })
+            continue
+
+        if len(to_spawn) >= cap_per_run:
+            skipped.append({
+                "key": key, "worker": worker_name, "finding_codes": spec["finding_codes"],
+                "skipped_reason": "max_spawns_per_run", "detail": f"cap={cap_per_run}",
+            })
+            continue
+
+        host_arg, resolved_host, host_skip = _select_remediation_host(
+            hosts,
+            needs_mac=bool(spec.get("needs_mac")),
+            is_cpp=bool(spec.get("is_cpp")),
+            repo_name=str(spec.get("repo_name") or ""),
+            workers=workers,
+            local_host=local_host,
+            cpp_cap=eff_cpp_cap,
+            extra_cpp_by_host=extra_cpp_by_host,
+            prefer_auto=bool(spec.get("prefer_auto")),
+        )
+        if not host_arg:
+            skipped.append({
+                "key": key, "worker": worker_name, "finding_codes": spec["finding_codes"],
+                "skipped_reason": host_skip or "no_eligible_host", "detail": f"needs_mac={bool(spec.get('needs_mac'))}",
+            })
+            continue
+
+        tool = "agy" if host_arg.lower() == "homebase" else ""
+        full_prompt = spec["prompt"]
+        if introspection_brief:
+            full_prompt = (
+                full_prompt
+                + "\n\nActive worker, spec & command introspection (check for broken specs or heavy loops):\n"
+                + introspection_brief
+                + "\nIntrospect active workers (`board worker tail <name>`), order specs, and running simq/ops jobs "
+                "before applying fixes so broken specs or runaway loops inside workers are surfaced and fixed directly."
+            )
+        out_spec = {
+            "key": key,
+            "worker": worker_name,
+            "dir": spec["dir"],
+            "worktree": spec["worktree"],
+            "host": host_arg,
+            "resolved_host": resolved_host,
+            "tool": tool,
+            "order_id": spec.get("order_id"),
+            "needs_mac": bool(spec.get("needs_mac")),
+            "finding_codes": list(spec["finding_codes"]),
+            "prompt": full_prompt,
+        }
+        to_spawn.append(out_spec)
+        if spec.get("is_cpp") and resolved_host.lower() == "homebase":
+            extra_cpp_by_host["homebase"] = extra_cpp_by_host.get("homebase", 0) + 1
+
+    return to_spawn, skipped
+
+
+def _default_spawn_fix_worker(spec: dict[str, Any], *, db_path: str = "") -> dict[str, Any]:
+    """Real default fix-worker spawner invoking `board worker spawn ... --json` with a temp prompt file."""
+    worker = str(spec.get("worker") or "").strip()
+    host = str(spec.get("host") or "").strip()
+    if not worker:
+        return {"spawned": False, "host": host, "error": "missing worker name"}
+    if worker.lower() in PROTECTED_WORKERS or f"w-{worker.lower()}" in PROTECTED_WORKERS:
+        return {"spawned": False, "host": host, "error": f"refusing to touch protected worker {worker}"}
+    if os.environ.get("BOARD_NO_TMUX") == "1" or os.environ.get("BOARD_WATCHDOG_NO_SPAWN") == "1":
+        return {"spawned": False, "host": host, "error": "spawning disabled (BOARD_NO_TMUX=1)"}
+    board_bin = shutil.which("board") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board")
+    target_dir = str(spec.get("dir") or "").strip() or "~/Projects"
+    worktree = str(spec.get("worktree") or "").strip()
+    order_id = spec.get("order_id")
+    tool = str(spec.get("tool") or "").strip()
+    prompt = str(spec.get("prompt") or "").strip()
+
+    tmp_path = ""
+    try:
+        cmd = [board_bin, "worker", "spawn", worker, "--dir", target_dir]
+        if worktree:
+            cmd.extend(["--worktree", worktree])
+        if order_id is not None:
+            cmd.extend(["--order", str(int(order_id))])
+        if host:
+            cmd.extend(["--host", host])
+        if tool:
+            cmd.extend(["--tool", tool])
+        if spec.get("needs_mac") and host.lower() == "auto":
+            cmd.append("--mac")
+        if prompt:
+            tmp_dir = _default_board_state_dir()
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            pf = tmp_dir / f"wd-fix-{worker}-{os.getpid()}-{uuid.uuid4().hex[:6]}.md"
+            pf.write_text(prompt, encoding="utf-8")
+            tmp_path = str(pf)
+            cmd.extend(["--prompt-file", tmp_path])
+        cmd.append("--json")
+        env = dict(os.environ)
+        if db_path:
+            env["BOARD_DB"] = db_path
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=45, env=env)
+        stdout = (res.stdout or "").strip()
+        stderr = (res.stderr or "").strip()
+        parsed: dict[str, Any] = {}
+        if stdout:
+            with contextlib.suppress(ValueError):
+                obj = json.loads(stdout)
+                if isinstance(obj, dict):
+                    parsed = obj
+        if res.returncode == 0:
+            actual_host = str(parsed.get("host") or spec.get("resolved_host") or host or "").strip()
+            actual_sess = str(parsed.get("session") or (worker if worker.startswith("w-") else f"w-{worker}"))
+            return {
+                "spawned": True,
+                "host": actual_host,
+                "session": actual_sess,
+                "tool": str(parsed.get("tool") or tool or ""),
+                "queued": bool(parsed.get("queued")),
+                "error": "",
+            }
+        err = str(parsed.get("error") or stderr or stdout or f"exit {res.returncode}")[:240]
+        return {"spawned": False, "host": host, "error": err}
+    except Exception as exc:
+        return {"spawned": False, "host": host, "error": str(exc)[:240]}
+    finally:
+        if tmp_path:
+            with contextlib.suppress(OSError):
+                Path(tmp_path).unlink(missing_ok=True)
+
+
 def run_watchdog(
     conn: sqlite3.Connection,
     *,
@@ -1296,6 +2566,10 @@ def run_watchdog(
     trigger_ops_sync_fn: Callable[[], dict[str, Any]] | None = None,
     trigger_ci_run_fn: Callable[[], dict[str, Any]] | None = None,
     auto_resume_fn: Callable[[], dict[str, Any]] | None = None,
+    spawn_fix_worker_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    worker_tail_fn: Callable[[str], str] | None = None,
+    max_spawns_per_run: int = DEFAULT_MAX_SPAWNS_PER_RUN,
+    remediation_cooldown_hours: float = DEFAULT_REMEDIATION_COOLDOWN_HOURS,
     overlord_live: bool | None = None,
     overlord_handoff: Path | None = None,
     overlord_state_path: Path | None = None,
@@ -1469,6 +2743,17 @@ def run_watchdog(
                         "homebase_heavy_waiting": hb_queue["heavy_waiting"], "homebase_running": hb_queue["running"]},
         })
 
+    if missing_cloud_active:
+        findings.append({
+            "code": "missing_cloud_media",
+            "severity": "degraded",
+            "summary": (
+                f"{len(missing_cloud_active)} active cloud project(s) have 0 media files on ops-cno-worker: "
+                + ", ".join(missing_cloud_active[:6])
+            ),
+            "details": {"slugs": missing_cloud_active, "missing_cloud_media": missing_cloud_active},
+        })
+
     if stale_daemons:
         findings.append({
             "code": "stale_ci_daemon",
@@ -1530,10 +2815,18 @@ def run_watchdog(
         if manifest_path.is_file():
             manifest_mtime = manifest_path.stat().st_mtime
 
+    active_stage_c_slugs: set[str] = set()
+    with contextlib.suppress(sqlite3.Error):
+        for r in conn.execute("SELECT DISTINCT project_slug FROM ci_runs WHERE status = 'running' AND LOWER(stage) = 'c'"):
+            sl = str(r[0] or "").strip().lower()
+            if sl:
+                active_stage_c_slugs.add(sl)
+
     for j in simq_jobs:
         if str(j.get("state") or "").lower() != "running":
             continue
-        is_heavy = bool(j.get("heavy") or j.get("is_heavy") or "cno" in str(j.get("command") or j.get("label") or "").lower())
+        raw_job_text = " ".join(str(j.get(k) or "") for k in ("command", "cmd", "label", "project"))
+        is_heavy = bool(j.get("heavy") or j.get("is_heavy") or "cno" in raw_job_text.lower())
         if not is_heavy:
             continue
         elapsed_s = j.get("elapsed_s")
@@ -1550,12 +2843,23 @@ def run_watchdog(
                 older_cno = True
             elif started_dt is not None and manifest_mtime is not None and started_dt.timestamp() < (manifest_mtime - 60.0):
                 older_cno = True
+            job_proj = str(j.get("project") or "").strip().lower()
+            is_stage_c = bool(
+                str(j.get("stage") or "").strip().lower() == "c"
+                or _STAGE_C_JOB_RE.search(raw_job_text)
+                or (job_proj and job_proj in active_stage_c_slugs)
+                or any(sl in raw_job_text.lower() for sl in active_stage_c_slugs)
+            )
+            # Do not falsely flag a healthy Stage C full-album mix running on the current cno SHA.
+            if is_stage_c and not older_cno and elapsed_min <= DEFAULT_SIMQ_STAGE_C_MAX_MIN:
+                continue
             stale_simq.append({
                 "id": j.get("id"),
                 "host": j.get("host") or local_host,
                 "label": str(j.get("label") or j.get("command") or "")[:90],
                 "elapsed_min": round(elapsed_min, 1),
                 "older_cno": older_cno,
+                "is_stage_c": is_stage_c,
                 "cno_sha": job_cno_sha,
             })
 
@@ -1641,12 +2945,34 @@ def run_watchdog(
                     },
                 })
 
+    # 3b. Active worker, spec, tmux tail & running command introspection (#8826)
+    worker_introspection = introspect_active_workers(
+        conn, active_work=aw, local_host=local_host, now_dt=now, tail_fn=worker_tail_fn,
+    )
+    if worker_introspection["anomalies"]:
+        an_brief = "; ".join(a["detail"][:120] for a in worker_introspection["anomalies"][:4])
+        findings.append({
+            "code": "worker_spec_anomaly",
+            "severity": "degraded",
+            "summary": f"{len(worker_introspection['anomalies'])} active worker spec/loop anomaly(s): {an_brief}",
+            "details": {
+                "anomalies": worker_introspection["anomalies"][:10],
+                "workers": [w for w in worker_introspection["workers"] if w.get("flags")][:10],
+            },
+        })
+
     # 4. Safe deterministic auto-remediations (--act)
+    inline_resolved_codes: set[str] = set()
+    planned_spawns: list[dict[str, Any]] = []
+    skipped_spawns: list[dict[str, Any]] = []
     if act:
         if stale_daemons:
             pids = [int(d["pid"]) for d in stale_daemons]
             if restart_ci_fn is not None:
-                actions.append({"action": "restart_stale_ci_daemon", **restart_ci_fn(pids)})
+                rres = restart_ci_fn(pids)
+                actions.append({"action": "restart_stale_ci_daemon", **rres})
+                if rres.get("killed_pids") or rres.get("respawned") or rres.get("ok"):
+                    inline_resolved_codes.add("stale_ci_daemon")
             else:
                 killed = _terminate_ci_daemon_pids(pids)
                 reaped_uids: list[str] = []
@@ -1671,6 +2997,8 @@ def run_watchdog(
                     "reaped_runs": reaped_uids,
                     "respawned": spawned,
                 })
+                if killed or spawned:
+                    inline_resolved_codes.add("stale_ci_daemon")
 
         if hb_disk_gb is not None and hb_disk_gb < DEFAULT_HOMEBASE_MIN_DISK_GB and (reclaim_fn is not None or local_host.lower() == "homebase"):
             rec_res = reclaim_fn() if reclaim_fn is not None else disk_hygiene.reclaim_disk(dry_run=False)
@@ -1680,20 +3008,30 @@ def run_watchdog(
                 "free_gb_before": rec_res.get("free_gb_before"),
                 "free_gb_after": rec_res.get("free_gb_after"),
             })
+            if float(rec_res.get("freed_gb") or 0.0) > 0.0 or float(rec_res.get("free_gb_after") or 0.0) >= DEFAULT_HOMEBASE_MIN_DISK_GB:
+                inline_resolved_codes.add("homebase_low_disk")
 
         if ops_lags and not ops_raw.get("manifest_current") and not arm64_active and (drift_min or 0.0) > DEFAULT_CNO_DRIFT_MIN:
             if trigger_ops_sync_fn is not None:
-                actions.append({"action": "trigger_ops_cno_sync", **trigger_ops_sync_fn()})
+                sres = trigger_ops_sync_fn()
+                actions.append({"action": "trigger_ops_cno_sync", **sres})
+                if sres.get("returncode") == 0 or sres.get("ok"):
+                    inline_resolved_codes.add("cno_drift")
             else:
                 ar = shutil.which("audio-route") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "audio-route")
                 if os.path.exists(ar):
                     with contextlib.suppress(OSError, subprocess.SubprocessError):
                         r = subprocess.run([ar, "ensure-cno", "--target", "ops", "--json"], capture_output=True, text=True, timeout=30)
                         actions.append({"action": "trigger_ops_cno_sync", "returncode": r.returncode})
+                        if r.returncode == 0:
+                            inline_resolved_codes.add("cno_drift")
 
         if ops_idle_flagged and ops_runner.get("ready") and stale_ci_projects and not live_ci_procs and not stale_daemons:
             if trigger_ci_run_fn is not None:
-                actions.append({"action": "trigger_ci_run", **trigger_ci_run_fn()})
+                cres = trigger_ci_run_fn()
+                actions.append({"action": "trigger_ci_run", **cres})
+                if cres.get("spawned") or cres.get("ok"):
+                    inline_resolved_codes.add("ops_idle_with_work")
             else:
                 board_bin = shutil.which("board") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board")
                 with contextlib.suppress(OSError):
@@ -1703,6 +3041,7 @@ def run_watchdog(
                         start_new_session=True,
                     )
                     actions.append({"action": "trigger_ci_run", "spawned": True})
+                    inline_resolved_codes.add("ops_idle_with_work")
 
         if auto_resume_fn is not None:
             with contextlib.suppress(Exception):
@@ -1714,6 +3053,45 @@ def run_watchdog(
                         "count": len(resumed_list),
                         "workers": [f"{r.get('worker')}@{r.get('host')}" for r in resumed_list[:10]],
                     })
+
+        # 4b. Deterministic fix-worker auto-spawning for unresolved degraded findings (#358)
+        if findings:
+            planned_spawns, skipped_spawns = plan_remediation_spawns(
+                findings,
+                conn=conn,
+                active_work=aw,
+                local_host=local_host,
+                now_dt=now,
+                inline_resolved_codes=inline_resolved_codes,
+                cooldown_hours=remediation_cooldown_hours,
+                max_spawns=max_spawns_per_run,
+                continuo_dir=continuo_dir,
+                worker_introspection=worker_introspection,
+            )
+            db_file = _conn_db_path(conn)
+            spawner = spawn_fix_worker_fn or (lambda sp: _default_spawn_fix_worker(sp, db_path=db_file))
+            for spec in planned_spawns:
+                try:
+                    sres = spawner(spec) or {}
+                except Exception as exc:
+                    sres = {"spawned": False, "host": spec.get("host") or "", "error": str(exc)[:240]}
+                spawned_ok = bool(sres.get("spawned") if "spawned" in sres else sres.get("ok", False))
+                act_entry: dict[str, Any] = {
+                    "action": "spawn_fix_worker",
+                    "key": spec["key"],
+                    "worker": spec["worker"],
+                    "host": str(sres.get("host") or spec.get("resolved_host") or spec.get("host") or ""),
+                    "finding_codes": list(spec.get("finding_codes") or []),
+                    "spawned": spawned_ok,
+                    "error": str(sres.get("error") or ""),
+                }
+                if spec.get("order_id") is not None:
+                    act_entry["order_id"] = int(spec["order_id"])
+                if sres.get("session"):
+                    act_entry["session"] = str(sres["session"])
+                if sres.get("tool"):
+                    act_entry["tool"] = str(sres["tool"])
+                actions.append(act_entry)
 
     # Overall status
     max_sev = max((_SEV_RANK.get(f["severity"], 0) for f in findings), default=0)
@@ -1727,7 +3105,10 @@ def run_watchdog(
     if act and post_alert_fn is not None:
         codes = ", ".join(sorted({f["code"] for f in findings}))[:80]
         title = f"Hourly fleet {status}" + (f": {codes}" if codes else " - all clear")
-        body = format_alert_body(status, findings, actions, ci_metrics, order_metrics, hb_disk_gb, ops_cpu, fleet_rows=fleet_rows)
+        body = format_alert_body(
+            status, findings, actions, ci_metrics, order_metrics, hb_disk_gb, ops_cpu,
+            fleet_rows=fleet_rows, worker_introspection=worker_introspection,
+        )
         alert_post_id = post_alert_fn(title, body)
 
     run_uid = f"wd-{local_host}-{uuid.uuid4().hex[:10]}"
@@ -1751,6 +3132,21 @@ def run_watchdog(
         "disk": {"homebase_free_gb": hb_disk_gb},
         "cno": {"origin_sha": origin_sha[:7], "homebase_sha": hb_sha[:7], "ops_sha": ops_sha[:7], "drift_min": drift_min},
         "overlord": overlord_health,
+        "worker_introspection": worker_introspection,
+        "remediation_spawns": {
+            "planned": [
+                {
+                    "key": s["key"],
+                    "worker": s["worker"],
+                    "host": s["host"],
+                    "resolved_host": s.get("resolved_host", ""),
+                    "finding_codes": s["finding_codes"],
+                    "order_id": s.get("order_id"),
+                }
+                for s in planned_spawns
+            ],
+            "skipped": skipped_spawns,
+        },
         "alert_fingerprint": fp,
         "alert_deduped": alert_deduped,
     }
@@ -1833,6 +3229,7 @@ def format_alert_body(
     hb_disk_gb: float | None,
     ops_cpu: Any,
     fleet_rows: list[dict[str, Any]] | None = None,
+    worker_introspection: dict[str, Any] | None = None,
 ) -> str:
     lines = [f"@overlord Hourly fleet watchdog: **{status}** ({len(findings)} finding(s))"]
     if fleet_rows:
@@ -1840,8 +3237,30 @@ def format_alert_body(
     for f in findings:
         lines.append(f"- **[{f['severity'].upper()}] `{f['code']}`**: {f['summary']}")
     if actions:
+        spawned_workers = [a for a in actions if a.get("action") == "spawn_fix_worker" and a.get("spawned")]
+        failed_spawns = [a for a in actions if a.get("action") == "spawn_fix_worker" and not a.get("spawned")]
+        if spawned_workers:
+            w_bits = []
+            for a in spawned_workers:
+                w = str(a.get("worker") or "?")
+                h = str(a.get("host") or "").strip()
+                codes = ",".join(str(c) for c in (a.get("finding_codes") or []))
+                oid = a.get("order_id")
+                lbl = f"`{w}`" + (f"@{h}" if h else "") + (f" (order #{oid})" if oid is not None else "") + (f" [{codes}]" if codes else "")
+                w_bits.append(lbl)
+            lines.append("- **Fix workers spawned**: " + ", ".join(w_bits))
+        if failed_spawns:
+            e_bits = [
+                f"`{a.get('worker') or '?'}` ({str(a.get('error') or 'failed')[:80]})"
+                for a in failed_spawns
+            ]
+            lines.append("- **Fix worker spawn errors**: " + ", ".join(e_bits))
         act_bits = ", ".join(str(a.get("action") or "?") for a in actions)
         lines.append(f"- **Auto-remediations run**: {act_bits}")
+    if status != "ok" and worker_introspection:
+        brief = format_worker_introspection_brief(worker_introspection)
+        if brief:
+            lines.append("- **Active worker & command introspection**:\n" + brief)
     stat_bits = []
     if ci_metrics.get("median_s") is not None:
         stat_bits.append(f"CI Stage A med={ci_metrics['median_s']}s p95={ci_metrics['p95_s']}s ({ci_metrics['median_rtf']}× RT)")

@@ -7151,6 +7151,7 @@ def test_watchdog(_wd_tmp_s):
             post_alert_fn=lambda t, b: (_deg_alerts.append((t, b)), 777)[1],
             restart_ci_fn=lambda pids: (_restarted.append(pids), {"killed_pids": pids, "respawned": True})[1],
             trigger_ops_sync_fn=lambda: (_synced_ops.append(True), {"returncode": 0})[1],
+            spawn_fix_worker_fn=lambda sp: {"spawned": True, "host": sp.get("resolved_host") or sp.get("host") or "homebase", "error": ""},
         )
         _res_deg = _wd29.run_watchdog(_wc, **_deg_kwargs)
         _deg_codes = {f["code"] for f in _res_deg["findings"]}
@@ -7208,6 +7209,7 @@ def test_watchdog(_wd_tmp_s):
                 active_work=aw, disk_free_gb_override=42.0, ci_procs=[],
                 origin_commit_ts_override=(when - _td29(minutes=5)).timestamp(), act=True, record=False,
                 post_alert_fn=lambda t, b: (posts.append((t, b)), 500 + len(posts))[1],
+                spawn_fix_worker_fn=lambda sp: {"spawned": True, "host": sp.get("resolved_host") or sp.get("host") or "homebase", "error": ""},
             )
 
         _wc.execute("DELETE FROM orders WHERE status IN ('open','running')")
@@ -7255,6 +7257,406 @@ def test_watchdog(_wd_tmp_s):
             not [f for f in _r4["findings"] if f["code"] == "ops_underutilized"]
             and len([f for f in _r5["findings"] if f["code"] == "ops_underutilized"]) == 1,
             json.dumps([_r4["findings"], _r5["findings"]]),
+        )
+
+    # (c4) Deterministic fix-worker auto-spawning (#358) — bidirectional
+    _as_db = _wd_tmp / "autospawn-watchdog.db"
+    _as_env = {**_wd_env, "BOARD_DB": str(_as_db)}
+    run(_as_env, "watchdog", "--json")  # initialize board schema
+    with contextlib.closing(sqlite3.connect(str(_as_db))) as _ac:
+        _ac.row_factory = sqlite3.Row
+        _mci29.ensure_ci_schema(_ac)
+        _wd29.ensure_watchdog_schema(_ac)
+        _ac_cols = {r[1] for r in _ac.execute("PRAGMA table_info(ci_runs)").fetchall()}
+        if "profile_json" not in _ac_cols:
+            _ac.execute("ALTER TABLE ci_runs ADD COLUMN profile_json TEXT NOT NULL DEFAULT '{}'")
+        _ac.execute("DELETE FROM watchdog_runs")
+        _ac.execute(
+            """INSERT OR REPLACE INTO ci_projects (slug, name, status, stage, stage_a_from_s, stage_a_to_s, last_cno_sha, last_status, updated_at)
+               VALUES ('demo-guitar', 'Demo Guitar', 'active', 'a', 30.0, 60.0, 'abcdef1', 'pass', '2026-12-28T23:00:00Z')"""
+        )
+        _ac.execute(
+            """INSERT OR REPLACE INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, runner_host, started_at, finished_at, updated_at, profile_json)
+               VALUES ('ci-as-old', 'demo-guitar', 'a', 'pass', 'tick', 'abcdef1', 'homebase',
+                       '2026-12-28T20:00:00Z', '2026-12-28T20:01:00Z', '2026-12-28T20:01:00Z',
+                       '{"wall_s": 60.0, "phases": {"mix_s": 40.0, "render_s": 20.0}}'),
+                      ('ci-as-slow', 'demo-guitar', 'a', 'pass', 'tick', 'abcdef1', 'homebase',
+                       '2026-12-28T22:50:00Z', '2026-12-28T22:55:00Z', '2026-12-28T22:55:00Z',
+                       '{"wall_s": 320.0, "phases": {"mix_s": 260.0, "render_s": 60.0}}')"""
+        )
+        _ac.commit()
+
+        _t0 = _dt29(2026, 12, 28, 23, 30, 0, tzinfo=_tz29.utc)
+        _base_hosts = [
+            {"host": "homebase", "disk_free_gb": 50.0, "host_load": {"cpu_busy_pct": 30.0, "headroom_pct": 70.0}},
+            {"host": "ops", "active_workers": 0, "host_load": {"cpu_busy_pct": 10.0, "headroom_pct": 90.0, "os": "linux"}},
+        ]
+        _healthy_ops = {
+            "ops": {"runner_id": "ops-cno-worker", "reachable": True, "cno_sha": "abcdef1", "cpu_pct": 70, "active_proc": "cno mix", "manifest_current": True},
+            "jobs": {"running": [{"id": "j1"}], "queued": []},
+            "cloud_projects": [{"slug": "demo-guitar", "file_count": 10}],
+            "homebase": {"short_sha": "abcdef1"},
+        }
+
+        # 1) act=False spawns ZERO fix workers even on degraded findings
+        _noact_spawns: list[dict] = []
+        _res_noact = _wd29.run_watchdog(
+            _ac, local_host="homebase", now_dt=_t0,
+            cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1"},
+            active_work={"ops_worker": _healthy_ops, "hosts": _base_hosts, "workers": [], "simq": []},
+            disk_free_gb_override=50.0, ci_procs=[],
+            origin_commit_ts_override=(_t0 - _td29(minutes=5)).timestamp(),
+            act=False, record=False, overlord_live=True,
+            spawn_fix_worker_fn=lambda sp: (_noact_spawns.append(sp), {"spawned": True, "host": "ops", "error": ""})[1],
+        )
+        check(
+            "run_watchdog with act=False spawns zero fix workers on degraded findings",
+            _res_noact["status"] == "degraded" and _noact_spawns == [] and _res_noact["actions"] == [],
+            json.dumps({"spawns": _noact_spawns, "actions": _res_noact["actions"]}),
+        )
+
+        # 2) Combined ci_runtime_regression + ci_budget_exceeded spawns ONE wd-fix-ci-perf (not two!) and reports it in alert body
+        _ci_spawns: list[dict] = []
+        _ci_alerts: list[tuple[str, str]] = []
+        _res_ci1 = _wd29.run_watchdog(
+            _ac, local_host="homebase", now_dt=_t0,
+            cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1"},
+            active_work={"ops_worker": _healthy_ops, "hosts": _base_hosts, "workers": [], "simq": []},
+            disk_free_gb_override=50.0, ci_procs=[],
+            origin_commit_ts_override=(_t0 - _td29(minutes=5)).timestamp(),
+            act=True, record=True, overlord_live=True,
+            post_alert_fn=lambda t, b: (_ci_alerts.append((t, b)), 801)[1],
+            spawn_fix_worker_fn=lambda sp: (_ci_spawns.append(sp), {"spawned": True, "host": "ops", "tool": "claude", "error": ""})[1],
+        )
+        _ci_spawn_acts = [a for a in _res_ci1["actions"] if a.get("action") == "spawn_fix_worker"]
+        check(
+            "degraded ci_runtime_regression + ci_budget_exceeded spawns ONE combined wd-fix-ci-perf worker and reports it in alert text",
+            len(_ci_spawns) == 1
+            and len(_ci_spawn_acts) == 1
+            and _ci_spawn_acts[0]["key"] == "ci_perf"
+            and _ci_spawn_acts[0]["worker"] == "wd-fix-ci-perf"
+            and _ci_spawn_acts[0]["spawned"] is True
+            and _ci_spawn_acts[0]["error"] == ""
+            and set(_ci_spawn_acts[0]["finding_codes"]) == {"ci_runtime_regression", "ci_budget_exceeded"}
+            and _ci_spawns[0]["host"] == "auto"
+            and _ci_spawns[0]["worktree"].startswith("wd-fix-ci-perf-")
+            and "demo-guitar" in _ci_spawns[0]["prompt"]
+            and "mix" in _ci_spawns[0]["prompt"]
+            and len(_ci_alerts) == 1
+            and "wd-fix-ci-perf" in _ci_alerts[0][1],
+            json.dumps({"acts": _ci_spawn_acts, "alert": _ci_alerts[0][1] if _ci_alerts else ""}),
+        )
+
+        # 3) Cooldown: 1h later does NOT respawn ci_perf; >4h later (no live worker) DOES respawn
+        _cd_spawns_1h: list[dict] = []
+        _res_cd1 = _wd29.run_watchdog(
+            _ac, local_host="homebase", now_dt=_t0 + _td29(hours=1),
+            cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1"},
+            active_work={"ops_worker": _healthy_ops, "hosts": _base_hosts, "workers": [], "simq": []},
+            disk_free_gb_override=50.0, ci_procs=[],
+            origin_commit_ts_override=(_t0 + _td29(hours=1) - _td29(minutes=5)).timestamp(),
+            act=True, record=True, overlord_live=True,
+            spawn_fix_worker_fn=lambda sp: (_cd_spawns_1h.append(sp), {"spawned": True, "host": "ops", "error": ""})[1],
+        )
+        _cd_spawns_5h: list[dict] = []
+        _res_cd5 = _wd29.run_watchdog(
+            _ac, local_host="homebase", now_dt=_t0 + _td29(hours=4, minutes=5),
+            cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1"},
+            active_work={"ops_worker": _healthy_ops, "hosts": _base_hosts, "workers": [], "simq": []},
+            disk_free_gb_override=50.0, ci_procs=[],
+            origin_commit_ts_override=(_t0 + _td29(hours=4)).timestamp(),
+            act=True, record=True, overlord_live=True,
+            spawn_fix_worker_fn=lambda sp: (_cd_spawns_5h.append(sp), {"spawned": True, "host": "ops", "error": ""})[1],
+        )
+        _cd_skip_reasons = [s.get("skipped_reason") for s in _res_cd1["metrics"]["remediation_spawns"]["skipped"]]
+        check(
+            "remediation cooldown blocks respawn 1h later and allows respawn after >4h when no live worker exists",
+            _cd_spawns_1h == []
+            and "cooldown" in _cd_skip_reasons
+            and len(_cd_spawns_5h) == 1
+            and _cd_spawns_5h[0]["key"] == "ci_perf",
+            json.dumps({"1h": _cd_spawns_1h, "skip1h": _cd_skip_reasons, "5h": [s["key"] for s in _cd_spawns_5h]}),
+        )
+
+        # 4) Live worker dedup: active wd-fix-ci-perf or mix-perf blocks spawn; exited/parked allows spawn
+        _ac.execute("DELETE FROM watchdog_runs")
+        _ac.commit()
+        _dup_f = [
+            {"code": "ci_runtime_regression", "severity": "degraded", "summary": "slow", "details": {"regressions": [{"slug": "demo-guitar", "latest_s": 320, "prior_median_s": 60, "ratio": 5.3, "top_phase": "mix"}]}},
+            {"code": "ci_budget_exceeded", "severity": "degraded", "summary": "over budget", "details": {"over_budget": [{"slug": "demo-guitar", "wall_s": 320, "rtf": 10.6, "top_phase": "mix"}], "top_phase": "mix"}},
+        ]
+        _p_dup1, _s_dup1 = _wd29.plan_remediation_spawns(
+            _dup_f, conn=_ac, now_dt=_t0,
+            active_work={"hosts": _base_hosts, "workers": [{"session": "w-wd-fix-ci-perf", "state": "active", "host": "ops"}]},
+        )
+        _p_dup2, _s_dup2 = _wd29.plan_remediation_spawns(
+            _dup_f, conn=_ac, now_dt=_t0,
+            active_work={"hosts": _base_hosts, "workers": [{"session": "w-continuo-mix-perf-312", "state": "active", "host": "homebase"}]},
+        )
+        _p_dup3, _s_dup3 = _wd29.plan_remediation_spawns(
+            _dup_f, conn=_ac, now_dt=_t0,
+            active_work={"hosts": _base_hosts, "workers": [{"session": "w-wd-fix-ci-perf", "state": "exited", "parked": True, "host": "ops"}]},
+        )
+        check(
+            "active wd-fix-ci-perf or mix-perf worker suppresses duplicate spawn, while exited/parked worker allows fresh spawn",
+            _p_dup1 == [] and _s_dup1[0]["skipped_reason"] == "already_running"
+            and _p_dup2 == [] and _s_dup2[0]["skipped_reason"] == "already_running"
+            and len(_p_dup3) == 1 and _p_dup3[0]["worker"] == "wd-fix-ci-perf",
+            json.dumps({"s1": _s_dup1, "s2": _s_dup2, "p3": [x["worker"] for x in _p_dup3]}),
+        )
+
+        # 5) max_spawns_per_run cap enforced when >2 distinct degraded findings fire at once
+        _many_findings = [
+            {"code": "ci_runtime_regression", "severity": "degraded", "summary": "slow", "details": {}},
+            {"code": "missing_cloud_media", "severity": "degraded", "summary": "0 files", "details": {"slugs": ["demo-recital"]}},
+            {"code": "simq_stale_heavy", "severity": "degraded", "summary": "stale", "details": {"jobs": [{"id": 99, "elapsed_min": 90, "older_cno": True, "label": "cno mix demo"}]}},
+            {"code": "custom_broken_subsystem", "severity": "degraded", "summary": "broken", "details": {"x": 1}},
+        ]
+        _p_cap2, _s_cap2 = _wd29.plan_remediation_spawns(
+            _many_findings, conn=_ac, now_dt=_t0, active_work={"hosts": _base_hosts, "workers": []}, max_spawns=2,
+        )
+        _p_cap5, _s_cap5 = _wd29.plan_remediation_spawns(
+            _many_findings, conn=_ac, now_dt=_t0, active_work={"hosts": _base_hosts, "workers": []}, max_spawns=5,
+        )
+        check(
+            "max_spawns_per_run caps spawns to 2 when >2 degraded findings fire and records skipped reasons (raising cap allows all)",
+            len(_p_cap2) == 2
+            and sum(1 for s in _s_cap2 if s["skipped_reason"] == "max_spawns_per_run") == 2
+            and len(_p_cap5) == 4
+            and any(p["worker"] == "wd-fix-custom-broken-subsystem" for p in _p_cap5)
+            and any(p["worker"] == "wd-fix-cloud-media" for p in _p_cap5),
+            json.dumps({"cap2": [p["key"] for p in _p_cap2], "s2": _s_cap2, "cap5": [p["key"] for p in _p_cap5]}),
+        )
+
+        # 6) Healthy Stage C full-album mix on current cno SHA is NOT flagged/spawned, while older_cno simq job IS
+        _ac.execute(
+            """INSERT OR REPLACE INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, runner_host, started_at, finished_at, updated_at)
+               VALUES ('ci-stagec-run', 'laurens-cd', 'c', 'running', 'tick', 'abcdef1', 'homebase',
+                       '2026-12-28T20:00:00Z', '', '2026-12-28T20:00:00Z')"""
+        )
+        _ac.commit()
+        _res_stagec_ok = _wd29.run_watchdog(
+            _ac, local_host="homebase", now_dt=_t0,
+            cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1"},
+            active_work={
+                "ops_worker": _healthy_ops,
+                "hosts": _base_hosts,
+                "workers": [],
+                "simq": [{"id": 5221, "state": "running", "heavy": True, "elapsed_s": 237 * 60, "cno_sha": "abcdef1", "label": "cno mix /Users/bkazez/.cache/board-mix-ci/repos/laurens-cd"}],
+            },
+            disk_free_gb_override=50.0, ci_procs=[],
+            origin_commit_ts_override=(_t0 - _td29(minutes=5)).timestamp(),
+            act=True, record=False, overlord_live=True,
+            spawn_fix_worker_fn=lambda sp: {"spawned": True, "host": sp["host"], "error": ""},
+        )
+        _res_stagec_old = _wd29.run_watchdog(
+            _ac, local_host="homebase", now_dt=_t0,
+            cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1"},
+            active_work={
+                "ops_worker": _healthy_ops,
+                "hosts": _base_hosts,
+                "workers": [],
+                "simq": [{"id": 5222, "state": "running", "heavy": True, "elapsed_s": 90 * 60, "cno_sha": "0000000", "label": "cno mix /Users/bkazez/.cache/board-mix-ci/repos/laurens-cd"}],
+            },
+            disk_free_gb_override=50.0, ci_procs=[],
+            origin_commit_ts_override=(_t0 - _td29(minutes=5)).timestamp(),
+            act=True, record=False, overlord_live=True,
+            max_spawns_per_run=5,
+            spawn_fix_worker_fn=lambda sp: {"spawned": True, "host": sp["host"], "error": ""},
+        )
+        check(
+            "healthy Stage C full-album mix on current cno SHA is not flagged as simq_stale_heavy, while older_cno heavy job spawns wd-fix-stale-simq",
+            not any(f["code"] == "simq_stale_heavy" for f in _res_stagec_ok["findings"])
+            and any(f["code"] == "simq_stale_heavy" for f in _res_stagec_old["findings"])
+            and any(a.get("worker") == "wd-fix-stale-simq" and a.get("spawned") for a in _res_stagec_old["actions"]),
+            json.dumps({"ok_codes": [f["code"] for f in _res_stagec_ok["findings"]], "old_acts": _res_stagec_old["actions"]}),
+        )
+
+        # 7) Daytime laptop guard + meta-order skip + homebase C++ worker cap (bidirectional)
+        _ac.execute("DELETE FROM orders")
+        _ac.execute(
+            """INSERT INTO orders (id, uid, title, ben_words, deliverable, status, worker, host, room, sort_order, created_at, updated_at)
+               VALUES (57, 'hb-o57', 'Continuo background ticket sweeper', 'sweep', 'meta sweep', 'open', '', 'homebase', 'continuo', 1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'),
+                      (202, 'hb-o202', 'Nessie archive', 'archive', 'archive', 'open', '', 'homebase', 'agent-ops', 2, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'),
+                      (310, 'hb-o310', 'Upstream cno latency fix', 'fix latency', 'cno latency fix', 'open', '', 'homebase', 'continuo', 5, '2026-12-28T18:00:00Z', '2026-12-28T18:00:00Z')"""
+        )
+        _ac.commit()
+        _stalled_f = [{"code": "orders_stalled", "severity": "degraded", "summary": "stalled", "details": {"stalled": [{"id": 57, "status": "open", "idle_hours": 24.0}, {"id": 310, "status": "open", "idle_hours": 5.5}]}}]
+        _daytime_laptop_hosts = [
+            {"host": "homebase", "host_load": {"at_cap": True, "cpu_busy_pct": 95.0}},
+            {"host": "Beethovens-MacBook-Pro", "active_workers": 0, "host_load": {"on_battery": False, "not_charging": False, "local_hour": 14, "at_cap": False, "headroom_pct": 85.0, "cpu_busy_pct": 5.0}},
+        ]
+        _overnight_laptop_hosts = [
+            {"host": "homebase", "host_load": {"at_cap": True, "cpu_busy_pct": 95.0}},
+            {"host": "Beethovens-MacBook-Pro", "active_workers": 0, "host_load": {"on_battery": False, "not_charging": False, "local_hour": 2, "at_cap": False, "headroom_pct": 85.0, "cpu_busy_pct": 5.0}},
+        ]
+        _p_day, _s_day = _wd29.plan_remediation_spawns(_stalled_f, conn=_ac, now_dt=_t0, active_work={"hosts": _daytime_laptop_hosts, "workers": []})
+        _p_night, _s_night = _wd29.plan_remediation_spawns(_stalled_f, conn=_ac, now_dt=_t0, active_work={"hosts": _overnight_laptop_hosts, "workers": []})
+        check(
+            "daytime laptop guard blocks Beethovens-MacBook-Pro during 07:00-22:00 local and allows overnight AC dispatch while skipping meta-orders #57/#202",
+            _p_day == []
+            and any(s["skipped_reason"] == "daytime_laptop_blocked" for s in _s_day)
+            and len(_p_night) == 1
+            and _p_night[0]["order_id"] == 310
+            and _p_night[0]["host"] == "Beethovens-MacBook-Pro",
+            json.dumps({"p_day": _p_day, "s_day": _s_day, "p_night": _p_night}),
+        )
+
+        # 8) Homebase C++ worker cap (<=3) blocks homebase C++ spawn when ops unavailable, but routes to ops when ops ready; protected worker refused
+        _three_cpp = [
+            {"session": f"w-cno-{i}", "host": "homebase", "state": "active", "cwd": f"/Users/bkazez/Projects/continuo-wt{i}"}
+            for i in range(3)
+        ]
+        _hb_only = [{"host": "homebase", "disk_free_gb": 50.0, "host_load": {"cpu_busy_pct": 25.0, "headroom_pct": 75.0}}]
+        _p_cpp_blk, _s_cpp_blk = _wd29.plan_remediation_spawns(
+            _dup_f, conn=_ac, now_dt=_t0, active_work={"hosts": _hb_only, "workers": _three_cpp}, cpp_cap=3,
+        )
+        _p_cpp_ops, _s_cpp_ops = _wd29.plan_remediation_spawns(
+            _dup_f, conn=_ac, now_dt=_t0, active_work={"hosts": _base_hosts, "workers": _three_cpp}, cpp_cap=3,
+        )
+        _prot_res = _wd29._default_spawn_fix_worker({"worker": "w-nessie-archive", "dir": "~/Projects", "host": "homebase"})
+        check(
+            "homebase C++ cap blocks 4th continuo worker on homebase, routes to ops when ops has headroom, and refuses protected w-nessie-archive",
+            _p_cpp_blk == []
+            and any(s["skipped_reason"] == "cpp_worker_cap" for s in _s_cpp_blk)
+            and len(_p_cpp_ops) == 1
+            and _p_cpp_ops[0]["host"] == "auto"
+            and _p_cpp_ops[0]["resolved_host"] == "ops"
+            and _p_cpp_ops[0]["tool"] == ""
+            and _prot_res["spawned"] is False
+            and "protected" in _prot_res["error"],
+            json.dumps({"s_blk": _s_cpp_blk, "p_ops": _p_cpp_ops, "prot": _prot_res}),
+        )
+
+        # 9) Healthy ok run with act=True spawns ZERO fix workers
+        _ac.execute("DELETE FROM ci_runs")
+        _ac.execute("DELETE FROM orders")
+        _ac.execute(
+            """INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, runner_host, started_at, finished_at, updated_at, profile_json)
+               VALUES ('ci-as-fast', 'demo-guitar', 'a', 'pass', 'tick', 'abcdef1', 'ops-cno-worker',
+                       '2026-12-28T23:10:00Z', '2026-12-28T23:10:25Z', '2026-12-28T23:10:25Z',
+                       '{"wall_s": 25.0, "phases": {"mix_s": 15.0, "render_s": 10.0}}')"""
+        )
+        _ac.commit()
+        _ok_spawns: list[dict] = []
+        _res_as_ok = _wd29.run_watchdog(
+            _ac, local_host="homebase", now_dt=_t0,
+            cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1"},
+            active_work={"ops_worker": _healthy_ops, "hosts": _base_hosts, "workers": [], "simq": []},
+            disk_free_gb_override=50.0, ci_procs=[],
+            origin_commit_ts_override=(_t0 - _td29(minutes=5)).timestamp(),
+            act=True, record=False, overlord_live=True,
+            spawn_fix_worker_fn=lambda sp: (_ok_spawns.append(sp), {"spawned": True, "host": "ops", "error": ""})[1],
+        )
+        check(
+            "healthy ok watchdog run under act=True spawns zero fix workers",
+            _res_as_ok["status"] == "ok" and _ok_spawns == [] and _res_as_ok["actions"] == [],
+            json.dumps({"status": _res_as_ok["status"], "spawns": _ok_spawns, "actions": _res_as_ok["actions"]}),
+        )
+
+        # 10) Active worker, order spec, tmux tail & running simq/ops command introspection (#8826) — bidirectional
+        _ac.execute("DELETE FROM watchdog_runs")
+        _ac.execute("DELETE FROM orders")
+        _ac.execute(
+            """INSERT INTO orders (id, uid, title, ben_words, deliverable, verify_cmd, status, worker, host, room, created_at, updated_at)
+               VALUES (240, 'hb-o240', 'Automixer 25x speedup', 'ship 25x speedup',
+                       'Ship 25x speedup and run full-album benchmark mixes across all projects',
+                       'cno mix --benchmark-all', 'running', 'w-speedup-240', 'homebase', 'continuo-mix',
+                       '2026-12-28T22:00:00Z', '2026-12-28T23:20:00Z'),
+                      (301, 'hb-o301', 'Small parser fix', 'fix parser',
+                       'Fix parser edge case and add unit test',
+                       'pytest tests/test_parser.py', 'running', 'w-clean-301', 'homebase', 'agent-ops',
+                       '2026-12-28T22:30:00Z', '2026-12-28T23:25:00Z')"""
+        )
+        _ac.commit()
+        _intro_spawns: list[dict] = []
+        _intro_alerts: list[tuple[str, str]] = []
+        _res_intro_bad = _wd29.run_watchdog(
+            _ac, local_host="homebase", now_dt=_t0,
+            cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1"},
+            active_work={
+                "ops_worker": _healthy_ops,
+                "hosts": _base_hosts,
+                "workers": [
+                    {
+                        "session": "w-speedup-240",
+                        "host": "homebase",
+                        "state": "active",
+                        "order_id": 240,
+                        "tail": "waiting for simq slot...\nError: retrying cno mix benchmark\nwaiting for simq slot...\ncommand not found: cno-bench",
+                    },
+                    {
+                        "session": "w-nessie-archive",
+                        "host": "homebase",
+                        "state": "active",
+                        "order_id": 202,
+                        "tail": "retrying\nretrying\nretrying\ncommand not found",
+                    },
+                ],
+                "subagents": [{"short_id": "sa99", "host": "homebase", "state": "running", "role": "Mix Profiler"}],
+                "simq": [{"id": 888, "state": "running", "heavy": True, "elapsed_s": 600, "host": "homebase", "command": "cno mix full-album benchmark"}],
+            },
+            disk_free_gb_override=50.0, ci_procs=[],
+            origin_commit_ts_override=(_t0 - _td29(minutes=5)).timestamp(),
+            act=True, record=False, overlord_live=True,
+            post_alert_fn=lambda t, b: (_intro_alerts.append((t, b)), 802)[1],
+            spawn_fix_worker_fn=lambda sp: (_intro_spawns.append(sp), {"spawned": True, "host": "ops", "error": ""})[1],
+        )
+        _wi_bad = _res_intro_bad["metrics"]["worker_introspection"]
+        _wi_kinds = {a["kind"] for a in _wi_bad["anomalies"]}
+        _wi_workers_flagged = {a["worker"] for a in _wi_bad["anomalies"]}
+        _wi_prompt = _intro_spawns[0]["prompt"] if _intro_spawns else ""
+        _wi_alert = _intro_alerts[0][1] if _intro_alerts else ""
+        check(
+            "watchdog introspects active workers/tails/specs/simq/ops commands, surfaces heavy_queue_spec/heavy_loop/broken_spec, briefs fix worker & alert, and spares w-nessie-archive (#8826)",
+            _wi_kinds == {"heavy_queue_spec", "heavy_loop", "broken_spec"}
+            and _wi_workers_flagged == {"w-speedup-240"}
+            and any(f["code"] == "worker_spec_anomaly" for f in _res_intro_bad["findings"])
+            and len(_intro_spawns) == 1
+            and _intro_spawns[0]["worker"] == "wd-fix-worker-spec"
+            and "full-album benchmark mixes" in _wi_prompt
+            and "command not found: cno-bench" in _wi_prompt
+            and "cno mix full-album benchmark" in _wi_prompt
+            and "Mix Profiler" in _wi_prompt
+            and "Active worker & command introspection" in _wi_alert
+            and "w-speedup-240" in _wi_alert,
+            json.dumps({"kinds": sorted(_wi_kinds), "flagged": sorted(_wi_workers_flagged), "spawns": [s["worker"] for s in _intro_spawns]}),
+        )
+
+        # Clean worker + clean tail -> zero anomalies, status ok, zero spawns, no introspection noise on healthy alert
+        _clean_spawns: list[dict] = []
+        _clean_alerts: list[tuple[str, str]] = []
+        _res_intro_ok = _wd29.run_watchdog(
+            _ac, local_host="homebase", now_dt=_t0,
+            cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1"},
+            active_work={
+                "ops_worker": _healthy_ops,
+                "hosts": _base_hosts,
+                "workers": [
+                    {
+                        "session": "w-clean-301",
+                        "host": "homebase",
+                        "state": "active",
+                        "order_id": 301,
+                        "tail": "Running pytest tests/test_parser.py\n12 passed in 0.4s",
+                    },
+                ],
+                "subagents": [],
+                "simq": [],
+            },
+            disk_free_gb_override=50.0, ci_procs=[],
+            origin_commit_ts_override=(_t0 - _td29(minutes=5)).timestamp(),
+            act=True, record=False, overlord_live=True,
+            post_alert_fn=lambda t, b: (_clean_alerts.append((t, b)), 803)[1],
+            spawn_fix_worker_fn=lambda sp: (_clean_spawns.append(sp), {"spawned": True, "host": "ops", "error": ""})[1],
+        )
+        check(
+            "clean active worker with normal spec & tail triggers zero worker_spec_anomaly findings, zero spawns, and stays ok (#8826)",
+            _res_intro_ok["status"] == "ok"
+            and _res_intro_ok["metrics"]["worker_introspection"]["anomalies"] == []
+            and _clean_spawns == []
+            and "Active worker & command introspection" not in (_clean_alerts[0][1] if _clean_alerts else ""),
+            json.dumps({"status": _res_intro_ok["status"], "anomalies": _res_intro_ok["metrics"]["worker_introspection"]["anomalies"]}),
         )
 
     # (c3) collect_simq_snapshot falls back to SIMQ_DIR/jobs/*.json when simq CLI fails, filtering dead PIDs
