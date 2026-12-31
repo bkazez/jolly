@@ -14,7 +14,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import sqlite3
 import statistics
 import subprocess
@@ -539,28 +538,6 @@ def _descendant_pids(roots: set[int], procs: list[tuple[int, int, str]]) -> set[
     return descendants
 
 
-def _terminate_ci_daemon_pids(
-    pids: list[int],
-    *,
-    ps_fn: Callable[[], list[tuple[int, int, str]]] | None = None,
-    kill_fn: Callable[[int, int], None] | None = None,
-) -> list[int]:
-    """Terminate stale `board ci` daemon PIDs and their descendant simq/audio-route/cno children."""
-    roots = {int(p) for p in pids if int(p) > 1 and int(p) != os.getpid()}
-    if not roots:
-        return []
-    procs = (ps_fn or mix_ci._list_local_processes)()
-    descendants = _descendant_pids(roots, procs)
-    ordered = sorted(descendants) + sorted(roots)
-    killed: list[int] = []
-    killer = kill_fn or os.kill
-    for pid in ordered:
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            killer(pid, signal.SIGTERM)
-            killed.append(pid)
-    return killed
-
-
 def find_stale_ci_daemons(
     *,
     code_paths: list[Path] | None = None,
@@ -569,8 +546,9 @@ def find_stale_ci_daemons(
 ) -> list[dict[str, Any]]:
     """Detect idle `board ci run` / `board ci tick` processes started before code on disk changed.
 
-    One with a job running or queued is left out: a mix is written only when it ends, so a restart
-    loses all of it, and the run exits by itself afterwards.
+    One with a job running or queued is left out: a mix is written only when it ends, so stopping it
+    loses all of it, and the run exits by itself afterwards. The watchdog only reports these; whether
+    to stop one is the overlord's decision.
     """
     paths = code_paths or [
         Path(mix_ci.__file__).resolve(),
@@ -2600,7 +2578,6 @@ def run_watchdog(
     act: bool = False,
     record: bool = True,
     post_alert_fn: Callable[[str, str], int | None] | None = None,
-    restart_ci_fn: Callable[[list[int]], dict[str, Any]] | None = None,
     trigger_ops_sync_fn: Callable[[], dict[str, Any]] | None = None,
     trigger_ci_run_fn: Callable[[], dict[str, Any]] | None = None,
     auto_resume_fn: Callable[[], dict[str, Any]] | None = None,
@@ -3029,43 +3006,6 @@ def run_watchdog(
     planned_spawns: list[dict[str, Any]] = []
     skipped_spawns: list[dict[str, Any]] = []
     if act:
-        if stale_daemons:
-            pids = [int(d["pid"]) for d in stale_daemons]
-            if restart_ci_fn is not None:
-                rres = restart_ci_fn(pids)
-                actions.append({"action": "restart_stale_ci_daemon", **rres})
-                if rres.get("killed_pids") or rres.get("respawned") or rres.get("ok"):
-                    inline_resolved_codes.add("stale_ci_daemon")
-            else:
-                killed = _terminate_ci_daemon_pids(pids)
-                reaped_uids: list[str] = []
-                if killed:
-                    time.sleep(0.5)
-                    with contextlib.suppress(Exception):
-                        reap_res = mix_ci.reap_orphan_running_runs(conn, local_host=local_host)
-                        reaped_uids = list(reap_res.get("reaped") or [])
-                spawned = False
-                if killed and not ci_paused:
-                    board_bin = shutil.which("board") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board")
-                    with contextlib.suppress(OSError):
-                        subprocess.Popen(
-                            [board_bin, "ci", "run", "--changed"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True,
-                        )
-                        spawned = True
-                act_rec: dict[str, Any] = {
-                    "action": "restart_stale_ci_daemon",
-                    "killed_pids": killed,
-                    "reaped_runs": reaped_uids,
-                    "respawned": spawned,
-                }
-                if killed and ci_paused:
-                    act_rec["skipped_reason"] = "ci_paused"
-                actions.append(act_rec)
-                if killed or spawned:
-                    inline_resolved_codes.add("stale_ci_daemon")
-
         if hb_disk_gb is not None and hb_disk_gb < DEFAULT_HOMEBASE_MIN_DISK_GB and (reclaim_fn is not None or local_host.lower() == "homebase"):
             rec_res = reclaim_fn() if reclaim_fn is not None else disk_hygiene.reclaim_disk(dry_run=False)
             actions.append({

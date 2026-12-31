@@ -5771,23 +5771,15 @@ def test_overflow(atmp):
                       ops_6m["reaped"] == ["ci-sb-ops-7m"],
                       json.dumps(ops_6m))
 
-                # (4-wd-tree) _terminate_ci_daemon_pids kills stale daemon and descendant simq/audio-route children, never unrelated PIDs
                 import watchdog as _wd
-                wd_killed: list[tuple[int, int]] = []
                 wd_procs = [
                     (90902, 1, "python3 /Users/bkazez/bin/board ci run --changed"),
                     (92209, 90902, "python3 /Users/bkazez/bin/simq run -- cno mix /tmp/board-mix-ci/repos/foo@ci-foo-a-1/F.cno"),
                     (92210, 92209, "cno mix /tmp/board-mix-ci/repos/foo@ci-foo-a-1/F.cno"),
                     (44760, 44512, "python3 /Users/bkazez/bin/simq run -- cno mix /tmp/board-mix-ci/repos/hugo@ci-hugo-c-1/H.cno"),
                 ]
-                wd_res = _wd._terminate_ci_daemon_pids(
-                    [90902], ps_fn=lambda: wd_procs, kill_fn=lambda p, s: wd_killed.append((p, s)),
-                )
-                check("_terminate_ci_daemon_pids kills stale daemon and descendants only, sparing unrelated jobs",
-                      sorted(wd_res) == [90902, 92209, 92210] and 44760 not in wd_res and len(wd_killed) == 3,
-                      json.dumps({"res": wd_res, "killed": wd_killed}))
 
-                # (4-wd-live) a runner with a job running or queued is left to finish; one with none, beside somebody else's mix, is stale
+                # (4-wd-live) a runner with a job running or queued is not reported; one with none, beside somebody else's mix, is stale
                 wd_code = Path(_ci_tmp_str) / "wd-newer-code.py"
                 wd_code.write_text("")
                 wd_old = [{"pid": 90902, "started_ts": time.time() - 3600, "command": "python3 /Users/bkazez/bin/board ci run --changed"}]
@@ -5796,7 +5788,7 @@ def test_overflow(atmp):
                     name: [d["pid"] for d in _wd.find_stale_ci_daemons(code_paths=[wd_code], proc_list=wd_old, ps_fn=lambda rows=rows: rows)]
                     for name, rows in {"mixing": wd_procs, "on ops": wd_ops, "queued": [*wd_procs[:2], wd_procs[3]], "idle": [wd_procs[0], wd_procs[3]]}.items()
                 }
-                check("watchdog never restarts a CI runner with a job running or queued, and still restarts an idle one",
+                check("watchdog reports an idle outdated CI runner, and never one with a job running or queued",
                       wd_stale == {"mixing": [], "on ops": [], "queued": [], "idle": [90902]},
                       json.dumps(wd_stale))
 
@@ -7165,7 +7157,8 @@ def test_watchdog(_wd_tmp_s):
         _wc.commit()
 
         _deg_alerts: list[tuple[str, str]] = []
-        _restarted: list[list[int]] = []
+        _signalled: list[int] = []
+        _real_kill = os.kill
         _reclaimed: list[bool] = []
         _synced_ops: list[bool] = []
         _stale_proc_ts = _fp_file.stat().st_mtime - 3600.0
@@ -7200,11 +7193,14 @@ def test_watchdog(_wd_tmp_s):
             origin_commit_ts_override=(_now_wd - _td29(minutes=50)).timestamp(),
             act=True,
             post_alert_fn=lambda t, b: (_deg_alerts.append((t, b)), 777)[1],
-            restart_ci_fn=lambda pids: (_restarted.append(pids), {"killed_pids": pids, "respawned": True})[1],
             trigger_ops_sync_fn=lambda: (_synced_ops.append(True), {"returncode": 0})[1],
             spawn_fix_worker_fn=lambda sp: {"spawned": True, "host": sp.get("resolved_host") or sp.get("host") or "homebase", "error": ""},
         )
-        _res_deg = _wd29.run_watchdog(_wc, **_deg_kwargs)
+        os.kill = lambda pid, sig: _signalled.append(pid) if sig else _real_kill(pid, sig)
+        try:
+            _res_deg = _wd29.run_watchdog(_wc, **_deg_kwargs)
+        finally:
+            os.kill = _real_kill
         _deg_codes = {f["code"] for f in _res_deg["findings"]}
         _expected_codes = {
             "ci_runtime_regression", "ci_budget_exceeded", "orders_stalled",
@@ -7215,12 +7211,12 @@ def test_watchdog(_wd_tmp_s):
         _res_deg2 = _wd29.run_watchdog(_wc, **_deg_kwargs)
 
         check(
-            "run_watchdog detects all degraded conditions, runs safe remediations under --act, and folds findings into every hourly post (never deduped)",
+            "run_watchdog detects all degraded conditions, stops no process, runs safe remediations under --act, and folds findings into every hourly post (never deduped)",
             _res_deg["status"] == "degraded"
             and _expected_codes.issubset(_deg_codes)
             and _res_deg["metrics"]["ci"]["top_phase"] == "separate"
             and _res_deg["metrics"]["simq"]["stale_heavy"][0]["older_cno"] is True
-            and _restarted == [[54321], [54321]]
+            and _signalled == []
             and len(_reclaimed) == 2
             and len(_synced_ops) == 2
             and len(_deg_alerts) == 2
@@ -13754,7 +13750,7 @@ def test_zero_sec_dead_jobs_363(tmp):
               and mci.get_ci_pause_state(st_dir)["paused"] is False,
               json.dumps(r_new_sha))
 
-        # Watchdog respects Mix CI pause guard (both trigger_ci_run and restart_stale_ci_daemon respawn)
+        # Watchdog respects Mix CI pause guard (trigger_ci_run)
         wd_aw = {
             "ops_worker": {
                 "ops": {"reachable": True, "ready": True, "current": True, "cpu_pct": 0, "cno_sha": sha_c[:7], "cno_build": 4328, "active_proc": ""},
