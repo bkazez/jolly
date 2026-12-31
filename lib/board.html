@@ -3428,7 +3428,7 @@ button.act-row:hover { background: var(--hover); }
     min-width: 44px;
   }
   .msg-reply-btn { opacity: .38; }
-  .msg-foot { margin-top: 10px; }
+  .msg-foot { margin-top: 16px; }
   .msg-reply-bottom {
     opacity: 1;
     padding: 0 8px;
@@ -5943,11 +5943,11 @@ function syncLongMessages(root = $('msgs')) {
     const foot = li.querySelector('.msg-foot');
     if (!LIVE || !foot) continue;
     const last = li.querySelector('.att-list') || body;
-    const open = !body.classList.contains('is-clamped');
-    const h = (last === body ? 0 : last.getBoundingClientRect().bottom - body.getBoundingClientRect().top)
-      || (open ? body.getBoundingClientRect().height : body.scrollHeight);
+    const h = last === body
+      ? body.getBoundingClientRect().height
+      : last.getBoundingClientRect().bottom - body.getBoundingClientRect().top;
     if (h <= 0) continue;
-    const isLong = h >= LONG_MSG_PX && open;
+    const isLong = h >= LONG_MSG_PX;
     if (foot.hidden === isLong) foot.hidden = !isLong;
   }
 }

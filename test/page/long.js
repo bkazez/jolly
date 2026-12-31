@@ -226,8 +226,27 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
     // Mobile 390x844
     await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
     await pause(120);
+    // Long text folds under #327 (Read more) and hides bottom Reply until expanded; tall share cards keep bottom Reply visible.
+    const mobFolded = await inspectBottomReply(ids);
+    const mobFoldedMore = await page.evaluate(({ longId }) => {
+      const btn = document.querySelector(`#msgs [data-id="${longId}"] .msg-more`);
+      return btn ? btn.textContent.trim() : '';
+    }, ids);
+    check('mobile 390px: folded long message shows Read more and hides bottom Reply while tall share card keeps bottom Reply (#327, #6246)',
+      mobFolded.short.hidden && mobFolded.long.hidden && mobFoldedMore === 'Read more'
+      && (!mobFolded.share || (!mobFolded.share.hidden && mobFolded.share.h >= 44 && mobFolded.share.gapAbove >= 16)),
+      { mobFolded, mobFoldedMore });
+
+    // Expand folded medium/long posts via Read more, then verify bottom Reply on mobile and ResizeObserver hide on desktop.
+    await page.evaluate(({ medId, longId }) => {
+      for (const id of [medId, longId]) {
+        const btn = document.querySelector(`#msgs [data-id="${id}"] .msg-more`);
+        if (btn && btn.getAttribute('aria-expanded') === 'false') btn.click();
+      }
+    }, ids);
+    await pause(120);
     const mobReply = await inspectBottomReply(ids);
-    check('mobile 390px: short message hides bottom Reply; long message and share card show >=44px single-font-size bottom Reply with >=16px clearance and zero overflow (#6246)',
+    check('mobile 390px: short message hides bottom Reply; expanded long message and share card show >=44px single-font-size bottom Reply with >=16px clearance and zero overflow (#6246)',
       mobReply.short.hidden && mobReply.short.h === 0
       && !mobReply.long.hidden && mobReply.long.w >= 44 && mobReply.long.h >= 44
       && mobReply.long.fontSize === '16px' && mobReply.long.borderLeft === '0px'
@@ -258,6 +277,12 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
     await page.evaluate(() => { state.replyTo = null; state.replyCleared = false; renderReplyBanner(); document.getElementById('msg-input').blur(); });
     await page.setViewport({ width: 1280, height: 900, isMobile: false, hasTouch: false });
     await pause(150);
+    // Changing isMobile in Puppeteer reloads the page; expand the long post on desktop to test its bottom Reply.
+    await page.evaluate(({ longId }) => {
+      const btn = document.querySelector(`#msgs [data-id="${longId}"] .msg-more`);
+      if (btn && btn.getAttribute('aria-expanded') === 'false') btn.click();
+    }, ids);
+    await pause(120);
     const deskReply = await inspectBottomReply(ids);
     check('desktop 1280px: short & now-short medium messages hide bottom Reply; long message shows 14px bottom Reply with zero left border and clean alignment (#6246)',
       deskReply.short.hidden && deskReply.short.h === 0
