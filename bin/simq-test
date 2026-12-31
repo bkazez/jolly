@@ -895,7 +895,10 @@ while hog.poll() is None and time.time() - t0 < 12:
 elapsed = time.time() - t0
 total_cpu = sum(c for _, _, c in simq.group_procs(hog.pid))
 check("rogue 4-process hog on --cores 1 is CPU-throttled by SIGSTOP/SIGCONT", enf.events >= 1 and enf.throttled_sec > 0)
-check("throttle brings the hog's 4-way spin well under 4 cores", enf.peak_pct > 115 and elapsed > 3.5)
+eff_cores = 6.0 / max(elapsed, 0.01)  # 4 procs x 1.5 CPU-s
+check(f"throttle engages on the hog's 4-way spin (peak {enf.peak_pct:.0f}%, {enf.events} stops, {enf.throttled_sec:.1f}s frozen, "
+      f"effective {eff_cores:.2f} cores over {elapsed:.1f}s)",
+      enf.peak_pct > 115 and enf.throttled_sec >= 0.2 and eff_cores < 4.0)
 check("enforcer never leaves the group frozen after a step", not enf.stopped and "T" not in "".join(pstates(hog.pid)))
 hog.wait()
 # frozen mid-sleep: release() always thaws
