@@ -5837,9 +5837,12 @@ function attentionItemHtml(it, byId) {
   const dueHtml = due ? `<span class="att-due${due.cls ? ` ${due.cls}` : ''}">${esc(due.text)}</span>` : '';
   const titleText = cleanAudioDisplayTitle(String(it.title || '').trim());
   const rawSummary = String(it.summary || '').trim();
-  const showSummary = rawSummary && !saysAll(titleText, rawSummary);
+  const author = linkedPost?.author || (postId > 0 ? it.owner : '');
+  const opensWithTitle = wordsOf(rawSummary).join('').startsWith(wordsOf(titleText).join(''));
+  // Without an author the title already stands in the head line.
+  const showSummary = rawSummary && ((author && opensWithTitle) || !saysAll(titleText, rawSummary));
   // A title with no space in it is a share's file name.
-  const showTitle = !showSummary || (/\s/.test(titleText) && !wordsOf(rawSummary).join('').startsWith(wordsOf(titleText).join('')));
+  const showTitle = !showSummary || (/\s/.test(titleText) && !opensWithTitle);
 
   const choices = Array.isArray(payload.choices)
     ? payload.choices.map((c) => String(c || '').trim()).filter((c) => c && !isUselessAttentionChoice(c))
@@ -5865,7 +5868,6 @@ function attentionItemHtml(it, byId) {
     ? `<a class="att-open" href="${esc(extUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${esc(titleText)}">${html}<span class="att-open-arrow" aria-hidden="true">${html ? '&nbsp;' : ''}↗</span></a>`
     : html);
   const titleHtml = `<span class="att-title">${esc(titleText)}</span>`;
-  const author = linkedPost?.author || (postId > 0 ? it.owner : '');
   const whoHtml = author
     ? `<span class="msg-author">${shortName(author)}</span>${channel ? `<button type="button" class="msg-room msg-re" data-go="${postId}" title="Open in its room">#${esc(channel)}</button>` : ''}${opens('')}`
     : opens(titleHtml);
