@@ -2586,7 +2586,11 @@ def ask_ben_once(conn: sqlite3.Connection, args, to: str | None, title: str, bod
         if USER in extract_mentions(to, title, body).split(","):
             sys.exit(f"board: leave @{USER} out when withdrawing")
         return _merge_post_tags(tags, "withdrawn")
-    reply_tag = "needs-reply" if getattr(args, "needs_reply", False) else ("fyi" if getattr(args, "no_reply", False) else "")
+    asks_flag = getattr(args, "needs_reply", False)
+    if asks_flag and author.lower() != USER and args.cmd != "share" and not getattr(args, "attach", None) and not attention.text_asks(title, body):
+        print(f"board: filed as an update, not Needs reply: it asks {NAME} nothing. To ask, put the question in the words.", file=sys.stderr)
+        args.needs_reply, args.no_reply, asks_flag = False, True, False
+    reply_tag = "needs-reply" if asks_flag else ("fyi" if getattr(args, "no_reply", False) else "")
     drop_tags = {"fyi"} if reply_tag == "needs-reply" else ({"needs-reply"} if reply_tag == "fyi" else set())
     kinds = [k for k in ("plan", "review") if getattr(args, k, False)] or (["review"] if "share" in norm_tags(tags or "").split(",") else [])
     if author.lower() == USER or USER not in extract_mentions(to, title, body).split(","):
@@ -2622,7 +2626,8 @@ WAITING_SQL = """
 
 def waiting_for_ben(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     stamp = lambda ago: (datetime.now(timezone.utc) - ago).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return conn.execute(WAITING_SQL, (USER, USER, USER, stamp(timedelta(days=14)), stamp(timedelta()), USER)).fetchall()
+    rows = conn.execute(WAITING_SQL, (USER, USER, USER, stamp(timedelta(days=14)), stamp(timedelta()), USER)).fetchall()
+    return [r for r in rows if attention.post_needs_answer(conn, r)]
 
 
 # ---- Formatting & FTS5 search

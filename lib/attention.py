@@ -751,6 +751,7 @@ def list_items(
     if not status or status == "open":
         items = _filter_superseded_mix_sentinels(conn, items)
         items = _filter_stale_jolly_thread_items(conn, items)
+        items = _filter_items_that_ask_nothing(conn, items)
         if exclude_read:
             items = _filter_read_jolly_items(conn, items)
     if include_fyi and (not status or status == "open") and (not source_system or _norm_source(source_system) == "jolly") and not kind and not subject_key:
@@ -1173,6 +1174,19 @@ def _filter_stale_jolly_thread_items(conn: sqlite3.Connection, items: list[dict]
     return kept
 
 
+def _filter_items_that_ask_nothing(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
+    """Drop board posts that were filed as asks but only report (older rows, or peers on older code)."""
+    pids = [linked_post_id(it) for it in items if it.get("source_system") == "jolly" and str(it.get("source_ref") or "").startswith("post:")]
+    if not pids:
+        return items
+    try:
+        rows = conn.execute(f"SELECT id, tags, title, body FROM posts WHERE id IN ({','.join('?' * len(pids))})", pids).fetchall()
+        reports = {int(r["id"]) for r in rows if not post_needs_answer(conn, r)}
+    except sqlite3.OperationalError:
+        return items
+    return [it for it in items if not (it.get("source_system") == "jolly" and linked_post_id(it) in reports)]
+
+
 def _enrich_jolly_full_bodies(conn: sqlite3.Connection, items: list[dict]) -> None:
     pids: list[int] = []
     for it in items:
@@ -1402,7 +1416,7 @@ def _age_label(iso_ts: str) -> str:
 
 
 def format_plate(conn: sqlite3.Connection, *, compact: bool = False, limit: int = 30) -> str:
-    items = list_items(conn, status="open", limit=limit)
+    items = list_items(conn, status="open")[:limit]
     if not items:
         return f"On {NAME}'s plate: nothing open right now."
     by_src: dict[str, int] = {}
@@ -1437,15 +1451,14 @@ def format_session_plate_hook(conn: sqlite3.Connection, *, max_items: int = 8) -
     """Compact SessionStart context line so Tournee, venture managers, overlord,
     and workers see Ben's open plate without bloating context.
     """
-    items = list_items(conn, status="open", limit=max_items + 1)
+    items = list_items(conn, status="open")
     if not items:
         return ""
-    total_row = conn.execute("SELECT COUNT(*) FROM attention_items WHERE status = 'open'").fetchone()
-    total = int(total_row[0]) if total_row else len(items)
+    total = len(items)
     shown = items[:max_items]
     by_src: dict[str, int] = {}
-    for r in conn.execute("SELECT source_system, COUNT(*) FROM attention_items WHERE status = 'open' GROUP BY source_system"):
-        by_src[str(r[0])] = int(r[1])
+    for it in items:
+        by_src[it["source_system"]] = by_src.get(it["source_system"], 0) + 1
     src_bits = ", ".join(f"{k}:{v}" for k, v in sorted(by_src.items()))
     lines = [f"[PLATE] {total} open item(s) on {NAME}'s plate ({src_bits}) — `board attention ls` for details; never withdraw another agent's live item:"]
     for it in shown:
@@ -1501,14 +1514,50 @@ def _post_kind(tags: set[str], has_audio: bool) -> str:
     return "question"
 
 
-def _post_asks_ben(post: sqlite3.Row | dict, by_id: dict[int, dict] | None = None) -> bool:
+# An ask is read from the words, not the tag: agents tag `needs-reply` on updates too ("xyz is done"),
+# and those buried the few questions that did need an answer.
+_ASK_NOISE_RE = re.compile(r"```.*?```|`[^`]*`|https?://\S+|^\s*>.*$|\u201c[^\u201d]*\u201d|\"[^\"\n]*\"", re.S | re.M)
+_ASK_RE = re.compile(
+    r"""\?(?=[\s)\]*_]|$)
+    | \bone\ thing\ to\ do\ now\b
+    | \bplease\b(?!\ (?:try|enjoy|note)\b)
+    | \b(?:needs?|awaiting|waiting\ (?:on|for)|pending)\ (?:you\b|your\b|an?\ (?:decision|answer|reply|pick|yes)\b)
+    | \byour\ (?:call|move)\b
+    | \b(?:until|unless|once)\ you\ (?:raise|approve|confirm|pick|choose|decide|reply|answer|sign|say|pay|log|allow|grant)\b
+    | \b(?:let\ me\ know|tell\ me|say\ (?:yes|no|the\ word)|reply\ with|decide\ (?:whether|if|between|on)|(?:should|shall)\ (?:i|we)|do\ you\ want|would\ you)\b
+    | (?:^|[.!:;]\s+|\n\s*(?:[-*]\s+)?)(?:approve|confirm|choose|pick|decide)\s+\w
+    """,
+    re.I | re.X,
+)
+
+
+def text_asks(*texts: str | None) -> bool:
+    """True when the words put a question, a decision or an action to the reader."""
+    text = "\n".join(re.sub(r"(?:^|(?<=\s))@[A-Za-z0-9._/-]+[,:]?\s*", "", str(t or "")) for t in texts)
+    return bool(_ASK_RE.search(_ASK_NOISE_RE.sub(" ", text).strip()))
+
+
+def needs_answer(tags, title: str = "", body: str = "", *, has_audio: bool = False, has_files: bool = False) -> bool:
+    """The one rule for what waits on Ben: a plan, something to hear, something unfinished to look at, or words that ask."""
+    tags = {str(t).strip().lower() for t in tags}
+    if tags & {"fyi", "no-reply", "withdrawn", "chat", "forward"} or not tags & {"needs-reply", "plan", "review", "share"}:
+        return False
+    return "plan" in tags or has_audio or (has_files and "delivered" not in tags) or text_asks(title, body)
+
+
+def post_needs_answer(conn: sqlite3.Connection, post: sqlite3.Row | dict, files: list[dict] | None = None) -> bool:
+    if files is None:
+        files = []
+        for r in conn.execute("SELECT files_json FROM attachments WHERE post_id = ?", (int(post["id"]),)).fetchall():
+            with contextlib.suppress(ValueError):
+                files += json.loads(r["files_json"] or "[]")
+    has_audio = any(f.get("kind") == "audio" or _is_audio_filename(f.get("name")) for f in files)
+    return needs_answer(str(post["tags"] or "").split(","), post["title"], post["body"], has_audio=has_audio, has_files=bool(files))
+
+
+def _post_asks_ben(conn: sqlite3.Connection, post: sqlite3.Row | dict, by_id: dict[int, dict] | None = None) -> bool:
     author = str(post["author"] or "").strip().lower()
-    if author == USER:
-        return False
-    tags = {t.strip().lower() for t in str(post["tags"] or "").split(",") if t.strip()}
-    if tags & {"fyi", "no-reply", "withdrawn", "chat", "forward"}:
-        return False
-    if not (tags & {"needs-reply", "plan", "review", "share"}):
+    if author == USER or not post_needs_answer(conn, post):
         return False
     to_set = {x.strip().lower() for x in str(post["to_agent"] or "").split(",") if x.strip()}
     if USER in to_set:
@@ -1576,6 +1625,8 @@ def open_from_post(
             dict(r)
             for r in conn.execute("SELECT id, slug, label, rel_path, kind, files_json FROM attachments WHERE post_id = ?", (int(post["id"]),)).fetchall()
         ]
+    if not post_needs_answer(conn, post, [f for a in atts for f in (a.get("files") or json.loads(a.get("files_json") or "[]"))]):
+        return None
     has_audio = False
     is_blind = False
     is_ab = False
@@ -1819,7 +1870,7 @@ def backfill_from_posts(
 
     pending = [
         p for p in posts
-        if _post_asks_ben(p, by_id) and int(p["id"]) not in answered and int(p["id"]) not in withdrawn
+        if _post_asks_ben(conn, p, by_id) and int(p["id"]) not in answered and int(p["id"]) not in withdrawn
     ]
 
     cleaned_stale: list[dict] = []
