@@ -5897,6 +5897,33 @@ def _run_project_on_peer(
     return None
 
 
+_MACOS_ONLY_ERR_RE = re.compile(r"no VST3 called|cannot load VST3|VST3 plugin .* not (?:found|available)", re.I)
+
+
+def _macos_only_marker(cache_root: Path, slug: str) -> Path:
+    return cache_root / "macos-only" / re.sub(r"[^A-Za-z0-9._-]", "_", slug)
+
+
+def project_is_macos_only(proj: dict[str, Any], cache_root: Path | None = None, project_path: Path | None = None) -> bool:
+    """True when PROJ needs macOS-only VST3 plugins, so the Linux ops-cno-worker cannot mix it.
+
+    Known three ways: an explicit `macos_only`/`requires_macos` flag, a marker left by an earlier
+    ops failure ("no VST3 called ..."), or the project file itself naming a `VST3:` plugin.
+    Such a project goes straight to homebase instead of syncing media to R2 only to fail (#353).
+    """
+    if proj.get("macos_only") or proj.get("requires_macos"):
+        return True
+    slug = str(proj.get("slug") or "")
+    if cache_root is not None and slug and _macos_only_marker(cache_root, slug).exists():
+        return True
+    if project_path is not None:
+        with contextlib.suppress(OSError):
+            if project_path.is_file() and b"VST3:" in project_path.read_bytes():
+                return True
+    return False
+
+
+
 def _extract_check_json(text: str) -> dict[str, Any]:
     """Extract the cno check --mix --json object from stdout (even when wrapped by cloud-run logs)."""
     s = (text or "").strip()
@@ -6084,6 +6111,9 @@ def _run_project_on_ops(
             region = _infer_single_region_stage_c(local_proj, seq)
         file_filters = _region_media_files(local_proj, seq, region)
 
+    if project_is_macos_only(proj, cache_root, local_proj):
+        return None  # macOS-only VST3 plugins: run on homebase, skip the cloud sync that would fail
+
     span_parts: list[str] = []
     if seq:
         span_parts += ["--sequence", shlex.quote(seq)]
@@ -6129,6 +6159,12 @@ def _run_project_on_ops(
     started_at = now_utc()
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=eff_timeout)
+        if _MACOS_ONLY_ERR_RE.search((r.stdout or "") + (r.stderr or "")):
+            with contextlib.suppress(OSError):
+                mk = _macos_only_marker(cache_root, slug)
+                mk.parent.mkdir(parents=True, exist_ok=True)
+                mk.write_text("ops-cno-worker has no VST3 plugin for this project\n")
+            return None
         chk_data = _extract_check_json(r.stdout)
         if not chk_data:
             return None

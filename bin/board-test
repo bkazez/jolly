@@ -2958,6 +2958,18 @@ def test_scripts(stmp):
           _mci_seed_check.SEED_PROJECTS == [] and len(_loaded_seeds) == 1 and _loaded_seeds[0]["slug"] == "demo-recital",
           json.dumps(_loaded_seeds))
 
+    import tempfile as _tf
+    _vd = Path(_tf.mkdtemp())
+    _vst = _vd / "a.cno"; _vst.write_bytes(b"SQLite...VST3: EQuilibrium...")
+    _plain = _vd / "b.cno"; _plain.write_bytes(b"SQLite...CLAP: Foo...")
+    check("mix_ci routes macOS-only VST3 projects off ops (bidirectional: flag, file scan, marker; plain stays eligible)",
+          _mci_seed_check.project_is_macos_only({"slug": "x", "macos_only": True})
+          and _mci_seed_check.project_is_macos_only({"slug": "x"}, _vd, _vst)
+          and not _mci_seed_check.project_is_macos_only({"slug": "x"}, _vd, _plain)
+          and not _mci_seed_check.project_is_macos_only({"slug": "x"}, _vd)
+          and (lambda m: (m.parent.mkdir(parents=True, exist_ok=True), m.write_text("1"), _mci_seed_check.project_is_macos_only({"slug": "x"}, _vd))[2])(_mci_seed_check._macos_only_marker(_vd, "x")),
+          "")
+
     # Proxy parity check (#6216): every ciPost('<endpoint>') in lib/board.html must be allowed by lib/publish.py MAY (bidirectional)
     sys.path.insert(0, str(repo_root / "lib"))
     import publish as _pub_check
