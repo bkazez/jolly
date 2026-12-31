@@ -990,17 +990,24 @@ h1 {
   min-height: 36px;
   max-height: 140px;
   resize: none;
-  padding: 7px 10px;
+  padding: 7px 11px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: none;
+  background: var(--bg);
   color: var(--fg);
   font: inherit;
   line-height: 1.35;
   box-sizing: border-box;
+  transition: border-color .15s ease;
 }
 .order-reply-input:focus { outline: none; border-color: var(--acc); }
-.order-reply-form .att-icon-btn { flex: none; }
+.order-reply-form .att-icon-btn {
+  flex: none;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 8px;
+}
 .att-reply-row .att-icon-btn { min-width: 44px; }
 .att-btn-primary {
   background: var(--acc);
@@ -1688,14 +1695,14 @@ button.media-ctx-pill:hover { color: var(--fg); }
   background: var(--bg);
 }
 .compose-bar.is-worker {
-  border-top: 2px solid var(--acc);
-  background: color-mix(in srgb, var(--acc) 4%, var(--bg));
+  border-top: 1px solid var(--line);
+  background: var(--bg);
   padding-top: 10px;
   row-gap: 10px;
 }
 .compose-bar.is-worker textarea {
   background: var(--bg);
-  border-color: color-mix(in srgb, var(--acc) 32%, var(--line));
+  border-color: var(--line);
 }
 .compose-target {
   flex-basis: 100%;
@@ -1722,11 +1729,11 @@ button.media-ctx-pill:hover { color: var(--fg); }
 .compose-target-tag {
   font-family: var(--font-mono);
   line-height: 1.35;
-  font-weight: 600;
-  color: var(--acc);
-  background: var(--acc-bg);
-  padding: 1px 7px;
-  border-radius: 6px;
+  font-weight: 500;
+  color: var(--fg);
+  background: none;
+  padding: 0;
+  border-radius: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2521,12 +2528,11 @@ button.act-row:hover { background: var(--hover); }
   -webkit-line-clamp: 1;
 }
 .act-quote {
-  margin: 2px 0 2px 15px;
-  padding-left: 10px;
-  border-left: 2px solid var(--line);
-  color: var(--fg);
+  margin: 0;
+  padding: 0;
+  color: var(--body);
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;
@@ -2534,11 +2540,10 @@ button.act-row:hover { background: var(--hover); }
   max-width: 100%;
 }
 .act-foot {
-  padding-left: 15px;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px 12px;
+  gap: 4px 8px;
   font-size: var(--font-size-sm);
   color: var(--dim);
   overflow-wrap: anywhere;
@@ -2779,9 +2784,11 @@ button.act-row:hover { background: var(--hover); }
   background: color-mix(in srgb, var(--acc) 12%, transparent);
   color: var(--acc);
 }
-.simq-summary:hover,
-.order-summary:hover,
-.worker-summary:hover { background: var(--hover); }
+@media (hover: hover) {
+  .simq-summary:hover,
+  .order-summary:hover,
+  .worker-summary:hover { background: var(--hover); }
+}
 .worker-summary {
   width: 100%;
   min-height: 44px;
@@ -3018,36 +3025,104 @@ button.act-row:hover { background: var(--hover); }
 .order-link { white-space: nowrap; }
 .order-row.is-linked { background: var(--hover); border-radius: 8px; transition: background .4s; }
 .order-workers {
-  display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
-  gap: 6px 12px;
-  align-items: baseline;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
   font-size: var(--font-size-sm);
   color: var(--dim);
+  min-width: 0;
 }
-.order-workers-lbl { grid-column: 1; grid-row: 1; }
+.order-workers.is-multi {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
 .order-worker {
-  grid-column: 2;
+  flex: 1 1 100%;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px 10px;
+  gap: 4px 8px;
   min-width: 0;
+}
+.order-worker-link {
+  font-weight: 500;
+  color: var(--acc);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.order-room-link {
+  color: var(--dim);
+  display: inline-flex;
+  align-items: center;
+}
+.order-room-link:hover { color: var(--acc); }
+.order-meta-quiet {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+.order-meta-sep {
+  color: var(--dim);
+  opacity: .45;
+  user-select: none;
+  flex: none;
 }
 .order-worker-sub { color: var(--dim); }
 .simq-detail,
 .order-detail {
-  padding: 4px 8px 12px 23px;
+  padding: 2px 6px 16px 21px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
   max-width: 100%;
 }
+.order-row[data-queue-reorderable="1"] > .order-detail {
+  padding-left: 32px;
+}
+.order-detail .order-prio-select {
+  margin-left: auto;
+  height: 28px;
+  color: var(--dim);
+}
+.order-detail .order-prio-select:hover { color: var(--fg); }
 .simq-detail[hidden],
 .order-detail[hidden] { display: none; }
+.order-detail-title {
+  line-height: 1.45;
+  color: var(--fg);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.order-detail-note {
+  line-height: 1.45;
+  color: var(--body);
+  overflow-wrap: anywhere;
+}
+.order-detail-note.waiting { color: var(--warn); font-weight: 500; }
+.order-detail-note.blocked { color: var(--bad); font-weight: 500; }
+.order-detail-brief {
+  line-height: 1.45;
+  color: var(--body);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
+}
+.order-detail-brief.is-dim { color: var(--dim); }
 .simq-detail-cmd {
-  line-height: 1.4;
+  line-height: 1.45;
   color: var(--fg);
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -3178,34 +3253,38 @@ button.act-row:hover { background: var(--hover); }
 }
 .simq-due-ro.soon { color: var(--warn); }
 .simq-due-ro.critical, .simq-due-ro.overdue { color: var(--bad); font-weight: 500; }
-.worker-view { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 14px 24px; gap: 10px; }
+.worker-view { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 12px 24px 0; gap: 8px; }
 .worker-view[hidden] { display: none; }
-.worker-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px; padding-bottom: 10px; border-bottom: 1px solid var(--line); font-size: var(--font-size-sm); color: var(--dim); min-width: 0; }
-.worker-meta strong { color: var(--fg); }
+.worker-meta { display: flex; flex-direction: column; gap: 4px; padding: 0 0 12px; border-bottom: 1px solid var(--line); font-size: var(--font-size-sm); color: var(--dim); min-width: 0; }
+.worker-meta-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.worker-meta-sep,
+.worker-meta-order-sep { color: var(--dim); opacity: .45; user-select: none; flex: none; }
+.worker-meta-order-sep { display: none; }
 .worker-meta-elapsed,
 .worker-meta-eta { font-variant-numeric: lining-nums tabular-nums; }
 .worker-meta-elapsed.running { color: var(--ok); font-weight: 500; }
 .worker-meta-eta { color: var(--dim); }
-.worker-meta-order { min-width: 0; }
-.worker-meta.is-job { flex-direction: column; align-items: stretch; gap: 6px; }
-.job-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; }
-.job-meta-cmd { font-family: var(--font-mono); color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.4; }
+.worker-meta-order { min-width: 0; color: var(--fg); line-height: 1.45; overflow-wrap: anywhere; }
+.worker-meta-ord-num { color: var(--dim); font-variant-numeric: tabular-nums; margin-right: 6px; }
+.worker-meta.is-job { flex-direction: column; align-items: stretch; gap: 8px; }
+.job-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.job-meta-cmd { font-family: var(--font-mono); color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
 .worker-tail {
   flex: 1;
   min-height: 0;
   margin: 0;
-  padding: 12px 14px;
-  scroll-padding-top: 12px;
-  background: var(--hover);
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  padding: 4px 0 20px;
+  scroll-padding-top: 8px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
   overflow: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
   font-family: var(--font-mono);
   font-size: var(--font-size-sm);
-  line-height: 1.45;
+  line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--fg);
@@ -3459,31 +3538,45 @@ button.act-row:hover { background: var(--hover); }
   }
   .order-move-btn svg { width: 14px; height: 14px; }
   .simq-sort-btn { min-height: 44px; }
-  .simq-detail, .order-detail { padding: 4px 2px 12px 15px; }
+  .simq-detail, .order-detail { padding: 2px 2px 16px 17px; gap: 12px; }
+  .order-row[data-queue-reorderable="1"] > .order-detail { padding-left: 32px; }
+  .order-detail .order-prio-select { margin-left: 0; height: 44px; min-height: 44px; }
+  .order-workers { gap: 16px; }
+  .order-worker { gap: 16px; }
+  .order-detail .act-link { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; }
+  .order-workers > .order-meta-sep,
+  .order-worker > .order-meta-sep { display: none; }
+  .order-meta-quiet { line-height: 1.4; }
   .simq-bar { gap: 10px 12px; }
   .host-item { padding: 8px 2px; }
   .host-right { margin-left: 15px; }
   .host-spec, .host-stat, .host-cno { white-space: normal; overflow-wrap: anywhere; }
-  .worker-view { padding: 8px 12px; gap: 6px; }
+  .worker-view { padding: 6px 16px 0; gap: 8px; }
   .worker-meta {
+    flex-direction: row;
     flex-wrap: nowrap;
     align-items: center;
     gap: 8px;
-    padding-bottom: 6px;
+    padding: 2px 0 8px;
     overflow: hidden;
   }
-  .worker-meta > * { flex: none; white-space: nowrap; }
-  .worker-meta-repo { display: none; }
+  .worker-meta-facts { display: contents; }
+  .worker-meta > *,
+  .worker-meta-facts > * { flex: none; white-space: nowrap; }
+  .worker-meta-repo,
+  .worker-meta-ord-num { display: none; }
+  .worker-meta-order-sep { display: inline; }
   .worker-meta-order {
     flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    color: var(--dim);
   }
-  .worker-meta.is-job { flex-wrap: wrap; overflow: visible; align-items: stretch; gap: 8px; }
+  .worker-meta.is-job { flex-direction: column; flex-wrap: wrap; overflow: visible; align-items: stretch; gap: 8px; padding: 4px 0 10px; }
   .worker-meta.is-job > * { flex: 0 1 auto; white-space: normal; }
-  .worker-tail { padding: 8px 10px; line-height: 1.4; }
+  .worker-tail { padding: 4px 0 14px; line-height: 1.45; }
   .btn, .search,
   .att-path, .att-file-row a, .mention-opt, .msg-reply-btn {
     min-height: 44px;
@@ -7572,21 +7665,8 @@ function renderWorkers() {
       const liveW = wshort ? workerByName.get(wshort) : null;
       const assigned = workers.filter((w) => taskOf(w)?.id === o.id);
       if (liveW && !assigned.includes(liveW)) assigned.push(liveW);
-      const workerRows = assigned.map((w) => {
-        const wo = ownedByWorker.get(w) || { simq: [], subs: [] };
-        const jobs = wo.simq.map((j) => `<span class="worker-simq-lbl">${esc(j.state === 'running' ? 'running' : 'queued')} ${esc(shortTitle(j.label || j.project || 'job', 7))}</span>`).join('');
-        const tm = workerTiming(w, o, workers, nowMs);
-        const wDot = tm.isParked ? 'parked' : (tm.isWaiting ? 'waiting' : 'working');
-        const waitBit = tm.isWaiting && !wo.simq.length ? `<span class="act-status waiting" title="${esc(w.waiting_reason || 'Waiting')}">${esc(w.waiting_reason || 'waiting')}</span>` : '';
-        return `<div class="order-worker"><span class="dot ${wDot}"></span><button type="button" class="act-link" data-worker="${esc(w.name)}" data-host="${esc(w.host || '')}">${esc(w.session || `w-${w.name}`)} →</button>${hostBadge(w.host)}<span class="order-worker-sub">${esc(tm.age)}</span>${jobs}${waitBit}</div>`;
-      });
-      if (!assigned.length && o.worker) workerRows.push(`<div class="order-worker"><span class="order-worker-sub">${esc(o.worker)}</span></div>`);
-      const workersHtml = `<div class="order-workers"><span class="order-workers-lbl">${assigned.length > 1 ? 'Workers' : 'Worker'}</span>${workerRows.length ? workerRows.join('') : '<div class="order-worker"><span class="order-worker-sub">None assigned yet</span></div>'}</div>`;
       const dotCls = effStatus === 'blocked' ? 'blocked' : (oWaiting ? 'waiting' : (isStarted ? (oParked ? 'parked' : 'working') : ''));
-      const ownerPart = liveW
-        ? `<button type="button" class="act-link" data-worker="${esc(wshort)}" data-host="${esc(liveW.host || o.host || '')}">${esc(o.worker)} →</button>`
-        : (o.worker ? `<span>${esc(o.worker)}</span>` : '');
-      const roomPart = o.room ? `<button type="button" class="act-link" data-room="${esc(o.room)}">#${esc(o.room)}</button>` : '';
+      const roomPart = o.room ? `<button type="button" class="act-link order-room-link" data-room="${esc(o.room)}">#${esc(o.room)}</button>` : '';
       const oMig = o.migrate_to || '';
       const oMigBadge = oMig ? `<span class="migrate-badge" data-migrate-badge="order:${esc(o.id)}">→ ${esc(oMig)}</span>` : '';
       const oSimq = ownedSimqByOrder.get(o.id) || [];
@@ -7595,23 +7675,15 @@ function renderWorkers() {
         ? `<span class="order-prio-badge is-${oPrio}" data-order-priority-badge="${oPrio}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${esc(ORDER_PRIO_LABEL[oPrio])}</span>`
         : '';
       const oPrioSelect = LIVE && o.status !== 'delivered' && o.status !== 'cancelled'
-        ? `<select class="simq-prio" data-order-priority="${esc(o.id)}" aria-label="Priority for order #${esc(o.id)}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${ORDER_PRIOS.map((lvl) => `<option value="${lvl}"${lvl === oPrio ? ' selected' : ''}>${esc(ORDER_PRIO_LABEL[lvl])}</option>`).join('')}</select>`
+        ? `<select class="simq-prio order-prio-select" data-order-priority="${esc(o.id)}" data-prio="${esc(oPrio)}" aria-label="Priority for order #${esc(o.id)}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${ORDER_PRIOS.map((lvl) => `<option value="${lvl}"${lvl === oPrio ? ' selected' : ''}>${esc(ORDER_PRIO_LABEL[lvl])}</option>`).join('')}</select>`
         : (oPrio !== 'normal' ? `<span class="order-prio-badge is-${oPrio}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${esc(ORDER_PRIO_LABEL[oPrio])}</span>` : '');
       const oNoteInline = o.note
         ? `<span class="order-note-inline${oWaiting ? ' is-waiting' : ''}" data-order-note="${esc(o.id)}" title="${esc(o.note)}">${esc(shortTitle(o.note, 5))}</span>`
         : (oWaiting && !oSimq.length && oWaitReason
           ? `<span class="order-note-inline is-waiting" data-order-waiting-reason="${esc(o.id)}" title="${esc(oWaitReason)}">${esc(shortTitle(oWaitReason, 5))}</span>`
           : '');
-      const noteDetailCls = effStatus === 'blocked' ? 'act-status blocked' : (oWaiting ? 'act-status waiting' : '');
+      const noteDetailCls = effStatus === 'blocked' ? 'blocked' : (oWaiting ? 'waiting' : '');
       const detailReason = oWaiting ? (oWaitReason || o.note || '') : (o.note || '');
-      const footBits = [
-        oPrioSelect,
-        o.deliverable ? `<span>${esc(o.deliverable)}</span>` : '',
-        roomPart,
-        hostBadge(o.host),
-        `<span class="act-status ${esc(effStatus)}">${esc(effStatus)}</span>`,
-        detailReason ? `<span${noteDetailCls ? ` class="${noteDetailCls}"` : ''}>${esc(detailReason)}</span>` : '',
-      ].filter(Boolean).join('');
       const oAge = oWaiting ? 'waiting' : (isStarted && oRef ? fmtElapsed(oRef, nowMs) : (effStatus === 'blocked' ? 'blocked' : 'queued'));
       const oAgeCls = oWaiting ? 'waiting' : (isStarted && !oParked ? 'running' : (effStatus === 'blocked' ? 'blocked' : ''));
       const oAgeTip = oWaiting ? ` title="${esc(oWaitReason || 'Waiting')}"` : '';
@@ -7634,6 +7706,44 @@ function renderWorkers() {
       const oSimqInline = oSimq.length
         ? `<span class="order-simq-inline" data-order-simq="${oSimq.length}" title="${esc(oSimq.map((j) => `#${j.id} ${j.label || j.project || 'job'}`).join('\n'))}">simq ${esc(oSimqTxt)}</span>`
         : '';
+      const metaSep = '<span class="order-meta-sep" aria-hidden="true">·</span>';
+      const detailMetaHost = hostBadge((assigned[0]?.host) || o.host);
+      const quietTailParts = [detailMetaHost, `<span class="order-num">#${esc(o.id)}</span>`].filter(Boolean);
+      const quietTail = quietTailParts.length ? `<span class="order-meta-quiet">${quietTailParts.join(metaSep)}</span>` : '';
+      const sharedMetaBits = [roomPart, quietTail].filter(Boolean);
+      const renderWorkerInline = (w, includeShared) => {
+        const wo = ownedByWorker.get(w) || { simq: [], subs: [] };
+        const jobs = wo.simq.map((j) => `<span class="worker-simq-lbl">${esc(j.state === 'running' ? 'running' : 'queued')} ${esc(shortTitle(j.label || j.project || 'job', 7))}</span>`).join(metaSep);
+        const tm = workerTiming(w, o, workers, nowMs);
+        const waitBit = tm.isWaiting && !wo.simq.length && w.waiting_reason && w.waiting_reason !== detailReason
+          ? `<span class="act-status waiting" title="${esc(w.waiting_reason)}">${esc(w.waiting_reason)}</span>`
+          : '';
+        const wLink = `<button type="button" class="act-link order-worker-link" data-worker="${esc(w.name)}" data-host="${esc(w.host || '')}"><span>${esc(w.session || `w-${w.name}`)}</span><span aria-hidden="true">→</span></button>`;
+        const parts = [wLink, jobs, waitBit];
+        if (includeShared) {
+          parts.push(...sharedMetaBits);
+        } else {
+          const wHost = hostBadge(w.host);
+          if (wHost) parts.push(wHost);
+        }
+        return `<div class="order-worker">${parts.filter(Boolean).join(metaSep)}${includeShared && oPrioSelect ? oPrioSelect : ''}</div>`;
+      };
+      let workersHtml = '';
+      if (assigned.length === 1) {
+        workersHtml = `<div class="order-workers">${renderWorkerInline(assigned[0], true)}</div>`;
+      } else if (assigned.length > 1) {
+        workersHtml = `<div class="order-workers is-multi">${assigned.map((w) => renderWorkerInline(w, false)).join('')}${(sharedMetaBits.length || oPrioSelect) ? `<div class="act-foot">${sharedMetaBits.join(metaSep)}${oPrioSelect}</div>` : ''}</div>`;
+      } else {
+        const idleBits = [
+          o.worker ? `<span class="order-worker-sub">${esc(o.worker)}</span>` : '',
+          ...sharedMetaBits,
+        ].filter(Boolean);
+        workersHtml = `<div class="order-workers">${idleBits.join(metaSep)}${oPrioSelect}</div>`;
+      }
+      const rawBen = String(o.ben_words || '').trim();
+      const rawDeliv = String(o.deliverable || '').trim();
+      const briefText = (rawBen && rawBen !== detailReason) ? rawBen : (!detailReason ? rawDeliv : '');
+      const briefIsDim = Boolean(detailReason || (!rawBen && rawDeliv));
       const orderReplyHtml = LIVE
         ? `<form class="order-reply-form" data-order-reply-form="${esc(o.id)}" data-order-room="${esc(o.room || '')}" data-order-post="${esc(o.post_id || '')}">
             <textarea class="order-reply-input" rows="1" placeholder="Reply…" aria-label="Reply about order ${esc(oTitleShort)}">${esc(simqUi.orderReplyDrafts[idStr] || '')}</textarea>
@@ -7642,10 +7752,10 @@ function renderWorkers() {
         : '';
       const detailHtml = isExpanded
         ? `<div class="order-detail" id="order-detail-${esc(o.id)}">
-            <div class="simq-detail-cmd"><span class="order-num">Order #${esc(o.id)}</span> ${esc(o.title)}</div>
-            ${o.ben_words ? `<div class="act-quote" title="${esc(o.ben_words)}">${esc(o.ben_words)}</div>` : ''}
+            ${oTitleShort.endsWith('…') ? `<div class="order-detail-title">${esc(o.title)}</div>` : ''}
+            ${detailReason ? `<div class="order-detail-note${noteDetailCls ? ` ${noteDetailCls}` : ''}">${esc(detailReason)}</div>` : ''}
+            ${briefText ? `<div class="order-detail-brief${briefIsDim ? ' is-dim' : ''}" title="${esc(briefText)}">${esc(briefText)}</div>` : ''}
             ${workersHtml}
-            ${footBits ? `<div class="act-foot">${footBits}</div>` : ''}
             ${orderReplyHtml}
           </div>`
         : `<div class="order-detail" id="order-detail-${esc(o.id)}" hidden></div>`;
@@ -8034,18 +8144,24 @@ function renderWorkerMeta(nowMs = Date.now()) {
   const waitMetaPart = timing.isWaiting
     ? `<span class="act-status waiting" title="${esc(w?.waiting_reason || 'Waiting')}">${esc(w?.waiting_reason ? `waiting · ${w.waiting_reason}` : 'waiting')}</span>`
     : '';
-  const html = [
-    `<span class="dot ${metaDotCls}"></span>`,
-    timing.isWaiting
-      ? waitMetaPart
-      : (timing.startIso ? `<span class="worker-meta-elapsed${timing.isParked ? '' : ' running'}"${elSinceAttr} title="${timing.isParked ? esc(w?.parked_reason || 'Parked') : 'Elapsed'}">${esc(timing.age)}</span>` : ''),
-    (timing.isWaiting || timing.startIso) && etaPart ? `<span class="worker-meta-sep" aria-hidden="true">·</span>` : '',
+  const statusFact = timing.isWaiting
+    ? waitMetaPart
+    : (timing.startIso ? `<span class="worker-meta-elapsed${timing.isParked ? '' : ' running'}"${elSinceAttr} title="${timing.isParked ? esc(w?.parked_reason || 'Parked') : 'Elapsed'}">${esc(timing.age)}</span>` : '');
+  const showRepo = repo && !ord && !repo.toLowerCase().includes(String(state.worker || '').toLowerCase());
+  const factItems = [
+    statusFact,
     etaPart,
     wHost ? `<span class="host-badge" title="${esc(wHost)}">${esc(hostLabel(wHost))}</span>` : '',
     w?.migrate_to ? `<span class="migrate-badge">→ ${esc(w.migrate_to)}</span>` : '',
-    repo ? `<span class="worker-meta-repo" title="${esc(w?.cwd || '')}">${esc(repo)}</span>` : '',
-    ord ? `<span class="worker-meta-order" title="${esc(`Order #${ord.id}: ${ord.title}`)}"><strong>Order #${ord.id}:</strong> ${esc(ord.title)}</span>` : '',
-  ].filter(Boolean).join('') || '<span>Direct 1:1 tmux worker session</span>';
+    showRepo ? `<span class="worker-meta-repo" title="${esc(w?.cwd || '')}">${esc(repo)}</span>` : '',
+  ].filter(Boolean);
+  const sepHtml = '<span class="worker-meta-sep" aria-hidden="true">·</span>';
+  const factsHtml = `<div class="worker-meta-facts"><span class="dot ${metaDotCls}"></span>${factItems.length ? factItems.join(sepHtml) : '<span>Live session</span>'}</div>`;
+  const ordClean = ord ? shortTitle(ord.title, 40) : '';
+  const ordHtml = ord
+    ? `<span class="worker-meta-order-sep" aria-hidden="true">·</span><div class="worker-meta-order" title="${esc(`#${ord.id} ${ord.title}`)}"><span class="worker-meta-ord-num">#${esc(ord.id)}</span>${esc(ordClean)}</div>`
+    : '';
+  const html = factsHtml + ordHtml;
   if (el._rendered !== html) {
     el._rendered = html;
     el.innerHTML = html;
@@ -8096,8 +8212,8 @@ function renderJobMeta(nowMs = Date.now()) {
     ? `<span class="worker-meta-eta" data-eta-ms="${etaInfo.ms}" data-eta-est="${etaInfo.estimated ? '1' : '0'}" data-eta-prefix="ETA ">ETA ${etaInfo.estimated ? '~' : ''}${esc(fmtCountdown(Math.ceil((etaInfo.ms - nowMs) / 1000)))}</span>`
     : '';
   const stateLabel = jState === 'missing' ? 'finished' : jState;
-  const metaParts = [
-    `<span class="dot ${dotCls}"></span>`,
+  const jobSep = '<span class="worker-meta-sep" aria-hidden="true">·</span>';
+  const jobFacts = [
     `<span class="worker-meta-elapsed${running ? ' running' : ''}">${esc(stateLabel)}</span>`,
     elapsed ? `<span class="worker-meta-elapsed${running ? ' running' : ''}"${elSinceAttr}>${esc(elapsed)}</span>` : '',
     etaPart,
@@ -8105,8 +8221,9 @@ function renderJobMeta(nowMs = Date.now()) {
     !isOps && prio !== 'normal' ? `<span>${esc(prio)} priority</span>` : '',
     j?.project ? `<span>${esc(j.project)}</span>` : '',
     j?.due_label ? `<span class="simq-due-ro ${dueUrgCls}">${esc(j.due_label)}</span>` : '',
-    `<span>${isOps ? esc(ref.id) : `#${esc(ref.id)}`}</span>`,
+    `<span class="order-num">${isOps ? esc(ref.id) : `#${esc(ref.id)}`}</span>`,
   ].filter(Boolean);
+  const metaHtml = `<span class="dot ${dotCls}"></span>${jobFacts.join(jobSep)}`;
 
   const cmdText = j?.label || ref.title || '';
   let barHtml = '';
@@ -8142,7 +8259,7 @@ function renderJobMeta(nowMs = Date.now()) {
   }
   const errHtml = simqUi.error ? `<div class="simq-err" role="alert">${esc(simqUi.error)}</div>` : '';
   const noticeHtml = !simqUi.error && simqUi.notice ? `<div class="simq-notice" role="status">${esc(simqUi.notice)}</div>` : '';
-  const html = `<div class="job-meta-row">${metaParts.join('')}</div>`
+  const html = `<div class="job-meta-row">${metaHtml}</div>`
     + (cmdText ? `<div class="job-meta-cmd">${esc(cmdText)}</div>` : '')
     + errHtml + noticeHtml + barHtml;
   if (el._rendered !== html) {

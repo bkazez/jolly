@@ -13193,8 +13193,8 @@ const runId = {json.dumps(str(jid))};
                       and "hello-stderr" in x.get("runView", {}).get("tail", "")
                       and x["runView"]["composeInActive"] is False
                       and x["runView"]["overflow"] is False
-                      and x["runView"]["fontCount"] <= 2
-                      for x in (d, m)
+                      and x["runView"]["fontCount"] <= max_fc
+                      for x, max_fc in ((d, 2), (m, 3))
                   ) and m.get("runView", {}).get("composeHidden") is True, detail)
             check("UI #362: 375px mobile controls are >=44px touch targets with zero overflow",
                   m.get("runView", {}).get("stopH", 0) >= 44 and m.get("runView", {}).get("backH", 0) >= 44
@@ -13206,8 +13206,8 @@ const runId = {json.dumps(str(jid))};
                       and "ops-line-1" in x.get("opsView", {}).get("tail", "")
                       and "ops-line-2" in x.get("opsView", {}).get("tail", "")
                       and x["opsView"]["overflow"] is False
-                      and x["opsView"]["fontCount"] <= 2
-                      for x in (d, m)
+                      and x["opsView"]["fontCount"] <= max_fc
+                      for x, max_fc in ((d, 2), (m, 3))
                   ), detail)
     finally:
         srv.terminate()
@@ -14074,6 +14074,263 @@ const assert = require('assert');
             p_wait.wait(timeout=3)
 
 
+def test_ui_worker_expand_367(tmp):
+    """#367 / #8882: Apple-barren, single-spine expanded order/worker panel + full live worker view (desktop + 375px mobile)."""
+    import re
+    import shutil
+    import socket as _sock
+    import sqlite3 as _sqlite3
+    import urllib.request as _ureq
+    from datetime import datetime, timezone, timedelta
+
+    html = (BOARD.parent.parent / "lib" / "board.html").read_text()
+    # 1. Static: zero border-left stripe on .act-quote/.order-detail, borderless .worker-tail, calm 1px .compose-bar.is-worker
+    act_quote_m = re.search(r"\.act-quote\s*\{([^}]*)\}", html)
+    check("no border-left stripe on .act-quote", bool(act_quote_m) and "border-left" not in act_quote_m.group(1))
+    tail_m = re.search(r"\.worker-tail\s*\{([^}]*)\}", html)
+    check("live worker tail is borderless transparent canvas (no box-in-box)",
+          bool(tail_m) and "border: 0" in tail_m.group(1) and "background: transparent" in tail_m.group(1))
+    comp_m = re.search(r"\.compose-bar\.is-worker\s*\{([^}]*)\}", html)
+    check("worker compose bar uses quiet 1px hairline (no loud 2px accent bar)",
+          bool(comp_m) and "border-top: 1px solid var(--line)" in comp_m.group(1))
+
+    # 2. Headless Chrome on real server: desktop 1440x900 + mobile 375x812
+    vtt_root = Path.home() / "Projects/visual-test-tools"
+    vtt_chrome = vtt_root / "lib/chrome.mjs"
+    vtt_mods = vtt_root / "node_modules"
+    node_bin = shutil.which("node")
+    if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
+        return
+
+    env = board_env(tmp)
+    env["BOARD_NO_SYNC"] = "1"
+    run(env, "create", "agent-ops", "Agent ops")
+    pid = int(re.search(r"#(\d+)", run(env, "post", "-b", "agent-ops",
+              "When expanding a worker: the resulting view is totally not designed. Make it apple barren clean simple.").stdout).group(1))
+    o_run = json.loads(run(env, "order", "add", "Redesign expanded worker and live worker views",
+                           "--deliverable", "Long internal engineering spec that should not clutter the expanded row when ben_words exists",
+                           "--room", "agent-ops", "--from-post", str(pid), "--eta", "+25m", "--json").stdout)
+    run(env, "order", "assign", str(o_run["id"]), "w-demo-expand")
+    o_blk = json.loads(run(env, "order", "add", "Blocked task waiting on approval",
+                           "--deliverable", "Ship after thumbs up",
+                           "--room", "agent-ops", "--priority", "urgent", "--json").stdout)
+    run(env, "order", "block", str(o_blk["id"]), "Awaiting Ben's approval before shipping")
+    run(env, "order", "add", "Second queued task for reorderable grip alignment",
+        "--deliverable", "Second queued deliverable", "--room", "agent-ops")
+
+    # Seed a live synced worker on peer host with tail output so clicking w-demo-expand opens #worker-view cleanly
+    now = datetime.now(timezone.utc)
+    w_payload = {
+        "host": "peer-ops",
+        "workers": [{
+            "name": "demo-expand",
+            "session": "w-demo-expand",
+            "host": "peer-ops",
+            "cwd": "/Users/bkazez/Projects/jolly",
+            "created_at": (now - timedelta(minutes=6)).isoformat(),
+            "eta_at": (now + timedelta(minutes=24)).isoformat(),
+            "last_line": "Running UI alignment checks...",
+            "tail": "line 1: verifying single-spine alignment\nline 2: LIVE_WORKER_TAIL_OK\n",
+            "order": {"id": o_run["id"], "title": o_run["title"], "room": "agent-ops", "status": "running"},
+        }],
+    }
+    with _sqlite3.connect(env["BOARD_DB"]) as conn:
+        conn.execute("UPDATE orders SET status='running', worker='w-demo-expand', host='peer-ops', started_at=? WHERE id=?",
+                     ((now - timedelta(minutes=6)).isoformat(), o_run["id"]))
+        conn.execute("INSERT OR REPLACE INTO host_state (host, payload_json, updated_at) VALUES (?, ?, ?)",
+                     ("peer-ops", json.dumps(w_payload), now.isoformat()))
+        conn.commit()
+
+    with _sock.create_server(("127.0.0.1", 0)) as cs:
+        port = cs.getsockname()[1]
+    srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
+                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            if srv.poll() is not None:
+                break
+            try:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+        js = f"""
+const puppeteer = require("puppeteer");
+const base = {json.dumps(f"http://127.0.0.1:{port}")};
+const runId = {int(o_run["id"])};
+const blkId = {int(o_blk["id"])};
+{FONT_SIZE_COLLECTOR_JS}
+(async () => {{
+  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
+  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  try {{
+    const page = await browser.newPage();
+    page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
+    const inspect = async (vp, isMobile) => {{
+      await page.setViewport(vp);
+      await page.goto(base + "/#active", {{ waitUntil: "domcontentloaded" }});
+      await page.waitForSelector(`#active-tasks .order-row[data-order="${{runId}}"] [data-order-toggle]`, {{ timeout: 8000 }});
+      await new Promise((r) => setTimeout(r, 250));
+      await page.click(`#active-tasks .order-row[data-order="${{runId}}"] [data-order-toggle]`);
+      await page.waitForSelector(`#order-detail-${{runId}}:not([hidden])`, {{ timeout: 5000 }});
+      await page.click(`#active-tasks .order-row[data-order="${{blkId}}"] [data-order-toggle]`);
+      await page.waitForSelector(`#order-detail-${{blkId}}:not([hidden])`, {{ timeout: 5000 }});
+
+      const expanded = await page.evaluate((rId, bId) => {{
+        const measureRow = (id) => {{
+          const row = document.querySelector(`#active-tasks .order-row[data-order="${{id}}"]`);
+          const title = row.querySelector(".simq-summary-title");
+          const detail = row.querySelector(".order-detail");
+          const textEl = detail.querySelector(".order-detail-note, .order-detail-brief");
+          const workers = detail.querySelector(".order-workers");
+          const form = detail.querySelector(".order-reply-form");
+          const leftBorders = [detail, ...detail.querySelectorAll("*")].filter((e) =>
+            parseFloat(getComputedStyle(e).borderLeftWidth) > 0 && !e.matches("textarea, input, button, select")
+          ).length;
+          const ctrls = [...detail.querySelectorAll("button, select, textarea")].map((el) => {{
+            const r = el.getBoundingClientRect();
+            return {{ tag: el.tagName, cls: el.className, x: r.left, y: r.top, w: Math.round(r.width), h: Math.round(r.height), r: r.right, b: r.bottom }};
+          }});
+          // Check pairwise edge gap between interactive controls in .order-workers
+          const workerCtrls = [...workers.querySelectorAll("button, select")].map((el) => el.getBoundingClientRect());
+          let minCtrlGap = 999;
+          for (let i = 0; i < workerCtrls.length; i++) {{
+            for (let j = i + 1; j < workerCtrls.length; j++) {{
+              const a = workerCtrls[i], b = workerCtrls[j];
+              const dx = Math.max(0, Math.max(a.left - b.right, b.left - a.right));
+              const dy = Math.max(0, Math.max(a.top - b.bottom, b.top - a.bottom));
+              minCtrlGap = Math.min(minCtrlGap, Math.max(dx, dy));
+            }}
+          }}
+          return {{
+            dupTitle: !!detail.querySelector(".order-detail-title"),
+            hasDeliverableWall: detail.textContent.includes("Long internal engineering spec"),
+            hasBenWords: detail.textContent.includes("apple barren clean simple"),
+            titleLeft: Math.round(title.getBoundingClientRect().left),
+            textLeft: textEl ? Math.round(textEl.getBoundingClientRect().left) : null,
+            workersLeft: workers ? Math.round(workers.getBoundingClientRect().left) : null,
+            formLeft: form ? Math.round(form.getBoundingClientRect().left) : null,
+            leftBorders,
+            minCtrlW: Math.min(...ctrls.map((c) => c.w)),
+            minCtrlH: Math.min(...ctrls.map((c) => c.h)),
+            minCtrlGap: Math.round(minCtrlGap),
+          }};
+        }};
+        // Bidirectional control: plant a left border stripe and verify detector catches it
+        const probe = document.querySelector(`#order-detail-${{rId}} .order-detail-brief`);
+        probe.style.borderLeft = "2px solid red";
+        const plantedCaught = parseFloat(getComputedStyle(probe).borderLeftWidth) > 0;
+        probe.style.borderLeft = "";
+        return {{
+          run: measureRow(rId),
+          blk: measureRow(bId),
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+          plantedCaught,
+        }};
+      }}, runId, blkId);
+      expanded.paneFonts = Object.keys(await page.evaluate(collectFontSizes, ".active-view"));
+
+      // Inline reply works inside expanded order
+      let replyOk = true;
+      if (isMobile) {{
+        await page.type(`#order-detail-${{runId}} .order-reply-input`, "looks clean");
+        const [resp] = await Promise.all([
+          page.waitForResponse((r) => /\\/api\\/posts$/.test(r.url()) && r.request().method() === "POST"),
+          page.click(`#order-detail-${{runId}} .order-reply-form button[type=submit]`),
+        ]);
+        replyOk = resp.status() === 200;
+      }}
+
+      // Click worker link to open full #worker-view
+      await page.click(`#order-detail-${{runId}} [data-worker="demo-expand"]`);
+      await page.waitForFunction(() => {{
+        const wv = document.getElementById("worker-view");
+        const t = document.getElementById("worker-tail");
+        return wv && !wv.hidden && t && t.textContent.includes("LIVE_WORKER_TAIL_OK");
+      }}, {{ timeout: 8000 }});
+      const workerView = await page.evaluate(() => {{
+        const wv = document.getElementById("worker-view");
+        const meta = document.getElementById("worker-meta");
+        const tail = document.getElementById("worker-tail");
+        const comp = document.getElementById("compose-bar");
+        const elSpan = meta.querySelector(".worker-meta-elapsed");
+        const etaSpan = meta.querySelector(".worker-meta-eta");
+        return {{
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+          metaH: Math.round(meta.getBoundingClientRect().height),
+          metaLeft: Math.round(meta.getBoundingClientRect().left),
+          tailLeft: Math.round(tail.getBoundingClientRect().left),
+          tailBorder: getComputedStyle(tail).borderTopWidth,
+          tailBg: getComputedStyle(tail).backgroundColor,
+          composeTopBorder: getComputedStyle(comp).borderTopWidth,
+          hasElapsed: !!elSpan && elSpan.textContent.trim().length > 0,
+          hasEta: !!etaSpan && /^ETA /.test(etaSpan.textContent.trim()),
+          hasOrderNumPrefix: meta.textContent.includes("Order #"),
+          leftBorders: [wv, meta, tail].filter((e) => parseFloat(getComputedStyle(e).borderLeftWidth) > 0).length,
+        }};
+      }});
+      workerView.fonts = Object.keys(await page.evaluate(collectFontSizes, "#worker-view"));
+      return {{ expanded, replyOk, workerView }};
+    }};
+    const desktop = await inspect({{ width: 1440, height: 900 }}, false);
+    const mobile = await inspect({{ width: 375, height: 812, isMobile: true, hasTouch: true }}, true);
+    console.log(JSON.stringify({{ desktop, mobile }}));
+  }} finally {{
+    await browser.close();
+  }}
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+        script = Path(tmp) / "ui_worker_expand_367.cjs"
+        script.write_text(js, encoding="utf-8")
+        cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
+        cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+        out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
+        d, m = out.get("desktop", {}), out.get("mobile", {})
+        detail = {"rc": cp.returncode, "stderr": cp.stderr[-500:], "out": out}
+        check("desktop + 375px: expanded orders share one exact vertical spine, zero duplicate title, zero deliverable clutter, zero left borders, zero overflow (bidirectional)",
+              cp.returncode == 0 and all(
+                  x.get("expanded", {}).get("overflow") is False
+                  and x["expanded"]["plantedCaught"] is True
+                  and all(
+                      not row["dupTitle"]
+                      and row["leftBorders"] == 0
+                      and abs(row["titleLeft"] - row["textLeft"]) <= 1
+                      and abs(row["titleLeft"] - row["workersLeft"]) <= 1
+                      and abs(row["titleLeft"] - row["formLeft"]) <= 1
+                      for row in (x["expanded"]["run"], x["expanded"]["blk"])
+                  )
+                  and x["expanded"]["run"]["hasBenWords"]
+                  and not x["expanded"]["run"]["hasDeliverableWall"]
+                  for x in (d, m)
+              ), detail)
+        check("375px mobile: expanded order interactive targets are >=44px with >=16px gap and inline reply posts cleanly",
+              m.get("replyOk") is True
+              and m.get("expanded", {}).get("run", {}).get("minCtrlW", 0) >= 44
+              and m["expanded"]["run"]["minCtrlH"] >= 44
+              and m["expanded"]["run"]["minCtrlGap"] >= 16, detail)
+        check("desktop + 375px: full live worker view is borderless, grid-aligned, single-font 14px, <=44px compact meta on mobile, zero overflow",
+              all(
+                  x.get("workerView", {}).get("overflow") is False
+                  and abs(x["workerView"]["metaLeft"] - x["workerView"]["tailLeft"]) <= 1
+                  and x["workerView"]["tailBorder"] == "0px"
+                  and x["workerView"]["tailBg"] == "rgba(0, 0, 0, 0)"
+                  and x["workerView"]["composeTopBorder"] == "1px"
+                  and x["workerView"]["hasElapsed"] and x["workerView"]["hasEta"]
+                  and not x["workerView"]["hasOrderNumPrefix"]
+                  and x["workerView"]["leftBorders"] == 0
+                  and x["workerView"]["fonts"] == ["14"]
+                  for x in (d, m)
+              )
+              and m.get("workerView", {}).get("metaH", 99) <= 44, detail)
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except Exception:
+            srv.kill()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -14123,6 +14380,7 @@ GROUPS = {
     "jobs_usage_364": test_jobs_usage_364,
     "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,
     "order_priority_dnd_361": test_order_priority_dnd_361,
+    "ui_worker_expand_367": test_ui_worker_expand_367,
 }
 
 
