@@ -1757,7 +1757,10 @@ def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_g
         return True, ""
     if job is not None:
         b_cpus = (hw or {}).get("cpus") if hw else cpus
-        refusal = budget_refusal(job, running, b_cpus)
+        b_ram = (hw or {}).get("total_ram_gb") if hw else None
+        if b_ram is None and not os.environ.get("SIMQ_TEST_RAM_GB", "").strip() and (hw is not None or cpus is not None):
+            b_ram = max(32.0, float(b_cpus or 4) * 4.0)
+        refusal = budget_refusal(job, running, b_cpus, b_ram)
         if refusal:
             return False, refusal
     policy = None

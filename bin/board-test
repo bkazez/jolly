@@ -1469,6 +1469,19 @@ def test_simq_budgets(tmp):
               and sq.slot_available({"id": 4, "req_cores": 8, "req_ram_gb": 40.0}, [], 0, **kw)[0])
         check("simq #346: budget line reads cores 8/8, ram 8.0/22.4 GB",
               sq.budget_line(run2, 10, 32.0) == "cores 8/8, ram 8.0/22.4 GB")
+        # Synthetic hw fixture without total_ram_gb never leaks a small CI runner's host RAM (e.g. 7 GB GitHub VM)
+        prev_ram_env = os.environ.pop("SIMQ_TEST_RAM_GB", None)
+        orig_total_ram = sq.total_ram_gb
+        try:
+            sq.total_ram_gb = lambda: 7.0
+            check("simq #346: synthetic hw without total_ram_gb scales RAM from simulated cores instead of leaking 7 GB runner RAM",
+                  sq.load_room(run2[:1], job=cand, now=now, load_1m=1.0, disk_free_gb=500.0, hw={"cpus": 16, "os": "darwin", "cpu_idle_pct": 90.0, "memory_pressure": 1})[0])
+            check("simq #346: explicit hw total_ram_gb=7 still enforces tight RAM budget",
+                  not sq.load_room(run2[:1], job=cand, now=now, load_1m=1.0, disk_free_gb=500.0, hw={"cpus": 16, "total_ram_gb": 7.0, "os": "darwin", "cpu_idle_pct": 90.0, "memory_pressure": 1})[0])
+        finally:
+            sq.total_ram_gb = orig_total_ram
+            if prev_ram_env is not None:
+                os.environ["SIMQ_TEST_RAM_GB"] = prev_ram_env
 
         # defaults by class / signature
         argv_mix = ["bash", "-c", "cd x && cno mix song.yaml"]
