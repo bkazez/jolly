@@ -5142,15 +5142,95 @@ def test_overflow(atmp):
                     None,
                     [],
                 )
+                fg_skipped_nodsp = mci.classify_failure_group(
+                    {"slug": "laf-mondonville", "last_summary": "no DSP/mix changes since 6546c67"},
+                    {"status": "skipped", "summary": "no DSP/mix changes since 6546c67"},
+                    [],
+                )
+                fg_skipped_summary_only = mci.classify_failure_group(
+                    {"slug": "tommy", "last_summary": "no DSP/mix changes since 6546c67"},
+                    None,
+                    [],
+                )
                 fg_real_build = mci.classify_failure_group(
                     {"slug": "laf-mondonville", "last_summary": "ERROR: RuntimeError: missing audio asset"},
                     None,
                     [],
                 )
-                check("classify_failure_group marks transient sqlite locks skip_sweep=True without hiding real build errors",
+                check("classify_failure_group marks transient sqlite locks and skipped no-DSP rows skip_sweep=True without hiding real build errors",
                       fg_sql_lock["key"] == "infra:sqlite_locked" and fg_sql_lock.get("skip_sweep") is True
+                      and fg_skipped_nodsp["key"] == "infra:skipped_no_changes" and fg_skipped_nodsp.get("skip_sweep") is True
+                      and fg_skipped_summary_only["key"] == "infra:skipped_no_changes" and fg_skipped_summary_only.get("skip_sweep") is True
                       and fg_real_build["key"] == "project:laf-mondonville:build_error" and not fg_real_build.get("skip_sweep"),
-                      json.dumps({"sql_lock": fg_sql_lock, "real_build": fg_real_build}))
+                      json.dumps({"sql_lock": fg_sql_lock, "skipped_nodsp": fg_skipped_nodsp,
+                                  "skipped_summary_only": fg_skipped_summary_only, "real_build": fg_real_build}))
+
+                # 0a2. Regression: changed_since skip must NEVER overwrite last_run_uid / last_summary
+                #      on a failed (or passing) project, and attach_ci_owners must recover the real
+                #      fail run when an older skipped row already overwrote last_run_uid.
+                with contextlib.closing(sqlite3.connect(":memory:")) as skip_db:
+                    skip_db.row_factory = sqlite3.Row
+                    mci.ensure_ci_schema(skip_db)
+                    skip_repo = Path(atmp) / "skip_cno_repo"
+                    skip_repo.mkdir(exist_ok=True)
+                    subprocess.run(["git", "-C", str(skip_repo), "init", "-q"], check=True)
+                    subprocess.run(["git", "-C", str(skip_repo), "config", "user.email", "t@t"], check=True)
+                    subprocess.run(["git", "-C", str(skip_repo), "config", "user.name", "t"], check=True)
+                    (skip_repo / "README.md").write_text("v1\n")
+                    subprocess.run(["git", "-C", str(skip_repo), "add", "."], check=True)
+                    subprocess.run(["git", "-C", str(skip_repo), "commit", "-qm", "c1"], check=True)
+                    sha1 = subprocess.run(["git", "-C", str(skip_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+                    (skip_repo / "README.md").write_text("v2 docs only\n")
+                    subprocess.run(["git", "-C", str(skip_repo), "commit", "-am", "c2 docs"], check=True)
+                    sha2 = subprocess.run(["git", "-C", str(skip_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+                    mci.register_project(skip_db, {
+                        "slug": "skip-fail-proj", "name": "Skip Fail", "repo": "demo/skip-fail",
+                        "project_file": "demo.cno", "local_dir": str(atmp),
+                        "status": "active", "stage": "a", "sequence": "Main",
+                        "stage_a_region": "T1", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
+                        "subsystems": ["mix"],
+                    })
+                    skip_db.execute(
+                        """INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, runner_host, summary, started_at, finished_at, updated_at)
+                           VALUES ('ci-skip-fail-real', 'skip-fail-proj', 'a', 'fail', 'tick', ?, 'homebase',
+                                   'FAIL (1): command timed out after 7200s: cno mix ...', '2026-12-31T19:00:00Z', '2026-12-31T21:00:00Z', '2026-12-31T21:00:00Z')""",
+                        (sha1,),
+                    )
+                    skip_db.execute(
+                        """INSERT INTO ci_stage_results (uid, run_uid, project_slug, stage, assertion_id, ok, detail, created_at)
+                           VALUES ('sr-1', 'ci-skip-fail-real', 'skip-fail-proj', 'a', 'cno_mix_error', 0,
+                                   'simq: #5468 waiting, 16 in line, held back: disk\ncommand timed out after 7200s: cno mix ...', '2026-12-31T21:00:00Z')""",
+                    )
+                    skip_db.execute(
+                        """UPDATE ci_projects SET last_cno_sha=?, last_status='fail', last_run_uid='ci-skip-fail-real',
+                           last_summary='FAIL (1): command timed out after 7200s: cno mix ...' WHERE slug='skip-fail-proj'""",
+                        (sha1,),
+                    )
+                    skip_db.commit()
+                    r_sk = mci.run_project_ci(
+                        skip_db, "skip-fail-proj", stage="a", trigger="tick",
+                        changed_since=sha1, use_simq=False, host="homebase", continuo_dir=skip_repo,
+                    )
+                    p_after_sk = mci.get_project(skip_db, "skip-fail-proj")
+                    # Also simulate legacy DB row where last_run_uid WAS already overwritten by the skipped row
+                    skip_db.execute(
+                        """UPDATE ci_projects SET last_run_uid=?, last_summary=? WHERE slug='skip-fail-proj'""",
+                        (r_sk["uid"], r_sk["summary"]),
+                    )
+                    skip_db.commit()
+                    legacy_projs = mci.list_projects(skip_db)
+                    legacy_runs = {r_sk["uid"]: r_sk}
+                    mci.attach_ci_owners(skip_db, legacy_projs, legacy_runs, orders=[], workers=[])
+                    fg_recovered = legacy_projs[0]["failure_group"]
+                    check("changed_since skip preserves last_run_uid/last_summary on fail and attach_ci_owners recovers real failure from legacy skipped pointer",
+                          r_sk["status"] == "skipped"
+                          and p_after_sk["last_run_uid"] == "ci-skip-fail-real"
+                          and "timed out after 7200s" in p_after_sk["last_summary"]
+                          and p_after_sk["last_cno_sha"] == sha2
+                          and fg_recovered is not None
+                          and fg_recovered["key"] == "infra:simq_queue_timeout"
+                          and fg_recovered.get("skip_sweep") is True,
+                          json.dumps({"r_sk": r_sk["status"], "p_after_sk": {k: p_after_sk[k] for k in ("last_run_uid", "last_summary", "last_cno_sha")}, "fg_recovered": fg_recovered}))
 
                 fg_lanes = mci.classify_failure_group(
                     {"slug": "demo-album"},

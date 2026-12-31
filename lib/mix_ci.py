@@ -756,10 +756,17 @@ def reap_orphan_running_runs(
         for slug in sorted(affected_slugs):
             latest = conn.execute(
                 """SELECT uid, status, summary FROM ci_runs
-                   WHERE project_slug = ? AND status IN ('pass', 'fail', 'error', 'skipped')
+                   WHERE project_slug = ? AND status IN ('pass', 'fail', 'error')
                    ORDER BY started_at DESC LIMIT 1""",
                 (slug,),
             ).fetchone()
+            if latest is None:
+                latest = conn.execute(
+                    """SELECT uid, status, summary FROM ci_runs
+                       WHERE project_slug = ? AND status = 'skipped'
+                       ORDER BY started_at DESC LIMIT 1""",
+                    (slug,),
+                ).fetchone()
             if latest:
                 new_status = "fail" if str(latest["status"]) == "error" else str(latest["status"])
                 conn.execute(
@@ -2278,6 +2285,15 @@ def run_project_ci(
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
 
+    # One live run per project and machine: check before changed_since skip so a
+    # concurrent tick never inserts a skipped row or clobbers a running project.
+    if not dry_run:
+        live = active_run_for_project(conn, slug, host=host)
+        if live is not None:
+            live["deduped"] = True
+            live["dedupe_reason"] = f"run {live['uid']} ({live['stage']}) already running for '{slug}'"
+            return live
+
     # Subsystem-filtered incremental skip check
     changed_subs: list[str] = []
     if changed_since:
@@ -2299,10 +2315,13 @@ def run_project_ci(
                     json.dumps(changed_subs), reason, host, reason, ts_start, ts_start, ts_start,
                 ),
             )
+            # Never clobber last_run_uid or last_summary with a skipped run: doing so
+            # erases a failed project's real assertions (making classify_failure_group
+            # misclassify "no DSP/mix changes" as build_error) or hides a passing run.
             conn.execute(
-                """UPDATE ci_projects SET last_cno_sha = ?, last_run_uid = ?,
-                   last_summary = ?, updated_at = ? WHERE slug = ?""",
-                (cno_sha, run_uid, reason, ts_start, slug),
+                """UPDATE ci_projects SET last_cno_sha = ?, updated_at = ?
+                   WHERE slug = ? AND last_status IN ('pass', 'fail')""",
+                (cno_sha, ts_start, slug),
             )
             conn.commit()
             return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
@@ -2333,14 +2352,6 @@ def run_project_ci(
         )
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
-
-    # One live run per project and machine: a second would only fight the first for simq and media.
-    if not dry_run:
-        live = active_run_for_project(conn, slug, host=host)
-        if live is not None:
-            live["deduped"] = True
-            live["dedupe_reason"] = f"run {live['uid']} ({live['stage']}) already running for '{slug}'"
-            return live
 
     # Insert running row so UI immediately sees live run
     conn.execute(
@@ -3125,7 +3136,7 @@ def run_ci_tick(
     for proj in list_projects(conn):
         if proj["status"] != "active":
             continue
-        if head_sha and _same_sha(proj["last_cno_sha"], head_sha) and proj["last_status"] in ("pass", "skipped"):
+        if head_sha and _same_sha(proj["last_cno_sha"], head_sha) and proj["last_status"] in ("pass", "skipped", "fail"):
             continue
         if not dry_run and active_run_for_project(conn, proj["slug"]) is not None:
             continue  # already has a live run: never queue a second one behind it (#309)
@@ -3784,6 +3795,22 @@ def classify_failure_group(
     summary = str((run or {}).get("summary") or proj.get("last_summary") or "").lower()
     combined = f"{details} {summary}"
 
+    if (
+        (run is not None and str(run.get("status") or "") == "skipped")
+        or (not fail_ids and any(tok in summary for tok in ("no dsp/mix changes since", "unaffected subsystems (")))
+    ):
+        return {
+            "key": "infra:skipped_no_changes",
+            "kind": "infra_skipped",
+            "scope": "infra",
+            "error_class": "infra_skipped",
+            "assertion_signature": "skipped",
+            "is_upstream": False,
+            "skip_sweep": True,
+            "label": "skipped (no DSP/mix changes)",
+            "concise_error": concise_err,
+            "assertions": ["skipped"],
+        }
     if "refusing to start cno on stale build" in combined or "behind origin/main" in combined:
         return {
             "key": "infra:stale_cno_install",
@@ -4281,6 +4308,19 @@ def attach_ci_owners(
         latest_run = runs_by_uid.get(uid)
         assertions = p.get("latest_assertions") or []
         is_red = p.get("status") == "active" and p["last_status"] == "fail"
+        if is_red and (latest_run is None or str(latest_run.get("status") or "") == "skipped"):
+            real_row = conn.execute(
+                """SELECT * FROM ci_runs
+                   WHERE project_slug = ? AND status IN ('fail', 'error')
+                   ORDER BY started_at DESC LIMIT 1""",
+                (p["slug"],),
+            ).fetchone()
+            if real_row is not None:
+                latest_run = _decode_run_row(real_row)
+                runs_by_uid[latest_run["uid"]] = latest_run
+                if not assertions:
+                    assertions = get_run_assertions(conn, latest_run["uid"])
+                    p["latest_assertions"] = assertions
         fgroup = classify_failure_group(p, latest_run, assertions) if is_red else None
         p["failure_group"] = fgroup
         fail_reason = ""
@@ -7054,8 +7094,24 @@ def build_ci_state(
                 return True
         return False
 
-    # Attach assertions for the latest run of each project + recent failing runs
-    want_uids = {p["last_run_uid"] for p in projects if p.get("last_run_uid")}
+    # Attach assertions for the latest run of each project + recent failing runs.
+    # If a failed project's last_run_uid was previously overwritten by a skipped row,
+    # also load its latest real fail/error run so assertions reflect the actual failure.
+    effective_uid_by_slug: dict[str, str] = {}
+    for p in projects:
+        uid = str(p.get("last_run_uid") or "")
+        if p.get("last_status") == "fail" and uid and (runs_by_uid.get(uid) or {}).get("status") == "skipped":
+            real_row = conn.execute(
+                """SELECT * FROM ci_runs
+                   WHERE project_slug = ? AND status IN ('fail', 'error')
+                   ORDER BY started_at DESC LIMIT 1""",
+                (p["slug"],),
+            ).fetchone()
+            if real_row is not None:
+                dec = _decode_run_row(real_row)
+                runs_by_uid[dec["uid"]] = dec
+                effective_uid_by_slug[p["slug"]] = dec["uid"]
+    want_uids = {effective_uid_by_slug.get(p["slug"], p["last_run_uid"]) for p in projects if p.get("last_run_uid")}
     want_uids.update(r["uid"] for r in runs[:15])
     assertions_by_run: dict[str, list[dict[str, Any]]] = {}
     for uid in want_uids:
@@ -7086,7 +7142,7 @@ def build_ci_state(
         uid = p.get("last_run_uid") or ""
         base_uid = p.get("baseline_run_uid") or ""
         base_wav = p.get("baseline_wav_path") or ""
-        p["latest_assertions"] = assertions_by_run.get(uid, [])
+        p["latest_assertions"] = assertions_by_run.get(effective_uid_by_slug.get(p["slug"], uid), [])
 
         primary_uid = ""
         if uid and _run_has_audio(uid, fallback_wav=base_wav if uid == base_uid else ""):
