@@ -3166,6 +3166,8 @@ button.act-row:hover { background: var(--hover); }
 /* Phones (portrait and landscape). Before shipping a change here or in fitScreen: bin/board-phone-test */
 @media (max-width: 780px), (max-height: 500px) and (max-width: 960px) {
   html, body { overflow: hidden; overscroll-behavior: none; -webkit-tap-highlight-color: transparent; }
+  .pane-chat { font-size: var(--font-size-sm); }
+  .pane-chat input, .pane-chat textarea { font-size: var(--font-size); }
   .topbar, .subbar, .ben-filter, .compose-bar button, .rooms-menu, .msg-head, .msg-foot, .act-head {
     -webkit-user-select: none;
     user-select: none;
