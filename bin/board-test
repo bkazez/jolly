@@ -75,12 +75,15 @@ def board_env(tmp):
         if not k.startswith(("ANTIGRAVITY_", "AGY_"))
         and k not in ("CLAUDE_CODE_SESSION_ID", "LC_CLAUDE_SESSION_ID", "BOARD_TOOL", "BOARD_START", "BOARD_WORKER", "BOARD_CAPTURE_CHAT", "BOARD_PEER", "BOARD_SYNC_PEERS", "BOARD_KEEPER_SYNC_PEERS", "TMUX", "TMUX_PANE")
     }
+    usage_dir = Path(tmp) / "usage-cache"
+    usage_dir.mkdir(exist_ok=True)
     env.update(
         BOARD_DB=str(db), BOARD_AGENT="tester", BOARD_HOST="testbox",
         BOARD_NO_OS_SCAN="1", BOARD_NO_OPEN="1", BOARD_NO_TMUX="1",
         BOARD_NO_CONTINUO="1", BOARD_NO_REMOTE_PROBE="1", JOLLY_NO_CONFIG="1",
         DISPATCH_IGNORE_LOAD="1", CLAUDE_CODE_SESSION_ID="tester-session",
         TMUX_TMPDIR=str(tmux_dir),
+        BOARD_USAGE_CACHE_DIR=str(usage_dir),
     )
     return env
 
@@ -14429,6 +14432,136 @@ const blkId = {int(o_blk["id"])};
             srv.kill()
 
 
+def test_usage_auto_tool(tmp):
+    import datetime as _dt
+    import sqlite3 as _sq
+    lib_dir = str(BOARD.resolve().parent.parent / "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import subscription_usage as _su
+    import watchdog as _wd
+
+    cache_dir = Path(tmp) / "usage-auto"
+    cache_dir.mkdir()
+    now_ts = time.time()
+    resets = now_ts + 3 * 86400
+
+    def write_gemini(pct: float | None):
+        p = cache_dir / "gemini-usage.json"
+        if pct is None:
+            p.unlink(missing_ok=True)
+        else:
+            p.write_text(json.dumps({
+                "seven_day": pct,
+                "seven_day_resets": resets,
+                "status": "allowed",
+                "overage": False,
+                "at": now_ts,
+            }))
+        _su._MEM_CACHE.clear()
+
+    write_gemini(None)
+    check("preferred_spawn_tool defaults to agy when gemini usage cache is absent",
+          _su.preferred_spawn_tool(cache_dir=cache_dir, use_cache=False) == "agy")
+    write_gemini(0.89)
+    check("preferred_spawn_tool returns agy below 90% Gemini weekly usage",
+          _su.preferred_spawn_tool(cache_dir=cache_dir, use_cache=False) == "agy")
+    write_gemini(0.90)
+    check("preferred_spawn_tool switches to claude at 90% Gemini weekly usage",
+          _su.preferred_spawn_tool(cache_dir=cache_dir, use_cache=False) == "claude")
+    write_gemini(0.94)
+    check("preferred_spawn_tool stays claude above 90% Gemini weekly usage",
+          _su.preferred_spawn_tool(cache_dir=cache_dir, use_cache=False) == "claude")
+
+    # CLI worker spawn & run default tool resolution
+    env = board_env(tmp)
+    env["BOARD_NO_TMUX"] = "0"
+    env["BOARD_USAGE_CACHE_DIR"] = str(cache_dir)
+    env["BOARD_WORKER_CMD"] = "sleep 30"
+    work_dir = Path(tmp) / "repo"
+    work_dir.mkdir()
+    run(env, "create", "team", "Team room")
+
+    try:
+        write_gemini(0.89)
+        sp_low = json.loads(run(env, "worker", "spawn", "auto-low", "--dir", str(work_dir), "--prompt", "hi", "--json").stdout)
+        rn_low = json.loads(run(env, "worker", "run", "auto-run-low", "--dir", str(work_dir), "--dry-run", "--json").stdout)
+        write_gemini(0.90)
+        sp_high = json.loads(run(env, "worker", "spawn", "auto-high", "--dir", str(work_dir), "--prompt", "hi", "--json").stdout)
+        rn_high = json.loads(run(env, "worker", "run", "auto-run-high", "--dir", str(work_dir), "--dry-run", "--json").stdout)
+        write_gemini(0.95)
+        sp_explicit = json.loads(run(env, "worker", "spawn", "auto-explicit", "--dir", str(work_dir), "--tool", "agy", "--prompt", "hi", "--json").stdout)
+    finally:
+        for w in ("auto-low", "auto-high", "auto-explicit"):
+            subprocess.run([str(BOARD), "worker", "kill", w], env=env, capture_output=True)
+
+    check("board worker spawn & run default to agy below 90% and switch to claude at >=90% while explicit --tool wins",
+          sp_low.get("tool") == "agy"
+          and rn_low.get("tool") == "agy"
+          and sp_high.get("tool") == "claude"
+          and rn_high.get("tool") == "claude"
+          and sp_explicit.get("tool") == "agy",
+          json.dumps({"sp_low": sp_low, "rn_low": rn_low, "sp_high": sp_high, "rn_high": rn_high, "sp_explicit": sp_explicit}))
+
+    # Watchdog homebase remediation tool selection + missing_cloud_media repo-alias resolution
+    import mix_ci as _mci
+    conn = _sq.connect(env["BOARD_DB"])
+    conn.row_factory = _sq.Row
+    _mci.ensure_ci_schema(conn)
+    _wd.ensure_watchdog_schema(conn)
+    t0 = _dt.datetime(2026, 12, 31, 16, 0, tzinfo=_dt.timezone.utc)
+    hosts = [{"host": "homebase", "disk_free_gb": 50.0, "host_load": {"cpu_busy_pct": 25.0, "headroom_pct": 75.0}}]
+    findings = [{"code": "simq_stale_heavy", "severity": "degraded", "summary": "stale simq", "details": {"jobs": [{"id": 999, "elapsed_min": 90.0, "older_cno": True, "label": "cno mix /tmp/x"}]}}]
+    old_cache_env = os.environ.get("BOARD_USAGE_CACHE_DIR")
+    try:
+        os.environ["BOARD_USAGE_CACHE_DIR"] = str(cache_dir)
+        write_gemini(0.89)
+        p_low, _ = _wd.plan_remediation_spawns(findings, conn=conn, now_dt=t0, active_work={"hosts": hosts, "workers": []})
+        write_gemini(0.90)
+        p_high, _ = _wd.plan_remediation_spawns(findings, conn=conn, now_dt=t0, active_work={"hosts": hosts, "workers": []})
+    finally:
+        if old_cache_env is None:
+            os.environ.pop("BOARD_USAGE_CACHE_DIR", None)
+        else:
+            os.environ["BOARD_USAGE_CACHE_DIR"] = old_cache_env
+
+    check("watchdog plan_remediation_spawns switches homebase worker tool from agy to claude at >=90% Gemini usage",
+          len(p_low) == 1 and p_low[0]["tool"] == "agy"
+          and len(p_high) == 1 and p_high[0]["tool"] == "claude",
+          json.dumps({"p_low": p_low, "p_high": p_high}))
+
+    conn.execute(
+        """INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, sequence, last_cno_sha, last_status, updated_at)
+           VALUES ('laf-mondonville', 'LAF Mondonville', 'bkazez/music-2026-10-07-laf', 'LAF.cno', '/tmp/laf', 'active', 'a', 'CONCERT', 'abcdef1', 'pass', '2026-12-31T16:00:00Z'),
+                  ('fortepiano', 'Fortepiano', 'bkazez/music-2025-11-20-fortepiano', 'FP.cno', '/tmp/fp', 'active', 'a', 'D2', 'abcdef1', 'pass', '2026-12-31T16:00:00Z')"""
+    )
+    conn.commit()
+    ops_alias = {
+        "ops": {"reachable": True, "cpu_pct": 10, "cno_sha": "abcdef1", "ready": True},
+        "jobs": {"running": [], "queued": []},
+        "cloud_projects": [
+            {"slug": "laf-mondonville", "repo": "bkazez/music-2026-10-07-laf", "file_count": 0},
+            {"slug": "laf", "repo": "https://github.com/bkazez/music-2026-10-07-laf.git", "file_count": 6},
+            {"slug": "fortepiano", "repo": "bkazez/music-2025-11-20-fortepiano", "file_count": 0},
+        ],
+    }
+    res_alias = _wd.run_watchdog(
+        conn, local_host="homebase", now_dt=t0,
+        cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1"},
+        active_work={"ops_worker": ops_alias, "hosts": hosts, "workers": [], "simq": []},
+        disk_free_gb_override=50.0, ci_procs=[],
+        origin_commit_ts_override=(t0 - _dt.timedelta(minutes=5)).timestamp(),
+        act=False, record=False, overlord_live=True,
+    )
+    missing_f = [f for f in res_alias["findings"] if f["code"] == "missing_cloud_media"]
+    check("watchdog missing_cloud_media ignores repo-aliased slugs with media under canonical slug while flagging genuinely empty projects",
+          len(missing_f) == 1
+          and missing_f[0]["details"]["slugs"] == ["fortepiano"]
+          and res_alias["metrics"]["ops"]["missing_cloud_media"] == ["fortepiano"],
+          json.dumps(missing_f))
+    conn.close()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -14479,6 +14612,7 @@ GROUPS = {
     "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,
     "order_priority_dnd_361": test_order_priority_dnd_361,
     "ui_worker_expand_367": test_ui_worker_expand_367,
+    "usage_auto_tool": test_usage_auto_tool,
 }
 
 
@@ -14495,7 +14629,17 @@ def main():
             parser.error(f"unknown group {name!r} (use --list)")
     for name in args.groups or GROUPS:
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="btest-") as tmp:
-            GROUPS[name](tmp)
+            usage_iso = Path(tmp) / "usage-cache"
+            usage_iso.mkdir(exist_ok=True)
+            prev_usage_dir = os.environ.get("BOARD_USAGE_CACHE_DIR")
+            os.environ["BOARD_USAGE_CACHE_DIR"] = str(usage_iso)
+            try:
+                GROUPS[name](tmp)
+            finally:
+                if prev_usage_dir is None:
+                    os.environ.pop("BOARD_USAGE_CACHE_DIR", None)
+                else:
+                    os.environ["BOARD_USAGE_CACHE_DIR"] = prev_usage_dir
     return 1 if failures else 0
 
 

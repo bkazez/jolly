@@ -18,6 +18,7 @@ from pathlib import Path
 
 WEEK = 7 * 86400
 CACHE_TTL_SEC = 60.0
+GEMINI_RESERVE_THRESHOLD = 0.90
 
 _PROVIDERS = (
     ("plan", "spend", "claude"),
@@ -185,3 +186,19 @@ def collect_usage(*, cache_dir: str | os.PathLike | None = None, now: float | No
         with _LOCK:
             _MEM_CACHE[key] = (now_ts, sig, payload)
     return payload
+
+
+def preferred_spawn_tool(
+    *,
+    cache_dir: str | os.PathLike | None = None,
+    now: float | None = None,
+    use_cache: bool = True,
+    reserve_threshold: float = GEMINI_RESERVE_THRESHOLD,
+) -> str:
+    """Return 'claude' once Gemini 7-day usage reaches the reserve threshold (90%), else 'agy'."""
+    usage = collect_usage(cache_dir=cache_dir, now=now, use_cache=use_cache)
+    gemini = usage.get("gemini")
+    if isinstance(gemini, dict) and _is_num(gemini.get("seven_day")):
+        if float(gemini["seven_day"]) >= float(reserve_threshold):
+            return "claude"
+    return "agy"

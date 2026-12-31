@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 import disk_hygiene
 import mix_ci
+import subscription_usage
 
 WATCHDOG_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS watchdog_runs (
@@ -2464,7 +2465,7 @@ def plan_remediation_spawns(
             })
             continue
 
-        tool = "agy" if host_arg.lower() == "homebase" else ""
+        tool = subscription_usage.preferred_spawn_tool() if host_arg.lower() == "homebase" else ""
         full_prompt = spec["prompt"]
         if introspection_brief:
             full_prompt = (
@@ -2683,8 +2684,19 @@ def run_watchdog(
         )
     ]
     actionable_stale_ci = [] if ci_paused else stale_ci_projects
+    ops_cloud_slugs, ops_cloud_repos = mix_ci._extract_ops_cloud_maps(ops_worker)
     empty_cloud_slugs = mix_ci._extract_ops_empty_cloud_slugs(ops_worker)
-    missing_cloud_active = sorted(p["slug"] for p in active_projects if p["slug"] in empty_cloud_slugs)
+    missing_cloud_active = sorted(
+        p["slug"]
+        for p in active_projects
+        if not mix_ci.resolve_ops_cloud_slug(
+            p, ops_cloud_slugs=ops_cloud_slugs, ops_cloud_repos=ops_cloud_repos
+        )
+        and (
+            p["slug"] in empty_cloud_slugs
+            or (str(p.get("deliver_share") or "").strip() in empty_cloud_slugs)
+        )
+    )
 
     stale_daemons = find_stale_ci_daemons(code_paths=code_paths, proc_list=ci_procs)
     live_ci_procs = [

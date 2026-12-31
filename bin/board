@@ -10003,7 +10003,7 @@ def format_repo_instructions_directive(target_dir: str | Path, *, nested_only: b
 
 def spawn_tmux_worker(
     conn: sqlite3.Connection, *, name: str, directory: str = "", worktree_branch: str = "",
-    order_id: int | None = None, tool: str | None = "agy", prompt: str = "", prompt_file: str = "",
+    order_id: int | None = None, tool: str | None = None, prompt: str = "", prompt_file: str = "",
     resume_order: int | None = None, resume_session_id: str = "",
     fresh_reason: str | None = None, no_resume: bool = False,
     expected_turns: int = worker_rollover.DEFAULT_EXPECTED_TURNS,
@@ -10018,7 +10018,8 @@ def spawn_tmux_worker(
     short = _worker_short_name(name)
     sess = f"w-{short}"
     raw_dir = (directory or "").strip()
-    clean_tool = validate_tool(tool, allowed=SPAWN_TOOLS)
+    raw_tool = tool if tool is not None else subscription_usage.preferred_spawn_tool()
+    clean_tool = validate_tool(raw_tool, allowed=SPAWN_TOOLS)
     eff_tool = clean_tool
     worktree_branch = _validate_worktree_branch(worktree_branch)
 
@@ -10374,7 +10375,7 @@ def spawn_tmux_worker(
 
 def spawn_worker(
     conn: sqlite3.Connection, *, name: str, directory: str = "", worktree_branch: str = "",
-    order_id: int | None = None, tool: str | None = "agy", prompt: str = "", prompt_file: str = "",
+    order_id: int | None = None, tool: str | None = None, prompt: str = "", prompt_file: str = "",
     host: str = "", resume_order: int | None = None, resume_session_id: str = "",
     fresh_reason: str | None = None, no_resume: bool = False,
     expected_turns: int = worker_rollover.DEFAULT_EXPECTED_TURNS,
@@ -10406,7 +10407,8 @@ def spawn_worker(
             raw_dir = str(auto_prev["worktree"]).strip()
     if not raw_dir:
         raise ValueError("directory is required")
-    clean_tool = validate_tool(tool, allowed=SPAWN_TOOLS)
+    raw_tool = tool if tool is not None else subscription_usage.preferred_spawn_tool()
+    clean_tool = validate_tool(raw_tool, allowed=SPAWN_TOOLS)
     wt = _validate_worktree_branch(worktree_branch)
     combined_prompt_preview = _combine_prompt(prompt, prompt_file)
     auto_plan: dict | None = None
@@ -10555,7 +10557,7 @@ def run_worker(
     *,
     name: str,
     directory: str,
-    tool: str = "agy",
+    tool: str | None = None,
     prompt: str = "",
     prompt_file: str = "",
     reuse_prompt: str = "",
@@ -10579,7 +10581,8 @@ def run_worker(
     work_dir = Path(raw_dir).expanduser().resolve()
     if not work_dir.is_dir():
         raise ValueError(f"directory not found: {work_dir}")
-    clean_tool = validate_tool(tool)
+    raw_tool = tool if tool is not None else subscription_usage.preferred_spawn_tool()
+    clean_tool = validate_tool(raw_tool)
 
     fresh_text = _combine_prompt(prompt, prompt_file)
     reuse_text = _combine_prompt(reuse_prompt, reuse_prompt_file) or fresh_text
@@ -10948,7 +10951,7 @@ def cmd_worker(args) -> int:
             try:
                 info = spawn_worker(
                     conn, name=args.name, directory=args.dir or "", worktree_branch=args.worktree or "",
-                    order_id=args.order, tool=args.tool or "agy", prompt=args.prompt or "", prompt_file=args.prompt_file or "",
+                    order_id=args.order, tool=args.tool, prompt=args.prompt or "", prompt_file=args.prompt_file or "",
                     host=getattr(args, "host", "") or "",
                     resume_order=getattr(args, "resume_order", None),
                     resume_session_id=getattr(args, "resume", "") or "",
@@ -17189,7 +17192,7 @@ def build_parser() -> argparse.ArgumentParser:
     w_sp.add_argument("--dir", default="", help="working directory (or base repo for --worktree; defaults to prior order's worktree when --resume-order is used)")
     w_sp.add_argument("--worktree", default="", help="create git worktree on this new branch")
     w_sp.add_argument("--order", type=lambda x: int(str(x).lstrip("#")), default=None, help="attach and mark order running")
-    w_sp.add_argument("--tool", choices=SPAWN_TOOLS, default=None, help="agent CLI (defaults to prior order's tool with --resume-order, else agy)")
+    w_sp.add_argument("--tool", choices=SPAWN_TOOLS, default=None, help="agent CLI (defaults to prior order's tool with --resume-order, else claude when Gemini 7-day usage >= 90%%, else agy)")
     w_sp.add_argument("--resume-order", type=lambda x: int(str(x).lstrip("#")), default=None, help="resume the original worker's conversation from a prior order when context headroom & cache fit (falls back cleanly to fresh spawn with transcript path)")
     w_sp.add_argument("--resume", default="", help="directly resume a specific agy conversation or claude session ID when context headroom fits")
     w_sp.add_argument("--fresh", default=None, metavar="REASON", help="explicitly override thread auto-resume and spawn cold (requires a non-empty reason)")
@@ -17208,7 +17211,7 @@ def build_parser() -> argparse.ArgumentParser:
     w_rn = wsub.add_parser("run", help="reuse warm `w-<name>` when cache-optimal or roll over cleanly to a fresh session")
     w_rn.add_argument("name")
     w_rn.add_argument("--dir", required=True, help="working directory")
-    w_rn.add_argument("--tool", choices=("agy", "claude"), default="agy")
+    w_rn.add_argument("--tool", choices=("agy", "claude"), default=None, help="agent CLI (defaults to claude when Gemini 7-day usage >= 90%%, else agy)")
     w_rn.add_argument("--order", type=lambda x: int(str(x).lstrip("#")), default=None, help="attach existing order ID")
     w_rn.add_argument("--order-title", default="", help="create/manage a board order for this worker run")
     w_rn.add_argument("--deliverable", default="", help="deliverable description when using --order-title")
