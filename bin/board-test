@@ -12830,6 +12830,359 @@ def test_waiting_status_359(tmp):
           "missing waiting UI rules in lib/board.html")
 
 
+def test_bare_cmd_output_362(tmp):
+    """Order #362: tee bare simq command output to per-job logs, simq log CLI, /api/job-log (+ops), and live UI view."""
+    import re
+    import shutil
+    import socket as _sock
+    import urllib.error as _uerr
+    import urllib.request as _ureq
+
+    simq_bin = BOARD.parent / "simq"
+    sq_dir = Path(tmp) / "simq-362"
+    sq_env = {
+        **os.environ,
+        "SIMQ_DIR": str(sq_dir),
+        "SIMQ_NO_CGROUP": "1",
+        "SIMQ_NO_REEXEC": "1",
+        "SIMQ_NO_TASKPOLICY": "1",
+        "SIMQ_TEST_CPUS": "10",
+        "SIMQ_TEST_LOAD_1M": "1.0",
+    }
+
+    # 1. Real bare command through `simq run`: stdout/stderr stay separated for caller AND both tee into per-job log
+    cmd = [
+        sys.executable, str(simq_bin), "run", "--heavy", "--",
+        sys.executable, "-c",
+        "print('hello-stdout'); import sys; print('hello-stderr', file=sys.stderr)",
+    ]
+    res = subprocess.run(cmd, env=sq_env, capture_output=True, text=True, timeout=30)
+    m_id = re.search(r"simq:\s*#(\d+)\s+on\s+", res.stderr)
+    jid = int(m_id.group(1)) if m_id else 0
+    log_file = sq_dir / "logs" / f"{jid}.log"
+    check("simq #362: caller receives hello-stdout on stdout cleanly and hello-stderr on stderr",
+          res.returncode == 0 and res.stdout.strip() == "hello-stdout"
+          and "hello-stderr" in res.stderr and "hello-stderr" not in res.stdout and jid > 0,
+          {"rc": res.returncode, "out": res.stdout, "err": res.stderr})
+    check("simq #362: per-job log file is created and captures both stdout and stderr",
+          log_file.is_file() and "hello-stdout" in log_file.read_text() and "hello-stderr" in log_file.read_text(),
+          str(log_file))
+
+    r_log = subprocess.run([sys.executable, str(simq_bin), "log", str(jid)], env=sq_env, capture_output=True, text=True, timeout=15)
+    check("simq #362: `simq log <id>` prints both stdout and stderr lines",
+          r_log.returncode == 0 and "hello-stdout" in r_log.stdout and "hello-stderr" in r_log.stdout,
+          {"rc": r_log.returncode, "out": r_log.stdout, "err": r_log.stderr})
+
+    r_tail1 = subprocess.run([sys.executable, str(simq_bin), "log", str(jid), "--tail", "1"], env=sq_env, capture_output=True, text=True, timeout=15)
+    check("simq #362: `simq log <id> --tail 1` limits output to 1 line",
+          r_tail1.returncode == 0 and len(r_tail1.stdout.strip().splitlines()) == 1,
+          r_tail1.stdout)
+
+    # JSON stdout purity control
+    r_json = subprocess.run(
+        [sys.executable, str(simq_bin), "run", "--heavy", "--", sys.executable, "-c",
+         "import json; print(json.dumps({'ok': True, 'val': 362}))"],
+        env=sq_env, capture_output=True, text=True, timeout=30,
+    )
+    parsed_out = json.loads(r_json.stdout) if r_json.returncode == 0 and r_json.stdout.strip() else None
+    check("simq #362: JSON stdout passes through untouched for callers",
+          parsed_out == {"ok": True, "val": 362}, {"out": r_json.stdout, "err": r_json.stderr})
+
+    # Rolling size bound control: huge output stays bounded and retains the final lines
+    r_big = subprocess.run(
+        [sys.executable, str(simq_bin), "run", "--heavy", "--", sys.executable, "-c",
+         "for i in range(600): print(f'line-{i:04d}-' + 'x'*40)"],
+        env={**sq_env, "SIMQ_LOG_MAX_BYTES": "8192"},
+        capture_output=True, text=True, timeout=30,
+    )
+    m_big = re.search(r"simq:\s*#(\d+)\s+on\s+", r_big.stderr)
+    big_log = sq_dir / "logs" / f"{m_big.group(1)}.log" if m_big else Path("/nonexistent")
+    check("simq #362: rolling log stays bounded to SIMQ_LOG_MAX_BYTES while preserving tail",
+          r_big.returncode == 0 and big_log.is_file() and big_log.stat().st_size <= 8192
+          and "line-0599-" in big_log.read_text() and "line-0000-" not in big_log.read_text(),
+          {"size": big_log.stat().st_size if big_log.is_file() else -1})
+
+    # Control: queued job & non-existent job via `simq log`
+    (sq_dir / "jobs").mkdir(parents=True, exist_ok=True)
+    waiting_job = {
+        "id": 888, "pid": os.getpid(), "state": "waiting", "priority": "normal", "kind": "heavy",
+        "label": "python3 queued_task.py", "cwd": str(tmp), "enqueued": time.time() - 12,
+        "log_path": str(sq_dir / "logs" / "888.log"),
+    }
+    (sq_dir / "jobs" / "888.json").write_text(json.dumps(waiting_job))
+    r_wait_log = subprocess.run([sys.executable, str(simq_bin), "log", "888"], env=sq_env, capture_output=True, text=True, timeout=15)
+    r_miss_log = subprocess.run([sys.executable, str(simq_bin), "log", "999999"], env=sq_env, capture_output=True, text=True, timeout=15)
+    check("simq #362: `simq log` handles waiting and missing jobs cleanly without crashing",
+          r_wait_log.returncode == 0 and "queued" in r_wait_log.stdout.lower()
+          and r_miss_log.returncode == 0 and "no log" in r_miss_log.stdout.lower(),
+          {"wait": r_wait_log.stdout, "miss": r_miss_log.stdout})
+
+    # Live running job fixture (with real log_path pointing to captured log from job `jid`) + legacy running job (no log_path)
+    running_job = {
+        "id": jid, "pid": os.getpid(), "state": "running", "priority": "high", "kind": "heavy",
+        "label": "python3 -c print_both_streams", "cwd": str(tmp),
+        "enqueued": time.time() - 30, "started": time.time() - 25,
+        "log_path": str(log_file),
+    }
+    legacy_job = {
+        "id": 889, "pid": os.getpid(), "state": "running", "priority": "normal", "kind": "heavy",
+        "label": "legacy_cmd --no-log-capture", "cwd": str(tmp),
+        "enqueued": time.time() - 40, "started": time.time() - 35,
+    }
+    (sq_dir / "jobs" / f"{jid}.json").write_text(json.dumps(running_job))
+    (sq_dir / "jobs" / "889.json").write_text(json.dumps(legacy_job))
+
+    ls_res = subprocess.run([sys.executable, str(simq_bin), "ls", "--json"], env=sq_env, capture_output=True, text=True, timeout=15)
+    ls_data = json.loads(ls_res.stdout) if ls_res.returncode == 0 and ls_res.stdout.strip() else {}
+    ls_by_id = {j["id"]: j for j in ls_data.get("jobs", [])}
+    check("simq #362: `simq ls --json` includes log_path on job records",
+          ls_by_id.get(jid, {}).get("log_path") == str(log_file), ls_by_id.get(jid))
+
+    # 2. Board HTTP API: /api/job-log + /api/simq/log (local simq, waiting, legacy, missing, remote host_state, ops cloud-run)
+    env = board_env(tmp)
+    env["BOARD_NO_SYNC"] = "1"
+    env["SIMQ_DIR"] = str(sq_dir)
+    mock_cr = Path(tmp) / "mock-cloud-run"
+    mock_cr.write_text("#!/bin/sh\necho 'ops-line-1'\necho 'ops-line-2: rendering master'\n")
+    mock_cr.chmod(0o755)
+    env["BOARD_CLOUD_RUN_BIN"] = str(mock_cr)
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    env["BOARD_OPS_STATUS_JSON"] = json.dumps({
+        "updated_at": now_iso,
+        "ops": {"reachable": True, "runner_id": "ops-cno-worker", "cpu_pct": 42, "vcpus": 4, "current": True},
+        "jobs": {
+            "ok": True,
+            "active": [
+                {"id": "job-ops-42", "state": "running", "project": "dover-beach", "label": "cno mix dover-beach", "started_at": now_iso, "created_at": now_iso},
+            ],
+        },
+    })
+    run(env, "create", "team", "Team room")
+    run(env, "post", "-b", "team", "--from", "tester", "Queue log test")
+
+    # Seed a remote host_state row with a remote running simq job carrying synced tail
+    conn = sqlite3.connect(env["BOARD_DB"])
+    conn.execute(
+        "INSERT OR REPLACE INTO host_state (host, payload_json, updated_at) VALUES (?, ?, ?)",
+        (
+            "peer-remote",
+            json.dumps({
+                "host": "peer-remote",
+                "updated_at": now_iso,
+                "workers": [],
+                "active_work": [],
+                "simq": [{
+                    "id": 777, "state": "running", "priority": "normal", "kind": "heavy",
+                    "label": "remote-build --all", "cwd": "/tmp/remote",
+                    "started_at": now_iso, "enqueued_at": now_iso,
+                    "log_path": "/tmp/remote.log", "tail": "remote-out-1\nremote-out-2",
+                }],
+                "simq_slots": 2,
+                "cpus": 8,
+            }),
+            now_iso,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    with _sock.create_server(("127.0.0.1", 0)) as cs:
+        port = cs.getsockname()[1]
+    srv = subprocess.Popen(
+        [sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+    def api_get(path):
+        try:
+            with _ureq.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+                return r.status, json.loads(r.read().decode())
+        except _uerr.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode())
+
+    try:
+        for _ in range(100):
+            if srv.poll() is not None:
+                break
+            try:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+
+        c1, d1 = api_get(f"/api/job-log?kind=simq&id={jid}")
+        c1b, d1b = api_get(f"/api/simq/log?id={jid}")
+        check("API #362: /api/job-log and /api/simq/log return both stdout and stderr lines",
+              c1 == 200 and c1b == 200 and d1.get("ok") and d1b.get("ok")
+              and "hello-stdout" in d1.get("tail", "") and "hello-stderr" in d1.get("tail", "")
+              and d1.get("tail") == d1b.get("tail"),
+              {"d1": d1, "d1b": d1b})
+
+        c_wait, d_wait = api_get("/api/job-log?kind=simq&id=888")
+        check("API #362: queued waiting simq job returns non-error empty waiting status",
+              c_wait == 200 and d_wait.get("ok") and d_wait.get("state") == "waiting"
+              and d_wait.get("tail") == "" and "queued" in d_wait.get("status_note", "").lower(), d_wait)
+
+        c_leg, d_leg = api_get("/api/job-log?kind=simq&id=889")
+        check("API #362: legacy running simq job without log_path returns graceful fallback note",
+              c_leg == 200 and d_leg.get("ok") and d_leg.get("tail") == ""
+              and "before log capture" in d_leg.get("status_note", "").lower(), d_leg)
+
+        c_miss, d_miss = api_get("/api/job-log?kind=simq&id=999999")
+        check("API #362: non-existent simq job returns clean non-error missing status",
+              c_miss == 200 and d_miss.get("ok") and d_miss.get("state") == "missing"
+              and d_miss.get("tail") == "" and bool(d_miss.get("status_note")), d_miss)
+
+        c_rem, d_rem = api_get("/api/job-log?kind=simq&id=777&host=peer-remote")
+        check("API #362: remote host simq job returns synced tail from host_state",
+              c_rem == 200 and d_rem.get("ok") and d_rem.get("remote") is True
+              and "remote-out-1" in d_rem.get("tail", "") and "remote-out-2" in d_rem.get("tail", ""), d_rem)
+
+        c_ops, d_ops = api_get("/api/job-log?kind=ops&id=job-ops-42")
+        check("API #362: ops-cno-worker cloud job returns live log via cloud-run",
+              c_ops == 200 and d_ops.get("ok") and d_ops.get("kind") == "ops"
+              and "ops-line-1" in d_ops.get("tail", "") and "ops-line-2" in d_ops.get("tail", ""), d_ops)
+
+        c_bad, _ = api_get("/api/job-log?kind=simq")
+        c_badk, _ = api_get("/api/job-log?kind=nope&id=1")
+        check("API #362: missing id or invalid kind returns HTTP 400", c_bad == 400 and c_badk == 400, (c_bad, c_badk))
+
+        # 3. Headless Chrome UI test: desktop 1440 + mobile 375 (running simq, waiting simq, ops job)
+        vtt_root = Path.home() / "Projects/visual-test-tools"
+        vtt_chrome = vtt_root / "lib/chrome.mjs"
+        vtt_mods = vtt_root / "node_modules"
+        node_bin = shutil.which("node")
+        if node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir():
+            js = f"""
+const puppeteer = require("puppeteer");
+const base = {json.dumps(f"http://127.0.0.1:{port}")};
+const runId = {json.dumps(str(jid))};
+{FONT_SIZE_COLLECTOR_JS}
+(async () => {{
+  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
+  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  try {{
+    const page = await browser.newPage();
+    page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
+    const inspect = async (vp, isMobile) => {{
+      await page.goto("about:blank");
+      await page.setViewport(vp);
+      await page.goto(base + "/#active", {{ waitUntil: "domcontentloaded" }});
+      await page.waitForSelector(`[data-open-job="simq"][data-job-id="${{runId}}"]`, {{ timeout: 8000 }});
+      await page.click(`[data-open-job="simq"][data-job-id="${{runId}}"]`);
+      await page.waitForFunction(() => {{
+        const t = document.getElementById("worker-tail");
+        return t && !document.getElementById("worker-view").hidden && t.textContent.includes("hello-stdout") && t.textContent.includes("hello-stderr");
+      }}, {{ timeout: 8000 }});
+      const runView = await page.evaluate(() => {{
+        const wv = document.getElementById("worker-view");
+        const meta = document.getElementById("worker-meta");
+        const tail = document.getElementById("worker-tail");
+        const activePane = document.getElementById("active-pane");
+        const stopBtn = meta.querySelector("[data-simq-rm]");
+        const backBtn = document.getElementById("worker-back");
+        const compose = document.getElementById("compose-bar");
+        return {{
+          tail: tail.textContent,
+          metaText: meta.textContent,
+          heading: document.getElementById("room-heading").textContent,
+          composeInActive: activePane.contains(compose),
+          composeHidden: compose.hidden,
+          stopH: stopBtn ? Math.round(stopBtn.getBoundingClientRect().height) : 0,
+          backH: backBtn ? Math.round(backBtn.getBoundingClientRect().height) : 0,
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+          leftBorders: [meta, wv].map((e) => getComputedStyle(e).borderLeftWidth),
+        }};
+      }});
+      runView.fontCount = Object.keys(await page.evaluate(collectFontSizes)).length;
+      await page.click("#worker-back");
+      await page.waitForFunction(() => !document.getElementById("active-view").hidden, {{ timeout: 5000 }});
+      await new Promise((r) => setTimeout(r, 150));
+
+      // Waiting simq job
+      await page.waitForSelector('[data-open-job="simq"][data-job-id="888"]', {{ timeout: 5000 }});
+      await page.click('[data-open-job="simq"][data-job-id="888"]');
+      await page.waitForFunction(() => {{
+        const t = document.getElementById("worker-tail");
+        return t && !document.getElementById("worker-view").hidden && t.textContent.toLowerCase().includes("queued");
+      }}, {{ timeout: 8000 }});
+      const waitView = await page.evaluate(() => {{
+        const meta = document.getElementById("worker-meta");
+        const prio = meta.querySelector("[data-simq-priority]");
+        const cancel = meta.querySelector("[data-simq-rm]");
+        return {{
+          tail: document.getElementById("worker-tail").textContent,
+          prioH: prio ? Math.round(prio.getBoundingClientRect().height) : 0,
+          cancelH: cancel ? Math.round(cancel.getBoundingClientRect().height) : 0,
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        }};
+      }});
+      waitView.fontCount = Object.keys(await page.evaluate(collectFontSizes)).length;
+      await page.click("#worker-back");
+      await page.waitForFunction(() => !document.getElementById("active-view").hidden, {{ timeout: 5000 }});
+      await new Promise((r) => setTimeout(r, 150));
+
+      // Ops cloud job
+      await page.waitForSelector('[data-open-job="ops"][data-job-id="job-ops-42"]', {{ timeout: 5000 }});
+      await page.click('[data-open-job="ops"][data-job-id="job-ops-42"]');
+      await page.waitForFunction(() => {{
+        const t = document.getElementById("worker-tail");
+        return t && !document.getElementById("worker-view").hidden && t.textContent.includes("ops-line-1");
+      }}, {{ timeout: 8000 }});
+      const opsView = await page.evaluate(() => ({{
+        tail: document.getElementById("worker-tail").textContent,
+        metaText: document.getElementById("worker-meta").textContent,
+        overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+      }}));
+      opsView.fontCount = Object.keys(await page.evaluate(collectFontSizes)).length;
+      return {{ runView, waitView, opsView }};
+    }};
+    const desktop = await inspect({{ width: 1440, height: 900 }}, false);
+    const mobile = await inspect({{ width: 375, height: 812, isMobile: true, hasTouch: true }}, true);
+    console.log(JSON.stringify({{ desktop, mobile }}));
+  }} finally {{
+    await browser.close();
+  }}
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+            script = Path(tmp) / "bare_cmd_output_362.cjs"
+            script.write_text(js, encoding="utf-8")
+            cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
+            cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+            out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
+            detail = {"rc": cp.returncode, "stderr": cp.stderr[:600], "out": out}
+            d, m = out.get("desktop", {}), out.get("mobile", {})
+            check("UI #362: clicking running bare simq job opens live stdout+stderr view without worker compose bar (desktop + 375px)",
+                  cp.returncode == 0 and all(
+                      "hello-stdout" in x.get("runView", {}).get("tail", "")
+                      and "hello-stderr" in x.get("runView", {}).get("tail", "")
+                      and x["runView"]["composeInActive"] is False
+                      and x["runView"]["overflow"] is False
+                      and x["runView"]["fontCount"] <= 2
+                      for x in (d, m)
+                  ) and m.get("runView", {}).get("composeHidden") is True, detail)
+            check("UI #362: 375px mobile controls are >=44px touch targets with zero overflow",
+                  m.get("runView", {}).get("stopH", 0) >= 44 and m.get("runView", {}).get("backH", 0) >= 44
+                  and m.get("waitView", {}).get("prioH", 0) >= 44 and m.get("waitView", {}).get("cancelH", 0) >= 44
+                  and m.get("waitView", {}).get("overflow") is False, detail)
+            check("UI #362: clicking queued simq job and ops cloud job renders live status/logs cleanly (desktop + 375px)",
+                  all(
+                      "queued" in x.get("waitView", {}).get("tail", "").lower()
+                      and "ops-line-1" in x.get("opsView", {}).get("tail", "")
+                      and "ops-line-2" in x.get("opsView", {}).get("tail", "")
+                      and x["opsView"]["overflow"] is False
+                      and x["opsView"]["fontCount"] <= 2
+                      for x in (d, m)
+                  ), detail)
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except Exception:
+            srv.kill()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -12875,6 +13228,7 @@ GROUPS = {
     "continuo_two_way_sync": test_continuo_two_way_sync,
     "mix_feedback_route": test_mix_feedback_route,
     "waiting_status_359": test_waiting_status_359,
+    "bare_cmd_output_362": test_bare_cmd_output_362,
 }
 
 

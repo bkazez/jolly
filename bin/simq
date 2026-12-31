@@ -18,6 +18,7 @@
                                            process PID exits (a CI job's runner worker);
                                            a `simq run` under PID runs inside that slot
   simq ls [--json]                         what is running and what is waiting (with hardware load status)
+  simq log ID [--tail N]                   show live/recent stdout+stderr output for a job
   simq status [--json]                     show automatic hardware load policy and live status
   simq priority ID LEVEL                   change a waiting job's priority in place (low|normal|high|urgent)
   simq due ID... SPEC|--clear              set or clear a job's deadline in place
@@ -104,6 +105,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -122,6 +124,10 @@ SLOTS = DIR / "slots"
 LOAD_CAP_FILE = DIR / "load_cap"
 SEEN = DIR / "idle-since.json"
 ENDED = DIR / "ended.json"
+LOG_MAX_BYTES = max(8192, int(os.environ.get("SIMQ_LOG_MAX_BYTES", str(2 * 1024 * 1024))))
+LOG_KEEP_BYTES = max(4096, LOG_MAX_BYTES // 2)
+LOG_MAX_FILES = max(10, int(os.environ.get("SIMQ_LOG_MAX_FILES", "200")))
+LOG_MAX_AGE_SEC = 7 * 86400
 DEFAULT_SLOTS = 2
 MIN_AUTO_CAP = 2.0
 P_CORE_WEIGHT = 1.0
@@ -499,6 +505,185 @@ def ended(job):
         ENDED.parent.mkdir(parents=True, exist_ok=True)
         ENDED.write_text(json.dumps(read_json(ENDED, []) + [
             {"started": job["started"], "ended": time.time(), "pgid": job.get("pgid")}]))
+
+
+def log_dir():
+    """Directory holding per-job rolling stdout+stderr logs (isolated under SIMQ_DIR in tests)."""
+    env_log = os.environ.get("SIMQ_LOG_DIR", "").strip()
+    if env_log:
+        return Path(env_log).expanduser()
+    if os.environ.get("SIMQ_DIR", "").strip():
+        return DIR / "logs"
+    return HOME / ".local/state/simq/logs"
+
+
+def job_log_path(job_id):
+    return log_dir() / f"{job_id}.log"
+
+
+def prune_logs(active_ids=()):
+    """Delete stale/excess log files so old job logs never fill disk; active jobs are untouched."""
+    ldir = log_dir()
+    if not ldir.is_dir():
+        return
+    keep = {str(i) for i in active_ids}
+    now = time.time()
+    inactive = []
+    with contextlib.suppress(OSError):
+        for p in ldir.glob("*.log"):
+            if p.stem in keep:
+                continue
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                continue
+            if now - mtime > LOG_MAX_AGE_SEC:
+                p.unlink(missing_ok=True)
+            else:
+                inactive.append((mtime, p))
+        if len(inactive) > LOG_MAX_FILES:
+            inactive.sort(key=lambda item: item[0])
+            for _, p in inactive[: len(inactive) - LOG_MAX_FILES]:
+                p.unlink(missing_ok=True)
+
+
+class _RollingLogWriter:
+    """Thread-safe bounded append log for a single simq job."""
+
+    def __init__(self, path, max_bytes=LOG_MAX_BYTES, keep_bytes=LOG_KEEP_BYTES):
+        self.path = Path(path)
+        self.max_bytes = max(4096, int(max_bytes))
+        self.keep_bytes = max(2048, min(int(keep_bytes), self.max_bytes // 2))
+        self._lock = threading.Lock()
+        self._fh = None
+        self._size = 0
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            mode = "r+b" if self.path.exists() else "w+b"
+            self._fh = self.path.open(mode)
+            self._fh.seek(0, os.SEEK_END)
+            self._size = self._fh.tell()
+        except OSError:
+            self._fh = None
+
+    def write(self, data):
+        if not data or self._fh is None:
+            return
+        with self._lock:
+            if self._fh is None:
+                return
+            try:
+                self._fh.write(data)
+                self._fh.flush()
+                self._size += len(data)
+                if self._size > self.max_bytes:
+                    self._trim_locked()
+            except OSError:
+                pass
+
+    def _trim_locked(self):
+        self._fh.flush()
+        start = max(0, self._size - self.keep_bytes)
+        self._fh.seek(start)
+        tail = self._fh.read()
+        nl = tail.find(b"\n")
+        if 0 <= nl < min(4096, len(tail) - 1):
+            tail = tail[nl + 1:]
+        self._fh.seek(0)
+        self._fh.truncate(0)
+        self._fh.write(tail)
+        self._fh.flush()
+        self._size = len(tail)
+
+    def close(self):
+        with self._lock:
+            if self._fh is not None:
+                with contextlib.suppress(OSError):
+                    self._fh.flush()
+                    self._fh.close()
+                self._fh = None
+
+
+def _write_stream_bytes(stream, fd, data):
+    if fd is not None:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                break
+            written += n
+        return
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        buf.write(data)
+        buf.flush()
+    else:
+        stream.write(data.decode("utf-8", errors="replace"))
+        stream.flush()
+
+
+def _tee_pipe(pipe, stream, log_writer):
+    """Forward raw bytes from child pipe to caller stream AND log_writer without blocking."""
+    caller_ok = True
+    try:
+        out_fd = stream.fileno()
+    except (OSError, ValueError, AttributeError):
+        out_fd = None
+    try:
+        in_fd = pipe.fileno()
+        while True:
+            try:
+                chunk = os.read(in_fd, 8192)
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            if caller_ok:
+                try:
+                    _write_stream_bytes(stream, out_fd, chunk)
+                except OSError:
+                    caller_ok = False
+            if log_writer is not None:
+                log_writer.write(chunk)
+    finally:
+        with contextlib.suppress(OSError):
+            pipe.close()
+
+
+def _collapse_cr(line):
+    if "\r" not in line:
+        return line
+    parts = [p for p in line.split("\r") if p != ""]
+    return parts[-1] if parts else ""
+
+
+def read_log_tail(path, tail_lines=120, max_bytes=256 * 1024):
+    """Read the last TAIL_LINES lines of PATH safely with bounded memory."""
+    p = Path(path)
+    try:
+        size = p.stat().st_size
+        if size <= 0:
+            return ""
+        with p.open("rb") as fh:
+            clipped = size > max_bytes
+            if clipped:
+                fh.seek(size - max_bytes)
+            raw = fh.read()
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", errors="replace")
+    if clipped:
+        nl = text.find("\n")
+        if nl != -1:
+            text = text[nl + 1:]
+    text = text.replace("\r\n", "\n")
+    lines = [_collapse_cr(ln) for ln in text.splitlines()]
+    if tail_lines and tail_lines > 0 and len(lines) > tail_lines:
+        lines = lines[-tail_lines:]
+    return "\n".join(lines)
 
 
 def write(job):
@@ -2352,17 +2537,20 @@ def run(argv):
                     resumed["hb"] = 1
                     resumed.setdefault("focus", focus)
                     resumed.setdefault("est_sec", round(est_sec, 1))
+                    resumed.setdefault("log_path", str(job_log_path(resumed["id"])))
                     write(resumed)
                 except (OSError, ValueError):
                     resumed = None
         if resumed is not None:
             job = resumed
         else:
-            job = {"id": next_id(), "pid": os.getpid(), "state": "waiting", "priority": priority, "kind": kind,
+            jid = next_id()
+            job = {"id": jid, "pid": os.getpid(), "state": "waiting", "priority": priority, "kind": kind,
                    "focus": focus, "est_sec": round(est_sec, 1),
                    "pid_start": pid_start(os.getpid()), "hb": 1,
                    "label": job_label, "cwd": cwd, "calm": calm,
                    "calm_minutes": calm_minutes,
+                   "log_path": str(job_log_path(jid)),
                    "session": session_name(), "worker": worker_name(), "enqueued": time.time(),
                    "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("LC_CLAUDE_SESSION_ID"),
                    "caller": (os.environ.get("SSH_CLIENT") or "").split(" ")[0] or None}
@@ -2372,6 +2560,7 @@ def run(argv):
             if due_at:
                 job["due_at"] = due_at
             write(job)
+    prune_logs(active_ids={j["id"] for j in everyone} | {job["id"]})
     path = JOBS / f"{job['id']}.json"
 
     def finish(code):
@@ -2540,8 +2729,32 @@ def _run_in_slot(job, path, argv, timeout, run_limit):
     print(f"simq: #{job['id']} running" + (f", {job['quiet']}" if job.get("quiet") else ""), file=sys.stderr)
     cores, ram = job_req(job)
     print(f"simq: #{job['id']} reserves {cores:g} cores, {ram:.1f} GB for its whole run", file=sys.stderr)
-    child = subprocess.Popen(contain_wrap(job, argv), start_new_session=True,
-                             env=thread_cap_env(job, {**os.environ, "SIMQ_JOB": str(job["id"])}))
+    tee_enabled = os.environ.get("SIMQ_NO_LOG") != "1"
+    log_writer = None
+    tee_threads = []
+    if tee_enabled:
+        lp = Path(job.setdefault("log_path", str(job_log_path(job["id"]))))
+        retrying = lp.is_file() and lp.stat().st_size > 0
+        log_writer = _RollingLogWriter(lp)
+        if retrying:
+            log_writer.write(b"\n--- simq: restarted after stepping aside ---\n")
+        with contextlib.suppress(OSError):
+            sys.stdout.flush()
+            sys.stderr.flush()
+        child = subprocess.Popen(
+            contain_wrap(job, argv),
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=thread_cap_env(job, {**os.environ, "SIMQ_JOB": str(job["id"])}),
+        )
+        for pipe, stream in ((child.stdout, sys.stdout), (child.stderr, sys.stderr)):
+            t = threading.Thread(target=_tee_pipe, args=(pipe, stream, log_writer), daemon=True)
+            t.start()
+            tee_threads.append(t)
+    else:
+        child = subprocess.Popen(contain_wrap(job, argv), start_new_session=True,
+                                 env=thread_cap_env(job, {**os.environ, "SIMQ_JOB": str(job["id"])}))
     sampler = PeakSampler(job, child.pid)
     enforcer = QuotaEnforcer(job, child.pid) if not cgroup_available() else None
     ram_ceiling = hard_ram_ceiling_gb(job)
@@ -2562,77 +2775,83 @@ def _run_in_slot(job, path, argv, timeout, run_limit):
         job["timeout_min"] = float(timeout)
         write(job)
     warned = False
-    while True:
-        ran = time.time() - job["started"]
-        try:
-            code = child.wait(timeout=max(0.2, min(0.25 if enforcer and enforcer.hot() else SAMPLE_SEC, timeout * 60 - ran)))
-            break
-        except subprocess.TimeoutExpired:
-            pass
-        rss_now = sampler.sample()
-        evicted = False
-        if time.time() >= next_slow:
-            next_slow = time.time() + 5.0
-            evicted = evict_check(job, None) if not sampler.runaway(rss_now) else False
-        if sampler.runaway(rss_now) or evicted:
-            why = (f"{rss_now:.1f} GB RSS exceeds its hard ceiling {ram_ceiling:.1f} GB" if not evicted else
-                   f"evicted (lowest priority / biggest RAM overrun) under memory pressure at {rss_now:.1f} GB")
-            print(f"simq: #{job['id']} stopped: {why}", file=sys.stderr)
-            job["evicted"] = "ceiling" if not evicted else "pressure"
-            forward(signal.SIGTERM, None)
+    try:
+        while True:
+            ran = time.time() - job["started"]
             try:
-                child.wait(timeout=30)
+                code = child.wait(timeout=max(0.2, min(0.25 if enforcer and enforcer.hot() else SAMPLE_SEC, timeout * 60 - ran)))
+                break
             except subprocess.TimeoutExpired:
-                forward(signal.SIGKILL, None)
-                child.wait()
-            code = 137
-            break
-        if enforcer:
-            before = enforcer.events
-            enforcer.step()
-            if before == 0 and enforcer.events:
-                print(f"simq: #{job['id']} uses {enforcer.peak_pct:.0f}% CPU but reserved {job_req(job)[0]:g} cores; "
-                      f"throttling its process tree (SIGSTOP/SIGCONT duty cycle)", file=sys.stderr)
-            job["throttle_events"], job["throttle_sec"] = enforcer.events, round(enforcer.throttled_sec, 2)
-        with locked():
-            asked = json.loads(path.read_text()).get("yield") if path.exists() else None
-        if asked:
-            print(f"simq: #{job['id']} steps aside for high-priority #{asked}; it runs again when a slot frees",
-                  file=sys.stderr)
-            forward(signal.SIGTERM, None)
-            try:
-                child.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                forward(signal.SIGKILL, None)
-                child.wait()
+                pass
+            rss_now = sampler.sample()
+            evicted = False
+            if time.time() >= next_slow:
+                next_slow = time.time() + 5.0
+                evicted = evict_check(job, None) if not sampler.runaway(rss_now) else False
+            if sampler.runaway(rss_now) or evicted:
+                why = (f"{rss_now:.1f} GB RSS exceeds its hard ceiling {ram_ceiling:.1f} GB" if not evicted else
+                       f"evicted (lowest priority / biggest RAM overrun) under memory pressure at {rss_now:.1f} GB")
+                print(f"simq: #{job['id']} stopped: {why}", file=sys.stderr)
+                job["evicted"] = "ceiling" if not evicted else "pressure"
+                forward(signal.SIGTERM, None)
+                try:
+                    child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    forward(signal.SIGKILL, None)
+                    child.wait()
+                code = 137
+                break
+            if enforcer:
+                before = enforcer.events
+                enforcer.step()
+                if before == 0 and enforcer.events:
+                    print(f"simq: #{job['id']} uses {enforcer.peak_pct:.0f}% CPU but reserved {job_req(job)[0]:g} cores; "
+                          f"throttling its process tree (SIGSTOP/SIGCONT duty cycle)", file=sys.stderr)
+                job["throttle_events"], job["throttle_sec"] = enforcer.events, round(enforcer.throttled_sec, 2)
             with locked():
-                ended(job)
-                heed_priority(job, path)
-                if job.get("started") is not None:
-                    job["run_sec"] = round(float(job.get("run_sec") or 0.0) + max(0.0, time.time() - float(job["started"])), 3)
-                job["state"] = "waiting"
-                job.pop("started", None)
-                job.pop("pgid", None)
-                job.pop("yield", None)
-                write(job)
-            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                signal.signal(sig, signal.SIG_DFL)
-            return None
-        ran = time.time() - job["started"]
-        if ran >= timeout * 60:
-            print(f"simq: #{job['id']} ran past {timeout:g} minutes; stopping it", file=sys.stderr)
-            forward(signal.SIGTERM, None)
-            try:
-                child.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                forward(signal.SIGKILL, None)
-                child.wait()
-            code = TIMED_OUT
-            break
-        if not warned and ran > run_limit:
-            print(f"simq: #{job['id']} warning: has run {seconds(ran)}, past its limit of "
-                  f"{seconds(run_limit)} from earlier runs of `{job['label'][:80]}`", file=sys.stderr)
-            warned = True
+                asked = json.loads(path.read_text()).get("yield") if path.exists() else None
+            if asked:
+                print(f"simq: #{job['id']} steps aside for high-priority #{asked}; it runs again when a slot frees",
+                      file=sys.stderr)
+                forward(signal.SIGTERM, None)
+                try:
+                    child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    forward(signal.SIGKILL, None)
+                    child.wait()
+                with locked():
+                    ended(job)
+                    heed_priority(job, path)
+                    if job.get("started") is not None:
+                        job["run_sec"] = round(float(job.get("run_sec") or 0.0) + max(0.0, time.time() - float(job["started"])), 3)
+                    job["state"] = "waiting"
+                    job.pop("started", None)
+                    job.pop("pgid", None)
+                    job.pop("yield", None)
+                    write(job)
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    signal.signal(sig, signal.SIG_DFL)
+                return None
+            ran = time.time() - job["started"]
+            if ran >= timeout * 60:
+                print(f"simq: #{job['id']} ran past {timeout:g} minutes; stopping it", file=sys.stderr)
+                forward(signal.SIGTERM, None)
+                try:
+                    child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    forward(signal.SIGKILL, None)
+                    child.wait()
+                code = TIMED_OUT
+                break
+            if not warned and ran > run_limit:
+                print(f"simq: #{job['id']} warning: has run {seconds(ran)}, past its limit of "
+                      f"{seconds(run_limit)} from earlier runs of `{job['label'][:80]}`", file=sys.stderr)
+                warned = True
+    finally:
+        for t in tee_threads:
+            t.join(timeout=2.0)
+        if log_writer is not None:
+            log_writer.close()
     if enforcer:
         job["throttle_events"], job["throttle_sec"] = enforcer.events, round(enforcer.throttled_sec, 2)
         job["peak_cpu_pct"] = round(enforcer.peak_pct, 1)
@@ -2903,7 +3122,65 @@ def set_due(args):
             print(f"simq: {describe(j)} -> {due_at or 'no deadline'}")
 
 
-COMMANDS = {"run": run, "hold": hold, "ls": ls, "status": status_cmd, "rm": rm, "priority": set_priority, "due": set_due, "cap": set_cap, "slots": set_slots, "reap": reap, "calm": calm}
+def log_cmd(args):
+    """Print the tail of a job's captured stdout+stderr log."""
+    tail_n = 120
+    jid_raw = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--tail", "-n"):
+            if i + 1 >= len(args):
+                sys.exit("simq log: --tail requires a line count")
+            try:
+                tail_n = max(0, int(args[i + 1]))
+            except ValueError:
+                sys.exit("simq log: --tail must be a non-negative integer")
+            i += 2
+            continue
+        if a == "--all":
+            tail_n = 0
+            i += 1
+            continue
+        if a.startswith("--tail="):
+            try:
+                tail_n = max(0, int(a.split("=", 1)[1]))
+            except ValueError:
+                sys.exit("simq log: --tail must be a non-negative integer")
+            i += 1
+            continue
+        if jid_raw is None and not a.startswith("-"):
+            jid_raw = a.lstrip("#")
+            i += 1
+            continue
+        sys.exit("simq log: usage: simq log ID [--tail N]")
+    if not jid_raw or not jid_raw.isdigit():
+        sys.exit("simq log: usage: simq log ID [--tail N]")
+    jid = int(jid_raw)
+    job = None
+    jpath = JOBS / f"{jid}.json"
+    if jpath.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            parsed = json.loads(jpath.read_text())
+            if isinstance(parsed, dict) and not stale_reason(parsed, jpath):
+                job = parsed
+    lp = Path(job["log_path"]) if (job and job.get("log_path")) else job_log_path(jid)
+    tail = read_log_tail(lp, tail_lines=tail_n) if lp.is_file() else ""
+    if tail:
+        print(tail)
+        return
+    if job:
+        if job.get("state") == "waiting":
+            print(f"simq: #{jid} is queued (waiting for slot) — no output yet")
+        elif job.get("log_path"):
+            print(f"simq: #{jid} is running — no output yet")
+        else:
+            print(f"simq: #{jid} started before log capture was enabled")
+        return
+    print(f"simq: no log found for job #{jid}")
+
+
+COMMANDS = {"run": run, "hold": hold, "ls": ls, "log": log_cmd, "status": status_cmd, "rm": rm, "priority": set_priority, "due": set_due, "cap": set_cap, "slots": set_slots, "reap": reap, "calm": calm}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
