@@ -7884,8 +7884,10 @@ def test_watchdog(_wd_tmp_s):
     )
 
     # CLI degraded exit code (2) + --exit-zero (0) + --history
-    _wd_deg_cli = run(_wd_env, "watchdog", "--json", expect_ok=False)
-    _wd_ez_cli = run(_wd_env, "watchdog", "--json", "--exit-zero")
+    # The CLI reads the real clock, so the dated rows above fall out of its window; a full disk does not.
+    _wd_full_disk = {**_wd_env, "BOARD_TEST_DISK_FREE_GB": "1"}
+    _wd_deg_cli = run(_wd_full_disk, "watchdog", "--json", expect_ok=False)
+    _wd_ez_cli = run(_wd_full_disk, "watchdog", "--json", "--exit-zero")
     _wd_hist = json.loads(run(_wd_env, "watchdog", "--history", "5", "--json").stdout)
     check(
         "board watchdog CLI exits 2 on degraded DB, exits 0 with --exit-zero, and --history lists persisted snapshots",
