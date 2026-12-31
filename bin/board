@@ -16514,7 +16514,13 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if not raw_argv or (raw_argv[0].startswith("-") and raw_argv[0] not in ("-h", "--help")):
         raw_argv = ["list", *raw_argv]
-    args = parser.parse_args(raw_argv)
+    # argparse (3.12+) rejects a body positional that follows options (`reply 1 --from x text`); fold it back in.
+    args, extra = parser.parse_known_args(raw_argv)
+    if extra:
+        if getattr(args, "cmd", None) in ("post", "reply") and not any(x.startswith("-") for x in extra):
+            args.body = [*(args.body or []), *extra]
+        else:
+            parser.error("unrecognized arguments: " + " ".join(extra))
 
     dispatch = {
         "backup": cmd_backup,

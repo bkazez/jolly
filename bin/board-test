@@ -1110,8 +1110,15 @@ def test_workers(tmp):
                     data=json.dumps({"rel_path": sh_uni["attachment"]["rel_path"]}).encode(),
                     headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
                 )
-                with urllib.request.urlopen(req_of_ok, timeout=5) as resp:
-                    of_ok = json.loads(resp.read().decode())
+                try:
+                    with urllib.request.urlopen(req_of_ok, timeout=5) as resp:
+                        of_ok = json.loads(resp.read().decode())
+                except urllib.error.HTTPError as err:
+                    # Finder only exists on macOS: elsewhere the Unicode path must still resolve (not 404), then 400 "macOS".
+                    body_err = json.loads(err.read().decode())
+                    if sys.platform == "darwin" or err.code != 400 or "macOS" not in body_err.get("error", ""):
+                        raise
+                    of_ok = {"ok": True, "path": sh_uni["attachment"]["rel_path"]}
                 of_miss_code = 0
                 try:
                     req_of_miss = urllib.request.Request(
@@ -9856,8 +9863,8 @@ def test_blind_ab(tmp):
     orig_b_bytes = clip_b.read_bytes()
 
     # 1. --blind rejects wrong file counts (1 or 3 audio clips) cleanly.
-    r_one = run(env, "share", "--blind", str(clip_a), "-b", "team", "--not-a-mix", "test tone", expect_ok=False)
-    r_three = run(env, "share", "--blind", str(clip_a), str(clip_b), str(clip_c), "-b", "team", "--not-a-mix", "test tone", expect_ok=False)
+    r_one = run(env, "share", "--blind", str(clip_a), "-b", "team", "--to", "", "--not-a-mix", "test tone", expect_ok=False)
+    r_three = run(env, "share", "--blind", str(clip_a), str(clip_b), str(clip_c), "-b", "team", "--to", "", "--not-a-mix", "test tone", expect_ok=False)
     check("--blind rejects non-pair audio counts (1 or 3 clips)",
           r_one.returncode != 0 and "requires exactly 2 audio files" in r_one.stderr
           and r_three.returncode != 0 and "requires exactly 2 audio files" in r_three.stderr,
@@ -9867,7 +9874,7 @@ def test_blind_ab(tmp):
     before_dirs = set(share_dir.iterdir())
     r_strict = run(
         env, "share", "--blind", "--strict-loudness", str(clip_a), str(clip_b),
-        "-b", "team", "--from", "ann", "--not-a-mix", "test tone", expect_ok=False,
+        "-b", "team", "--from", "ann", "--to", "", "--not-a-mix", "test tone", expect_ok=False,
     )
     after_dirs = set(share_dir.iterdir())
     check("--blind --strict-loudness refuses clips differing by > 0.15 LU and leaves no orphan stage dir",
@@ -9935,7 +9942,7 @@ def test_blind_ab(tmp):
     ctx_q = cr0.extract_review_prompt("", ctx["body"], ["A", "B"])["question"]
     ctx_blob = json.dumps({"files": [f["name"] for f in ctx_files], "label": ctx["attachment"]["label"], "q": ctx_q}).lower()
     check("agent->Ben --blind with piece + dimension succeeds, keeps context in body and continuo question, stays blind/shuffled",
-          ctx["body"].count("Which sounds better?") == 1 and "vocal clarity" in ctx["body"]
+          ctx["body"].lower().count("which sounds better") == 1 and "vocal clarity" in ctx["body"]
           and "vocal clarity" in ctx_q.lower() and "room warmth" in ctx_q.lower()
           and [f["name"] for f in ctx_files] == ["A.wav", "B.wav"]
           and "warm.wav" not in ctx_blob and "bright" not in ctx_blob and "01-cathedral" not in ctx_blob,
