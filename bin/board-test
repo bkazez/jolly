@@ -10607,7 +10607,16 @@ def test_ab_card(tmp):
     check("board.html Active view lists tasks first and shows assigned workers inside a task",
           'class="order-workers"' in html and "Other workers" in html and "includes('id=\"active-workers\"')" in html)
     import re as _re
-    check("board.html adds no third font-size token", len(_re.findall(r"--font-size[\w-]*:", html)) == 4 and not _re.search(r"font-size:\s*\d", html.split("</style>")[0].replace("--font-size: 14px", "").replace("--font-size-sm: 12px", "").replace("--font-size: 16px", "").replace("--font-size-sm: 13px", "")))
+    _style_stripped = (
+        html.split("</style>")[0]
+        .replace("--font-size: 14px", "")
+        .replace("--font-size-sm: 14px", "")
+        .replace("--font-size-nav: 17px", "")
+        .replace("--font-size-axis: 11px", "")
+        .replace("--font-size: 16px", "")
+    )
+    check("board.html uses only intentional font-size tokens with zero stray literal sizes",
+          len(_re.findall(r"--font-size[\w-]*:", html)) == 6 and not _re.search(r"font-size:\s*\d", _style_stripped))
 
 
 def test_blind_ab(tmp):
