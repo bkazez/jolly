@@ -189,20 +189,14 @@ c = sqlite3.connect(os.environ["BOARD_DB"])
 c.execute("DELETE FROM host_state")
 c.commit(); c.close()
 PY
-simq_pids=$(python3 - "$work/simq" <<'PY'
-import json, subprocess, sys, time
-from pathlib import Path
-sdir = Path(sys.argv[1]); jobs = sdir / "jobs"; jobs.mkdir(parents=True, exist_ok=True)
-p_run = subprocess.Popen(["sleep", "60"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-p_wait = subprocess.Popen(["sleep", "60"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+simq_pids=$(python3 - <<'PY' | python3 "$root/test/queue_job.py" "$work/simq"
+import json, time
 now = time.time()
-for j in (
-    {"id": 101, "pid": p_run.pid, "pgid": p_run.pid, "state": "running", "kind": "heavy", "priority": "normal", "est_sec": 720.0, "session": "", "label": "Render Chamber T4", "cwd": "/tmp/demo-album", "started": now - 120, "enqueued": now - 140},
-    {"id": 102, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "session": "", "label": "Encode /Users/demo/Projects/demo-concert-super-long-worktree-name/renders/demo_song_master_unbroken_filename_20261227_final_v12.mov", "cwd": "/tmp/demo-concert-super-long-project-name", "enqueued": now - 90},
-    {"id": 103, "pid": p_wait.pid, "state": "waiting", "kind": "sim", "priority": "low", "session": "", "label": "Run iPhone UI test", "cwd": "/tmp/wavelength", "enqueued": now - 30},
-):
-    (jobs / f"{j['id']}.json").write_text(json.dumps(j))
-print(f"{p_run.pid} {p_wait.pid}")
+print(json.dumps([
+    {"id": 101, "state": "running", "kind": "heavy", "priority": "normal", "est_sec": 720.0, "session": "", "label": "Render Chamber T4", "cwd": "/tmp/demo-album", "started": now - 120, "enqueued": now - 140},
+    {"id": 102, "state": "waiting", "kind": "heavy", "priority": "normal", "session": "", "label": "Encode /Users/demo/Projects/demo-concert-super-long-worktree-name/renders/demo_song_master_unbroken_filename_20261227_final_v12.mov", "cwd": "/tmp/demo-concert-super-long-project-name", "enqueued": now - 90},
+    {"id": 103, "state": "waiting", "kind": "sim", "priority": "low", "session": "", "label": "Run iPhone UI test", "cwd": "/tmp/wavelength", "enqueued": now - 30},
+]))
 PY
 )
 page simq
@@ -210,11 +204,10 @@ page simq
 mkdir -p "$work/graphwt"
 graph_oid=$("$root/bin/board" order add "Graph demo order" --deliverable "Graph check" --room team --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 BOARD_WORKER_CMD="sh -c 'echo READY; sleep 600'" "$root/bin/board" worker spawn graphy --dir "$work/graphwt" --order "$graph_oid" >/dev/null
-python3 - "$work/simq" "$work/graphwt" "$graph_oid" <<'PY'
+graph_pids=$(python3 - "$work/graphwt" "$graph_oid" <<'PY' | python3 "$root/test/queue_job.py" "$work/simq"
 import json, os, sqlite3, sys, time
-from pathlib import Path
 now = time.time()
-oid = sys.argv[3]
+oid = sys.argv[2]
 c = sqlite3.connect(os.environ["BOARD_DB"])
 # 3h of one-minute samples: a busy queue that backs up in the middle and a blocked order near the end
 c.execute("DELETE FROM active_metrics")
@@ -223,14 +216,15 @@ for i in range(180):
     wave = 6 if 60 < i < 120 else 1
     c.execute("INSERT INTO active_metrics VALUES (?,?,?,?,?,?,?,?)", (t, 2 + (i // 40) % 2, wave + (i // 30) % 3, 1 if i > 140 else 0, 1 + (i // 20) % 3, wave * 3 if 60 < i < 120 else 0, 0, i % 4))
 c.commit(); c.close()
-jobs = Path(sys.argv[1]) / "jobs"
-for j in (
-    {"id": 104, "pid": 1, "state": "waiting", "kind": "heavy", "priority": "normal", "session": "", "label": "Build in worktree", "cwd": sys.argv[2] + "/sub", "enqueued": now - 20},
-    {"id": 105, "pid": 1, "state": "waiting", "kind": "sim", "priority": "normal", "session": "", "label": f"Tests for #{oid}", "cwd": "/tmp/elsewhere", "enqueued": now - 10},
-    {"id": 106, "pid": 1, "state": "waiting", "kind": "sim", "priority": "normal", "session": "", "label": "Standalone Mix CI job", "cwd": "/tmp/mix-ci", "enqueued": now - 5},
-):
-    (jobs / f"{j['id']}.json").write_text(json.dumps(j))
+print(json.dumps([
+    {"id": 107, "state": "running", "kind": "heavy", "priority": "normal", "session": "", "label": "Fills the machine, so the jobs below stay waiting", "cwd": "/tmp/full", "started": now - 60, "enqueued": now - 70},
+    {"id": 104, "state": "waiting", "kind": "heavy", "priority": "normal", "session": "", "label": "Build in worktree", "cwd": sys.argv[1] + "/sub", "enqueued": now - 20},
+    {"id": 105, "state": "waiting", "kind": "sim", "priority": "normal", "session": "", "label": f"Tests for #{oid}", "cwd": "/tmp/elsewhere", "enqueued": now - 10},
+    {"id": 106, "state": "waiting", "kind": "sim", "priority": "normal", "session": "", "label": "Standalone Mix CI job", "cwd": "/tmp/mix-ci", "enqueued": now - 5},
+]))
 PY
+)
+simq_pids="$simq_pids $graph_pids"
 page graph
 python3 - "$work/ci-seed.json" <<'PY'
 import json, sys
