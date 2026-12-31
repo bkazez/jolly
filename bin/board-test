@@ -271,6 +271,7 @@ assert not continuo_review.should_sync_share("ben", "review")
       get firstChild() { return this.childNodes[0] || null; },
       insertBefore(n, at) { moved.push(n.id); const i = this.childNodes.indexOf(n); if (i >= 0) this.childNodes.splice(i, 1);
         this.childNodes.splice(at ? this.childNodes.indexOf(at) : this.childNodes.length, 0, n); } };
+    const window = { addEventListener() {} };
     const document = { createElement: () => ({ set innerHTML(h) { this.content = { firstElementChild: li(h) }; } }) };
     """
     steps = """
