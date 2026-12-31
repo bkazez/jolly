@@ -5564,6 +5564,27 @@ def test_overflow(atmp):
                       and "run=" in stat_prof_txt and "wait=" in stat_prof_txt,
                       json.dumps({"json": prof_out, "txt": prof_txt, "status": stat_prof_txt}))
 
+                body, left = mci._execute_project_ci_body, {}
+                for outcome in ("pass", "error"):
+                    def album(conn, proj, slug, stage, run_uid, *a, **k):
+                        stems = sb_tmp / "cache" / "stems" / f"album-{outcome}"
+                        stems.mkdir(parents=True)
+                        with (stems / "chain.f32").open("wb") as f:
+                            f.truncate(90 * 1024 ** 3)
+                        conn.execute("UPDATE ci_runs SET status = ?, stem_key = ? WHERE uid = ?", (outcome, stems.name, run_uid))
+                        return {"status": outcome}
+                    mci._execute_project_ci_body = album
+                    try:
+                        mci.run_project_ci(sb_conn, "sb-demo", stage="b", use_simq=False,
+                                           continuo_dir=fake_cno_repo, cache_root=sb_tmp / "cache", cno_bin=str(sb_cno))
+                    finally:
+                        mci._execute_project_ci_body = body
+                    left[outcome] = (sb_tmp / "cache" / "stems" / f"album-{outcome}").exists()
+                sb_conn.execute("DELETE FROM ci_runs WHERE stem_key LIKE 'album-%'")
+                sb_conn.commit()
+                check("an album's oversized stems go as soon as its run ends, but stay for the retry when it broke",
+                      left == {"pass": False, "error": True}, str(left))
+
                 # (4) reap_orphan_running_runs reaps dead running rows, kills orphan cno/simq procs, and restores project last_status
                 ts_old = "2026-01-01T00:00:00Z"
                 sb_conn.execute(
@@ -7867,8 +7888,8 @@ def test_watchdog(_wd_tmp_s):
             eta_nudge_fn=lambda ov: (_eta_nudges.append(ov), {"ok": True})[1],
         )
         check(
-            "overdue order ETA flags order_eta_overdue and nudges overlord once per (order, eta_at)",
-            _r_over1["status"] == "degraded"
+            "a passed forecast is not a fault: status stays ok, and overlord hears once per (order, eta_at) to update it",
+            _r_over1["status"] == "ok"
             and any(f["code"] == "order_eta_overdue" for f in _r_over1["findings"])
             and len(_eta_nudges) == 1 and _eta_nudges[0][0]["id"] == _o_oid
             and len(_r_over2["actions"]) == 0,

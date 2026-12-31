@@ -5070,10 +5070,11 @@ def cmd_watchdog(args) -> int:
 
         def _nudge_overlord_eta(overdue: list[dict]) -> dict:
             bits = ", ".join(
-                f"#{o['id']} (promised {o['eta_local']}, overdue {o['overdue_min']:.0f}m: {o['title'][:60]})"
+                f"#{o['id']} ({o['eta_local']}, {o['worker'] or 'no worker'}: {o['title'][:60]})"
                 for o in overdue[:6]
             )
-            msg = f"[WATCHDOG] Promised ETA passed on Order {bits}. Check worker status, update ETA, and proactively tell @ben why."
+            msg = (f"[WATCHDOG] The forecast is out of date on Order {bits}. An ETA is a forecast, not a deadline: set a new one "
+                   "with `board order eta`, or --clear it when nobody is working on the order. Do not post to @ben about it.")
             try:
                 send_to_tmux_worker("overlord", msg)
                 return {"ok": True}
@@ -11311,7 +11312,7 @@ def cmd_wait(args) -> int:
                         note = f" ({ev['note']})" if ev["note"] else ""
                         print(f"[order] #{ev['id']} {prev}{ev['status']} {ev['title']}{note}")
                     elif k == "eta_overdue":
-                        print(f"[eta_overdue] #{ev['id']} promised {ev.get('eta_local') or ev['eta_at']} (overdue {ev['overdue_min']:.0f}m) {ev['title']}")
+                        print(f"[eta_stale] #{ev['id']} forecast {ev.get('eta_local') or ev['eta_at']} has passed: update or clear it. {ev['title']}")
                     elif k == "host":
                         print(f"[host] {ev['host']} {ev['prev_state']}->{ev['state']}")
                     else:

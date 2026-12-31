@@ -2339,12 +2339,18 @@ def run_project_ci(
 
     try:
         with _run_heartbeat(conn, run_uid):
-            return _execute_project_ci_body(
+            ended = _execute_project_ci_body(
                 conn, proj, slug, eff_stage, run_uid, ts_start, cdir, croot, cno_sha, cno_build,
                 sep_sha, seq, region, from_s, to_s, skip_mix=skip_mix, deliver=deliver,
                 dry_run=dry_run, auto_fix=auto_fix, use_simq=use_simq, cno_bin=cno_bin,
                 share_fn=share_fn, order_fn=order_fn,
             )
+        # An album can leave 90 GB of stems, and the runs already waiting pruned before it wrote them.
+        # One that broke keeps its stems, so its retry starts warm.
+        if ended["status"] != "error":
+            with contextlib.suppress(OSError):
+                prune_stem_cache(croot, keep=live_stem_keys(conn))
+        return ended
     except Exception as exc:
         ts_err = now_utc()
         err_detail = f"{type(exc).__name__}: {exc}"[-600:]

@@ -931,7 +931,7 @@ def find_overdue_order_etas(
     now_dt: datetime,
     grace_min: float = DEFAULT_ETA_OVERDUE_GRACE_MIN,
 ) -> list[dict[str, Any]]:
-    """Return active (open/running) orders whose promised `eta_at` has passed by >= `grace_min`."""
+    """Return active (open/running) orders whose forecast `eta_at` has passed by >= `grace_min`."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
     if not cols or "eta_at" not in cols or "status" not in cols:
         return []
@@ -987,7 +987,7 @@ def check_overlord_health(
     nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
     eta_nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Deterministic check (zero LLM calls) that overlord is live, answering @ben posts, and catching missed order ETAs."""
+    """Deterministic check (zero LLM calls) that overlord is live, answering @ben posts, and keeping order forecasts current."""
     now = now_dt or datetime.now(timezone.utc)
     now_ts = now.timestamp()
     live = bool(overlord_live) if overlord_live is not None else is_overlord_live(workers)
@@ -1022,11 +1022,11 @@ def check_overlord_health(
             "details": {"posts": unanswered[:10], "oldest_min": oldest},
         })
     if overdue_etas:
-        ids_s = ", ".join(f"#{o['id']} (promised {o['eta_local']}, +{o['overdue_min']:.0f}m)" for o in overdue_etas[:6])
+        ids_s = ", ".join(f"#{o['id']} ({o['eta_local']})" for o in overdue_etas[:6])
         findings.append({
             "code": "order_eta_overdue",
-            "severity": "degraded",
-            "summary": f"{len(overdue_etas)} active order(s) past promised ETA: {ids_s}",
+            "severity": "info",
+            "summary": f"{len(overdue_etas)} active order(s) with an out-of-date forecast: {ids_s}",
             "details": {"orders": overdue_etas[:10]},
         })
 
@@ -1139,7 +1139,7 @@ def check_overlord_health(
                     wd_state.pop("last_nudged_ts", None)
                     _save_overlord_wd_state(st_path, wd_state)
 
-    status = "degraded" if findings else "ok"
+    status = "degraded" if any(f["severity"] == "degraded" for f in findings) else "ok"
     return {
         "host": local_host,
         "status": status,
