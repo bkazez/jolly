@@ -5531,11 +5531,49 @@ def test_overflow(atmp):
                     (88004, 1, "python3 /Users/bkazez/bin/board ci run --project real-board --stage a"),
                     (88005, 1, "node /Users/bkazez/Projects/continuo-web/bin/cloud-run run real-cloud --download /tmp/ops-runs/real-cloud-deadbeef"),
                     (88006, 1, "python3 /Users/bkazez/bin/simq run -- cno mix /tmp/board-mix-ci/repos/real-simq/Foo.cno"),
+                    (88007, 1, "python3 /Users/bkazez/bin/simq run -- cno mix /tmp/board-mix-ci/repos/orphan-ci@ci-orphan-a-1234/Foo.cno"),
+                    (88008, 88004, "python3 /Users/bkazez/bin/simq run -- cno mix /tmp/board-mix-ci/repos/live-ci@ci-live-a-5678/Foo.cno"),
                 ]
                 simq_s, proc_s = mci._discover_live_ci_slugs(ps_fn=lambda: mock_live_procs, include_simq=False)
-                check("_discover_live_ci_slugs detects real board/cloud-run/simq processes and ignores agent prompts + self PID",
-                      proc_s == {"real-board", "real-cloud", "real-simq"} and simq_s == {"real-simq"},
+                check("_discover_live_ci_slugs detects real board/cloud-run/simq processes, ignores agent prompts + self PID + ppid=1 orphaned @ci- simq, and keeps live @ci- simq",
+                      proc_s == {"real-board", "real-cloud", "real-simq", "live-ci"} and simq_s == {"real-simq", "live-ci"},
                       json.dumps({"simq": sorted(simq_s), "proc": sorted(proc_s)}))
+
+                # (4-ops-6m) dead ops-cno-worker row >360s stale (beyond 300s heartbeat) is reaped even under 45m, while <360s is kept
+                t_now = 1800000000.0
+                ts_7m = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_now - 420.0))
+                ts_2m = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_now - 120.0))
+                for uid, started in (("ci-sb-ops-7m", ts_7m), ("ci-sb-ops-2m", ts_2m)):
+                    sb_conn.execute(
+                        """INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, runner_host, summary, started_at, updated_at)
+                           VALUES (?, 'sb-demo', 'c', 'running', 'manual', 'ops-cno-worker', 'running...', ?, ?)""",
+                        (uid, started, started),
+                    )
+                sb_conn.commit()
+                ops_6m = mci.reap_orphan_running_runs(
+                    sb_conn, local_host="homebase", active_slugs_fn=lambda: (set(), set()), ps_fn=lambda: [], now_ts=t_now,
+                )
+                sb_conn.execute("DELETE FROM ci_runs WHERE uid IN ('ci-sb-ops-7m', 'ci-sb-ops-2m')")
+                sb_conn.commit()
+                check("reap_orphan_running_runs reaps dead ops row >360s stale while preserving <360s fresh row",
+                      ops_6m["reaped"] == ["ci-sb-ops-7m"],
+                      json.dumps(ops_6m))
+
+                # (4-wd-tree) _terminate_ci_daemon_pids kills stale daemon and descendant simq/audio-route children, never unrelated PIDs
+                import watchdog as _wd
+                wd_killed: list[tuple[int, int]] = []
+                wd_procs = [
+                    (90902, 1, "python3 /Users/bkazez/bin/board ci run --changed"),
+                    (92209, 90902, "python3 /Users/bkazez/bin/simq run -- cno mix /tmp/board-mix-ci/repos/foo@ci-foo-a-1/F.cno"),
+                    (92210, 92209, "cno mix /tmp/board-mix-ci/repos/foo@ci-foo-a-1/F.cno"),
+                    (44760, 44512, "python3 /Users/bkazez/bin/simq run -- cno mix /tmp/board-mix-ci/repos/hugo@ci-hugo-c-1/H.cno"),
+                ]
+                wd_res = _wd._terminate_ci_daemon_pids(
+                    [90902], ps_fn=lambda: wd_procs, kill_fn=lambda p, s: wd_killed.append((p, s)),
+                )
+                check("_terminate_ci_daemon_pids kills stale daemon and descendants only, sparing unrelated jobs",
+                      sorted(wd_res) == [90902, 92209, 92210] and 44760 not in wd_res and len(wd_killed) == 3,
+                      json.dumps({"res": wd_res, "killed": wd_killed}))
 
                 # (4a) Real OS process kill verification: orphan subprocess carrying reaped uid is actually terminated
                 real_uid = "ci-sb-orphan-realproc"

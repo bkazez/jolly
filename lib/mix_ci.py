@@ -493,32 +493,21 @@ def _discover_live_ci_slugs(
     """
     simq_slugs: set[str] = set()
     proc_slugs: set[str] = set()
+    orphan_simq_pids: set[int] = set()
     repo_re = re.compile(r"board-mix-ci/repos/([a-z0-9._-]+)", re.I)
     ops_run_re = re.compile(r"/ops-runs/([a-z0-9._-]+)-[0-9a-f]{8}(?![0-9a-z])", re.I)
     proj_flag_re = re.compile(r"--project(?:=|\s+)([a-z0-9._-]+)", re.I)
 
-    if include_simq:
-        simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
-        if os.path.exists(simq):
-            with contextlib.suppress(Exception):
-                r = subprocess.run([simq, "ls", "--json"], capture_output=True, text=True, timeout=10)
-                if r.returncode == 0 and r.stdout.strip():
-                    data = json.loads(r.stdout)
-                    for job in (data.get("jobs") or []):
-                        if str(job.get("state") or "").lower() not in ("running", "waiting"):
-                            continue
-                        lbl = str(job.get("label") or "")
-                        for m in repo_re.finditer(lbl):
-                            simq_slugs.add(m.group(1))
-                        for m in proj_flag_re.finditer(lbl):
-                            simq_slugs.add(m.group(1))
-
     my_pid = os.getpid()
     my_ppid = os.getppid()
-    for pid, _ppid, line in (ps_fn or _list_local_processes)():
+    for pid, ppid, line in (ps_fn or _list_local_processes)():
         if pid <= 1 or pid in (my_pid, my_ppid):
             continue
         prog = _process_program(line)
+        if prog == "simq" and ppid == 1 and "board-mix-ci/repos/" in line and "@ci-" in line:
+            # Reparented to PID 1: parent `board ci` died; not a live waiter, allow reap + kill.
+            orphan_simq_pids.add(pid)
+            continue
         if prog in ("cno", "simq", "git", "board") and "board-mix-ci/repos/" in line:
             for m in repo_re.finditer(line):
                 proc_slugs.add(m.group(1))
@@ -530,6 +519,28 @@ def _discover_live_ci_slugs(
         if prog == "board" and " ci " in line:
             for m in proj_flag_re.finditer(line):
                 proc_slugs.add(m.group(1))
+
+    if include_simq:
+        simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
+        if os.path.exists(simq):
+            with contextlib.suppress(Exception):
+                r = subprocess.run([simq, "ls", "--json"], capture_output=True, text=True, timeout=10)
+                if r.returncode == 0 and r.stdout.strip():
+                    data = json.loads(r.stdout)
+                    for job in (data.get("jobs") or []):
+                        if str(job.get("state") or "").lower() not in ("running", "waiting"):
+                            continue
+                        try:
+                            jpid = int(job.get("pid") or 0)
+                        except (TypeError, ValueError):
+                            jpid = 0
+                        if jpid and jpid in orphan_simq_pids:
+                            continue
+                        lbl = str(job.get("label") or "")
+                        for m in repo_re.finditer(lbl):
+                            simq_slugs.add(m.group(1))
+                        for m in proj_flag_re.finditer(lbl):
+                            simq_slugs.add(m.group(1))
     return simq_slugs, proc_slugs
 
 
@@ -677,8 +688,9 @@ def reap_orphan_running_runs(
             ref_t = _parse_iso_utc(ref_iso)
             age_s = (cur_ts - ref_t) if ref_t is not None else (max_age_sec + 1.0)
             if on_ops:
-                # The process here waiting on ops owns the row, but only once its clone is refreshed.
-                is_dead = slug not in live_any and age_s > max_age_sec
+                # _run_heartbeat refreshes updated_at every 300s; once >360s stale with no local waiter, the owner died.
+                ops_stale_s = min(max_age_sec, 360.0)
+                is_dead = slug not in live_any and age_s > ops_stale_s
             else:
                 is_dead = (slug not in live_any) or (age_s > max_age_sec and slug not in simq_slugs)
             if not is_dead:
