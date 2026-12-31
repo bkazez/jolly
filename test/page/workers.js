@@ -263,15 +263,18 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         const rows = [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')];
         const first = rows[0];
         const gripEl = first.querySelector('.simq-grip');
-        const gripR = gripEl.getBoundingClientRect();
+        // What a finger can grab, which reaches past the drawn handle (#397)
+        first.scrollIntoView({ block: 'center' });
+        const gripR = gripEl.getBoundingClientRect(), gx = gripR.left + gripR.width / 2, gy = gripR.top + gripR.height / 2;
+        const reach = (dx, dy) => Array.from({ length: 81 }, (_, i) => i - 40).filter((d) => gripEl.contains(document.elementFromPoint(gx + d * dx, gy + d * dy))).length;
         const mainR = first.querySelector('.order-summary-main').getBoundingClientRect();
         const upR = first.querySelector('[data-order-move][data-dir="up"]').getBoundingClientRect();
         const downR = first.querySelector('[data-order-move][data-dir="down"]').getBoundingClientRect();
         return {
           heights: rows.map((r) => Math.round(r.getBoundingClientRect().height)),
           gripVisible: getComputedStyle(gripEl).display !== 'none',
-          gripW: Math.round(gripR.width),
-          gripH: Math.round(gripR.height),
+          gripW: reach(1, 0),
+          gripH: reach(0, 1),
           upW: Math.round(upR.width),
           upH: Math.round(upR.height),
           downW: Math.round(downR.width),
