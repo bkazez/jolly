@@ -324,11 +324,7 @@ def ci_run_wav_path(
     return None
 
 
-def default_continuo_dir() -> Path:
-    env = os.environ.get("BOARD_CI_CONTINUO_DIR")
-    if env:
-        return Path(env).expanduser()
-    return Path("~/Projects/continuo").expanduser()
+default_continuo_dir = continuo_gate.default_continuo_dir
 
 
 def ensure_ci_schema(conn: sqlite3.Connection) -> None:
