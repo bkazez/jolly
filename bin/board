@@ -12418,6 +12418,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                     if not slug:
                         continue
                     inc_upd = str(cp.get("updated_at") or now_utc())
+                    deliver_only_in = str(cp.get("deliver_only") or "").strip()
                     conn.execute(
                         """INSERT INTO ci_projects (
                             slug, name, repo, project_file, local_dir, status, stage, sequence,
@@ -12441,14 +12442,15 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             baseline_metrics_json=excluded.baseline_metrics_json,
                             baseline_wav_path=excluded.baseline_wav_path,
                             deliver_set=excluded.deliver_set, deliver_share=excluded.deliver_share,
-                            deliver_only=excluded.deliver_only, deliver_auto=excluded.deliver_auto,
+                            deliver_only=CASE WHEN ? != '' THEN ? ELSE ci_projects.deliver_only END,
+                            deliver_auto=excluded.deliver_auto,
                             last_delivered_at=excluded.last_delivered_at,
                             last_delivered_url=excluded.last_delivered_url,
                             approved_run_uid=excluded.approved_run_uid,
                             approved_stage=excluded.approved_stage,
                             approved_cno_sha=excluded.approved_cno_sha,
                             approved_at=excluded.approved_at,
-                            approved_post_id=excluded.approved_post_id,
+                            approved_post_id=CASE WHEN excluded.approved_post_id > 0 THEN excluded.approved_post_id ELSE ci_projects.approved_post_id END,
                             updated_at=excluded.updated_at
                         WHERE excluded.updated_at >= ci_projects.updated_at""",
                         (
@@ -12464,12 +12466,13 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             str(cp.get("last_summary") or ""), str(cp.get("baseline_run_uid") or ""),
                             str(cp.get("baseline_metrics_json") or "{}"), str(cp.get("baseline_wav_path") or ""),
                             str(cp.get("deliver_set") or ""), str(cp.get("deliver_share") or ""),
-                            str(cp.get("deliver_only") or "continuo"), int(cp.get("deliver_auto") or 0),
+                            deliver_only_in or "continuo", int(cp.get("deliver_auto") or 0),
                             str(cp.get("last_delivered_at") or ""), str(cp.get("last_delivered_url") or ""),
                             str(cp.get("approved_run_uid") or ""), str(cp.get("approved_stage") or ""),
                             str(cp.get("approved_cno_sha") or ""), str(cp.get("approved_at") or ""),
                             int(cp.get("approved_post_id") or 0),
                             inc_upd,
+                            deliver_only_in, deliver_only_in,
                         ),
                     )
                 for cr in buckets["ci_run"]:

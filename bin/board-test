@@ -5469,6 +5469,21 @@ def test_overflow(atmp):
                     synced_proj = mci.get_project(c_sync2, "fb-proj")
                     synced_run_row = c_sync2.execute("SELECT * FROM ci_runs WHERE uid='ci-fb-1'").fetchone()
                     synced_run = mci._decode_run_row(synced_run_row) if synced_run_row else None
+                    # Regression: older peer omitting approved_post_id & deliver_only must not clobber them
+                    c_sync2.execute(
+                        "UPDATE ci_projects SET approved_post_id = 7106, deliver_only = 'dir', updated_at = '2026-12-30T00:00:00Z' WHERE slug = 'fb-proj'"
+                    )
+                    c_sync2.commit()
+                    legacy_lines = []
+                    for ln in exported_txt.splitlines():
+                        obj = json.loads(ln)
+                        if obj.get("kind") == "ci_project" and obj.get("slug") == "fb-proj":
+                            obj.pop("approved_post_id", None)
+                            obj.pop("deliver_only", None)
+                            obj["updated_at"] = "2099-01-01T00:00:00Z"
+                        legacy_lines.append(json.dumps(obj))
+                    _b_mod.import_jsonl(c_sync2, "\n".join(legacy_lines) + "\n")
+                    legacy_preserved = mci.get_project(c_sync2, "fb-proj")
                     c_sync2.close()
                 finally:
                     os.environ.pop("BOARD_DB", None)
@@ -5481,8 +5496,12 @@ def test_overflow(atmp):
                       and synced_run is not None
                       and abs(float(synced_run.get("queue_wait_s") or 0.0) - 12.5) < 1e-6
                       and abs(float(synced_run.get("run_s") or 0.0) - 4.2) < 1e-6
-                      and synced_run.get("profile", {}).get("total_wall_s") == 16.7,
-                      json.dumps({"proj": synced_proj, "run": synced_run}))
+                      and synced_run.get("profile", {}).get("total_wall_s") == 16.7
+                      and legacy_preserved is not None
+                      and legacy_preserved.get("updated_at") == "2099-01-01T00:00:00Z"
+                      and int(legacy_preserved.get("approved_post_id") or 0) == 7106
+                      and legacy_preserved.get("deliver_only") == "dir",
+                      json.dumps({"proj": synced_proj, "run": synced_run, "legacy_preserved": legacy_preserved}))
                 sb_conn.close()
 
             # 7. --needs-reply / --no-reply flags on post, reply, share + waiting_for_ben + tidy-rooms (#5936)
