@@ -102,6 +102,7 @@ import iterm_tab_title
 import mix_ci
 import mix_showcase
 import net_resume
+import node_caps
 import tmux_reaper
 import trust
 import watchdog
@@ -5224,6 +5225,7 @@ def cmd_ci(args) -> int:
                 "deliver_auto": getattr(args, "deliver_auto", None),
                 "approved_post_id": getattr(args, "approved_post", None),
                 "subsystems": args.subsystems,
+                "node_selector": node_caps.normalize_requirements(getattr(args, "require", None)) if getattr(args, "require", None) else None,
             }
             proj = mix_ci.register_project(conn, {k: v for k, v in raw_spec.items() if v is not None})
             refresh_html_snapshot(conn)
@@ -7923,6 +7925,7 @@ def merged_active_work(
         for w in local_w
     )
     local_disk_gb = local_disk_free_gb()
+    local_caps = node_caps.collect_local_capabilities()
     hosts_summary: list[dict] = [{
         "host": me,
         "local": True,
@@ -7935,6 +7938,7 @@ def merged_active_work(
         "ram_used_gb": local_ram_gb()[0],
         "ram_total_gb": local_ram_gb()[1],
         "host_load": local_hl,
+        "capabilities": local_caps,
         "simq_slots": int(aw["simq_slots"]),
         "workers": len(local_w),
         "active_workers": local_active_w,
@@ -7997,6 +8001,7 @@ def merged_active_work(
         r_hl_src = hs.get("host_load") if isinstance(hs.get("host_load"), dict) else hs
         r_hl = _normalize_host_load(r_hl_src, fallback_load_1m=r_load_1m, fallback_cpus=r_cpus or 4, waiting_count=r_waiting)
         hosts_load[rhost] = r_hl
+        r_caps = node_caps.normalize_node_capabilities(hs.get("capabilities"), host=rhost, host_load=r_hl)
         hosts_summary.append({
             "host": rhost,
             "local": False,
@@ -8009,6 +8014,7 @@ def merged_active_work(
             "ram_used_gb": hs.get("ram_used_gb"),
             "ram_total_gb": hs.get("ram_total_gb"),
             "host_load": r_hl,
+            "capabilities": r_caps,
             "simq_slots": r_slots,
             "workers": len(r_workers),
             "active_workers": r_active_w,
@@ -8512,6 +8518,35 @@ def requires_macos_host(
     return False, ""
 
 
+def worker_requirements(
+    *,
+    needs_mac: bool = False,
+    directory: str = "",
+    prompt: str = "",
+    name: str = "",
+    iterm: bool = False,
+    requires: Any = None,
+) -> tuple[dict, str]:
+    """Build k8s-style workload capability requirements for worker host routing."""
+    reqs = node_caps.normalize_requirements(requires)
+    reasons: list[str] = []
+    if reqs["plugins"]:
+        reasons.extend(reqs["plugins"])
+    for k, v in sorted(reqs["labels"].items()):
+        reasons.append(f"{k}:{v}")
+
+    # Explicit plugin selectors route by plugin availability (any OS/host with that plugin);
+    # macOS-only repo/tool/hardware signals still add os:macos.
+    mac_only, mac_reason = requires_macos_host(
+        needs_mac=needs_mac, directory=directory, prompt=prompt, name=name, iterm=iterm,
+    )
+    if mac_only:
+        reqs = node_caps.merge_requirements(reqs, {"labels": {"os": "macos"}})
+        if mac_reason:
+            reasons.append(mac_reason)
+    return reqs, ", ".join(reasons)
+
+
 def evaluate_host_capacity(
     host_name: str,
     *,
@@ -8523,6 +8558,7 @@ def evaluate_host_capacity(
     is_local: bool = False,
     updated_at: str = "",
     overlord_active: bool = False,
+    capabilities: dict | None = None,
 ) -> dict:
     """Compute deterministic spawn eligibility and headroom for a compute host.
 
@@ -8617,12 +8653,18 @@ def evaluate_host_capacity(
     overlord_has_slot = bool(is_homebase and mem_p < 4 and total_worker_cap >= reserved_slots)
     host_os = hl.get("os") or ("linux" if is_cloud else "darwin")
     host_role = "cloud_worker" if is_cloud else ("homebase" if is_homebase else "laptop")
+    norm_caps = node_caps.normalize_node_capabilities(
+        capabilities,
+        host=host_name,
+        host_load={**hl, "os": host_os, "role": host_role},
+    )
     return {
         "host": host_name,
         "is_homebase": is_homebase,
         "is_cloud": is_cloud,
         "os": host_os,
         "role": host_role,
+        "capabilities": norm_caps,
         "local": bool(is_local),
         "eligible": eligible,
         "has_headroom": has_headroom,
@@ -8668,25 +8710,30 @@ def select_spawn_host(
     prompt: str = "",
     name: str = "",
     iterm: bool = False,
+    requires: Any = None,
 ) -> dict:
-    """Deterministically pick the best compute host for `--host auto`.
+    """Deterministically pick the best compute host for `--host auto` using k8s-style capability matching.
 
-    Policy (#7866, #7872):
-      1. For Linux-eligible work (non-macOS repos/prompts), fill dedicated Linux cloud
-         compute hosts (`ops`, `ops-burst*`) FIRST whenever reachable and with headroom,
-         keeping `homebase` free for macOS/Xcode/iOS/VideoToolbox/local-media and overlord.
-      2. For macOS-only work (`--mac`, Xcode/iOS/VideoToolbox/CoreAudio/overlord/--iterm),
-         or when cloud compute hosts are absent/saturated/unreachable, prefer `homebase`.
-      3. When `homebase` is saturated/ineligible, automatically overflow to an awake, synced,
-         overnight AC-powered Mac peer with headroom (#5612, #7472), never spilling onto battery (#5321).
-      4. If no eligible overflow peer exists, fall back to `homebase`.
+    Policy (#7866, #7872, #357):
+      1. Match every candidate host's advertised capabilities (os, arch, installed plugins, hardware labels)
+         against the workload's requirements (`requires` + OS/tool signals).
+      2. Among capability-matching hosts, fill dedicated cloud compute hosts (`ops`, `ops-burst*`) FIRST
+         whenever reachable and with headroom, keeping `homebase` free for macOS/local-media and overlord.
+      3. Next prefer `homebase` when it satisfies requirements and has headroom.
+      4. When `homebase` is saturated/ineligible (or lacks a required capability), automatically select an
+         awake, synced, AC-powered peer that satisfies requirements with headroom (#5612, #7472), never battery.
+      5. If no eligible host has headroom, prefer an eligible capability-matching host before falling back.
     """
     aw = merged_active_work(conn, local_workers=local_workers, include_live=True)
-    mac_only, mac_reason = requires_macos_host(
-        needs_mac=needs_mac, directory=directory, prompt=prompt, name=name, iterm=iterm,
+    reqs, req_reason = worker_requirements(
+        needs_mac=needs_mac, directory=directory, prompt=prompt, name=name, iterm=iterm, requires=requires,
     )
-    evaluated = [
-        evaluate_host_capacity(
+    mac_only = str((reqs.get("labels") or {}).get("os") or "") == "macos"
+    evaluated = []
+    for h in (aw.get("hosts") or []):
+        if not h.get("host"):
+            continue
+        ev = evaluate_host_capacity(
             str(h.get("host") or ""),
             host_load=h.get("host_load") or h,
             active_workers=int(h.get("active_workers") if h.get("active_workers") is not None else h.get("workers") or 0),
@@ -8696,38 +8743,40 @@ def select_spawn_host(
             is_local=bool(h.get("local")),
             updated_at=str(h.get("updated_at") or ""),
             overlord_active=bool(h.get("overlord_active")),
+            capabilities=h.get("capabilities"),
         )
-        for h in (aw.get("hosts") or [])
-        if h.get("host")
-    ]
+        cap_ok, cap_missing = node_caps.node_satisfies(ev["capabilities"], reqs, runner_id=ev["host"])
+        ev["capabilities_ok"] = cap_ok
+        ev["capabilities_missing"] = cap_missing
+        evaluated.append(ev)
     cloud_hosts = [h for h in evaluated if h.get("is_cloud")]
     homebase = next((h for h in evaluated if h["is_homebase"]), None)
     peers = [h for h in evaluated if not h["is_homebase"] and not h.get("is_cloud")]
 
-    if not mac_only:
-        ready_cloud = [c for c in cloud_hosts if c["eligible"] and c["has_headroom"]]
-        if ready_cloud:
-            ready_cloud.sort(key=lambda c: (
-                -float(c.get("headroom_pct") or 0.0),
-                c["active_workers"] / max(1, c["worker_cap"]),
-                0 if c["host"].lower() == "ops" else 1,
-                c["host"].lower(),
-            ))
-            pick = ready_cloud[0]
-            return {
-                "host": pick["host"],
-                "overflow": False,
-                "mac_only": False,
-                "reason": (
-                    f"cloud compute {pick['host']} filled first "
-                    f"({pick['active_workers']} active, {pick['parked_workers']} parked)"
-                ),
-                "hosts": evaluated,
-            }
+    ready_cloud = [c for c in cloud_hosts if c["eligible"] and c["has_headroom"] and c["capabilities_ok"]]
+    if ready_cloud:
+        ready_cloud.sort(key=lambda c: (
+            -float(c.get("headroom_pct") or 0.0),
+            c["active_workers"] / max(1, c["worker_cap"]),
+            0 if c["host"].lower() == "ops" else 1,
+            c["host"].lower(),
+        ))
+        pick = ready_cloud[0]
+        return {
+            "host": pick["host"],
+            "overflow": False,
+            "mac_only": mac_only,
+            "requirements": reqs,
+            "reason": (
+                f"cloud compute {pick['host']} filled first "
+                f"({pick['active_workers']} active, {pick['parked_workers']} parked)"
+            ),
+            "hosts": evaluated,
+        }
 
-    if homebase and homebase["has_headroom"]:
-        if mac_only:
-            why = f"homebase selected for macOS task ({mac_reason}; {homebase['active_workers']} active, {homebase['parked_workers']} parked)"
+    if homebase and homebase["has_headroom"] and homebase["capabilities_ok"]:
+        if req_reason:
+            why = f"homebase matched capabilities ({req_reason}; {homebase['active_workers']} active, {homebase['parked_workers']} parked)"
         elif cloud_hosts:
             why = f"homebase fallback (cloud compute busy/ineligible; {homebase['active_workers']} active, {homebase['parked_workers']} parked)"
         else:
@@ -8736,11 +8785,12 @@ def select_spawn_host(
             "host": homebase["host"],
             "overflow": False,
             "mac_only": mac_only,
+            "requirements": reqs,
             "reason": why,
             "hosts": evaluated,
         }
 
-    overflow_candidates = [p for p in peers if p["eligible"] and p["has_headroom"]]
+    overflow_candidates = [p for p in peers if p["eligible"] and p["has_headroom"] and p["capabilities_ok"]]
     if overflow_candidates:
         overflow_candidates.sort(key=lambda p: (
             0 if not p["user_active"] else 1,
@@ -8751,40 +8801,50 @@ def select_spawn_host(
         pick = overflow_candidates[0]
         hb_why = ""
         if homebase:
-            hb_why = homebase["ineligible_reason"] or (
-                "cpu/load at cap" if homebase["at_cap"] else "memory pressure"
-            )
+            if not homebase["capabilities_ok"]:
+                hb_why = f"missing {', '.join(homebase['capabilities_missing'])}"
+            else:
+                hb_why = homebase["ineligible_reason"] or (
+                    "cpu/load at cap" if homebase["at_cap"] else "memory pressure"
+                )
         mode_note = " (interactive headroom reserved)" if pick["user_active"] else " (AC idle)"
         return {
             "host": pick["host"],
             "overflow": True,
             "mac_only": mac_only,
-            "reason": f"overflow to AC {pick['host']}{mode_note}" + (f"; homebase full ({hb_why})" if hb_why else ""),
+            "requirements": reqs,
+            "reason": f"selected {pick['host']}{mode_note}" + (f"; homebase skipped ({hb_why})" if hb_why else ""),
+            "hosts": evaluated,
+        }
+
+    eligible_matching = [h for h in evaluated if h["eligible"] and h["capabilities_ok"]]
+    if eligible_matching:
+        pick = next((h for h in eligible_matching if h["is_homebase"]), eligible_matching[0])
+        return {
+            "host": pick["host"],
+            "overflow": False,
+            "mac_only": mac_only,
+            "requirements": reqs,
+            "reason": f"selected eligible capability-matching host {pick['host']}",
             "hosts": evaluated,
         }
 
     if homebase:
+        miss_note = f" (unmet: {', '.join(homebase['capabilities_missing'])})" if not homebase["capabilities_ok"] else ""
         return {
             "host": homebase["host"],
             "overflow": False,
             "mac_only": mac_only,
-            "reason": "no eligible AC overflow peer with headroom; keeping on homebase",
+            "requirements": reqs,
+            "reason": f"no eligible peer with headroom; keeping on homebase{miss_note}",
             "hosts": evaluated,
         }
 
-    eligible_any = [p for p in (cloud_hosts if not mac_only else []) + peers if p["eligible"]]
-    if eligible_any:
-        return {
-            "host": eligible_any[0]["host"],
-            "overflow": False,
-            "mac_only": mac_only,
-            "reason": f"selected eligible host {eligible_any[0]['host']}",
-            "hosts": evaluated,
-        }
     return {
         "host": local_host(),
         "overflow": False,
         "mac_only": mac_only,
+        "requirements": reqs,
         "reason": "fallback to local host (no eligible remote peers)",
         "hosts": evaluated,
     }
@@ -9661,6 +9721,7 @@ def spawn_worker(
     tool_explicit: bool = False,
     iterm: bool = False,
     needs_mac: bool = False,
+    requires: Any = None,
     allow_overcap: str | None = None,
 ) -> dict:
     """Spawn a local or remote `w-*` worker (supporting `--host auto` ops-first routing, AC-laptop overflow, and thread-aware auto-resume)."""
@@ -9695,6 +9756,7 @@ def spawn_worker(
             prompt=combined_prompt_preview,
             name=short,
             iterm=iterm,
+            requires=requires,
         )
         host = str(auto_plan["host"] or "")
     target_host = _validate_remote_host(host)
@@ -10130,7 +10192,11 @@ def cmd_worker(args) -> int:
         return 0
     if action == "hosts":
         with contextlib.closing(connect(readonly=True)) as conn:
-            plan = select_spawn_host(conn, needs_mac=bool(getattr(args, "mac", False)))
+            plan = select_spawn_host(
+                conn,
+                needs_mac=bool(getattr(args, "mac", False)),
+                requires=getattr(args, "require", None),
+            )
         if args.json:
             print(json.dumps(plan))
             return 0
@@ -10232,6 +10298,7 @@ def cmd_worker(args) -> int:
                     tool_explicit=args.tool is not None,
                     iterm=bool(getattr(args, "iterm", False)),
                     needs_mac=bool(getattr(args, "mac", False)),
+                    requires=getattr(args, "require", None),
                     allow_overcap=getattr(args, "allow_overcap", None),
                 )
             except (KeyError, ValueError, RuntimeError) as exc:
@@ -12983,6 +13050,7 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
         "disk_free_gb": local_disk_free_gb(),
         "ram_used_gb": local_ram_gb()[0],
         "ram_total_gb": local_ram_gb()[1],
+        "capabilities": node_caps.collect_local_capabilities(),
     }
     if local_ops is not None:
         hs_payload["ops_worker"] = local_ops
@@ -13314,8 +13382,9 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             last_run_uid, last_summary, baseline_run_uid, baseline_metrics_json,
                             baseline_wav_path, deliver_set, deliver_share, deliver_only, deliver_auto,
                             last_delivered_at, last_delivered_url,
-                            approved_run_uid, approved_stage, approved_cno_sha, approved_at, approved_post_id, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            approved_run_uid, approved_stage, approved_cno_sha, approved_at, approved_post_id,
+                            node_selector_json, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(slug) DO UPDATE SET
                             name=excluded.name, repo=excluded.repo, project_file=excluded.project_file,
                             local_dir=excluded.local_dir, status=excluded.status, stage=excluded.stage,
@@ -13338,6 +13407,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             approved_cno_sha=excluded.approved_cno_sha,
                             approved_at=excluded.approved_at,
                             approved_post_id=CASE WHEN excluded.approved_post_id > 0 THEN excluded.approved_post_id ELSE ci_projects.approved_post_id END,
+                            node_selector_json=CASE WHEN excluded.node_selector_json NOT IN ('', '{}') THEN excluded.node_selector_json ELSE ci_projects.node_selector_json END,
                             updated_at=excluded.updated_at
                         WHERE excluded.updated_at >= ci_projects.updated_at""",
                         (
@@ -13358,6 +13428,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             str(cp.get("approved_run_uid") or ""), str(cp.get("approved_stage") or ""),
                             str(cp.get("approved_cno_sha") or ""), str(cp.get("approved_at") or ""),
                             int(cp.get("approved_post_id") or 0),
+                            str(cp.get("node_selector_json") or "{}"),
                             inc_upd,
                             deliver_only_in, deliver_only_in,
                         ),
@@ -16406,6 +16477,7 @@ def build_parser() -> argparse.ArgumentParser:
     w_sp.add_argument("--prompt-file", default="")
     w_sp.add_argument("--host", default="", help="target host to spawn on (e.g. 'auto' fills ops first for Linux work, or a peer hostname)")
     w_sp.add_argument("--mac", action="store_true", help="require macOS host (homebase) for --host auto (Xcode/iOS/VideoToolbox/CoreAudio)")
+    w_sp.add_argument("--require", action="append", default=None, metavar="CAP", help="k8s-style host capability selector (repeatable, e.g. 'VST3: EQuilibrium', 'os:macos', 'gpu:mps')")
     w_sp.add_argument("--iterm", action="store_true", help="also open a real graphical iTerm2 tab attached to the spawned worker (works locally and via --host)")
     w_sp.add_argument("--json", action="store_true")
     w_rn = wsub.add_parser("run", help="reuse warm `w-<name>` when cache-optimal or roll over cleanly to a fresh session")
@@ -16432,6 +16504,7 @@ def build_parser() -> argparse.ArgumentParser:
     w_ls.add_argument("--json", action="store_true")
     w_hs = wsub.add_parser("hosts", help="show compute hosts, active-vs-parked capacity, and --host auto selection")
     w_hs.add_argument("--mac", action="store_true", help="evaluate --host auto selection for a macOS-only task")
+    w_hs.add_argument("--require", action="append", default=None, metavar="CAP", help="evaluate --host auto selection for required capability/plugin (repeatable)")
     w_hs.add_argument("--json", action="store_true")
     w_tl = wsub.add_parser("tail", help="capture recent lines from w-<name>")
     w_tl.add_argument("name")
@@ -16652,6 +16725,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci_rg.add_argument("--deliver-auto", dest="deliver_auto", action="store_true", default=None)
     ci_rg.add_argument("--approved-post", dest="approved_post", type=int, default=None, help="post id authored by owner authorizing Stage c delivery")
     ci_rg.add_argument("--subsystems", default=None)
+    ci_rg.add_argument("--require", action="append", default=None, metavar="CAP", help="k8s-style node selector/plugin requirement (repeatable, e.g. 'VST3: EQuilibrium', 'os:macos', 'gpu:mps')")
     ci_rg.add_argument("--json", action="store_true")
     ci_rn = cisub.add_parser("run", help="run Mix CI on one or all projects")
     ci_rn.add_argument("--project", default="")

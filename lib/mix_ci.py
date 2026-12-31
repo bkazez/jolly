@@ -27,8 +27,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import continuo_gate
+import node_caps
 from jolly_identity import USER
 from typing import Any, Callable, Sequence
+
+extract_cno_required_plugins = node_caps.extract_cno_required_plugins
+project_requirements = node_caps.project_requirements
+node_satisfies = node_caps.node_satisfies
+parse_missing_plugin_error = node_caps.parse_missing_plugin_error
+record_host_capability_miss = node_caps.record_host_capability_miss
+load_host_capability_miss = node_caps.load_host_capability_miss
+clear_host_capability_miss = node_caps.clear_host_capability_miss
+ops_worker_capabilities = node_caps.ops_worker_capabilities
 
 CI_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS ci_projects (
@@ -343,6 +353,7 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
         ("approved_cno_sha", "TEXT NOT NULL DEFAULT ''"),
         ("approved_at", "TEXT NOT NULL DEFAULT ''"),
         ("approved_post_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("node_selector_json", "TEXT NOT NULL DEFAULT '{}'"),
     ):
         if col not in proj_cols:
             conn.execute(f"ALTER TABLE ci_projects ADD COLUMN {col} {ddl}")
@@ -1152,6 +1163,8 @@ def register_project(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str
     elif isinstance(subsystems, str):
         subsystems = [s.strip() for s in subsystems.split(",") if s.strip()]
     mix_args = merged.get("mix_args") or []
+    node_selector = node_caps.project_requirements(merged)
+    node_selector_json = json.dumps(node_selector) if (node_selector["plugins"] or node_selector["labels"]) else "{}"
     approved_post_id = int(merged.get("approved_post_id") or 0)
     approved_at = str(merged.get("approved_at") or "")
     if spec.get("approved_post_id") is not None:
@@ -1169,8 +1182,8 @@ def register_project(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str
             slug, name, repo, project_file, local_dir, status, stage, sequence,
             stage_a_region, stage_a_from_s, stage_a_to_s, stage_b_region, stage_c_sequence,
             subsystems_json, mix_args_json, deliver_set, deliver_share, deliver_only,
-            deliver_auto, approved_at, approved_post_id, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            deliver_auto, approved_at, approved_post_id, node_selector_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
             name=excluded.name, repo=excluded.repo, project_file=excluded.project_file,
             local_dir=excluded.local_dir, status=excluded.status, stage=excluded.stage,
@@ -1181,6 +1194,7 @@ def register_project(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str
             deliver_set=excluded.deliver_set, deliver_share=excluded.deliver_share,
             deliver_only=excluded.deliver_only, deliver_auto=excluded.deliver_auto,
             approved_at=excluded.approved_at, approved_post_id=excluded.approved_post_id,
+            node_selector_json=excluded.node_selector_json,
             updated_at=excluded.updated_at""",
         (
             slug, str(merged.get("name") or slug), str(merged.get("repo") or ""),
@@ -1192,7 +1206,7 @@ def register_project(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str
             json.dumps(subsystems), json.dumps(mix_args),
             str(merged.get("deliver_set") or ""), str(merged.get("deliver_share") or ""),
             str(merged.get("deliver_only") or "continuo"), int(bool(merged.get("deliver_auto"))),
-            approved_at, approved_post_id, ts,
+            approved_at, approved_post_id, node_selector_json, ts,
         ),
     )
     conn.commit()
@@ -1205,6 +1219,7 @@ def _decode_project_row(r: sqlite3.Row) -> dict[str, Any]:
         ("subsystems_json", "subsystems", []),
         ("mix_args_json", "mix_args", []),
         ("baseline_metrics_json", "baseline_metrics", {}),
+        ("node_selector_json", "node_selector", {}),
     ):
         try:
             d[target] = json.loads(d.get(k) or json.dumps(default))
@@ -5577,6 +5592,11 @@ def select_ci_runners(
         + (f", {int(local_util)}% busy" if isinstance(local_util, (int, float)) else "")
         + f", {local_slots} parallel slot{'s' if local_slots != 1 else ''})"
     )
+    local_caps = (
+        node_caps.normalize_node_capabilities(local_entry.get("capabilities"), host=local_host, host_load=local_hl)
+        if isinstance((local_entry or {}).get("capabilities"), dict)
+        else node_caps.collect_local_capabilities()
+    )
     runners.append({
         "id": local_host,
         "kind": "local",
@@ -5586,6 +5606,7 @@ def select_ci_runners(
         "busy": local_busy,
         "cno_build": target_build or target_short,
         "cno_sha": target_short,
+        "capabilities": local_caps,
         "reason": local_reason,
     })
 
@@ -5632,6 +5653,7 @@ def select_ci_runners(
             or ops_newer_git
         )
         manifest_ok = bool(ops_raw.get("manifest_current"))
+        ops_caps = node_caps.ops_worker_capabilities(ops_worker)
         lag_partial = False
         lag_changed_subs: list[str] | None = None
         lag_eligible_slugs: list[str] = []
@@ -5657,6 +5679,8 @@ def select_ci_runners(
                         if p.get("status", "active") != "active":
                             continue
                         if c_slugs is not None and not resolve_ops_cloud_slug(p, ops_cloud_slugs=c_slugs, ops_cloud_repos=c_repos):
+                            continue
+                        if not node_caps.node_satisfies(ops_caps, node_caps.project_requirements(p), runner_id=ops_id)[0]:
                             continue
                         ok_p, _ = ops_lag_allows_project(
                             p,
@@ -5716,6 +5740,7 @@ def select_ci_runners(
             "lag_partial": lag_partial,
             "lag_changed_subsystems": lag_changed_subs,
             "lag_eligible_slugs": lag_eligible_slugs,
+            "capabilities": ops_caps,
             "reason": ops_reason,
         })
     else:
@@ -5736,6 +5761,7 @@ def select_ci_runners(
             "lag_partial": False,
             "lag_changed_subsystems": None,
             "lag_eligible_slugs": [],
+            "capabilities": node_caps.ops_worker_capabilities(None),
             "reason": "ops-cno-worker status not yet cached",
         })
 
@@ -5791,6 +5817,7 @@ def select_ci_runners(
             p_ready, p_slots = True, 1
             hr_s = f", {int(headroom)}% headroom" if isinstance(headroom, (int, float)) else ""
             p_reason = f"AC idle peer ({cpus} cores{hr_s})"
+        peer_caps = node_caps.normalize_node_capabilities(h.get("capabilities"), host=hname, host_load=merged_hl)
         runners.append({
             "id": hname,
             "kind": "peer",
@@ -5803,6 +5830,7 @@ def select_ci_runners(
             "user_active": user_act,
             "headroom_pct": headroom,
             "overflow_ready": bool(p_ready and local_busy),
+            "capabilities": peer_caps,
             "reason": p_reason,
         })
 
@@ -5823,30 +5851,49 @@ def plan_parallel_assignments(
     continuo_dir: Path | None = None,
     stage: str | None = None,
     stage_by_slug: dict[str, str] | None = None,
+    cache_root: Path | None = None,
+    project_paths: dict[str, Path] | None = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-    """Assign target projects across ready runners (ops-cno-worker, AC peer, homebase)."""
+    """Assign target projects across ready runners matching k8s-style node capabilities."""
     runners = runner_plan.get("runners") or []
     local_r = next((r for r in runners if r["kind"] == "local"), {"id": "homebase", "kind": "local", "ready": True, "slots": 1})
     ops_r = next((r for r in runners if r["kind"] == "ops" and r.get("ready")), None)
     peer_rs = [r for r in runners if r["kind"] == "peer" and r.get("ready")]
     use_peer = bool(peer_rs and (runner_plan.get("local_busy") or len(projects) > int(local_r.get("slots") or 1)))
 
-    # Weighted round-robin pool: ops takes eligible cloud-slug projects first, then peer on overflow, then local.
+    # Weighted round-robin pool: ops takes eligible capability-matching cloud-slug projects first,
+    # then capability-matching peers, then local.
     assignments: list[tuple[dict[str, Any], dict[str, Any]]] = []
     counts: dict[str, int] = {r["id"]: 0 for r in runners}
     ahead_cache: dict[tuple[str, str], bool] = {}
     target_sha = str(runner_plan.get("target_cno_sha") or "")
 
     for proj in projects:
-        eff_stage = ((stage_by_slug or {}).get(str(proj.get("slug") or "")) or stage or proj.get("stage") or "a").strip().lower()
+        slug = str(proj.get("slug") or "")
+        eff_stage = ((stage_by_slug or {}).get(slug) or stage or proj.get("stage") or "a").strip().lower()
+        eff_seq = str(proj.get("stage_c_sequence") or proj.get("sequence") or "") if eff_stage == "c" else str(proj.get("sequence") or "")
+        ppath = (project_paths or {}).get(slug)
+        if ppath is None and cache_root is not None:
+            ppath = _locate_existing_isolated_project(proj, cache_root)
+        reqs = node_caps.project_requirements(proj, project_path=ppath, sequence=eff_seq)
+
+        def _caps_ok(r: dict[str, Any]) -> bool:
+            rcaps = r.get("capabilities")
+            if rcaps is None and r.get("kind") == "ops":
+                rcaps = node_caps.ops_worker_capabilities(None)
+            ok, _ = node_caps.node_satisfies(
+                rcaps, reqs, runner_id=str(r.get("id") or ""), cache_root=cache_root, slug=slug,
+            )
+            return ok
+
         ops_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=ops_cloud_slugs, ops_cloud_repos=ops_cloud_repos)
         candidates: list[dict[str, Any]] = []
-        # Stage c (full record + continuo.fm delivery) PREFERS an up-to-date, ready ops-cno-worker
-        # (#343: long full-album runs piled up on homebase simq while ops idled). Homebase only runs it
-        # when ops is not ready/eligible or BOARD_CI_FORCE_LOCAL=1. Stage c never goes to AC peers.
+        local_ok = _caps_ok(local_r)
+        # Stage c (full record + continuo.fm delivery) PREFERS an up-to-date, ready, capability-matching ops-cno-worker
+        # (#343, #357). Homebase runs it when ops lacks required plugins/capabilities, is not ready, or BOARD_CI_FORCE_LOCAL=1.
         force_local = os.environ.get("BOARD_CI_FORCE_LOCAL", "").strip().lower() in ("1", "true", "yes")
         if not force_local:
-            if ops_r is not None and ops_slug:
+            if ops_r is not None and ops_slug and _caps_ok(ops_r):
                 if ops_r.get("sha_matches", True):
                     candidates.append(ops_r)
                 elif ops_r.get("lag_partial"):
@@ -5861,9 +5908,10 @@ def plan_parallel_assignments(
                     )
                     if ok_lag:
                         candidates.append(ops_r)
-            if use_peer and eff_stage != "c":
-                candidates.extend(peer_rs)
-        candidates.append(local_r)
+            if eff_stage != "c" and (use_peer or not local_ok):
+                candidates.extend(p for p in peer_rs if _caps_ok(p))
+        if local_ok or not candidates:
+            candidates.append(local_r)
         if eff_stage == "c" and any(c["kind"] == "ops" for c in candidates):
             pick = next(c for c in candidates if c["kind"] == "ops")
             counts[pick["id"]] = counts.get(pick["id"], 0) + 1
@@ -5915,33 +5963,6 @@ def _run_project_on_peer(
     except Exception:
         return None
     return None
-
-
-_MACOS_ONLY_ERR_RE = re.compile(r"no VST3 called|cannot load VST3|VST3 plugin .* not (?:found|available)", re.I)
-
-
-def _macos_only_marker(cache_root: Path, slug: str) -> Path:
-    return cache_root / "macos-only" / re.sub(r"[^A-Za-z0-9._-]", "_", slug)
-
-
-def project_is_macos_only(proj: dict[str, Any], cache_root: Path | None = None, project_path: Path | None = None) -> bool:
-    """True when PROJ needs macOS-only VST3 plugins, so the Linux ops-cno-worker cannot mix it.
-
-    Known three ways: an explicit `macos_only`/`requires_macos` flag, a marker left by an earlier
-    ops failure ("no VST3 called ..."), or the project file itself naming a `VST3:` plugin.
-    Such a project goes straight to homebase instead of syncing media to R2 only to fail (#353).
-    """
-    if proj.get("macos_only") or proj.get("requires_macos"):
-        return True
-    slug = str(proj.get("slug") or "")
-    if cache_root is not None and slug and _macos_only_marker(cache_root, slug).exists():
-        return True
-    if project_path is not None:
-        with contextlib.suppress(OSError):
-            if project_path.is_file() and b"VST3:" in project_path.read_bytes():
-                return True
-    return False
-
 
 
 def _extract_check_json(text: str) -> dict[str, Any]:
@@ -6075,6 +6096,8 @@ def _run_project_on_ops(
     cloud_slug: str = "",
     ops_cno_sha: str = "",
     ops_cno_build: str = "",
+    runner_id: str = "ops-cno-worker",
+    runner_caps: dict[str, Any] | None = None,
     skip_cno_check: bool = True,
     timeout: int | None = None,
 ) -> dict[str, Any] | None:
@@ -6131,8 +6154,17 @@ def _run_project_on_ops(
             region = _infer_single_region_stage_c(local_proj, seq)
         file_filters = _region_media_files(local_proj, seq, region)
 
-    if project_is_macos_only(proj, cache_root, local_proj):
-        return None  # macOS-only VST3 plugins: run on homebase, skip the cloud sync that would fail
+    eff_caps = (
+        node_caps.normalize_node_capabilities(runner_caps, host=runner_id)
+        if isinstance(runner_caps, dict)
+        else node_caps.ops_worker_capabilities(None)
+    )
+    reqs = node_caps.project_requirements(proj, project_path=local_proj, sequence=seq)
+    cap_ok, _cap_missing = node_caps.node_satisfies(
+        eff_caps, reqs, runner_id=runner_id, cache_root=cache_root, slug=slug,
+    )
+    if not cap_ok:
+        return None  # runner lacks required plugin/capability: skip R2 media sync and fall back cleanly
 
     span_parts: list[str] = []
     if seq:
@@ -6179,15 +6211,22 @@ def _run_project_on_ops(
     started_at = now_utc()
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=eff_timeout)
-        if _MACOS_ONLY_ERR_RE.search((r.stdout or "") + (r.stderr or "")):
+        is_miss, miss_plugin = node_caps.parse_missing_plugin_error((r.stdout or "") + "\n" + (r.stderr or ""))
+        if is_miss:
             with contextlib.suppress(OSError):
-                mk = _macos_only_marker(cache_root, slug)
-                mk.parent.mkdir(parents=True, exist_ok=True)
-                mk.write_text("ops-cno-worker has no VST3 plugin for this project\n")
+                node_caps.record_host_capability_miss(
+                    cache_root,
+                    runner_id,
+                    slug,
+                    plugin=miss_plugin,
+                    detail=((r.stderr or r.stdout or "").strip()[:240]),
+                    advertised_plugins=eff_caps.get("plugins"),
+                )
             return None
         chk_data = _extract_check_json(r.stdout)
         if not chk_data:
             return None
+        node_caps.clear_host_capability_miss(cache_root, runner_id, slug)
         mixed_project = next((p for p in (dl_dir / pfile, dl_dir / Path(pfile).name) if p.is_file()), None)
         if stage == "c" and mixed_project is None:
             return None
@@ -6504,7 +6543,7 @@ def run_ci_parallel(
     eff_ops_slugs = ops_cloud_slugs if ops_cloud_slugs is not None else detected_slugs
     assignments = plan_parallel_assignments(
         projects, runner_plan, ops_cloud_slugs=eff_ops_slugs, ops_cloud_repos=detected_repos, continuo_dir=cdir,
-        stage=stage, stage_by_slug=stage_by_slug,
+        stage=stage, stage_by_slug=stage_by_slug, cache_root=croot,
     )
     sems = {
         r["id"]: threading.Semaphore(max(1, int(r.get("slots") or 1)))
@@ -6554,6 +6593,8 @@ def run_ci_parallel(
                                 proj, eff_stage, cno_info=cno_info, cache_root=croot, cloud_slug=c_slug,
                                 ops_cno_sha=str(runner.get("cno_sha") or ""),
                                 ops_cno_build=str(runner.get("cno_build") or ""),
+                                runner_id=rid,
+                                runner_caps=runner.get("capabilities"),
                             )
                         )
                 finally:

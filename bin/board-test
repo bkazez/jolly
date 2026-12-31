@@ -2958,17 +2958,224 @@ def test_scripts(stmp):
           _mci_seed_check.SEED_PROJECTS == [] and len(_loaded_seeds) == 1 and _loaded_seeds[0]["slug"] == "demo-recital",
           json.dumps(_loaded_seeds))
 
+    # k8s-style node capabilities & workload selector matching (#357)
     import tempfile as _tf
-    _vd = Path(_tf.mkdtemp())
-    _vst = _vd / "a.cno"; _vst.write_bytes(b"SQLite...VST3: EQuilibrium...")
-    _plain = _vd / "b.cno"; _plain.write_bytes(b"SQLite...CLAP: Foo...")
-    check("mix_ci routes macOS-only VST3 projects off ops (bidirectional: flag, file scan, marker; plain stays eligible)",
-          _mci_seed_check.project_is_macos_only({"slug": "x", "macos_only": True})
-          and _mci_seed_check.project_is_macos_only({"slug": "x"}, _vd, _vst)
-          and not _mci_seed_check.project_is_macos_only({"slug": "x"}, _vd, _plain)
-          and not _mci_seed_check.project_is_macos_only({"slug": "x"}, _vd)
-          and (lambda m: (m.parent.mkdir(parents=True, exist_ok=True), m.write_text("1"), _mci_seed_check.project_is_macos_only({"slug": "x"}, _vd))[2])(_mci_seed_check._macos_only_marker(_vd, "x")),
-          "")
+    import node_caps as _nc
+    _vd = Path(_tf.mkdtemp(prefix="jolly-node-caps-"))
+
+    def _make_cno_db(path: Path, fx_rows: list[tuple], *, seqs: list[tuple] = None, tracks: list[tuple] = None, masters: list[tuple] = None) -> Path:
+        c = sqlite3.connect(str(path))
+        c.executescript("""
+            CREATE TABLE sequence (id TEXT PRIMARY KEY, name TEXT NOT NULL, ord INTEGER NOT NULL DEFAULT 0, through TEXT);
+            CREATE TABLE track (id TEXT PRIMARY KEY, sequence_id TEXT NOT NULL, ord INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, mute INTEGER);
+            CREATE TABLE master (id TEXT PRIMARY KEY, sequence_id TEXT, volume_db REAL, mute INTEGER);
+            CREATE TABLE fx (id TEXT PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, ord INTEGER NOT NULL DEFAULT 0, plugin TEXT NOT NULL, bypass INTEGER NOT NULL DEFAULT 0);
+        """)
+        for row in (seqs or [("s1", "Main", 0, None)]):
+            c.execute("INSERT INTO sequence VALUES (?, ?, ?, ?)", row)
+        for row in (tracks or [("t1", "s1", 0, "Vox", 0)]):
+            c.execute("INSERT INTO track VALUES (?, ?, ?, ?, ?)", row)
+        for row in (masters or [("m_doc", None, 0.0, 0)]):
+            c.execute("INSERT INTO master VALUES (?, ?, ?, ?)", row)
+        for idx, row in enumerate(fx_rows):
+            owner_kind, owner_id, plugin, bypass = row
+            c.execute("INSERT INTO fx VALUES (?, ?, ?, ?, ?, ?)", (f"fx{idx}", owner_kind, owner_id, idx, plugin, bypass))
+        c.commit()
+        c.close()
+        return path
+
+    _cno_plain = _make_cno_db(_vd / "plain.cno", [("track", "t1", "cno: eq", 0), ("master", "m_doc", "cno: limiter", 0)])
+    _cno_eq = _make_cno_db(_vd / "eq.cno", [("track", "t1", "VST3: EQuilibrium", 0), ("track", "t1", "cno: hall", 0)])
+    _cno_two = _make_cno_db(_vd / "two.cno", [("track", "t1", "VST3: EQuilibrium", 0), ("master", "m_doc", "VST3: Altiverb 8", 0)])
+    _cno_bypass_mute = _make_cno_db(
+        _vd / "bypass.cno",
+        [
+            ("track", "t1", "VST3: EQuilibrium", 1),   # bypassed -> NOT required
+            ("track", "t2", "VST3: Altiverb 8", 0),    # muted track -> NOT required
+            ("track", "t3", "VST3: Limitless", 0),     # other sequence -> NOT required for 'Main'
+            ("master", "m_doc", "cno: limiter", 0),
+        ],
+        seqs=[("s1", "Main", 0, None), ("s2", "Archive", 1, None)],
+        tracks=[("t1", "s1", 0, "Vox", 0), ("t2", "s1", 1, "Muted", 1), ("t3", "s2", 0, "Old", 0)],
+    )
+    _cno_raw_fake = _vd / "not-sqlite.cno"
+    _cno_raw_fake.write_bytes(b"NOT_SQLITE...VST3: EQuilibrium...")
+
+    _ops_empty = _nc.ops_worker_capabilities({"ops": {"arch": "linux/arm64", "reachable": True}})
+    _ops_with_eq = _nc.ops_worker_capabilities({"ops": {"arch": "linux/arm64", "reachable": True, "plugins": ["VST3: EQuilibrium"]}})
+    _mac_eq_only = {"os": "macos", "arch": "arm64", "plugins": ["VST3: EQuilibrium"], "labels": {"os": "macos", "gpu": "mps"}}
+    _mac_both = {"os": "macos", "arch": "arm64", "plugins": ["VST3: EQuilibrium", "VST3: Altiverb 8"], "labels": {"os": "macos", "gpu": "mps"}}
+
+    # (a) Plain native-cno project matches ops (plugins: [])
+    _req_plain = _nc.project_requirements({"slug": "plain"}, project_path=_cno_plain)
+    _ok_plain_ops, _miss_plain_ops = _nc.node_satisfies(_ops_empty, _req_plain, runner_id="ops-cno-worker")
+    # (b) Project needing VST3: EQuilibrium skips ops when ops lacks it
+    _req_eq = _nc.project_requirements({"slug": "dover"}, project_path=_cno_eq)
+    _ok_eq_ops_no, _miss_eq_ops_no = _nc.node_satisfies(_ops_empty, _req_eq, runner_id="ops-cno-worker")
+    # (c) SAME project MATCHES ops when ops advertises VST3: EQuilibrium
+    _ok_eq_ops_yes, _miss_eq_ops_yes = _nc.node_satisfies(_ops_with_eq, _req_eq, runner_id="ops-cno-worker")
+    # (d) Host missing one of two required plugins is rejected with exact missing capability; host with both matches
+    _req_two = _nc.project_requirements({"slug": "two"}, project_path=_cno_two)
+    _ok_two_partial, _miss_two_partial = _nc.node_satisfies(_mac_eq_only, _req_two, runner_id="homebase")
+    _ok_two_full, _miss_two_full = _nc.node_satisfies(_mac_both, _req_two, runner_id="studio-mac")
+    # (e) Bypassed, muted, other-sequence FX & non-SQLite fallback
+    _ext_bypass_main = _nc.extract_cno_required_plugins(_cno_bypass_mute, sequence="Main")
+    _ext_bypass_all = _nc.extract_cno_required_plugins(_cno_bypass_mute)
+    _ext_raw_fake = _nc.extract_cno_required_plugins(_cno_raw_fake)
+    # Backward-compatible macos_only / requires_macos alias + explicit node_selector
+    _req_alias = _nc.project_requirements({"slug": "legacy", "macos_only": True})
+    _ok_alias_ops, _miss_alias_ops = _nc.node_satisfies(_ops_with_eq, _req_alias, runner_id="ops-cno-worker")
+    _ok_alias_mac, _ = _nc.node_satisfies(_mac_eq_only, _req_alias, runner_id="homebase")
+    check("node_caps SQLite plugin extraction & k8s capability matching (bidirectional: plain, VST3 skip/match on ops, partial-plugin miss, bypass/mute/sequence, non-SQLite, macos_only alias)",
+          _req_plain == {"plugins": [], "labels": {}} and _ok_plain_ops and not _miss_plain_ops
+          and _req_eq["plugins"] == ["VST3: EQuilibrium"]
+          and (not _ok_eq_ops_no) and _miss_eq_ops_no == ["plugin:VST3: EQuilibrium"]
+          and _ok_eq_ops_yes and not _miss_eq_ops_yes
+          and (not _ok_two_partial) and _miss_two_partial == ["plugin:VST3: Altiverb 8"]
+          and _ok_two_full and not _miss_two_full
+          and _ext_bypass_main == [] and _ext_bypass_all == ["VST3: Limitless"] and _ext_raw_fake == []
+          and (not _ok_alias_ops) and _miss_alias_ops == ["os:macos"] and _ok_alias_mac,
+          json.dumps({
+              "plain": (_req_plain, _ok_plain_ops),
+              "eq_no": (_ok_eq_ops_no, _miss_eq_ops_no),
+              "eq_yes": (_ok_eq_ops_yes, _miss_eq_ops_yes),
+              "two_partial": (_ok_two_partial, _miss_two_partial),
+              "bypass": (_ext_bypass_main, _ext_bypass_all, _ext_raw_fake),
+              "alias": (_ok_alias_ops, _miss_alias_ops, _ok_alias_mac),
+          }))
+
+    # (f) Runtime missing-plugin error records a host-scoped capability miss (NOT global macOS stamp), auto-heals when installed
+    _is_mp, _mp_id = _nc.parse_missing_plugin_error('error: no VST3 called "EQuilibrium" on this host')
+    _nc.record_host_capability_miss(_vd, "ops-cno-worker", "dover", plugin=_mp_id, advertised_plugins=[])
+    _miss_ops_blocked, _miss_ops_why = _nc.node_satisfies(_ops_empty, _req_plain, runner_id="ops-cno-worker", cache_root=_vd, slug="dover")
+    _miss_other_host_ok, _ = _nc.node_satisfies(_ops_empty, _req_plain, runner_id="ops-worker-2", cache_root=_vd, slug="dover")
+    _miss_ops_healed, _ = _nc.node_satisfies(_ops_with_eq, _req_plain, runner_id="ops-cno-worker", cache_root=_vd, slug="dover")
+    check("missing-plugin runtime error records host-scoped capability miss (blocks only failing host, auto-heals when plugin installed)",
+          _is_mp and _mp_id == "VST3: EQuilibrium"
+          and (not _miss_ops_blocked) and _miss_ops_why == ["plugin:VST3: EQuilibrium"]
+          and _miss_other_host_ok
+          and _miss_ops_healed,
+          json.dumps({
+              "parsed": (_is_mp, _mp_id),
+              "blocked": (_miss_ops_blocked, _miss_ops_why),
+              "other_ok": _miss_other_host_ok,
+              "healed": _miss_ops_healed,
+          }))
+
+    # (g) mix_ci plan_parallel_assignments routes by node capabilities across ops, homebase, and peer
+    _rp_ops_no_eq = {
+        "target_cno_sha": "abc1234",
+        "local_busy": False,
+        "runners": [
+            {"id": "homebase", "kind": "local", "ready": True, "slots": 1, "capabilities": _mac_eq_only},
+            {"id": "ops-cno-worker", "kind": "ops", "ready": True, "slots": 2, "sha_matches": True, "capabilities": _ops_empty},
+            {"id": "studio-mac", "kind": "peer", "ready": True, "slots": 1, "capabilities": _mac_both},
+        ],
+    }
+    _rp_ops_with_eq = {
+        "target_cno_sha": "abc1234",
+        "local_busy": False,
+        "runners": [
+            {"id": "homebase", "kind": "local", "ready": True, "slots": 1, "capabilities": _mac_eq_only},
+            {"id": "ops-cno-worker", "kind": "ops", "ready": True, "slots": 2, "sha_matches": True, "capabilities": _ops_with_eq},
+            {"id": "studio-mac", "kind": "peer", "ready": True, "slots": 1, "capabilities": _mac_both},
+        ],
+    }
+    _projs_caps = [
+        {"slug": "plain", "stage": "a"},
+        {"slug": "eq-proj", "stage": "c"},
+        {"slug": "two-proj", "stage": "a"},
+    ]
+    _ppaths_caps = {"plain": _cno_plain, "eq-proj": _cno_eq, "two-proj": _cno_two}
+    _asgn_no_eq = dict((p["slug"], r["id"]) for p, r in _mci_seed_check.plan_parallel_assignments(
+        _projs_caps, _rp_ops_no_eq, ops_cloud_slugs={"plain", "eq-proj", "two-proj"}, project_paths=_ppaths_caps,
+    ))
+    _asgn_with_eq = dict((p["slug"], r["id"]) for p, r in _mci_seed_check.plan_parallel_assignments(
+        _projs_caps, _rp_ops_with_eq, ops_cloud_slugs={"plain", "eq-proj", "two-proj"}, project_paths=_ppaths_caps,
+    ))
+    check("mix_ci plan_parallel_assignments routes plain to ops, VST3 off ops when missing, SAME VST3 onto ops when advertised, and multi-plugin onto matching peer",
+          _asgn_no_eq == {"plain": "ops-cno-worker", "eq-proj": "homebase", "two-proj": "studio-mac"}
+          and _asgn_with_eq == {"plain": "ops-cno-worker", "eq-proj": "ops-cno-worker", "two-proj": "studio-mac"},
+          json.dumps({"no_eq": _asgn_no_eq, "with_eq": _asgn_with_eq}))
+
+    # (h) Fast ~/.cno/plugins.json reading skips refused plugins & ignores JSFX
+    _pjson = _vd / "plugins.json"
+    _pjson.write_text(json.dumps({
+        "VST3: EQuilibrium|1|1": {"id": "VST3: EQuilibrium", "format": "vst3", "verdict": "processes"},
+        "AU: AUBandpass|0|0": {"id": "AU: AUBandpass", "format": "au", "verdict": "processes"},
+        "VST3: BrokenPlug|1|1": {"id": "VST3: BrokenPlug", "format": "vst3", "verdict": "refused"},
+        "JS: /tmp/foo.jsfx|1|1": {"id": "JS: /tmp/foo.jsfx", "format": "jsfx", "verdict": "processes"},
+    }))
+    _read_plugs = _nc.read_installed_plugins(_pjson, include_bundle_dirs=False)
+    check("node_caps.read_installed_plugins reads third-party plugins fast, skips refused and JSFX",
+          _read_plugs == ["AU: AUBandpass", "VST3: EQuilibrium"],
+          json.dumps(_read_plugs))
+
+    # (i) _run_project_on_ops skips missing-plugin project BEFORE running audio-route, and records host-scoped miss on runtime error
+    _ar_fake = _vd / "fake-audio-route"
+    _ar_log = _vd / "ar.log"
+    _ar_fake.write_text(f"#!/bin/sh\necho called >> {_ar_log}\necho 'error: no VST3 called \"EQuilibrium\"' >&2\nexit 1\n")
+    _ar_fake.chmod(0o755)
+    _ops_proj_dir = _vd / "repos" / "eq-ops-test"
+    _ops_proj_dir.mkdir(parents=True, exist_ok=True)
+    _ops_eq_cno = _make_cno_db(_ops_proj_dir / "mix.cno", [("track", "t1", "VST3: EQuilibrium", 0)])
+    _ops_plain_cno = _make_cno_db(_ops_proj_dir / "plain.cno", [("track", "t1", "cno: eq", 0)])
+    _old_path = os.environ.get("PATH", "")
+    try:
+        # Pre-flight capability skip: ops lacks VST3: EQuilibrium -> returns None WITHOUT invoking audio-route
+        os.environ["PATH"] = f"{_vd}:{_old_path}"
+        _ar_fake.rename(_vd / "audio-route")
+        _res_skip = _mci_seed_check._run_project_on_ops(
+            {"slug": "eq-ops-test", "project_file": "mix.cno"}, "a",
+            cno_info={}, cache_root=_vd, runner_id="ops-cno-worker", runner_caps=_ops_empty,
+        )
+        _called_before_skip = _ar_log.exists()
+        # Runtime miss: ops claims plain project (or advertised plugin), runtime fails with no VST3 called -> host-scoped miss recorded
+        _res_rt = _mci_seed_check._run_project_on_ops(
+            {"slug": "eq-ops-test", "project_file": "plain.cno"}, "a",
+            cno_info={}, cache_root=_vd, runner_id="ops-cno-worker", runner_caps=_ops_empty,
+        )
+        _rec_miss = _nc.load_host_capability_miss(_vd, "ops-cno-worker", "eq-ops-test")
+    finally:
+        os.environ["PATH"] = _old_path
+    check("_run_project_on_ops skips missing-plugin project before audio-route sync and records host-scoped miss on runtime error",
+          _res_skip is None and (not _called_before_skip)
+          and _res_rt is None and _ar_log.exists()
+          and isinstance(_rec_miss, dict) and _rec_miss.get("runner_id") == "ops-cno-worker"
+          and _rec_miss.get("plugins") == ["VST3: EQuilibrium"],
+          json.dumps({"skip": _res_skip, "called_before": _called_before_skip, "miss": _rec_miss}))
+
+    # (j) register_project persists node_selector_json cleanly in ci_projects SQLite
+    _ns_db = sqlite3.connect(":memory:")
+    _ns_db.row_factory = sqlite3.Row
+    _mci_seed_check.ensure_ci_schema(_ns_db)
+    _reg_p = _mci_seed_check.register_project(
+        _ns_db, {"slug": "sel-demo", "name": "Selector Demo", "node_selector": {"plugins": ["VST3: EQuilibrium"], "labels": {"gpu": "mps"}}},
+    )
+    check("mix_ci.register_project persists and decodes node_selector_json cleanly",
+          _reg_p["node_selector"] == {"plugins": ["VST3: EQuilibrium"], "labels": {"gpu": "mps"}},
+          json.dumps(_reg_p.get("node_selector")))
+    _ns_db.close()
+
+    # (k) board _sync-exchange publishes compact capabilities in host_state and imports them into merged_active_work
+    _hs_env = {
+        **os.environ,
+        "BOARD_DB": str(_vd / "hs-cap.db"),
+        "BOARD_HOST": "studio-mac",
+        "BOARD_NO_SYNC": "1",
+        "BOARD_NO_OS_SCAN": "1",
+        "BOARD_NO_TMUX": "1",
+        "BOARD_HOST_CAPABILITIES_JSON": json.dumps({"os": "macos", "arch": "arm64", "plugins": ["VST3: EQuilibrium", "VST3: Altiverb 8"], "labels": {"gpu": "mps"}}),
+    }
+    _exp_res = subprocess.run([str(BOARD), "_sync-exchange"], input="", env=_hs_env, capture_output=True, text=True, check=True)
+    _exp_hs = [json.loads(ln) for ln in _exp_res.stdout.splitlines() if ln.strip() and json.loads(ln).get("kind") == "host_state"]
+    _exp_caps = _exp_hs[0].get("capabilities") if _exp_hs else {}
+    check("board _sync-exchange publishes compact capabilities (os, arch, plugins, labels) in host_state",
+          len(_exp_hs) == 1
+          and _exp_caps.get("os") == "macos" and _exp_caps.get("arch") == "arm64"
+          and _exp_caps.get("plugins") == ["VST3: Altiverb 8", "VST3: EQuilibrium"]
+          and (_exp_caps.get("labels") or {}).get("gpu") == "mps",
+          json.dumps(_exp_caps))
 
     # Proxy parity check (#6216): every ciPost('<endpoint>') in lib/board.html must be allowed by lib/publish.py MAY (bidirectional)
     sys.path.insert(0, str(repo_root / "lib"))
@@ -10610,6 +10817,32 @@ def test_ops_first(tmp):
             check("select_spawn_host routes Linux-eligible work to ops FIRST and macOS work to homebase",
                   p_linux["host"] == "ops" and p_mac["host"] == "homebase" and p_flag["host"] == "homebase",
                   json.dumps({"linux": p_linux["host"], "mac": p_mac["host"], "flag": p_flag["host"]}))
+
+            # k8s-style capability selector in select_spawn_host (bidirectional: VST3 skips ops when absent, matches ops when advertised)
+            os.environ["BOARD_HOST_CAPABILITIES_JSON"] = json.dumps({"os": "macos", "arch": "arm64", "plugins": ["VST3: EQuilibrium"], "labels": {"gpu": "mps"}})
+            try:
+                p_vst_no_ops = bmod.select_spawn_host(conn, directory="/Users/bkazez/Projects/continuo", requires=["VST3: EQuilibrium"])
+                ops_with_vst_payload = json.loads(json.dumps(ops_ready_payload))
+                ops_with_vst_payload["capabilities"] = {"os": "linux", "arch": "arm64", "plugins": ["VST3: EQuilibrium"], "labels": {"os": "linux", "arch": "arm64"}}
+                with conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO host_state (host, payload_json, updated_at) VALUES (?, ?, ?)",
+                        ("ops", json.dumps(ops_with_vst_payload), now_iso),
+                    )
+                p_vst_with_ops = bmod.select_spawn_host(conn, directory="/Users/bkazez/Projects/continuo", requires=["VST3: EQuilibrium"])
+                p_gpu_mps = bmod.select_spawn_host(conn, directory="/Users/bkazez/Projects/continuo", requires=["gpu:mps"])
+                check("select_spawn_host routes by k8s capability selector (VST3 skips ops when absent, matches ops when advertised; gpu:mps picks homebase)",
+                      p_vst_no_ops["host"] == "homebase"
+                      and p_vst_with_ops["host"] == "ops"
+                      and p_gpu_mps["host"] == "homebase",
+                      json.dumps({"no_ops": p_vst_no_ops["host"], "with_ops": p_vst_with_ops["host"], "gpu_mps": p_gpu_mps["host"]}))
+            finally:
+                os.environ.pop("BOARD_HOST_CAPABILITIES_JSON", None)
+                with conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO host_state (host, payload_json, updated_at) VALUES (?, ?, ?)",
+                        ("ops", json.dumps(ops_ready_payload), now_iso),
+                    )
 
             # Saturate ops -> Linux work falls back cleanly to homebase
             ops_busy_payload = json.loads(json.dumps(ops_ready_payload))
