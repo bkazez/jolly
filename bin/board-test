@@ -6239,11 +6239,10 @@ def test_audio(ci_audio_tmp_s):
                 ec.row_factory = sqlite3.Row
                 emb_rows = {r["mix_key"]: dict(r) for r in ec.execute("SELECT * FROM ci_mix_sentinels WHERE project_slug='multi-mix-proj'")}
             check(
-                "review-sync mirrors each sentinel into an unlisted continuo.fm share and stores its embed url (#8266)",
-                len(emb_shares) == 2 and all(b.get("is_public") is False for b in emb_shares.values())
-                and all(r["continuo_embed_url"].startswith("https://continuo.fm/embed/ben/ci-") for r in emb_rows.values())
-                and set(emb_rows) == {"voice-guitar", "voice-lute-from-front"}
-                and all(f[1] == "Mix.wav" or f[1] in ("Solo.wav", "Residual.wav") for f in emb_files) and len(emb_files) >= 2,
+                "review-sync NEVER creates continuo.fm shares or uploads share files for sentinels (#342)",
+                len(emb_shares) == 0 and len(emb_files) == 0
+                and all(not r.get("continuo_embed_url") and not r.get("continuo_share_slug") for r in emb_rows.values())
+                and set(emb_rows) == {"voice-guitar", "voice-lute-from-front"},
                 json.dumps({"shares": list(emb_shares), "rows": {k: v["continuo_embed_url"] for k, v in emb_rows.items()}, "files": emb_files}),
             )
             stop_bridge.set()
@@ -8279,6 +8278,17 @@ const sharePostId = {share_post_id};
 # 32. Deterministic Mix CI anti-duplication guard in `board order add` (#7086, #7092)
 def test_ci_guard(ci_guard_tmp):
     ci_guard_env = {**os.environ, "BOARD_DB": str(Path(ci_guard_tmp) / "ci-guard.db"), "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1"}
+    # #342: one-off CI sentinels / A/B tests must never create continuo.fm user shares; Stage C delivery still targets deliver_share.
+    _lib = BOARD.parent.parent / "lib"
+    _cr = (_lib / "continuo_review.py").read_text()
+    _mc = (_lib / "mix_ci.py").read_text()
+    check("continuo_review has no /api/v1/shares writer (no ci-* sentinel shares) (#342)",
+          "/api/v1/shares" not in _cr and "sync_sentinel_embed_share" not in _cr and "sentinel_share_slug" not in _cr
+          and "set_sentinel_continuo_embed" not in _mc)
+    check("review items API (/api/v1/review/) is still used for board share / Driving Mode (#342)",
+          "/api/v1/review/items" in _cr)
+    check("Stage C album delivery still resolves the project's configured deliver_share (#342)",
+          'share_slug = (proj.get("deliver_share") or "").strip()' in _mc and "deliver_project_ci" in _mc)
     run(ci_guard_env, "ci", "register", "brian", "--name", "Brian & Ben", "--repo", "bkazez/music-2026-01-11-brian",
         "--file", "2026-01-11 Brian.cno", "--stage", "a", "--deliver-set", "masters", "--deliver-share", "tours-songs")
     # Must-reject: bespoke Stage C / full-album mix & delivery Order on an active CI project
@@ -8824,8 +8834,8 @@ sys.exit(0)
                   const keys = rows.map(r => r.dataset.ciMixKey);
                   const voc = rows.find(r => r.dataset.ciMixKey === 'voc');
                   const org = rows.find(r => r.dataset.ciMixKey === 'solo-org');
-                  const vocPlayer = voc ? (voc.querySelector('.ci-sentinel-player')?.textContent || '').trim() : '';
-                  const orgPlayer = org ? (org.querySelector('.ci-sentinel-player')?.textContent || '').trim() : '';
+                  const vocPlayer = voc ? (voc.querySelector('.ci-sentinel-listen') ? 'listen' : (voc.querySelector('.ci-sentinel-player')?.textContent || '').trim()) : '';
+                  const orgPlayer = org ? (org.querySelector('.ci-sentinel-listen') ? 'listen' : (org.querySelector('.ci-sentinel-player')?.textContent || '').trim()) : '';
                   const leftBorders = rows.map(r => getComputedStyle(r).borderLeftWidth);
                   const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
                   const minTouch = rows.length ? Math.min(...[...rows[0].querySelectorAll('button')].map(b => b.getBoundingClientRect().height)) : 0;
@@ -8839,7 +8849,7 @@ sys.exit(0)
                 if isinstance(probe, str):
                     probe = json.loads(probe)
                 check(
-                    f"board.html/#ci renders all 4 laurens-cd sentinels inline + continuo.fm player slot on {vp_name} ({vp_size})",
+                    f"board.html/#ci renders all 4 laurens-cd sentinels inline + native Listen/pending slot on {vp_name} ({vp_size})",
                     probe.get("count") == 4
                     and probe.get("keys") == ["voc", "solo-org", "horn", "vln"]
                     and bool(probe.get("vocPlayer"))
@@ -10542,7 +10552,7 @@ def test_ops_dark_sentinels(tmp):
 
 
 def test_ui_audio_331(tmp):
-    """#331: @ben / @ / # header buttons, one font size on Active and CI, continuo.fm embed plays (native <audio>)."""
+    """#331: @ben / @ / # header buttons, one font size on Active and CI, CI audio plays natively (<audio>)."""
     import re
     import shutil
     html = (BOARD.parent.parent / "lib" / "board.html").read_text()
@@ -10561,24 +10571,10 @@ def test_ui_audio_331(tmp):
           ".active-view, .ci-view { font-size: var(--font-size-sm); }" in html
           and ".active-view *, .ci-view * { font-size: inherit !important; }" in html)
 
-    # 3. continuo.fm embed: run the real ciEmbedSrc from board.html under node
-    m = re.search(r"function ciEmbedSrc\(raw\) \{.*?\n\}\n", html, re.S)
-    check("ciEmbedSrc found in board.html", bool(m))
-    node = shutil.which("node")
-    if m and node:
-        script = m.group(0) + """
-const good = ciEmbedSrc('https://continuo.fm/embed/ben/abc');
-const withq = ciEmbedSrc('https://continuo.fm/embed/ben/abc?layout=compact&html5=1');
-console.log(JSON.stringify([good, withq, ciEmbedSrc('https://evil.example/embed/ben/abc'), ciEmbedSrc('http://continuo.fm/embed/ben/abc'), ciEmbedSrc('')]));
-"""
-        res = subprocess.run([node, "-e", script], capture_output=True, text=True)
-        out = json.loads(res.stdout) if res.returncode == 0 else [None] * 5
-        check("embed URL asks for the native <audio> player (html5=1) and auto theme",
-              out[0] == "https://continuo.fm/embed/ben/abc?theme=auto&html5=1", str(out[0]))
-        check("existing query is kept and html5 is not duplicated",
-              out[1] is not None and "layout=compact" in out[1] and out[1].count("html5=1") == 1, str(out[1]))
-        check("non-continuo, non-https and empty URLs are refused", out[2:] == ["", "", ""], str(out))
-    check("embed iframe still allows autoplay", 'allow="autoplay"' in html and 'class="ci-sentinel-embed"' in html)
+    # 3. #342: CI audio plays in Jolly's own native <audio> player; no continuo.fm iframe/embed remains
+    check("CI sentinel audio uses native <audio> (no continuo.fm iframe)",
+          "ciEmbedSrc" not in html and "<iframe" not in html.split("function renderCiSentinelsSlot")[1].split("function renderCi()")[0]
+          and '<audio preload="none" src="${esc(t.url)}"' in html)
 
 def test_ui_rooms_332(tmp):
     """#332: the Rooms menu no longer lists @ben / For you; the header @ben button remains."""
@@ -10694,9 +10690,12 @@ def test_ui_ci_audio_317(tmp):
     html = (BOARD.parent.parent / "lib" / "board.html").read_text()
     check("CI row has a Listen disclosure that starts closed and hides the player",
           "data-ci-listen" in html and 'aria-expanded="${isOpen ' in html and ".ci-sentinel-player[hidden] { display: none; }" in html
-          and "playerEl.hidden = Boolean(embedSrc) && !isOpen;" in html)
+          and "playerEl.hidden = hasPlayer && !isOpen;" in html)
+    check("CI Listen plays natively in Jolly: no continuo.fm iframe/embed anywhere in board.html (#342)",
+          "ci-sentinel-embed" not in html and "ciEmbedSrc" not in html and "continuo_embed_url" not in html
+          and 'class="mix ci-mix"' in html and 'data-media-source="ci"' in html)
     check("closed rows drop the iframe so nothing loads or plays by default",
-          "if (embedSrc && !isOpen)" in html and "playerEl.innerHTML = ''" in html)
+          "if (hasPlayer && !isOpen)" in html and "playerEl.innerHTML = ''" in html)
     vtt_root = Path.home() / "Projects/visual-test-tools"
     vtt_chrome = vtt_root / "lib/chrome.mjs"
     vtt_mods = vtt_root / "node_modules"
@@ -10743,13 +10742,14 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
         slot.className = "ci-sentinels";
         host.appendChild(slot);
         const proj = {{ slug: "t317", status: "active", sentinels: [
-          {{ mix_key: "a", mix_label: "Mix A", status: "pass", has_audio: true, continuo_embed_url: "https://continuo.fm/embed/ben/aaa" }},
-          {{ mix_key: "b", mix_label: "Mix B", status: "pass", has_audio: true, continuo_embed_url: "https://continuo.fm/embed/ben/bbb" }} ] }};
+          {{ mix_key: "a", mix_label: "Mix A", status: "pass", has_audio: true, audio_url: "/api/ci/audio/x-a" }},
+          {{ mix_key: "b", mix_label: "Mix B", status: "pass", has_audio: true, audio_url: "/api/ci/audio/x-b" }} ] }};
         renderCiSentinelsSlot(slot, proj);
         const rows = () => [...slot.querySelectorAll(".ci-sentinel-row")];
         const snap = () => rows().map((r) => {{
           const pl = r.querySelector(".ci-sentinel-player"), rr = r.getBoundingClientRect(), pr = pl.getBoundingClientRect();
           return {{ playerH: Math.round(pr.height), iframes: pl.querySelectorAll("iframe").length,
+                   audios: pl.querySelectorAll("audio").length, bars: pl.querySelectorAll(".mix-bar .mix-play").length, anyIframe: document.querySelectorAll("iframe").length,
                    inside: pr.height === 0 || (pr.left >= rr.left && pr.right <= rr.right + 0.5 && pr.bottom <= rr.bottom + 0.5),
                    rowH: Math.round(rr.height), fs: getComputedStyle(r.querySelector(".ci-sentinel-name")).fontSize,
                    expanded: r.querySelector(".ci-sentinel-listen")?.getAttribute("aria-expanded") }};
@@ -10760,7 +10760,7 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
         const bodyFs = getComputedStyle(btn).fontSize, nameFs = closed[0].fs;
         btn.click();
         const open = snap();
-        const iframeSrc = slot.querySelector("iframe")?.getAttribute("src") || "";
+        const iframeSrc = slot.querySelector("audio")?.getAttribute("src") || "";
         slot.querySelector(".ci-sentinel-listen").click();
         const reclosed = snap();
         return {{ closed, open, reclosed, btnH, bodyFs, nameFs, iframeSrc,
@@ -10784,10 +10784,10 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
         detail = {"rc": cp.returncode, "stderr": cp.stderr[:500], "out": out}
         vps = (d, m)
         check("desktop + 375px: every CI player is hidden by default (no height, no iframe, collapsed)",
-              cp.returncode == 0 and all(len(x.get("closed", [])) == 2 and all(r["playerH"] == 0 and r["iframes"] == 0 and r["expanded"] == "false" for r in x["closed"]) for x in vps), detail)
-        check("desktop + 375px: Listen opens only that row's player inside the row, pointed at native html5 continuo.fm",
-              cp.returncode == 0 and all(x["open"][0]["playerH"] > 0 and x["open"][0]["iframes"] == 1 and x["open"][0]["inside"] and x["open"][0]["expanded"] == "true"
-                                         and x["open"][1]["playerH"] == 0 and "html5=1" in x["iframeSrc"] and x["overflow"] is False for x in vps), detail)
+              cp.returncode == 0 and all(len(x.get("closed", [])) == 2 and all(r["playerH"] == 0 and r["audios"] == 0 and r["iframes"] == 0 and r["expanded"] == "false" for r in x["closed"]) for x in vps), detail)
+        check("desktop + 375px: Listen opens only that row's player inside the row, as Jolly's native player (own /api/ci/audio, no iframe)",
+              cp.returncode == 0 and all(x["open"][0]["playerH"] > 0 and x["open"][0]["audios"] == 1 and x["open"][0]["bars"] == 1 and x["open"][0]["anyIframe"] == 0 and x["open"][0]["inside"] and x["open"][0]["expanded"] == "true"
+                                         and x["open"][1]["playerH"] == 0 and x["iframeSrc"].startswith("/api/ci/audio/") and x["overflow"] is False for x in vps), detail)
         check("desktop + 375px: second click collapses back to the hidden state",
               cp.returncode == 0 and all(r["playerH"] == 0 and r["iframes"] == 0 and r["expanded"] == "false" for x in vps for r in x["reclosed"]), detail)
         check("Listen pill keeps the single CI font size; >=44px tall on 375px, compact on desktop",
