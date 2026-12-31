@@ -1121,8 +1121,10 @@ with tempfile.TemporaryDirectory() as td:
                     fcntl.flock(turn, fcntl.LOCK_EX)
                     got = simq.shared_hardware()["cpus"]
                 check(f"while another job renews the hardware reading, one {age} s old is {'measured again' if want else 'used'}", len(probes) == want and got == (10 if want else 3))
+            simq.DIR = d / "never" / "used"
+            check("the hardware is measured on a machine whose queue folder does not exist yet", simq.shared_hardware() and (simq.DIR / "hardware.json").exists())
         finally:
-            simq.probe_hardware = real_probe
+            simq.DIR, simq.probe_hardware = d, real_probe
         seen = simq.queued_processes()
         late = subprocess.Popen(["sleep", "60"])
         sleepers.append(late)

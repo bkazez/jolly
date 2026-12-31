@@ -1192,6 +1192,7 @@ def shared_hardware():
     old = time.time() - float(kept.get("at") or 0)
     if 0 <= old < POLL:
         return kept["hw"]
+    DIR.mkdir(parents=True, exist_ok=True)
     with open(DIR / "hardware.lock", "a") as turn:
         try:
             fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
