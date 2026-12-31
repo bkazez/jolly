@@ -463,6 +463,42 @@ class Queueing(unittest.TestCase):
         self.assertEqual((r.returncode, tries), (-9, 1))
 
 
+class ReservedMemory(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        mix_ci.ensure_ci_schema(self.conn)
+
+    def ran(self, slug, stage, **phases):
+        prof = {"phases": {p: ({"by_sequence": {str(i): {"cno": {"peak_rss_mb": g * 1024}} for i, g in enumerate(gb)}}
+                               if isinstance(gb, list) else {"cno": {"peak_rss_mb": gb * 1024}}) for p, gb in phases.items()}}
+        self.conn.execute(
+            "INSERT INTO ci_runs (uid, project_slug, stage, status, started_at, updated_at, profile_json) "
+            "VALUES (hex(randomblob(6)), ?, ?, 'pass', '', '', ?)", (slug, stage, json.dumps(prof)))
+
+    def gb(self, slug, stage="c", phase="mix"):
+        return mix_ci.measured_ram_gb(self.conn, slug, stage, phase)
+
+    def test_a_project_reserves_its_own_largest_peak_at_that_stage(self):
+        self.assertIsNone(self.gb("hugo"))
+        self.ran("hugo", "c", mix=3.6, check=16)
+        self.ran("hugo", "c", mix=32.4)
+        self.ran("hugo", "a", mix=2)
+        self.ran("brian", "c", mix=[7, 22.6])
+        self.assertEqual((self.gb("hugo"), self.gb("brian"), self.gb("hugo", phase="check")), (32.4, 22.6, 16))
+        self.assertIsNone(self.gb("hugo", "a"))
+
+    def test_one_never_measured_reserves_the_largest_known(self):
+        self.ran("hugo", "c", mix=32.4, check=16)
+        self.assertEqual((self.gb("new"), self.gb("new", phase="check")), (32.4, 16))
+
+    def test_simq_is_told_the_reservation_and_a_wall_above_it(self):
+        args = mix_ci._simq_ram_args(12.5)
+        self.assertEqual(args[:3], ["--ram", "12.5", "--max-ram"])
+        self.assertGreaterEqual(float(args[3]), 12)
+        self.assertEqual(mix_ci._simq_ram_args(None)[0], "--max-ram")
+
+
 class StageCRouting(unittest.TestCase):
     def plan(self, local_busy, stage="c"):
         runner_plan = {

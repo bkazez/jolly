@@ -5051,6 +5051,12 @@ def test_overflow(atmp):
                     "simq: #3292 on homebase done: waited 1s, ran 29s, exit 2"
                 )
                 extracted_prog = mci.extract_concise_error(prog_stderr)
+                extracted_stop = mci.extract_concise_error(
+                    "simq: #5199 stopped: 10.0 GB RSS exceeds its hard ceiling 10.0 GB\n"
+                    "cno: separate: done vocals on mps (15.1s)\n"
+                    "simq: #5199 on homebase done: waited 14s, ran 7237s, exit 137")
+                check("extract_concise_error names simq's reason for stopping a job, not cno's last progress line",
+                      "exceeds its hard ceiling" in extracted_stop, extracted_stop)
                 check("build_ci_state extracts concise cno_mix_error reason instead of opaque assertion ID or progress ticks",
                       "no mix goals set" in (proj_map["demo-paused"].get("failure_reason") or "").lower()
                       and "ran past 30 minutes" in (proj_map["demo-album"].get("failure_reason") or "").lower()

@@ -1654,13 +1654,40 @@ def _stage_phase_timeout(stage: str, phase: str) -> int:
     return 600
 
 
+def measured_ram_gb(conn: sqlite3.Connection, slug: str, stage: str, phase: str) -> float | None:
+    """The most memory PHASE has used at STAGE: this project's own peak, else the largest of any project's,
+    else None (simq's default, which holds anything under 4 GB)."""
+    own = other = 0.0
+    for r in conn.execute("SELECT project_slug, profile_json FROM ci_runs WHERE stage = ? AND profile_json LIKE '%peak_rss_mb%'", (stage,)):
+        try:
+            ph = json.loads(r["profile_json"])["phases"][phase]
+        except (ValueError, KeyError, TypeError):
+            continue
+        parts = [ph, *(ph.get("by_sequence") or {}).values()]
+        gb = max(float((p.get("cno") or {}).get("peak_rss_mb") or 0.0) for p in parts) / 1024
+        if r["project_slug"] == slug:
+            own = max(own, gb)
+        else:
+            other = max(other, gb)
+    gb = round(own or other, 1)
+    return gb if gb >= 4 else None
+
+
+def _simq_ram_args(ram_gb: float | None) -> list[str]:
+    """The reservation is a forecast; the wall is this machine's, or an album that outgrew its last run is killed
+    hours in, records no new peak, and is killed again at the same place."""
+    wall = 0.65 * os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1024 ** 3
+    return [*(["--ram", f"{ram_gb:g}"] if ram_gb else []), "--max-ram", f"{max(wall, ram_gb or 0):.0f}"]
+
+
 SIMQ_REQUEUES = 3
 
 
 def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 600,
              use_simq: bool = False, heavy: bool = True,
-             timing_out: dict[str, float] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    """Run CMD, through simq when asked. CWD is the checkout it works in: simq runs one job per checkout,
+             timing_out: dict[str, float] | None = None, cwd: Path | None = None,
+             ram_gb: float | None = None) -> subprocess.CompletedProcess:
+    """Run CMD, through simq when asked, reserving RAM_GB. CWD is the checkout it works in: simq runs one job per checkout,
     so jobs for different projects started from one folder would wait for each other."""
     full_cmd = list(cmd)
     eff_env = env if env is not None else os.environ
@@ -1688,6 +1715,7 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
                 *(["--priority", prio] if (prio := eff_env.get("BOARD_CI_PRIORITY", "")) else []),
                 # Mix CI picks the runner itself: an offloaded mix would leave the local clone unmixed.
                 "--no-auto-offload",
+                *_simq_ram_args(ram_gb),
                 *(["--heavy"] if heavy else []), "--", *inner_cmd,
             ]
             # cno freshness was gated before the run; a push to continuo hours later must not refuse check/deliver.
@@ -1957,6 +1985,7 @@ def deliver_project_ci(
 
     def run_cno(cmd: list[str]) -> subprocess.CompletedProcess:
         return _run_cmd(cmd, env=del_env, timeout=_stage_phase_timeout("c", "deliver"),
+                        ram_gb=measured_ram_gb(conn, slug, "c", "check"),  # both render the whole album
                         use_simq=use_simq and not dry_run, heavy=True, cwd=work_dir)
 
     combined_parts: list[str] = []
@@ -2413,7 +2442,7 @@ def _execute_project_ci_body(
                     mix_cmd += ["--profile-json", str(mix_prof_path)]
                 t_mix = time.monotonic()
                 mix_timing: dict[str, float] = {}
-                r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing, cwd=proj_path.parent)
+                r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing, cwd=proj_path.parent)
                 mw = round(time.monotonic() - t_mix, 3)
                 mwait = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
                 mrun = round(float(mix_timing.get("run_s", mw)), 3)
@@ -2453,7 +2482,7 @@ def _execute_project_ci_body(
                 check_cmd += ["--no-render"]
             t_chk = time.monotonic()
             chk_timing: dict[str, float] = {}
-            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), use_simq=use_simq and has_media, heavy=False, timing_out=chk_timing, cwd=proj_path.parent)
+            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "check"), use_simq=use_simq and has_media, heavy=False, timing_out=chk_timing, cwd=proj_path.parent)
             cw = round(time.monotonic() - t_chk, 3)
             cwait = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
             crun = round(float(chk_timing.get("run_s", cw)), 3)
@@ -2521,7 +2550,7 @@ def _execute_project_ci_body(
                 mix_cmd += ["--dump-stems", str(stems_tmp_dir)]
             t_mix = time.monotonic()
             mix_timing: dict[str, float] = {}
-            r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing, cwd=proj_path.parent)
+            r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing, cwd=proj_path.parent)
             mix_wall_s = round(time.monotonic() - t_mix, 3)
             mix_wait_s = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
             mix_run_s = round(float(mix_timing.get("run_s", mix_wall_s)), 3)
@@ -2600,7 +2629,7 @@ def _execute_project_ci_body(
             # When --wav is already rendered, cno check reads the WAV directly (~1s) — no extra simq queue trip needed.
             t_chk = time.monotonic()
             chk_timing: dict[str, float] = {}
-            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing, cwd=proj_path.parent)
+            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "check"), use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing, cwd=proj_path.parent)
             chk_wall_s = round(time.monotonic() - t_chk, 3)
             chk_wait_s = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
             chk_run_s = round(float(chk_timing.get("run_s", chk_wall_s)), 3)
@@ -3477,6 +3506,9 @@ def extract_concise_error(detail: str) -> str:
     if not raw:
         return ""
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if re.match(r"simq: #\d+ stopped: ", ln):
+            return ln[:160]
     # Prefer explicit `cno: <err>` or timeout/error lines over progress ticks (`simq: #N running`, `% left`)
     for ln in reversed(lines):
         low = ln.lower()
@@ -7092,6 +7124,7 @@ def _dump_stems_dry_run(
     cno_bin: str = "cno",
     run_env: dict[str, str] | None = None,
     use_simq: bool = False,
+    ram_gb: float | None = None,
     mix_args: list[str] | None = None,
 ) -> tuple[str, str]:
     """Extract computed lead + accompaniment residual stems for a sentinel span without mutating
@@ -7103,6 +7136,7 @@ def _dump_stems_dry_run(
             env=run_env,
             timeout=600,
             use_simq=use_simq,
+            ram_gb=ram_gb,
             heavy=True,
         )
         if r.returncode == 0 and stems_tmp.is_dir():
@@ -7391,6 +7425,7 @@ def record_and_render_mix_sentinels(
                 lp, rp = _dump_stems_dry_run(
                     proj_path, span, out_dir, run_uid or prefix,
                     cno_bin=cno_bin, run_env=run_env, use_simq=use_simq, mix_args=proj.get("mix_args"),
+                    ram_gb=measured_ram_gb(conn, slug, "a", "mix"),
                 )
                 if lp:
                     lead_path = lp
@@ -7427,6 +7462,7 @@ def record_and_render_mix_sentinels(
                 lp, rp = _dump_stems_dry_run(
                     proj_path, span, out_dir, prefix,
                     cno_bin=cno_bin, run_env=run_env, use_simq=use_simq,
+                    ram_gb=measured_ram_gb(conn, slug, "a", "mix"),
                 )
                 if lp:
                     lead_path = lp
