@@ -433,9 +433,9 @@ const check = (what, ok, detail) => {
         topTabs,
       };
     });
-    check('mobile 390px CI view has zero overflow, zero runners list, uniform 2-line-max row heights (<=58px; the row with a long fix status wraps it in full, unclipped), and keeps all interactive targets >= 44px (#6870)',
+    check('mobile 390px CI view has zero overflow, zero runners list, uniform 2-line-max row heights (<=60px; the row with a long fix status wraps it in full, unclipped), and keeps all interactive targets >= 44px (#6870)',
       !mobile.overflow && !mobile.hasRunners
-      && allSame(mobile.collapsedRowHs) && mobile.collapsedRowHs[0] <= 58
+      && allSame(mobile.collapsedRowHs) && mobile.collapsedRowHs[0] <= 60
       && mobile.pianoH >= mobile.collapsedRowHs[0] && mobile.pianoH <= 130 && !mobile.pianoClipped
       && mobile.topTabs.every((t) => t.h >= 44 && t.right <= 390)
       && mobile.btns.length > 0 && mobile.btns.every((b) => b.h >= 44 && b.right <= 390),
@@ -699,12 +699,12 @@ const check = (what, ok, detail) => {
         openCi({ push: false });
       }
     });
-    check('mobile 390px CI -> Worker Terminal has >=44px < CI back button, compact single-line meta, smooth 13px terminal without poll scroll-jump, and returns directly to CI with preserved scroll (#6548)',
+    check('mobile 390px CI -> Worker Terminal has >=44px < CI back button, compact single-line meta, smooth 14px terminal without poll scroll-jump, and returns directly to CI with preserved scroll (#6548)',
       !ciTermNav.opened.workerHidden && ciTermNav.opened.ciHidden
       && ciTermNav.opened.backText === 'CI' && ciTermNav.opened.backW >= 44 && ciTermNav.opened.backH >= 44
       && ciTermNav.opened.ciTabActive && !ciTermNav.opened.activeTabActive
       && ciTermNav.opened.metaH <= 44 && ciTermNav.opened.tailH >= 300
-      && ciTermNav.opened.tailFont === '13px'
+      && ciTermNav.opened.tailFont === '14px'
       && ciTermNav.opened.tailOverscroll === 'contain' && ciTermNav.opened.tailTouchAction === 'pan-y'
       && !ciTermNav.opened.docOverflow
       && ciTermNav.opened.scrollBeforePoll === 40 && ciTermNav.opened.scrollAfterPoll === 40
@@ -756,8 +756,8 @@ const check = (what, ok, detail) => {
             rows: root.querySelectorAll('.ci-row, .act-item').length,
           };
         }, sel);
-        check(`#339 ${label} ${view}: compact scale (one size <= 13px), zero clipped/ellipsised text, no horizontal overflow, no nested boxes or left stripes${vp.width <= 780 ? ', all buttons >=44px' : ''}`,
-          m.hasText && m.rows > 0 && m.sizes.length <= 2 && m.fontPx <= 13.5 && m.sizes.every((x) => parseFloat(x) <= 13.5)
+        check(`#339 ${label} ${view}: compact scale (14px, 11px for badges), zero clipped/ellipsised text, no horizontal overflow, no nested boxes or left stripes${vp.width <= 780 ? ', all buttons >=44px' : ''}`,
+          m.hasText && m.rows > 0 && m.sizes.length <= 2 && m.fontPx === 14 && m.sizes.every((x) => x === '14px' || x === '11px')
           && !m.clipped.length && !m.ellipsis.length && !m.small.length && !m.boxClip.length && !m.nestedBoxes.length && !m.stripes.length
           && !m.docOverflow && !m.rootOverflow,
           m);

@@ -2,6 +2,9 @@
 # The board's page in a real browser: questions beside their files, takes that trade places mid-note, and the @ben room, and the microphone.
 set -euo pipefail
 ONLY=("$@")
+failed=()
+# Every group runs, whatever failed before it, and the last line names those that did.
+page() { want "$1" || return 0; node "$root/test/page/$1.js" "http://127.0.0.1:$port/" "${@:2}" || failed+=("$1"); }
 want() { [ "${#ONLY[@]}" -eq 0 ] && return 0; local x; for x in "${ONLY[@]}"; do [ "$x" = "$1" ] && return 0; done; return 1; }
 root="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")"; work="$(mktemp -d)"; server=
 trap 'rc=$?; [ -z "$server" ] || { kill -9 "$server"; wait "$server" || true; } 2>/dev/null; [ -z "${simq_pids:-}" ] || kill -9 $simq_pids 2>/dev/null || true; [ -z "${TMUX_TMPDIR:-}" ] || tmux kill-server 2>/dev/null || true; rm -rf "$work" 2>/dev/null || true; exit "$rc"' EXIT
@@ -66,21 +69,21 @@ port="$(python3 -c 'import socket; s = socket.create_server(("127.0.0.1", 0)); p
 "$root/bin/board" serve --port "$port" --no-open >"$work/server.log" 2>&1 & server=$!
 for _ in $(seq 50); do curl -sf -o /dev/null "http://127.0.0.1:$port/" && break; sleep 0.2; done
 export NODE_PATH="${PUPPETEER_MODULES:-$HOME/Projects/visual-test-tools/node_modules}"
-if want player; then node "$root/test/page/player.js" "http://127.0.0.1:$port/"; fi
-if want ltcard; then node "$root/test/page/ltcard.js" "http://127.0.0.1:$port/" cards; fi
+page player
+page ltcard cards
 "$root/bin/board" post -b team --from bob "@ann the bridge is yours" >/dev/null
 "$root/bin/board" post -b hall --from cy --plan "@ben which hall?" >/dev/null
 "$root/bin/board" post -b hall --from cy "@ann ours to settle" >/dev/null
-if want rooms; then node "$root/test/page/rooms.js" "http://127.0.0.1:$port/"; fi
-if want swipe; then node "$root/test/page/swipe.js" "http://127.0.0.1:$port/"; fi
+page rooms
+page swipe
 for room in alps brook cedar delta ember fjord; do "$root/bin/board" post -b "$room" --from cy "hello" >/dev/null; done
 if want webkit && [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
-  swift "$root/test/page/webkit-rooms.swift" "http://127.0.0.1:$port/"
+  swift "$root/test/page/webkit-rooms.swift" "http://127.0.0.1:$port/" || failed+=(webkit)
 fi
-if want dictation; then node "$root/test/page/dictation.js" "http://127.0.0.1:$port/"; fi
-if want search; then node "$root/test/page/search.js" "http://127.0.0.1:$port/"; fi
-if want settings; then node "$root/test/page/settings.js" "http://127.0.0.1:$port/"; fi
-if want remove-room; then node "$root/test/page/remove-room.js" "http://127.0.0.1:$port/"; fi
+page dictation
+page search
+page settings
+page remove-room
 if want long || want typing; then
 python3 - <<'PY'
 import os, sqlite3
@@ -93,8 +96,8 @@ c.commit(); print(new[0] + 5, file=open(os.environ["BOARD_DB"] + ".fifth", "w"))
 PY
 "$root/bin/board" create long >/dev/null
 "$root/bin/board" post -b team --from cy "it is in #$(cat "$BOARD_DB.fifth"), and #hall has the rest; see arc#7 and #99999" >/dev/null
-if want long; then node "$root/test/page/long.js" "http://127.0.0.1:$port/"; fi
-if want typing; then node "$root/test/page/typing.js" "http://127.0.0.1:$port/"; fi
+page long
+page typing
 fi
 ord_id=$("$root/bin/board" order add "Demo deliverable" --deliverable "Echo check" --room team --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 python3 - "$work/agy" <<'PY'
@@ -162,7 +165,7 @@ print(json.dumps({
     "simq": [], "load": [1.2, 1.0, 0.9], "cpus": 12,
 }))
 PY
-if want workers; then node "$root/test/page/workers.js" "http://127.0.0.1:$port/"; fi
+page workers
 "$root/bin/board" worker kill demo >/dev/null
 python3 - <<'PY'
 import os, sqlite3
@@ -186,7 +189,7 @@ for j in (
 print(f"{p_run.pid} {p_wait.pid}")
 PY
 )
-if want simq; then node "$root/test/page/simq.js" "http://127.0.0.1:$port/"; fi
+page simq
 # A running Order with a live worker in its own directory; two simq jobs belong to it (one by directory, one by "#id" in the label)
 mkdir -p "$work/graphwt"
 graph_oid=$("$root/bin/board" order add "Graph demo order" --deliverable "Graph check" --room team --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
@@ -212,7 +215,7 @@ for j in (
 ):
     (jobs / f"{j['id']}.json").write_text(json.dumps(j))
 PY
-if want graph; then node "$root/test/page/graph.js" "http://127.0.0.1:$port/"; fi
+page graph
 python3 - "$work/ci-seed.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -276,4 +279,5 @@ c.execute(
 )
 c.commit(); c.close()
 PY
-if want ci; then node "$root/test/page/ci.js" "http://127.0.0.1:$port/"; fi
+page ci
+[ "${#failed[@]}" -eq 0 ] || { echo "FAILED: ${failed[*]}"; exit 1; }

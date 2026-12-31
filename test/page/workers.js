@@ -466,7 +466,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     assert(opsAndConsolidation.stateC.reachableAttr === '0' && opsAndConsolidation.stateC.unreachEl === 'unreachable',
       `stateC failed: ${JSON.stringify(opsAndConsolidation.stateC)}`);
 
-    // Mobile 375x812 + 390x844 check (#7250): Active tab (one 12/13px size, #339) renders both ETA and live running time cleanly without clipping, hiding, or header misalignment, plus live worker-meta timing
+    // Mobile 375x812 + 390x844 check (#7250): Active tab (one 14px size, #8876) renders both ETA and live running time cleanly without clipping, hiding, or header misalignment, plus live worker-meta timing
     for (const vp of [{ width: 375, height: 812, isMobile: true, hasTouch: true }, { width: 390, height: 844, isMobile: true, hasTouch: true }]) {
       await page.setViewport(vp);
       const mobActive = await page.evaluate(() => {
@@ -609,7 +609,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         && mobActive.lapElBefore !== mobActive.lapElAfter && mobActive.lapEtaBefore !== mobActive.lapEtaAfter
         && !mobActive.hostPlacement.inTop && mobActive.hostPlacement.inSubRow && mobActive.hostPlacement.leftOfSub
         && mobActive.hostPlacement.elFs === mobActive.hostPlacement.titleFs
-        && mobActive.hostPlacement.etaFs === mobActive.hostPlacement.titleFs && mobActive.hostPlacement.titleFs <= 13,
+        && mobActive.hostPlacement.etaFs === mobActive.hostPlacement.titleFs && mobActive.hostPlacement.titleFs === 14,
         `mobile ${vp.width}px Active ETA/running time check failed: ${JSON.stringify(mobActive)}`);
     }
     await page.setViewport({ width: 1440, height: 900 });
@@ -638,7 +638,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       };
     });
     assert(!desk7402.inTop && desk7402.inSubRow && desk7402.leftOfSub
-      && desk7402.elFs === desk7402.titleFs && desk7402.etaFs === desk7402.titleFs && desk7402.titleFs <= 13
+      && desk7402.elFs === desk7402.titleFs && desk7402.etaFs === desk7402.titleFs && desk7402.titleFs === 14
       && !desk7402.elClipped && !desk7402.etaClipped && !desk7402.docOverflow,
       `desktop 1440px #7402 worker host/duration check failed: ${JSON.stringify(desk7402)}`);
     await page.setViewport({ width: 1280, height: 800 });
