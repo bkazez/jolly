@@ -366,6 +366,7 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
         ("profile_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("queue_wait_s", "REAL NOT NULL DEFAULT 0.0"),
         ("run_s", "REAL NOT NULL DEFAULT 0.0"),
+        ("stem_key", "TEXT NOT NULL DEFAULT ''"),
     ):
         if col not in run_cols:
             conn.execute(f"ALTER TABLE ci_runs ADD COLUMN {col} {ddl}")
@@ -446,11 +447,40 @@ def compute_stem_cache_key(project_sha: str, media_sig: str, separator_sha: str)
     return hashlib.sha256(raw.encode()).hexdigest()[:20]
 
 
+def cno_cache_name(project_path: Path) -> str:
+    """The folder cno names under CNO_CACHE_DIR for a project: `project_key` in continuo core/paths.cpp."""
+    root = project_path.resolve().parent
+    digest = 1469598103934665603
+    for byte in str(root).encode():
+        digest = ((digest ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{root.name}-{digest:016x}"
+
+
+def share_project_cache(stem_cache_dir: Path, slug: str, project_path: Path, origin: Path) -> None:
+    """Link the cache folder cno names after this run's checkout to the one folder all the project's runs share.
+
+    ORIGIN must outlive the run: cno drops a cache whose origin is gone. `keep` stops cno removing a
+    folder that holds only `origin`, which would leave the link dangling.
+    """
+    shared = stem_cache_dir / slug
+    shared.mkdir(parents=True, exist_ok=True)
+    (shared / "origin").write_text(f"{origin}\n")
+    (shared / "keep").touch()
+    link = stem_cache_dir / cno_cache_name(project_path)
+    if not link.exists():
+        link.symlink_to(slug, target_is_directory=True)
+
+
+def live_stem_keys(conn: sqlite3.Connection) -> set[str]:
+    return {str(r[0]) for r in conn.execute(
+        "SELECT stem_key FROM ci_runs WHERE status = 'running' AND stem_key != ''")}
+
+
 def prune_stem_cache(
     cache_root: Path,
     *,
-    max_bytes: int = 12 * 1024 * 1024 * 1024,
-    max_dirs: int = 15,
+    max_bytes: int = 24 * 1024 * 1024 * 1024,
+    max_dirs: int = 60,
     keep: set[str] | None = None,
 ) -> dict[str, Any]:
     """LRU-prune ~/.cache/board-mix-ci/stems/ by mtime so stem caches stay bounded on disk."""
@@ -2392,12 +2422,15 @@ def _execute_project_ci_body(
         stage=eff_stage, sequence=seq, region=region, from_s=from_s, to_s=to_s,
     )
     stem_cache_dir = croot / "stems" / stem_key
-    cache_hit = int(stem_cache_dir.is_dir() and any(stem_cache_dir.iterdir()))
+    cache_hit = int(any(p.name not in ("origin", "keep") for p in (stem_cache_dir / slug).glob("*")))
     stem_cache_dir.mkdir(parents=True, exist_ok=True)
+    conn.execute("UPDATE ci_runs SET stem_key = ? WHERE uid = ?", (stem_key, run_uid))
+    conn.commit()
+    share_project_cache(stem_cache_dir, slug, proj_path, croot / "repos" / slug)
     with contextlib.suppress(OSError):
         os.utime(stem_cache_dir, None)
     with contextlib.suppress(Exception):
-        prune_stem_cache(croot, keep={stem_key})
+        prune_stem_cache(croot, keep={stem_key} | live_stem_keys(conn))
     renders_dir = croot / "renders"
     renders_dir.mkdir(parents=True, exist_ok=True)
 

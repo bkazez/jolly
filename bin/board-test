@@ -5881,6 +5881,39 @@ def test_overflow(atmp):
                       and remaining_dirs == ["new4", "old1"],
                       json.dumps({"res": pr_res, "remaining": remaining_dirs}))
 
+                # (5b) every run of a project reads and writes one cache folder, and a live run's is never pruned
+                shared_stems = sb_tmp / "shared_stems"
+                shared_stems.mkdir()
+                run_links = []
+                for uid in ("ci-a", "ci-b"):
+                    doc = sb_tmp / "repos" / f"demo@{uid}" / "demo.cno"
+                    doc.parent.mkdir(parents=True)
+                    doc.touch()
+                    mci.share_project_cache(shared_stems, "demo", doc, sb_tmp / "repos")
+                    run_links.append(shared_stems / mci.cno_cache_name(doc))
+                (run_links[0] / "mix-slot-1").write_text("stem")
+                check("a later run finds the stems an earlier run of the project saved",
+                      run_links[0].name != run_links[1].name and (run_links[1] / "mix-slot-1").read_text() == "stem",
+                      str(run_links))
+                check("cno_cache_name matches the folder cno makes (core/paths.cpp project_key)",
+                      mci.cno_cache_name(Path("/nonexistent-309/hugo@x/p.cno")) == "hugo@x-7133d6db5b067bb4",
+                      mci.cno_cache_name(Path("/nonexistent-309/hugo@x/p.cno")))
+                live_root = sb_tmp / "live_cache"
+                for nm, t_m in (("livekey", 1700000000), ("deadkey", 1700000100), ("newkey", 1700000200)):
+                    d_p = live_root / "stems" / nm
+                    d_p.mkdir(parents=True)
+                    (d_p / "stem.bin").write_bytes(b"x" * 1024)
+                    os.utime(d_p, (t_m, t_m))
+                for uid, st, key in (("ci-live-309", "running", "livekey"), ("ci-dead-309", "fail", "deadkey")):
+                    sb_conn.execute("INSERT INTO ci_runs (uid, project_slug, stage, status, stem_key, started_at, updated_at) "
+                                    "VALUES (?, 'sb-demo', 'a', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", (uid, st, key))
+                mci.prune_stem_cache(live_root, max_bytes=1024, keep=mci.live_stem_keys(sb_conn))
+                sb_conn.execute("DELETE FROM ci_runs WHERE uid IN ('ci-live-309', 'ci-dead-309')")
+                sb_conn.commit()
+                check("pruning keeps the stems of a run still running and drops a finished run's",
+                      sorted(p.name for p in (live_root / "stems").iterdir()) == ["livekey"],
+                      str(sorted(p.name for p in (live_root / "stems").iterdir())))
+
                 # (6) _run_project_on_ops refreshes existing isolated git clone to origin/main before reading proj_sha
                 ops_git_tmp = sb_tmp / "ops_git"
                 bare_repo = ops_git_tmp / "origin.git"
