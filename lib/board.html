@@ -6775,23 +6775,25 @@ function agScrubEnd() {
   renderActiveGraph();
 }
 
-document.addEventListener('pointerdown', (e) => {
-  const plot = e.target.closest('[data-ag-plot]');
-  if (plot) { agUi.scrubbing = true; agScrub(e, plot); }
-});
-document.addEventListener('pointermove', (e) => {
-  const plot = e.target.closest('[data-ag-plot]');
-  if (plot && (e.pointerType === 'mouse' || agUi.scrubbing)) { agUi.scrubbing = true; agScrub(e, plot); }
-  else if (agUi.scrubbing && !plot) agScrubEnd();
-});
-for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, () => { if (agUi.scrubbing) agScrubEnd(); });
-document.addEventListener('pointerleave', () => { if (agUi.scrubbing) agScrubEnd(); }, true);
-document.addEventListener('click', (e) => {
-  const rng = e.target.closest('[data-ag-range]');
-  if (rng) { agUi.range = Number(rng.dataset.agRange); agUi.sig = ''; renderActiveGraph(); return; }
-  const st = e.target.closest('.ag-stat');
-  if (st) { agUi.focus = agUi.focus === st.dataset.k ? '' : st.dataset.k; agUi.sig = ''; renderActiveGraph(); }
-});
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('pointerdown', (e) => {
+    const plot = e.target.closest('[data-ag-plot]');
+    if (plot) { agUi.scrubbing = true; agScrub(e, plot); }
+  });
+  document.addEventListener('pointermove', (e) => {
+    const plot = e.target.closest('[data-ag-plot]');
+    if (plot && (e.pointerType === 'mouse' || agUi.scrubbing)) { agUi.scrubbing = true; agScrub(e, plot); }
+    else if (agUi.scrubbing && !plot) agScrubEnd();
+  });
+  for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, () => { if (agUi.scrubbing) agScrubEnd(); });
+  document.addEventListener('pointerleave', () => { if (agUi.scrubbing) agScrubEnd(); }, true);
+  document.addEventListener('click', (e) => {
+    const rng = e.target.closest('[data-ag-range]');
+    if (rng) { agUi.range = Number(rng.dataset.agRange); agUi.sig = ''; renderActiveGraph(); return; }
+    const st = e.target.closest('.ag-stat');
+    if (st) { agUi.focus = agUi.focus === st.dataset.k ? '' : st.dataset.k; agUi.sig = ''; renderActiveGraph(); }
+  });
+}
 
 function renderWorkers() {
   const rawWorkers = dedupWorkers(DATA.workers);
