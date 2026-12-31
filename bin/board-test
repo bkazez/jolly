@@ -14491,6 +14491,7 @@ const blkId = {int(o_blk["id"])};
           return {{
             dupTitle: !!detail.querySelector(".order-detail-title"),
             hasDeliverableWall: detail.textContent.includes("Long internal engineering spec"),
+            text: detail.textContent,
             hasBenWords: detail.textContent.includes("apple barren clean simple"),
             titleLeft: Math.round(title.getBoundingClientRect().left),
             textLeft: textEl ? Math.round(textEl.getBoundingClientRect().left) : null,
@@ -14582,6 +14583,9 @@ const blkId = {int(o_blk["id"])};
         out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
         d, m = out.get("desktop", {}), out.get("mobile", {})
         detail = {"rc": cp.returncode, "stderr": cp.stderr[-500:], "out": out}
+        blk_txt = [x.get("expanded", {}).get("blk", {}).get("text", "") for x in (d, m)]
+        check("desktop + 375px: an expanded order without Ben's words shows what it delivers, then its note (#405)",
+              all(0 <= t.find("Ship after thumbs up") < t.find("Awaiting Ben's approval") for t in blk_txt), blk_txt)
         check("desktop + 375px: expanded orders share one exact vertical spine, zero duplicate title, zero deliverable clutter, zero left borders, zero overflow (bidirectional)",
               cp.returncode == 0 and all(
                   x.get("expanded", {}).get("overflow") is False

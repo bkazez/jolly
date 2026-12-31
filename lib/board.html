@@ -7676,7 +7676,7 @@ function renderWorkers() {
       }
       const rawBen = String(o.ben_words || '').trim();
       const rawDeliv = String(o.deliverable || '').trim();
-      const briefText = (rawBen && rawBen !== detailReason) ? rawBen : (!detailReason ? rawDeliv : '');
+      const briefText = (rawBen || rawDeliv) === detailReason ? '' : (rawBen || rawDeliv);
       const briefIsDim = Boolean(detailReason || (!rawBen && rawDeliv));
       const orderReplyHtml = LIVE
         ? `<form class="order-reply-form" data-order-reply-form="${esc(o.id)}" data-order-room="${esc(o.room || '')}" data-order-post="${esc(o.post_id || '')}">
@@ -7687,8 +7687,8 @@ function renderWorkers() {
       const detailHtml = isExpanded
         ? `<div class="order-detail" id="order-detail-${esc(o.id)}">
             ${oTitleShort.endsWith('…') ? `<div class="order-detail-title">${esc(o.title)}</div>` : ''}
-            ${detailReason ? `<div class="order-detail-note${noteDetailCls ? ` ${noteDetailCls}` : ''}">${esc(detailReason)}</div>` : ''}
             ${briefText ? `<div class="order-detail-brief${briefIsDim ? ' is-dim' : ''}" title="${esc(briefText)}">${esc(briefText)}</div>` : ''}
+            ${detailReason ? `<div class="order-detail-note${noteDetailCls ? ` ${noteDetailCls}` : ''}">${esc(detailReason)}</div>` : ''}
             ${workersHtml}
             ${orderReplyHtml}
           </div>`
