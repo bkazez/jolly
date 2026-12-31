@@ -1516,7 +1516,7 @@ def _post_kind(tags: set[str], has_audio: bool) -> str:
 
 # An ask is read from the words, not the tag: agents tag `needs-reply` on updates too ("xyz is done"),
 # and those buried the few questions that did need an answer.
-_ASK_NOISE_RE = re.compile(r"```.*?```|`[^`]*`|https?://\S+|^\s*>.*$|\u201c[^\u201d]*\u201d|\"[^\"\n]*\"", re.S | re.M)
+_ASK_NOISE_RE = re.compile(r"```.*?```|`[^`]*`|https?://\S+|^[ \t]*>[^\n]*$|\u201c[^\u201d]*\u201d|\"[^\"\n]*\"", re.S | re.M)
 _ASK_RE = re.compile(
     r"""\?(?=[\s)\]*_]|$)
     | \bone\ thing\ to\ do\ now\b

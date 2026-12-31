@@ -8645,7 +8645,7 @@ def test_attention(atmp):
     # 31e2. Needs reply is judged by the words, never the tag alone (#8906)
     import attention as _attention
     asks = ["Approve hall tail?", "@ben Should we ship A or B?", "OK, here's the one thing to do now: [Dismiss both](https://x.test).",
-            "Builds are paused until you raise the limit.", "Waiting on your yes to TP 674.", "Need your pick before shipping", "Pick one:\n- Approve A"]
+            "Builds are paused until you raise the limit.", "Waiting on your yes to TP 674.", "Need your pick before shipping", "Pick one:\n- Approve A", "> old words\nShould I ship it?"]
     reports = ["@ben xyz is done.", "Done: the hall render is live on homebase and ops.", "Fixed the `which?` flag.", 'Ben asked "is it done?" and it is.',
                "See https://x.test/?q=1 for the log.", "> Should we ship?\nShipped."]
     check("text_asks tells a question or an action from a report, in both directions",
