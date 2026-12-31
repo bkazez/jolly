@@ -14,6 +14,7 @@
   color-scheme: light dark;
   --font-size: 14px;
   --font-size-sm: 14px;
+  --font-size-axis: 11px;
   --font-sans: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   --bg: #fff;
@@ -1908,6 +1909,10 @@ button.media-ctx-pill:hover { color: var(--fg); }
 /* Active and CI: one compact font size (the small token: 12px desktop, 13px phone) for every line (#331, #339). Weight and color carry the hierarchy. */
 .active-view, .ci-view { font-size: var(--font-size-sm); }
 .active-view *, .ci-view * { font-size: inherit !important; }
+.active-view .ag-ytick,
+.active-view .ag-xaxis,
+.active-view .ag-xaxis *,
+.active-view .usage-svg .axis { font-size: var(--font-size-axis) !important; }
 .ben-short, .room-hash { display: none; }
 @media (max-width: 600px) {
   .ben-full, .rooms-trigger .room-name, .rooms-trigger .chev { display: none; }
