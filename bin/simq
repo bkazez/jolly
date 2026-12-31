@@ -168,6 +168,7 @@ CPU_TICKS_CACHE_MAX_AGE = 60.0
 CPU_SAMPLE_FALLBACK_SEC = 0.2
 IDLE_MINUTES = 10
 POLL = 2.0
+HARDWARE_MAX_AGE = 15.0       # a waiting job uses a reading this old while another one renews it
 SAMPLE_SEC = float(os.environ.get("SIMQ_SAMPLE_SEC", "1.0"))
 REMOVED = 75
 TIMEOUT_MINUTES = 30
@@ -1184,17 +1185,24 @@ def weak_charger_factor(battery_pct):
 
 
 def shared_hardware():
-    """The hardware probe every waiting simq shares, at most POLL seconds old. Each probe is several
+    """The hardware probe every waiting simq shares, renewed by one of them every POLL seconds. Each probe is several
     subprocesses: run by every waiter, and inside the queue lock, it kept new jobs out for minutes."""
     cache = DIR / "hardware.json"
     kept = read_json(cache, {})
-    if 0 <= time.time() - float(kept.get("at") or 0) < POLL:
+    old = time.time() - float(kept.get("at") or 0)
+    if 0 <= old < POLL:
         return kept["hw"]
-    hw = {**probe_hardware(), "total_ram_gb": total_ram_gb()}
-    tmp = DIR / f"hardware.json.{os.getpid()}"
-    with contextlib.suppress(OSError):
-        tmp.write_text(json.dumps({"at": time.time(), "hw": hw}))
-        os.replace(tmp, cache)
+    with open(DIR / "hardware.lock", "a") as turn:
+        try:
+            fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if 0 <= old < HARDWARE_MAX_AGE:
+                return kept["hw"]
+        hw = {**probe_hardware(), "total_ram_gb": total_ram_gb()}
+        tmp = DIR / f"hardware.json.{os.getpid()}"
+        with contextlib.suppress(OSError):
+            tmp.write_text(json.dumps({"at": time.time(), "hw": hw}))
+            os.replace(tmp, cache)
     return hw
 
 
@@ -2506,6 +2514,9 @@ def preempt_candidate(job, running, place, reason="", now=None):
         return _in_line_sort_key(after_yield, now_ts) > my_key
 
     lower = [j for j in running if can_preempt(j)]
+    # Stopping them all would still leave JOB no room: they would start again behind it and be stopped every poll.
+    if budget_refusal(job, [j for j in running if j not in lower]):
+        return None
     return max(lower, key=lambda j: j["started"]) if lower else None
 
 

@@ -308,6 +308,14 @@ check("stagger wait never preempts any running job",
       simq.preempt_candidate(high_focus, [norm_plain], 0, "staggering 10s after last start") is None)
 check("same-checkout wait never preempts any running job",
       simq.preempt_candidate(high_focus, [norm_plain], 0, "another job is running in this checkout") is None)
+_ram = simq.allocatable()[1]
+big_high = {"id": 25, "priority": "high", "req_cores": 0.1, "req_ram_gb": _ram * 0.5}
+holds_ram = {"id": 26, "priority": "high", "started": 100, "req_cores": 0.1, "req_ram_gb": _ram * 0.7}
+small_norm = {"id": 27, "priority": "normal", "started": 200, "req_cores": 0.1, "req_ram_gb": _ram * 0.1}
+wide_norm = {**small_norm, "id": 28, "req_ram_gb": _ram * 0.7}
+check("no job is stopped for one that would still not fit without it, and one is when that makes room",
+      simq.preempt_candidate(big_high, [holds_ram, small_norm], 0, "ram budget") is None
+      and simq.preempt_candidate(big_high, [wide_norm], 0, "ram budget") == wide_norm)
 # A waiting job raised by `simq priority` keeps its new priority once it starts: it wrote its old one back.
 with tempfile.TemporaryDirectory() as tmp:
     kept = {name: getattr(simq, name) for name in ("JOBS", "ENDED", "locked", "slot_available", "jobs", "POLL")}
@@ -1102,6 +1110,19 @@ with tempfile.TemporaryDirectory() as td:
         subprocess.run, simq._acquire_lock = counted, acquire
         simq.wait_for_slot(mine, simq.JOBS / "1.json", lambda code: None, float("inf"))
         check("a waiting simq starts no process while it holds the queue lock", mine["state"] == "running" and held and inside == [])
+        import fcntl
+        real_probe, probes = simq.probe_hardware, []
+        simq.probe_hardware = lambda: probes.append(1) or {"cpus": 10}
+        try:
+            for age, want in ((5, 0), (60, 1)):
+                probes.clear()
+                (d / "hardware.json").write_text(json.dumps({"at": time.time() - age, "hw": {"cpus": 3}}))
+                with open(d / "hardware.lock", "a") as turn:
+                    fcntl.flock(turn, fcntl.LOCK_EX)
+                    got = simq.shared_hardware()["cpus"]
+                check(f"while another job renews the hardware reading, one {age} s old is {'measured again' if want else 'used'}", len(probes) == want and got == (10 if want else 3))
+        finally:
+            simq.probe_hardware = real_probe
         seen = simq.queued_processes()
         late = subprocess.Popen(["sleep", "60"])
         sleepers.append(late)
