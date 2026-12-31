@@ -3329,43 +3329,6 @@ button.act-row:hover { background: var(--hover); }
   .att-media-ctx { padding: 2px 4px 2px 10px; gap: 12px; }
   .att-media-ctx-dismiss { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .active-view, .ci-view { padding: 12px 16px 24px; gap: 14px; }
-  .ci-head {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 40px 44px;
-    height: 100px;
-    gap: 6px;
-  }
-  .ci-head-build {
-    height: 20px;
-    line-height: 20px;
-  }
-  .ci-head-sub {
-    height: 18px;
-    line-height: 18px;
-  }
-  .ci-col-head {
-    height: 26px;
-  }
-  .ci-col-head,
-  .ci-summary {
-    grid-template-columns: minmax(0, 1fr) 72px 60px;
-    gap: 8px;
-    padding-inline: 2px;
-  }
-  .ci-summary {
-    height: 56px;
-    min-height: 56px;
-    max-height: 56px;
-  }
-  .ci-proj-top {
-    height: 20px;
-    line-height: 20px;
-  }
-  .ci-proj-sub {
-    height: 19px;
-    line-height: 19px;
-  }
-  .ci-head-actions, .ci-actions { gap: 16px; }
   .ci-audio-head {
     height: 20px;
     line-height: 20px;
@@ -3883,16 +3846,26 @@ button.act-row:hover { background: var(--hover); }
 .host-name { white-space: normal; overflow-wrap: anywhere; }
 .host-spec, .host-stat, .host-cno { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 780px), (max-height: 500px) and (max-width: 960px) {
-  .ci-head { grid-template-rows: auto; grid-template-columns: minmax(0, 1fr); height: auto; gap: 10px; }
-  .ci-head-actions { justify-content: flex-start; gap: 8px; }
-  .ci-head-build, .ci-head-sub { height: auto; line-height: 1.4; }
-  .ci-col-head { height: auto; padding-inline: 2px; }
-  .ci-summary { height: auto; min-height: 48px; max-height: none; padding: 14px 2px 6px; }
-  .ci-proj-top, .ci-proj-sub { height: auto; line-height: 1.4; }
-  .ci-head-actions, .ci-actions { gap: 8px; }
+  /* A phone's CI tab is each project's name and one status; a tap opens the rest. */
+  .ci-head, .ci-col-head, .ci-summary .ci-dot, .ci-col-stage,
+  .ci-summary[aria-expanded="false"] .ci-proj-sub,
+  .ci-summary[aria-expanded="false"] ~ .ci-sentinels:not(:has(.playing)) { display: none; }
+  .ci-summary { grid-template-columns: minmax(0, 1fr) auto; gap: 16px; min-height: 52px; padding: 16px 0; border-radius: 0; }
+  .ci-summary:hover { background: none; }
+  .ci-proj-name { font-weight: 400; }
+  .ci-proj-sub { padding-left: 0; }
+  .ci-summary .ci-col-state { color: var(--dim); font-weight: 400; }
+  .ci-summary .ci-col-state.fail { color: var(--bad); }
+  .ci-actions { gap: 8px; }
   .ci-audio-head { height: auto; line-height: 1.4; }
   .ci-audio .mix-takes { height: auto; min-height: 44px; max-height: none; gap: 12px; }
-  .ci-detail, .ci-sentinels { padding-left: 17px; padding-right: 2px; }
+  .ci-detail, .ci-sentinels { padding-inline: 0; }
+  /* Opened: a mix's name has the whole line, its age and buttons the next; what only a computer needs stays on the wide page. */
+  .ci-sentinel-head { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .ci-sentinel-right { display: flex; }
+  .ci-sentinel-age { margin-right: auto; }
+  .ci-build, .ci-actions button:disabled { display: none; }
+  .ci-actions:not(:has(> :not(:disabled))) { display: none; }
   .simq-grip { display: inline-flex; width: 28px; min-width: 28px; height: 44px; min-height: 44px; margin-left: -4px; align-items: flex-start; padding-top: 15px; opacity: .72; }
   .simq-summary-wrap { height: auto; min-height: 44px; max-height: none; }
   .simq-summary-wrap > .simq-grip { margin-left: 0; margin-top: 0; }
@@ -8817,10 +8790,10 @@ function renderCi() {
 
       const fixOrderId = latestRun?.fix_order_id || owner?.order_id || null;
       const metaBits = [
-        p.repo ? `<span><code>${esc(p.repo)}</code></span>` : '',
-        spanBits ? `<span>${esc(spanBits)}${rangeBit ? ` (${esc(rangeBit)})` : ''}</span>` : '',
-        p.last_cno_sha ? `<span>cno <code>${esc(p.last_cno_sha.slice(0, 7))}</code>${originShort ? ` / origin <code>${esc(originShort)}</code>` : ''}</span>` : '',
-        latestRun?.runner_host ? `<span>runner <code>${esc(latestRun.runner_host)}</code></span>` : '',
+        p.repo ? `<span class="ci-build"><code>${esc(p.repo)}</code></span>` : '',
+        spanBits ? `<span class="ci-build">${esc(spanBits)}${rangeBit ? ` (${esc(rangeBit)})` : ''}</span>` : '',
+        p.last_cno_sha ? `<span class="ci-build">cno <code>${esc(p.last_cno_sha.slice(0, 7))}</code>${originShort ? ` / origin <code>${esc(originShort)}</code>` : ''}</span>` : '',
+        latestRun?.runner_host ? `<span class="ci-build">runner <code>${esc(latestRun.runner_host)}</code></span>` : '',
         latestRun?.finished_at ? `<span>${esc(fmtSince(latestRun.finished_at))}</span>` : '',
         deltaBits ? `<span>Δ ${esc(deltaBits)}</span>` : '',
         deliverLabel ? `<span>Stage c → ${p.last_delivered_url ? `<a href="${esc(p.last_delivered_url)}" target="_blank" rel="noopener">${esc(deliverLabel)}</a>` : esc(deliverLabel)}${p.last_delivered_at ? ` · delivered ${esc(fmtSince(p.last_delivered_at))}` : ''}</span>` : '',
@@ -8860,7 +8833,7 @@ function renderCi() {
           const vs = [meas, a.threshold].filter(Boolean).join(' / ');
           return `<li class="ci-assert-item${ok ? '' : ' fail'}"><div class="ci-assert-top"><span class="ci-assert-mark ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✕'}</span><span class="ci-assert-id">${esc(a.assertion_id)}</span>${vs ? `<span class="ci-assert-val">${esc(vs)}</span>` : ''}</div>${!ok && a.detail ? `<div class="ci-assert-detail">${esc(a.detail)}</div>` : ''}${!ok && a.fix_cmd ? `<div class="ci-assert-fix">${esc(a.fix_cmd)}</div>` : ''}</li>`;
         }).join('')}</ul>`
-        : `<div class="ci-meta-grid"><span>${isPending ? 'Push this project to GitHub to enable CI runs.' : 'No assertions recorded yet.'}</span></div>`;
+        : (isPending ? '<div class="ci-meta-grid"><span>Push this project to GitHub to enable CI runs.</span></div>' : '');
       setHtmlIfChanged(assertsSlot, assertHtml);
     }
 

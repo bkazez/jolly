@@ -404,20 +404,22 @@ const check = (what, ok, detail) => {
       brianOwnedAfter.hasOwnerPill && !brianOwnedAfter.hasUnownedPill && !brianOwnedAfter.hasSweepBtn,
       brianOwnedAfter);
 
-    // 4. Mobile 390x844 viewport check: touch targets >= 44px, zero horizontal overflow, clean 3-col 2-line-max rows, zero runners strip
+    // 4. Mobile 390x844: closed rows are a name and one status; touch targets >= 44px, zero horizontal overflow (#376)
     await page.setViewport({ width: 390, height: 844, hasTouch: true, isMobile: true });
-    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await page.waitForSelector('#ci-view .ci-summary[data-ci-toggle="demo-guitar"]'); // becoming a phone reloads the page, with every row closed
+    await page.evaluate(() => { if (!ciUi.expanded.has('demo-guitar')) document.querySelector('#ci-view .ci-summary[data-ci-toggle="demo-guitar"]').click(); });
+    await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-detail');
     const mobile = await page.evaluate(() => {
       const view = document.getElementById('ci-view');
-      const collapsedRowHs = [...view.querySelectorAll('.ci-row')]
-        // demo-piano carries the long "Queued: #N ..." fix status that wraps in full (#339); it is checked separately below
-        .filter((r) => !r.querySelector('.ci-detail') && r.dataset.ciSlug !== 'demo-piano')
-        .map((r) => Math.round(r.querySelector(':scope > .ci-summary').getBoundingClientRect().height));
-      const pianoSum = view.querySelector('.ci-row[data-ci-slug="demo-piano"] > .ci-summary');
-      const pianoH = pianoSum ? Math.round(pianoSum.getBoundingClientRect().height) : 0;
-      const pianoClipped = pianoSum ? [...pianoSum.querySelectorAll('*')].some((el) => el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflow !== 'visible') || pianoSum.scrollHeight > pianoSum.clientHeight + 1 : true;
+      const shown = (el) => el.getClientRects().length > 0;
+      const ownText = (el) => [...el.childNodes].some((n) => n.nodeType === 3 && n.nodeValue.trim());
+      const closed = [...view.querySelectorAll('.ci-row')].filter((r) => !r.querySelector('.ci-detail'))
+        .map((r) => [...r.querySelectorAll('*')].filter((el) => ownText(el) && shown(el)).map((el) => el.className.split(' ')[0]).join(' '));
+      const openRow = view.querySelector('.ci-row:has(.ci-detail)');
+      const openShows = !!openRow && ['.ci-proj-sub', '.ci-detail', '.ci-sentinel-row'].every((q) => shown(openRow.querySelector(q)));
+      const above = ['.ci-head', '.ci-col-head'].filter((q) => shown(view.querySelector(q)));
       const hasRunners = !!document.querySelector('#ci-runners, .ci-runner-row');
-      const btns = [...view.querySelectorAll('button:not([disabled])')].map((b) => {
+      const btns = [...view.querySelectorAll('button:not([disabled])')].filter(shown).map((b) => {
         const r = b.getBoundingClientRect();
         return { txt: b.textContent.trim().slice(0, 24), w: Math.round(r.width), h: Math.round(r.height), right: Math.round(r.right) };
       });
@@ -428,17 +430,16 @@ const check = (what, ok, detail) => {
       return {
         overflow: document.documentElement.scrollWidth > innerWidth || view.scrollWidth > view.clientWidth + 1,
         hasRunners,
-        collapsedRowHs,
-        pianoH,
-        pianoClipped,
+        closed,
+        openShows,
+        above,
         btns,
         topTabs,
       };
     });
-    check('mobile 390px CI view has zero overflow, zero runners list, uniform 2-line-max row heights (<=60px; the row with a long fix status wraps it in full, unclipped), and keeps all interactive targets >= 44px (#6870)',
-      !mobile.overflow && !mobile.hasRunners
-      && allSame(mobile.collapsedRowHs) && mobile.collapsedRowHs[0] <= 60
-      && mobile.pianoH >= mobile.collapsedRowHs[0] && mobile.pianoH <= 130 && !mobile.pianoClipped
+    check('mobile 390px CI list shows only each closed project\'s name and status, with no heading or buttons above; an open project shows its line, mixes and details; zero overflow and all targets >= 44px (#376)',
+      !mobile.overflow && !mobile.hasRunners && mobile.above.length === 0 && mobile.openShows
+      && mobile.closed.length > 0 && mobile.closed.every((c) => c === 'ci-proj-name ci-col-state')
       && mobile.topTabs.every((t) => t.h >= 44 && t.right <= 390)
       && mobile.btns.length > 0 && mobile.btns.every((b) => b.h >= 44 && b.right <= 390),
       mobile);

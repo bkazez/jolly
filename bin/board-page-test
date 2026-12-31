@@ -5,6 +5,11 @@ ONLY=("$@")
 failed=()
 # Every group runs, whatever failed before it, and the last line names those that did.
 page() { want "$1" || return 0; node "$root/test/page/$1.js" "http://127.0.0.1:$port/" "${@:2}" || failed+=("$1"); }
+# A page check in Apple WebKit, where there is one: GROUP SIZE FILE
+webkit_check() {
+  want "$1" && [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1 || return 0
+  swift "$root/test/page/webkit-run.swift" "http://127.0.0.1:$port/" "$2" "$root/test/page/$3" || failed+=("$1-webkit")
+}
 want() { [ "${#ONLY[@]}" -eq 0 ] && return 0; local x; for x in "${ONLY[@]}"; do [ "$x" = "$1" ] && return 0; done; return 1; }
 root="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")"; work="$(mktemp -d)"; server=
 trap 'rc=$?; [ -z "$server" ] || { kill -9 "$server"; wait "$server" || true; } 2>/dev/null; [ -z "${simq_pids:-}" ] || kill -9 $simq_pids 2>/dev/null || true; [ -z "${TMUX_TMPDIR:-}" ] || tmux kill-server 2>/dev/null || true; rm -rf "$work" 2>/dev/null || true; exit "$rc"' EXIT
@@ -280,4 +285,5 @@ c.execute(
 c.commit(); c.close()
 PY
 page ci
+webkit_check ci 390x844 webkit-ci.js
 [ "${#failed[@]}" -eq 0 ] || { echo "FAILED: ${failed[*]}"; exit 1; }
