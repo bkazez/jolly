@@ -15,9 +15,10 @@ cleanup() {
 trap cleanup EXIT
 
 export BOARD_DB="$work/board.db" BOARD_WAKE=off BOARD_NO_OS_SCAN=1
-"$root/bin/board" post -b beside --from ben "the other room" >/dev/null
-"$root/bin/board" post -b team --from ben "the first room" >/dev/null
+"$root/bin/board" post -b team --from ann --no-reply "@ben the first room" >/dev/null
 for i in $(seq 1 30); do "$root/bin/board" post -b team --from ann "Message $i, long enough to give the chat something to scroll." >/dev/null; done
+# Posted last, so it is the room beside @ben.
+"$root/bin/board" post -b beside --from ann --no-reply "@ben the other room" >/dev/null
 port="$(python3 -c 'import socket; s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 "$root/bin/board" serve --host 0.0.0.0 --port "$port" --no-open >"$work/server.log" 2>&1 & server=$!
 

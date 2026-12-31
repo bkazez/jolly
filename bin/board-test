@@ -37,6 +37,7 @@ import zipfile
 from pathlib import Path
 
 BOARD = Path(__file__).resolve().parent / "board"
+sys.path.append(str(BOARD.parent.parent / "lib"))
 
 
 def simq_machine(**fields):

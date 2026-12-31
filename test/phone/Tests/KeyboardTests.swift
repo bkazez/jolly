@@ -13,10 +13,10 @@ final class KeyboardTests: XCTestCase {
   }
 
   func check(_ moment: String) {
-    let room = safari.webViews.buttons.matching(NSPredicate(format: "label BEGINSWITH '#'")).firstMatch.frame
+    let tabs = safari.webViews.buttons["@ben"].firstMatch.frame
     let keyboard = safari.keyboards.firstMatch.frame, gap = keyboard.minY - field.frame.maxY
-    print("PHONE \(moment): rooms at \(Int(room.minY)), field \(Int(gap)) above the keyboard")
-    XCTAssertGreaterThanOrEqual(room.minY, 0, "\(moment): the rooms left the screen")
+    print("PHONE \(moment): tabs at \(Int(tabs.minY)), field \(Int(gap)) above the keyboard")
+    XCTAssertGreaterThanOrEqual(tabs.minY, 0, "\(moment): the tabs left the screen")
     // Safari's own address bar and its row of arrows sit between the two.
     XCTAssert((0...150).contains(gap), "\(moment): the field is \(gap) from the keyboard")
   }
@@ -33,7 +33,7 @@ final class KeyboardTests: XCTestCase {
     func shows(_ text: String) -> Bool {
       safari.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch.exists
     }
-    XCTAssert(shows(first) && shows(other), "it did not open on @ben, which holds what Ben wrote in every room")
+    XCTAssert(shows(first) && shows(other), "it did not open on @ben, which holds what is addressed to Ben in every room")
     let typing = safari.keyboards.firstMatch.exists
     drag((0.2, 0.4), (0.8, 0.42))
     XCTAssert(shows(first), "a swipe past the first room left it")
@@ -68,7 +68,8 @@ final class KeyboardTests: XCTestCase {
       safari.webViews.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Message \(n),")).firstMatch.frame
     }
     let more = String(repeating: "more words to fill the box ", count: 5)
-    safari.webViews.buttons.matching(NSPredicate(format: "label BEGINSWITH '#team'")).firstMatch.tap(); sleep(2)
+    safari.webViews.buttons["Rooms"].firstMatch.tap(); sleep(1)
+    safari.webViews.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH '#team'")).firstMatch.tap(); sleep(2)
     if !safari.keyboards.firstMatch.exists { field.tap() }
     XCTAssert(safari.keyboards.firstMatch.waitForExistence(timeout: 10))
     sleep(2)

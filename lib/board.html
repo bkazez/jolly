@@ -5202,6 +5202,8 @@ function renderRooms(rooms, posts) {
   const nextLabel = onRoom && !onBen ? roomLabel(state.room) : 'Rooms';
   const lbl = $('rooms-label');
   if (lbl.textContent !== nextLabel) lbl.textContent = nextLabel;
+  // A phone hides the words, which leaves the button without a name of its own.
+  if (trigger.getAttribute('aria-label') !== nextLabel) trigger.setAttribute('aria-label', nextLabel);
   const ru = $('ben-unread');
   if (ru) {
     const ruHidden = !(!onBen && benUnread > 0);
