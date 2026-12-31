@@ -12187,7 +12187,11 @@ def test_ui_font_sizes_333(tmp):
     html = (BOARD.parent.parent / "lib" / "board.html").read_text()
     # Static (runs on CI without a browser)
     check("two font-size tokens only: --font-size and --font-size-sm",
-          len(re.findall(r"^\s*--font-size[\w-]*:", html, re.M)) == 4 and "--font-size: 14px;" in html and "--font-size-sm: 12px;" in html)
+          len(re.findall(r"^\s*--font-size[\w-]*:", html, re.M)) == 4 and "--font-size: 14px;" in html and "--font-size-sm: 14px;" in html)
+    check("Jobs queue poll interval >= 20s and skips unchanged/interacting re-renders (#8860)",
+          "}, 20000);" in html and "sig === lastActiveRenderSig" in html and "activePointerDown" in html)
+    check("Mix CI sorts finished projects needing approval to top (#8846)",
+          "function ciProjectNeedsApproval" in html and "sortCiProjects(ci.projects || [])" in html)
     bad = [m for m in re.findall(r"font-size:\s*([^;}\n]+)", html)
            if not re.match(r"(var\(--font-size(-sm)?\)|inherit(\s*!important)?)$", m.strip())]
     bad = [b for b in bad if b.strip() not in ("14px", "16px", "13px", "12px")]  # only the token definitions

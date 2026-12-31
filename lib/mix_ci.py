@@ -6885,6 +6885,29 @@ def build_ci_state(
 
     attach_ci_owners(conn, projects, runs_by_uid, orders=orders, workers=workers)
 
+    def _ci_proj_sort_key(proj: dict[str, Any]) -> tuple[int, str]:
+        if proj.get("status") == "pending-remote":
+            rank = 5
+        else:
+            sents = proj.get("sentinels") or []
+            needs_approval = any(
+                s.get("has_audio") and not s.get("approved") and s.get("status") not in ("running", "fail")
+                for s in sents
+            ) or (proj.get("last_status") == "pass" and not proj.get("approved_at") and not any(s.get("approved") for s in sents))
+            if needs_approval:
+                rank = 0
+            elif proj.get("last_status") == "running":
+                rank = 1
+            elif proj.get("last_status") == "fail":
+                rank = 2
+            elif proj.get("last_status") == "pass":
+                rank = 3
+            else:
+                rank = 4
+        return (rank, str(proj.get("name") or proj.get("slug") or "").lower())
+
+    projects.sort(key=_ci_proj_sort_key)
+
     cdir_eff = continuo_dir or default_continuo_dir()
     cno_head = get_continuo_head_info(cdir_eff, fetch=False)
     runner_plan = select_ci_runners(

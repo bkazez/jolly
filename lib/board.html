@@ -13,7 +13,7 @@
 :root {
   color-scheme: light dark;
   --font-size: 14px;
-  --font-size-sm: 12px;
+  --font-size-sm: 14px;
   --font-sans: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   --bg: #fff;
@@ -3182,15 +3182,15 @@ button.act-row:hover { background: var(--hover); }
 @media (pointer: coarse), (max-width: 780px), (max-height: 500px) and (max-width: 960px) {
   :root {
     --font-size: 16px;
-    --font-size-sm: 13px;
+    --font-size-sm: 14px;
   }
   .compose-bar textarea { padding-block: 4px 6px; }
 }
 /* Phones (portrait and landscape). Before shipping a change here or in fitScreen: bin/board-phone-test */
 @media (max-width: 780px), (max-height: 500px) and (max-width: 960px) {
   html, body { overflow: hidden; overscroll-behavior: none; -webkit-tap-highlight-color: transparent; }
-  .pane-chat { font-size: var(--font-size-sm); }
-  .pane-chat input, .pane-chat textarea { font-size: var(--font-size); }
+  body { font-size: var(--font-size-sm); }
+  input, textarea, select { font-size: var(--font-size); }
   .topbar, .subbar, .ben-filter, .compose-bar button, .rooms-menu, .msg-head, .msg-foot, .act-head {
     -webkit-user-select: none;
     user-select: none;
@@ -6311,11 +6311,39 @@ function setSimqNotice(text) {
   }
 }
 
+let lastActiveInteractAt = 0;
+let activePointerDown = false;
+{
+  const markActiveInteract = (e) => {
+    const av = $('active-view');
+    if (av && (e.target === av || av.contains(e.target))) lastActiveInteractAt = Date.now();
+  };
+  window.addEventListener('pointerdown', (e) => {
+    const av = $('active-view');
+    if (av && (e.target === av || av.contains(e.target))) {
+      activePointerDown = true;
+      lastActiveInteractAt = Date.now();
+    }
+  }, { passive: true, capture: true });
+  for (const ev of ['pointerup', 'pointercancel', 'touchend']) {
+    window.addEventListener(ev, () => {
+      if (activePointerDown) {
+        activePointerDown = false;
+        lastActiveInteractAt = Date.now();
+      }
+    }, { passive: true, capture: true });
+  }
+  for (const ev of ['touchstart', 'wheel', 'scroll']) {
+    window.addEventListener(ev, markActiveInteract, { passive: true, capture: true });
+  }
+}
+
 function simqIsInteracting() {
   if (simqUi.dueEditId || orderDrag.id || simqDrag.id || ptrDrag.active) return true;
+  if (activePointerDown || (Date.now() - lastActiveInteractAt) < 4000) return true;
   const sec = $('active-tasks');
   const ae = document.activeElement;
-  return !!(sec && ae && sec.contains(ae) && ae.matches('input, select'));
+  return !!(sec && ae && sec.contains(ae) && ae.matches('input, select, textarea'));
 }
 
 async function simqPost(action, payload) {
@@ -7816,7 +7844,8 @@ function activeHeaders() {
     : {};
 }
 
-async function refreshActive() {
+let lastActiveRenderSig = '';
+async function refreshActive({ force = false } = {}) {
   if (!LIVE || simqUi.busy) return;
   const epoch = simqUi.epoch;
   const r = await fetch('/api/workers', { headers: activeHeaders() }).catch(() => null);
@@ -7827,7 +7856,13 @@ async function refreshActive() {
   if (d.active_work) DATA.active_work = d.active_work;
   if (Array.isArray(d.orders)) DATA.orders = d.orders;
   if (Array.isArray(d.hosts)) DATA.hosts = d.hosts;
-  if (simqIsInteracting()) return;
+  if (!force && simqIsInteracting()) return;
+  let sig = '';
+  try {
+    sig = JSON.stringify([DATA.workers, DATA.active_work, DATA.orders, DATA.hosts]);
+  } catch {}
+  if (!force && sig && sig === lastActiveRenderSig) return;
+  lastActiveRenderSig = sig;
   renderWorkers();
 }
 
@@ -7848,7 +7883,7 @@ function openActive({ push = true, order = '' } = {}) {
   render(false);
   const av = $('active-view');
   if (av && !order) av.scrollTop = 0;
-  refreshActive();
+  refreshActive({ force: true });
 }
 
 const ciUi = {
@@ -8070,10 +8105,37 @@ function renderCiSentinelsSlot(slot, p) {
   }
 }
 
+function ciProjectNeedsApproval(p) {
+  if (!p || p.status === 'pending-remote') return false;
+  const sents = Array.isArray(p.sentinels) ? p.sentinels : [];
+  if (sents.some((s) => s && s.has_audio && !s.approved && s.status !== 'running' && s.status !== 'fail')) {
+    return true;
+  }
+  return p.last_status === 'pass' && !p.approved_at && !sents.some((s) => s && s.approved);
+}
+
+function ciProjectSortRank(p) {
+  if (!p || p.status === 'pending-remote') return 5;
+  if (ciProjectNeedsApproval(p)) return 0;
+  if (p.last_status === 'running') return 1;
+  if (p.last_status === 'fail') return 2;
+  if (p.last_status === 'pass') return 3;
+  return 4;
+}
+
+function sortCiProjects(list) {
+  return [...(list || [])].sort((a, b) => {
+    const ra = ciProjectSortRank(a);
+    const rb = ciProjectSortRank(b);
+    if (ra !== rb) return ra - rb;
+    return String(a?.name || a?.slug || '').toLowerCase().localeCompare(String(b?.name || b?.slug || '').toLowerCase());
+  });
+}
+
 function renderCi() {
   const ci = DATA.ci || { cno: {}, counts: {}, projects: [], runs: [] };
   const counts = ci.counts || {};
-  const projects = ci.projects || [];
+  const projects = sortCiProjects(ci.projects || []);
   const runsByUid = new Map((ci.runs || []).map((r) => [r.uid, r]));
   const cno = ci.cno || {};
 
@@ -10489,14 +10551,14 @@ if (LIVE) {
       refresh(false).then(() => refresh(true));
     }
   });
-  setInterval(checkVersion, 5000);
+  setInterval(checkVersion, 10000);
   let activeTick = 0;
   setInterval(() => {
     if (document.visibilityState !== 'visible') return;
     activeTick = (activeTick + 1) % 3;
     if (state.view === 'active' || (WIDE_2_MQ.matches && state.side === 'active') || activeTick === 0) refreshActive();
     if (state.view === 'ci' || (WIDE_2_MQ.matches && state.side !== 'active') || (DATA.ci?.counts?.running || 0) > 0) refreshCi();
-  }, 5000);
+  }, 20000);
   if (DATA.partial) fetch('/api/state').then((r) => r.json()).then((all) => {
     DATA.posts = mergePosts(all.posts, DATA.posts);
     if (Array.isArray(all.attention)) DATA.attention = applyAttentionState(all.attention);
