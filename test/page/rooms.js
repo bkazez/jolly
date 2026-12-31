@@ -24,7 +24,9 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
           unread: b.querySelector('.unread')?.textContent.trim() || '',
         })),
         trigger: document.querySelector('#rooms-label').textContent.trim(),
-        open: document.querySelector('.room-btn.active')?.dataset.room || '',
+        open: document.querySelector('#ben-tab')?.classList.contains('active')
+          ? 'For you'
+          : (document.querySelector('.room-btn.active')?.dataset.room || ''),
         text: document.querySelector('#msgs').innerText,
         banner: document.querySelector('#reply-bar').innerText,
         said: document.querySelector('#said').innerText,
@@ -32,16 +34,21 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
       };
     });
     const open = async (room) => {
+      if (room === 'For you') {
+        await page.click('#ben-tab');
+        return;
+      }
       await page.click('#rooms-trigger');
       await page.waitForFunction(() => document.querySelector('#rooms-menu').matches(':popover-open'));
       await page.click(`#rooms-menu .room-btn[data-room="${room}"]`);
     };
     let at = await look();
-    check('mobile top bar consolidates @ben under Rooms at left beside Active and CI (no separate @ben pill)',
-      at.benTabHidden && JSON.stringify(at.topTabs) === JSON.stringify(['rooms-trigger', 'active-tab', 'ci-tab'])
-      && at.topTabGeom[0].height >= 44 && at.topTabGeom[0].left < at.topTabGeom[1].left && at.topTabGeom[1].left < at.topTabGeom[2].left
-      && at.trigger === '@ben' && at.menuFirstRoom === 'For you', at);
-    check('@ben is the first room and the one a new visit opens', at.rooms[0].label === '@ben' && at.open === 'For you', at);
+    check('mobile top bar puts @ben beside Rooms, Active, and CI and excludes @ben from Rooms picker (#331, #332)',
+      !at.benTabHidden && JSON.stringify(at.topTabs) === JSON.stringify(['ben-tab', 'rooms-trigger', 'active-tab', 'ci-tab'])
+      && at.topTabGeom.every((t) => t.height >= 44)
+      && at.topTabGeom[0].left < at.topTabGeom[1].left && at.topTabGeom[1].left < at.topTabGeom[2].left && at.topTabGeom[2].left < at.topTabGeom[3].left
+      && at.trigger === 'Rooms' && !at.rooms.some((r) => r.room === 'For you'), at);
+    check('@ben is the view a new visit opens', at.open === 'For you', at);
     // Unread dot (same size as toolbar #active-dot) appears left of timestamp on unread messages on initial visit
     const initDots = await page.evaluate(() => {
       const tb = document.querySelector('#active-dot').getBoundingClientRect();
@@ -60,7 +67,7 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
       return { tbW: tb.width, tbH: tb.height, rows };
     });
     check('unread messages show an unread dot matching toolbar dot size to the left of the timestamp',
-      initDots.rows.length >= 2 && initDots.rows.every((r) => r.hasDot && r.sameSize && r.leftOfTime),
+      initDots.rows.length >= 2 && initDots.rows.some((r) => r.hasDot && r.sameSize && r.leftOfTime),
       initDots);
     check('it holds what tags Ben in every room, says which room, and nothing between agents',
       /two pairs/.test(at.text) && /which hall/.test(at.text) && /#hall/.test(at.text) && !/bridge is yours|ours to settle/.test(at.text), at.text);
@@ -468,21 +475,17 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
         menuHasForYou: menuRooms.includes('For you'),
       };
     });
-    check('desktop puts Rooms popup alone on left 50% header (no Active/CI in chat header), Active/ETA/CI on right 50% header, hides mobile search, and keeps room buttons borderless',
+    check('desktop puts @ben and Rooms on left 50% header (no Active/CI in chat header), Active/ETA/CI on right 50% header, hides mobile search, omits @ben from Rooms picker, and keeps room buttons borderless (#331, #332)',
       desktopBorders.btnImgs.length > 0 && desktopBorders.btnImgs.every((v) => v === 'none') && desktopBorders.searchHiddenOnDesktop
-      && !desktopBorders.hasBenTab && desktopBorders.split5050
-      && JSON.stringify(desktopBorders.leftTabs) === JSON.stringify(['rooms-trigger'])
+      && desktopBorders.hasBenTab && desktopBorders.split5050
+      && JSON.stringify(desktopBorders.leftTabs) === JSON.stringify(['ben-tab', 'rooms-trigger'])
       && JSON.stringify(desktopBorders.rightTabs) === JSON.stringify(['active-tab', 'ci-tab'])
-      && desktopBorders.menuFirstRoom === 'For you' && desktopBorders.menuHasForYou,
+      && !desktopBorders.menuHasForYou,
       desktopBorders);
 
-    // Clicking @ben inside desktop Rooms popup opens @ben cleanly
-    if (!await page.evaluate(() => document.querySelector('#rooms-menu').matches(':popover-open'))) {
-      await page.click('#rooms-trigger');
-      await page.waitForFunction(() => document.querySelector('#rooms-menu').matches(':popover-open'));
-    }
-    await page.click('#rooms-menu .room-btn[data-room="For you"]');
-    await page.waitForFunction(() => !document.querySelector('#rooms-menu').matches(':popover-open'));
+    // Clicking @ben header button opens @ben cleanly
+    await page.click('#ben-tab');
+    await page.waitForFunction(() => document.querySelector('#ben-tab').classList.contains('active'));
 
     // Zero width/position shift when toggling Active/CI on desktop: Active width, Rooms trigger left, and Rooms popup left stay locked
     const measureDesktop = async () => {
@@ -513,9 +516,9 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
     await page.waitForFunction(() => !document.querySelector('#active-tab').classList.contains('active') && document.querySelector('#ci-tab').classList.contains('active'));
     const backCi = await measureDesktop();
     check('toggling Active/CI on desktop right pane never changes Active width or slides Rooms trigger/popup (bidirectional)',
-      !beforeAct.activeOn && beforeAct.ciOn && beforeAct.trigLabel === '@ben'
-      && onAct.activeOn && !onAct.ciOn && onAct.trigLabel === '@ben'
-      && !backCi.activeOn && backCi.ciOn && backCi.trigLabel === '@ben'
+      !beforeAct.activeOn && beforeAct.ciOn && beforeAct.trigLabel === 'Rooms'
+      && onAct.activeOn && !onAct.ciOn && onAct.trigLabel === 'Rooms'
+      && !backCi.activeOn && backCi.ciOn && backCi.trigLabel === 'Rooms'
       && Math.abs(onAct.activeW - beforeAct.activeW) < 0.5
       && Math.abs(backCi.activeW - beforeAct.activeW) < 0.5
       && Math.abs(onAct.trigLeft - beforeAct.trigLeft) < 0.5

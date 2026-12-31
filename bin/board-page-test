@@ -36,6 +36,7 @@ ffmpeg -nostdin -v error -y -f lavfi -i "aevalsrc='0.42*sin(2*PI*260*t)*(0.6+0.4
 ffmpeg -nostdin -v error -y -f lavfi -i "aevalsrc='0.24*sin(2*PI*260*t)*(0.6+0.4*sin(2*PI*0.6*t))':d=4.5:s=48000" -c:a pcm_s24le "$work/blind/02-secret-bright.wav"
 BOARD_BLIND_SEED="page-test-seed" "$root/bin/board" share --blind "$work/blind/01-secret-warm.wav" "$work/blind/02-secret-bright.wav" -b blindab --from ann --to "" --not-a-mix "blind test tone" >/dev/null
 mkdir "$work/cards"
+k=0
 for n in laurens-cd laurens-leuven dover-beach uithuizen; do for t in a b; do
   ffmpeg -nostdin -v error -y -f lavfi -i "sine=f=$((200 + RANDOM % 300)):d=3" -c:a pcm_s16le "$work/cards/$(printf %02d $((++k)))-$n-$t.wav"; done; done
 "$root/bin/board" share "$work/cards" -b cards --from ann --to "" --not-a-mix "test tones" -m "Four pairs below." >/dev/null

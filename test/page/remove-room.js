@@ -8,7 +8,7 @@ const assert = require('assert');
       const page = await browser.newPage();
       await page.setViewport({ width, height: 800, isMobile: width < 700, hasTouch: width < 700 });
       await page.goto(process.argv[2], { waitUntil: 'load' });
-      const rooms = () => page.$$eval('.room-btn[data-room]', (bs) => bs.map((b) => b.dataset.room).slice(1));
+      const rooms = () => page.$$eval('.room-btn[data-room]', (bs) => bs.map((b) => b.dataset.room));
       const said = (room) => page.evaluate((r) => activePosts().filter((p) => p.channel === r).length, room);
       const tap = async (selector) => { await page.$eval(selector, (el) => el.scrollIntoView({ block: 'center' })); await page.click(selector); };
       const change = async (selector) => {

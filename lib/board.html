@@ -87,9 +87,12 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
 .side-nav {
   display: contents;
 }
+.ben-trigger {
+  order: 0;
+  margin-left: -10px;
+}
 .rooms-trigger {
   order: 1;
-  margin-left: -10px;
 }
 .active-pill {
   order: 2;
@@ -3206,7 +3209,8 @@ button.act-row:hover { background: var(--hover); }
     border-radius: 8px;
     z-index: -1;
   }
-  .rooms-trigger { margin-left: -6px; min-width: 44px; max-width: none; flex: 0 1 auto; }
+  .ben-trigger { margin-left: -6px; min-width: 44px; }
+  .rooms-trigger { margin-left: 0; min-width: 44px; max-width: none; flex: 0 1 auto; }
   .subbar { padding: 0 16px; min-height: 44px; gap: 4px; }
   .subbar-back { min-height: 44px; min-width: 44px; padding: 0 8px; }
   .search-scope { padding: 6px 16px; }

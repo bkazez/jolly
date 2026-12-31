@@ -20,8 +20,11 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         .sort((a, b) => a.left - b.left);
       return { overflow: bar.scrollWidth > innerWidth, tabs };
     });
-    check('top bar stays single-row on phone with Rooms at left, Active and CI beside it, 44px targets, and zero horizontal overflow',
-      !topCheck.overflow && JSON.stringify(topCheck.tabs.map((t) => t.id)) === JSON.stringify(['rooms-trigger', 'active-tab', 'ci-tab']) && topCheck.tabs.every((t) => t.h >= 44 && t.right <= 390), topCheck);
+    check('top bar stays single-row on phone with @ben and Rooms at left, Active and CI beside them, 44px non-overlapping targets, and zero horizontal overflow (#331)',
+      !topCheck.overflow
+      && JSON.stringify(topCheck.tabs.map((t) => t.id)) === JSON.stringify(['ben-tab', 'rooms-trigger', 'active-tab', 'ci-tab'])
+      && topCheck.tabs.every((t) => t.h >= 44 && t.right <= 390)
+      && topCheck.tabs.every((t, i) => i === 0 || t.left >= topCheck.tabs[i - 1].right), topCheck);
 
     const initMobileFocus = await page.evaluate(() => document.activeElement?.id || '');
     check('mobile load does not autofocus the reply box (#5452)', initMobileFocus !== 'msg-input', { initMobileFocus });
