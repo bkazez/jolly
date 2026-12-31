@@ -523,6 +523,22 @@ def analyze_orders(
     return metrics, findings
 
 
+def _descendant_pids(roots: set[int], procs: list[tuple[int, int, str]]) -> set[int]:
+    """Every process below ROOTS in PROCS ([(pid, ppid, args), ...]), without ROOTS or this process."""
+    children_by_ppid: dict[int, list[int]] = {}
+    for pid, ppid, _args in procs:
+        if pid > 1:
+            children_by_ppid.setdefault(ppid, []).append(pid)
+    descendants: set[int] = set()
+    stack = list(roots)
+    while stack:
+        for ch in children_by_ppid.get(stack.pop(), ()):
+            if ch not in roots and ch not in descendants and ch != os.getpid():
+                descendants.add(ch)
+                stack.append(ch)
+    return descendants
+
+
 def _terminate_ci_daemon_pids(
     pids: list[int],
     *,
@@ -534,18 +550,7 @@ def _terminate_ci_daemon_pids(
     if not roots:
         return []
     procs = (ps_fn or mix_ci._list_local_processes)()
-    children_by_ppid: dict[int, list[int]] = {}
-    for pid, ppid, _args in procs:
-        if pid > 1:
-            children_by_ppid.setdefault(ppid, []).append(pid)
-    descendants: set[int] = set()
-    stack = list(roots)
-    while stack:
-        cur = stack.pop()
-        for ch in children_by_ppid.get(cur, ()):
-            if ch not in roots and ch not in descendants and ch != os.getpid():
-                descendants.add(ch)
-                stack.append(ch)
+    descendants = _descendant_pids(roots, procs)
     ordered = sorted(descendants) + sorted(roots)
     killed: list[int] = []
     killer = kill_fn or os.kill
@@ -560,8 +565,13 @@ def find_stale_ci_daemons(
     *,
     code_paths: list[Path] | None = None,
     proc_list: list[dict[str, Any]] | None = None,
+    ps_fn: Callable[[], list[tuple[int, int, str]]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect running `board ci run` / `board ci tick` processes started before code on disk changed."""
+    """Detect idle `board ci run` / `board ci tick` processes started before code on disk changed.
+
+    One with a job running or queued is left out: a mix is written only when it ends, so a restart
+    loses all of it, and the run exits by itself afterwards.
+    """
     paths = code_paths or [
         Path(mix_ci.__file__).resolve(),
         Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board",
@@ -596,6 +606,10 @@ def find_stale_ci_daemons(
                 "stale_by_min": round((latest_mtime - float(started_ts)) / 60.0, 1),
                 "command": cmd[:180],
             })
+    if stale:
+        procs = (ps_fn or mix_ci._list_local_processes)()
+        working = {pid for pid, _ppid, args in procs if mix_ci._process_program(args) in ("cno", "simq", "audio-route")}
+        stale = [d for d in stale if not working & _descendant_pids({d["pid"]}, procs)]
     return stale
 
 

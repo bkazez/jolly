@@ -5787,6 +5787,19 @@ def test_overflow(atmp):
                       sorted(wd_res) == [90902, 92209, 92210] and 44760 not in wd_res and len(wd_killed) == 3,
                       json.dumps({"res": wd_res, "killed": wd_killed}))
 
+                # (4-wd-live) a runner with a job running or queued is left to finish; one with none, beside somebody else's mix, is stale
+                wd_code = Path(_ci_tmp_str) / "wd-newer-code.py"
+                wd_code.write_text("")
+                wd_old = [{"pid": 90902, "started_ts": time.time() - 3600, "command": "python3 /Users/bkazez/bin/board ci run --changed"}]
+                wd_ops = [wd_procs[0], (92211, 90902, "python3 /Users/bkazez/bin/audio-route run --slug foo --script x")]
+                wd_stale = {
+                    name: [d["pid"] for d in _wd.find_stale_ci_daemons(code_paths=[wd_code], proc_list=wd_old, ps_fn=lambda rows=rows: rows)]
+                    for name, rows in {"mixing": wd_procs, "on ops": wd_ops, "queued": [*wd_procs[:2], wd_procs[3]], "idle": [wd_procs[0], wd_procs[3]]}.items()
+                }
+                check("watchdog never restarts a CI runner with a job running or queued, and still restarts an idle one",
+                      wd_stale == {"mixing": [], "on ops": [], "queued": [], "idle": [90902]},
+                      json.dumps(wd_stale))
+
                 # (4a) Real OS process kill verification: orphan subprocess carrying reaped uid is actually terminated
                 real_uid = "ci-sb-orphan-realproc"
                 sb_conn.execute(
