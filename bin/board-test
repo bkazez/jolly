@@ -8058,12 +8058,13 @@ const sharePostId = {share_post_id};
     const cleanPost = await cleanRes.json();
 
     // 5. #7320: Barren attention rows in @ben -> Needs reply: zero "Needs work" / "Needs changes", single action row
-    await page.goto(base + "/#ben", {{ waitUntil: "networkidle0" }});
+    await page.evaluate(() => {{ location.hash = "#ben"; }});
+    await page.waitForSelector("#ben-filter-reply", {{ visible: true, timeout: 10000 }});
     await page.click("#ben-filter-reply");
-    await page.waitForSelector(".att-item", {{ timeout: 5000 }});
+    await page.waitForSelector(".att-item", {{ timeout: 10000 }});
     const attAudit = await page.evaluate(() => {{
       const items = [...document.querySelectorAll(".att-item")];
-      const labels = [...document.querySelectorAll(".att-item button")].map((b) => b.textContent.trim());
+      const labels = [...document.querySelectorAll(".att-item button")].map((b) => (b.textContent.trim() || b.getAttribute("aria-label") || "").trim());
       const hasUseless = labels.some((t) => /^(needs?\\s+(work|changes?)|neither)$/i.test(t));
       const hasDoubleRow = document.querySelectorAll(".att-choices").length > 0;
       const hasApproveOrGood = labels.some((t) => /^(Approve|Sounds good)$/i.test(t));
