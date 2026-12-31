@@ -19,10 +19,11 @@ TURN_SEC, PS_SEC, SHUTDOWN_SEC = machine.forced().get("reap_turn_sec", 15), 10, 
 
 
 def host_commands():
-    """Command lines of every process on this Mac that is not a simulator's own; none when ps says nothing."""
+    """Command lines of every process on this Mac that may be using a simulator; none when ps says nothing. Not the
+    simulators' own, and not one shutting a simulator down: another queue's reap would count as a user of it."""
     lines = machine.output("ps", "-axo", "command=", timeout=PS_SEC).splitlines()
     return [l for l in lines if "/CoreSimulator/Devices/" not in l and "launchd_sim" not in l
-            and "simq" not in l]
+            and "simq" not in l and "simctl shutdown" not in l]
 
 
 def booted():

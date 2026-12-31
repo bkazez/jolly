@@ -610,15 +610,17 @@ def case_reboot(q):
 
 
 def simulator_after(q, how):
-    """Runs a job that boots a simulator and ends HOW; whether that is still up."""
+    """Runs a job that boots a simulator and ends HOW; '' once that is down, or what the job said."""
     udid = str(uuid.uuid4()).upper()
     q.tool("xcrun", f'[ "$3" = {udid} ] && kill "$(cat {q.root}/sim)"\nexit 0')
     q.tool("boot", f"(exec -a launchd_sim /bin/bash -c 'while :; do sleep 0.2; done' x /CoreSimulator/Devices/{udid}/data) "
                    f">/dev/null 2>&1 &\necho $! > {q.root}/sim.tmp; mv {q.root}/sim.tmp {q.root}/sim")
     # In a session of its own, as CoreSimulator's are: stopping the job does not stop it.
     boot = f"{sys.executable} -c 'import subprocess; subprocess.Popen([\"{q.root}/bin/boot\"], start_new_session=True).wait()'; "
-    p = q.run("--timeout", "0.1" if how == "times out" else "5", sh=boot + {"passes": "true", "fails": "exit 3"}.get(how, "exec sleep 60"))
+    p = q.run("--timeout", "0.1" if how == "times out" else "5", sh=boot + {"passes": "sleep 1", "fails": "exit 3"}.get(how.split(",")[0], "exec sleep 60"))
     sim = q.file("sim")
+    until(lambda: "launchd_sim" in machine.output("ps", "-o", "command=", "-p", str(sim)))
+    other = subprocess.Popen([f"xcrun simctl shutdown {udid}", "60"], executable="/bin/sleep") if "another queue" in how else None
     try:
         if how == "is stopped":
             p.terminate()
@@ -627,20 +629,25 @@ def simulator_after(q, how):
             p.kill()
             q.empty()
             q.ask("reap")
-        q.end(p)
-        return not until(lambda: not running(sim), 5)
+        _, said = q.end(p)
+        return "" if until(lambda: not running(sim), 5) else f"still up; its simq said: {said}"
     finally:
+        if other:
+            other.kill()
+            other.wait()
         if running(sim):
             os.kill(sim, signal.SIGKILL)
 
 
-SIMULATOR_ENDS = ("passes", "fails", "times out", "is stopped", "has its simq killed")
+SIMULATOR_ENDS = ("passes", "fails", "times out", "is stopped", "has its simq killed",
+                  "passes, though another queue is shutting it down too")
 
 
 def simulator_case(how):
     def case(q):
         if not machine.LINUX:
-            check(f"a simulator goes when its job {how}", simulator_after(q, how) is False)
+            left = simulator_after(q, how)
+            check(f"a simulator goes when its job {how}", not left, left)
     return case
 
 
