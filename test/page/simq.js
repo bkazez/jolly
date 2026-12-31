@@ -82,6 +82,40 @@ const assert = require('assert');
       return ids.join(',') === '101,102,103';
     }, { timeout: 3000 });
 
+    // A drag handle never indents its row: every title, and an opened Order's details, start at one edge, and the handle still takes a finger
+    for (const [width, height] of [[1280, 800], [390, 844]]) {
+      await page.setViewport({ width, height });
+      const edge = await page.evaluate(() => {
+        const saved = DATA.orders, busy = simqUi.busy, at = new Date().toISOString();
+        const left = (e) => Math.round(e.getBoundingClientRect().left * 10) / 10;
+        simqUi.busy = true;
+        try {
+          DATA.orders = [['running', 951], ['open', 952], ['open', 953]].map(([status, id]) => ({ id, title: `Edge ${id}`, status, deliverable: 'An edge', host: 'homebase', created_at: at, updated_at: at }));
+          for (const id of ['951', '952']) simqUi.expandedOrders.add(id);
+          renderWorkers();
+          const all = (sel) => [...document.querySelectorAll(`#active-tasks ${sel}`)];
+          return {
+            titles: all('.simq-summary-title').map(left),
+            details: all('.order-detail:not([hidden])').map((e) => left(e) + parseFloat(getComputedStyle(e).paddingLeft)),
+            handles: all('[data-drag-handle]').map((g) => {
+              g.scrollIntoView({ block: 'center' });
+              const b = g.getBoundingClientRect(), x = b.left + b.width / 2, y = b.top + b.height / 2;
+              const holds = (dx, dy) => g.contains(document.elementFromPoint(x + dx, y + dy));
+              const span = (hit) => Array.from({ length: 61 }, (_, i) => i - 30).filter(hit).length;
+              return { kind: g.dataset.dragHandle, wide: span((d) => holds(d, 0)), tall: span((d) => holds(0, d)) };
+            }),
+          };
+        } finally {
+          for (const id of ['951', '952']) simqUi.expandedOrders.delete(id);
+          DATA.orders = saved; simqUi.busy = busy; renderWorkers();
+        }
+      });
+      assert(edge.titles.length === 6 && edge.details.length === 2 && new Set([...edge.titles, ...edge.details]).size === 1
+        && edge.handles.map((h) => h.kind).sort().join() === 'order,order,simq,simq' && edge.handles.every((h) => h.wide >= 26 && h.tall >= 42),
+        `${width}px: every queue row starts at one left edge, handle or not: ${JSON.stringify(edge)}`);
+    }
+    await page.setViewport({ width: 1280, height: 800 });
+
     // Sortable column headers: click Running (desc -> asc) and ETA (asc = soonest first) (#5618)
     await page.click('#active-tasks [data-task-sort="elapsed"]');
     const sortElapsedDesc = await page.evaluate(() => [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq));
