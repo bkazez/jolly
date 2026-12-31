@@ -595,6 +595,25 @@ check("battery pause rails stay intact for aged jobs (no unpausing on battery/lo
       and waiting_batt[0]["id"] == 701
       and [j["id"] for j in runnable_batt] == [706])
 
+from unittest import mock
+# (d) A job the budget blocks does not idle the free cores, and is never starved by what passes it.
+with mock.patch.dict(os.environ, {"SIMQ_TEST_CPUS": "10", "SIMQ_TEST_RAM_GB": "64"}):
+    def bf(i, cores, **kw):
+        return {"id": i, "state": "waiting", "req_cores": cores, "req_ram_gb": 4.0, "est_sec": 1800.0, **kw}
+    album = bf(710, 4.0, state="running", est_sec=36000.0)
+    big, small, small2, long_mix = bf(711, 6.3), bf(712, 4.0), bf(713, 4.0), bf(714, 4.0, est_sec=36000.0)
+    passed = {**small, "state": "running", "backfill": True}
+
+    def line(waiting, running):
+        return [j["id"] for j in simq.runnable_line(waiting, running)]
+    check("a job that fits passes one the core budget blocks", line([big, small, small2], [album]) == [712, 713])
+    check("a job longer than an hour does not pass", line([big, long_mix, small], [album]) == [712])
+    check("once only a passing job is in its way, the big job is next and nothing else passes",
+          line([big, small2], [passed])[0] == 711)
+    check("nothing passes while a running job steps aside",
+          line([big, small], [{**album, "yield": 711}])[0] == 711)
+    check("a big job that fits keeps its place", line([big, small], [])[0] == 711)
+
 run_peer_norm = {"id": 707, "priority": "normal", "focus": False, "state": "running", "started": t_starve - 60}
 check("wait-time aging never preempts an already-running peer job",
       simq.preempt_candidate(very_aged_norm, [run_peer_norm], 0, "load 21 >= cap 20", now=t_starve) is None

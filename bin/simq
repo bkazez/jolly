@@ -2204,14 +2204,33 @@ def battery_pause_reason(job, policy, now=None):
     return ""
 
 
+BACKFILL_MAX_SEC = 3600   # the longest job that may pass one the budget is blocking
+
+
+def budget_blocked(job, running):
+    """Whether JOB waits on work that was not let past it. A job that was let past (`backfill`) does not
+    count, so passing stops once only such jobs are in JOB's way and a big job never starves. Nothing
+    passes while a running job is stepping aside: that room is spoken for."""
+    if any(r.get("yield") for r in running):
+        return False
+    return bool(budget_refusal(job, [r for r in running if not r.get("backfill")]))
+
+
 def runnable_line(waiting, running, policy=None, now=None):
-    """Waiting jobs eligible to start right now (not blocked by a busy checkout or battery pause)."""
+    """Waiting jobs eligible to start right now: not blocked by a busy checkout, a battery pause, or a core/RAM
+    budget that long-running work holds. Past a budget-blocked job, only short jobs are eligible."""
     busy_cwds = {j.get("cwd") for j in running if j.get("cwd")}
     out = []
+    passing = False
     for j in waiting:
         if j.get("cwd") and j.get("cwd") in busy_cwds:
             continue
         if policy is not None and battery_pause_reason(j, policy, now=now):
+            continue
+        if budget_blocked(j, running):
+            passing = True
+            continue
+        if passing and float(j.get("est_sec") or TIMEOUT_MINUTES * 60) > BACKFILL_MAX_SEC:
             continue
         out.append(j)
     return out
@@ -2630,7 +2649,8 @@ def wait_for_slot(job, path, finish, wait_limit):
                 if not free and load_reason:
                     reason = load_reason
             if free and not job.get("calm"):
-                job.update(state="running", started=time.time())
+                job.update(state="running", started=time.time(),
+                           backfill=any(budget_blocked(j, running) for j in ahead))
                 job.pop("yield", None)
                 write(job)
                 return
