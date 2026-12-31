@@ -1175,8 +1175,14 @@ def _filter_stale_jolly_thread_items(conn: sqlite3.Connection, items: list[dict]
 
 
 def _filter_items_that_ask_nothing(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
-    """Drop board posts that were filed as asks but only report (older rows, or peers on older code)."""
-    pids = [linked_post_id(it) for it in items if it.get("source_system") == "jolly" and str(it.get("source_ref") or "").startswith("post:")]
+    """Drop board posts that were filed as asks but only report (older rows, or peers on older code).
+
+    An item's own `has_audio` counts: its attachment rows may not be on this host."""
+    pids = [
+        linked_post_id(it) for it in items
+        if it.get("source_system") == "jolly" and str(it.get("source_ref") or "").startswith("post:")
+        and not (it.get("payload") or {}).get("has_audio")
+    ]
     if not pids:
         return items
     try:
