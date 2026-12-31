@@ -320,9 +320,105 @@ class DuplicateRuns(unittest.TestCase):
         self._running("ci-brian-c-old", 9 * 3600)
         self.assertIsNone(mix_ci.active_run_for_project(self.conn, "brian"))
 
+    def test_a_long_run_still_beating_blocks_a_second(self):
+        self._running("ci-brian-c-long", 9 * 3600)
+        with mix_ci._run_heartbeat(self.conn, "ci-brian-c-long", every_s=0.05):
+            deadline = time.time() + 10
+            while mix_ci.active_run_for_project(self.conn, "brian") is None and time.time() < deadline:
+                time.sleep(0.05)
+        self.assertEqual(mix_ci.active_run_for_project(self.conn, "brian")["uid"], "ci-brian-c-long")
+
+    def test_a_run_on_another_machine_does_not_block_this_one(self):
+        self._running("ci-brian-c-ops-1", 60)
+        self.conn.execute("UPDATE ci_runs SET runner_host = 'ops-cno-worker'")
+        self.assertIsNone(mix_ci.active_run_for_project(self.conn, "brian", host="homebase"))
+        self.assertIsNotNone(mix_ci.active_run_for_project(self.conn, "brian"))
+
     def test_other_project_unaffected(self):
         self._running("ci-brian-c-live", 60)
         self.assertIsNone(mix_ci.active_run_for_project(self.conn, "hugo"))
+
+
+class RunCheckouts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.conn = fresh_db(self.tmp)
+        self.addCleanup(self.conn.close)
+        add_project(self.conn, "x", stage="c")
+        self.src = self.tmp / "src"
+        (self.src / "Media").mkdir(parents=True)
+        (self.src / "Media/a.wav").write_bytes(b"RIFF")
+        (self.src / "x.cno").write_text("unmixed")
+        for args in (["init", "-q", "-b", "main"], ["add", "x.cno"], ["commit", "-q", "-m", "x"]):
+            self.git(*args)
+        self.git("clone", "-q", "--bare", ".", str(self.tmp / "x.git"))
+        self.git("remote", "add", "origin", str(self.tmp / "x.git"))
+        self.proj = {"slug": "x", "repo": str(self.tmp / "x.git"), "project_file": "x.cno", "local_dir": str(self.src)}
+        self.cache = self.tmp / "cache"
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.src), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True)
+
+    def prepare(self, uid=""):
+        path, _, _, why = mix_ci.prepare_isolated_project(self.proj, self.cache, uid)
+        self.assertIsNotNone(path, why)
+        return path
+
+    def test_no_run_resets_the_mix_of_another(self):
+        first = self.prepare("ci-x-c-1")
+        first.write_text("mixed by 1")
+        second = self.prepare("ci-x-c-2")
+        self.prepare()
+        self.assertEqual((first.read_text(), second.read_text()), ("mixed by 1", "unmixed"))
+        self.assertTrue((first.parent / "Media/a.wav").is_file())
+        self.assertEqual(mix_ci._locate_existing_isolated_project(self.proj, self.cache, "ci-x-c-1"), first)
+
+    def test_delivery_refuses_when_the_runs_own_mix_is_gone(self):
+        self.prepare()
+        self.conn.execute("INSERT INTO ci_runs (uid, project_slug, stage, status, started_at, updated_at) VALUES ('r', 'x', 'c', 'pass', '', '')")
+        with self.assertRaisesRegex(RuntimeError, "run stage c again"):
+            mix_ci.deliver_project_ci(self.conn, "x", run_uid="r", cache_root=self.cache, use_simq=False)
+
+    def test_prune_keeps_running_latest_and_the_newest_two(self):
+        for i, uid in enumerate(["run", "last", "old", "new1", "new2"]):
+            os.utime(self.prepare(uid).parent, (1000 + i, 1000 + i))
+        self.conn.execute("INSERT INTO ci_runs (uid, project_slug, stage, status, started_at, updated_at) VALUES ('run', 'x', 'c', 'running', '', '')")
+        self.conn.execute("UPDATE ci_projects SET last_run_uid = 'last' WHERE slug = 'x'")
+        self.assertEqual(mix_ci.prune_run_checkouts(self.conn, "x", self.cache), ["x@old"])
+        self.assertFalse((self.cache / "repos/x@old").exists())
+        self.assertTrue((self.src / "Media/a.wav").is_file())
+
+    def test_a_path_from_another_folder_is_sent_from_this_one(self):
+        found = {n: mix_ci._path_in_project(n, self.src) for n in
+                 ("/Users/me/Old Place/Media/a.wav", "./Media/a.wav", "/Users/me/elsewhere/b.wav")}
+        self.assertEqual(list(found.values()), ["Media/a.wav", "Media/a.wav", ""])
+
+
+class Queueing(unittest.TestCase):
+    """A stand-in simq that dies like an evicted one: before (or after) it starts the job."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.simq = self.tmp / "simq"
+
+    def run_with(self, script):
+        self.simq.write_text("#!/bin/bash\necho try >> \"$TRIES\"\n" + script)
+        self.simq.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k not in ("SIMQ", "SIMQ_JOB")} | {"TRIES": str(self.tmp / "tries")}
+        with mock.patch.object(mix_ci.shutil, "which", return_value=str(self.simq)):
+            r = mix_ci._run_cmd(["pwd", "-P"], env=env, use_simq=True, cwd=self.tmp)
+        return r, len((self.tmp / "tries").read_text().split())
+
+    START = 'while [ "$1" != -- ]; do shift; done; shift; '
+
+    def test_killed_in_line_is_queued_again_in_its_checkout(self):
+        r, tries = self.run_with('[ $(wc -l < "$TRIES") = 1 ] && kill -9 $$\n' + self.START + 'exec "$@"\n')
+        self.assertEqual((r.returncode, r.stdout.strip(), tries), (0, str(self.tmp.resolve()), 2))
+
+    def test_killed_after_starting_is_not_repeated(self):
+        r, tries = self.run_with(self.START + '"$@"; kill -9 $$\n')
+        self.assertEqual((r.returncode, tries), (-9, 1))
 
 
 class StageCRouting(unittest.TestCase):
@@ -341,8 +437,8 @@ class StageCRouting(unittest.TestCase):
     def test_stage_c_goes_to_ops_when_homebase_busy(self):
         self.assertEqual(self.plan(True), "ops-cno-worker")
 
-    def test_stage_c_stays_local_when_idle(self):
-        self.assertEqual(self.plan(False), "homebase")
+    def test_stage_c_prefers_ops_even_when_homebase_is_idle(self):
+        self.assertEqual(self.plan(False), "ops-cno-worker")
 
     def test_stage_c_gets_at_least_180_minutes(self):
         for phase in ("mix", "check", "deliver"):

@@ -822,6 +822,19 @@ with sandbox() as d:
     finally:
         reused.kill(); reused.wait(); zombie.wait()
 
+# a waiter kept from the queue lock is still polling, so the job that gets the lock must not evict it
+with sandbox() as d:
+    held = put(d, 1, state="waiting", hb=1)
+    os.utime(held, (time.time() - 3600, time.time() - 3600))
+    with simq.locked():
+        simq._waiting_entry = held
+        blocked = threading.Thread(target=lambda: simq._acquire_lock().close(), daemon=True)
+        blocked.start()
+        time.sleep(0.3)
+        check("a waiter blocked on the queue lock keeps its heartbeat", time.time() - held.stat().st_mtime < 5)
+    blocked.join(timeout=5)
+    simq._waiting_entry = None
+
 # end to end: heavy parallel burst on a "cloud" box with I/O-inflated load, a wedged lock holder and a ghost job
 with sandbox() as d:
     simq.JOBS.mkdir(parents=True)

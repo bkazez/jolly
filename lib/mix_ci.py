@@ -1410,11 +1410,49 @@ def _symlink_if_missing(src: Path, dst: Path) -> None:
         dst.symlink_to(src)
 
 
-def prepare_isolated_project(proj: dict[str, Any], cache_root: Path) -> tuple[Path | None, str, str, str]:
-    """Prepare a read-only / isolated clone of `origin/main` so active worker trees are never touched.
+def run_checkout_dir(cache_root: Path, slug: str, run_uid: str) -> Path:
+    """One run's own checkout; `@` ends the slug wherever a process line is searched for `repos/<slug>`."""
+    return cache_root / "repos" / f"{slug}@{run_uid}"
 
+
+@contextlib.contextmanager
+def _clone_lock(cache_root: Path, slug: str):
+    (cache_root / "repos").mkdir(parents=True, exist_ok=True)
+    with open(cache_root / "repos" / f".{slug}.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _remove_run_checkout(cache_root: Path, slug: str, checkout: Path) -> None:
+    subprocess.run(["git", "-C", str(cache_root / "repos" / slug), "worktree", "remove", "--force", str(checkout)],
+                   capture_output=True, timeout=60)
+    if checkout.exists():
+        shutil.rmtree(checkout, ignore_errors=True)
+
+
+def prune_run_checkouts(conn: sqlite3.Connection, slug: str, cache_root: Path, *, keep: int = 2) -> list[str]:
+    """Drop old runs' checkouts, never one still running nor the project's latest, which `board ci deliver` sends."""
+    kept = {str(r[0]) for r in conn.execute(
+        """SELECT uid FROM ci_runs WHERE project_slug = ? AND status = 'running'
+           UNION SELECT last_run_uid FROM ci_projects WHERE slug = ?""", (slug, slug))}
+    found = sorted((cache_root / "repos").glob(f"{slug}@*"), key=lambda p: p.stat().st_mtime, reverse=True)
+    pruned = [p for p in found[keep:] if p.name.partition("@")[2] not in kept]
+    for p in pruned:
+        _remove_run_checkout(cache_root, slug, p)
+    return [p.name for p in pruned]
+
+
+def prepare_isolated_project(proj: dict[str, Any], cache_root: Path, run_uid: str = "") -> tuple[Path | None, str, str, str]:
+    """Check out `origin/main` away from active worker trees; with RUN_UID, into that run's own checkout.
+
+    Anything that writes to the project passes RUN_UID: the clone without one is reset by every call.
     Returns (project_file_path, project_sha, media_sig, note).
     """
+    with _clone_lock(cache_root, proj["slug"]):
+        return _prepare_isolated_project(proj, cache_root, run_uid)
+
+
+def _prepare_isolated_project(proj: dict[str, Any], cache_root: Path, run_uid: str) -> tuple[Path | None, str, str, str]:
     slug = proj["slug"]
     repo = proj["repo"]
     proj_file = proj["project_file"]
@@ -1469,7 +1507,16 @@ def prepare_isolated_project(proj: dict[str, Any], cache_root: Path) -> tuple[Pa
         r_sha = subprocess.run(["git", "-C", str(work_dir), "rev-parse", "--short=12", "HEAD"],
                                capture_output=True, text=True, timeout=10)
         proj_sha = r_sha.stdout.strip()
+        if run_uid:
+            clone, work_dir = work_dir, run_checkout_dir(cache_root, slug, run_uid)
+            if not work_dir.exists():
+                r_wt = subprocess.run(["git", "-C", str(clone), "worktree", "add", "--detach", "--force", str(work_dir), "HEAD"],
+                                      capture_output=True, text=True, timeout=120)
+                if r_wt.returncode != 0:
+                    return (None, "", "no-media", f"git worktree add failed: {r_wt.stderr.strip()[-160:]}")
     elif local_dir and local_dir.is_dir():
+        if run_uid:
+            work_dir = run_checkout_dir(cache_root, slug, run_uid)
         work_dir.mkdir(parents=True, exist_ok=True)
         src_cno = local_dir / proj_file
         if src_cno.is_file():
@@ -1604,9 +1651,14 @@ def _stage_phase_timeout(stage: str, phase: str) -> int:
     return 600
 
 
+SIMQ_REQUEUES = 3
+
+
 def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 600,
              use_simq: bool = False, heavy: bool = True,
-             timing_out: dict[str, float] | None = None) -> subprocess.CompletedProcess:
+             timing_out: dict[str, float] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    """Run CMD, through simq when asked. CWD is the checkout it works in: simq runs one job per checkout,
+    so jobs for different projects started from one folder would wait for each other."""
     full_cmd = list(cmd)
     eff_env = env if env is not None else os.environ
     wall_timeout = timeout
@@ -1619,18 +1671,15 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
             # Pass active run-time timeout to simq so queue wait time never kills a valid job.
             simq_min = max(1, (timeout + 59) // 60)
             label = " ".join(cmd[:8])[:160]
-            if timing_out is not None:
-                fd, tmp_stamp = tempfile.mkstemp(prefix="board-ci-start-", suffix=".ts")
-                os.close(fd)
-                stamp_path = Path(tmp_stamp)
-                wrapper = (
-                    "import os, sys, time; "
-                    "open(sys.argv[1], 'w').write(f'{time.time():.6f}'); "
-                    "os.execvp(sys.argv[2], sys.argv[2:])"
-                )
-                inner_cmd = [sys.executable, "-c", wrapper, str(stamp_path), *full_cmd]
-            else:
-                inner_cmd = full_cmd
+            fd, tmp_stamp = tempfile.mkstemp(prefix="board-ci-start-", suffix=".ts")
+            os.close(fd)
+            stamp_path = Path(tmp_stamp)
+            wrapper = (
+                "import os, sys, time; "
+                "open(sys.argv[1], 'w').write(f'{time.time():.6f}'); "
+                "os.execvp(sys.argv[2], sys.argv[2:])"
+            )
+            inner_cmd = [sys.executable, "-c", wrapper, str(stamp_path), *full_cmd]
             full_cmd = [
                 simq, "run", "--label", label, "--timeout", str(simq_min),
                 *(["--priority", prio] if (prio := eff_env.get("BOARD_CI_PRIORITY", "")) else []),
@@ -1643,7 +1692,11 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
             wall_timeout = max(timeout * 4, 3600)
     t_enqueue = time.time()
     try:
-        res = subprocess.run(full_cmd, capture_output=True, text=True, env=eff_env, timeout=wall_timeout)
+        for _ in range(SIMQ_REQUEUES + 1):
+            res = subprocess.run(full_cmd, capture_output=True, text=True, env=eff_env, timeout=wall_timeout, cwd=cwd)
+            if res.returncode >= 0 or stamp_path is None or stamp_path.stat().st_size:
+                break
+            res.stderr = f"simq was killed (signal {-res.returncode}) before this job started\n{res.stderr}"
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
@@ -1726,9 +1779,11 @@ def dispatch_fix_for_run(
     return {"run_uid": run_uid, "order_id": order_id, "title": title, "failures": fail_ids, "already_dispatched": False}
 
 
-def _locate_existing_isolated_project(proj: dict[str, Any], cache_root: Path) -> Path | None:
-    """Locate the already-mixed project file inside the isolated CI cache checkout."""
-    work_dir = cache_root / "repos" / proj["slug"]
+def _locate_existing_isolated_project(proj: dict[str, Any], cache_root: Path, run_uid: str = "") -> Path | None:
+    """Locate the project file RUN_UID mixed, or without one the latest run's, else the plain clone's."""
+    work_dir = run_checkout_dir(cache_root, proj["slug"], run_uid or str(proj.get("last_run_uid") or ""))
+    if not run_uid and not work_dir.is_dir():
+        work_dir = cache_root / "repos" / proj["slug"]
     if not work_dir.is_dir():
         return None
     proj_file = proj.get("project_file") or ""
@@ -1869,11 +1924,10 @@ def deliver_project_ci(
         )
 
     croot = cache_root or default_cache_root()
-    pfile = proj_path or _locate_existing_isolated_project(proj, croot)
+    pfile = proj_path or _locate_existing_isolated_project(proj, croot, target_uid)
     if not pfile or not pfile.is_file():
-        pfile, _, _, prep_err = prepare_isolated_project(proj, croot)
-        if not pfile:
-            raise RuntimeError(f"cannot locate isolated project for delivery: {prep_err}")
+        # A fresh checkout would hold the project before this run mixed it.
+        raise RuntimeError(f"the mix run '{target_uid}' made is no longer on this machine; run stage c again")
 
     # `cno deliver` requires HEAD to match what renders; commit locally inside the
     # isolated CI cache clone only (never pushed, never touching user repos).
@@ -1900,7 +1954,7 @@ def deliver_project_ci(
 
     def run_cno(cmd: list[str]) -> subprocess.CompletedProcess:
         return _run_cmd(cmd, env=del_env, timeout=_stage_phase_timeout("c", "deliver"),
-                        use_simq=use_simq and not dry_run, heavy=True)
+                        use_simq=use_simq and not dry_run, heavy=True, cwd=work_dir)
 
     combined_parts: list[str] = []
     delivered_urls: list[str] = []
@@ -1998,15 +2052,39 @@ def deliver_project_ci(
 RUN_STALE_S = {"a": 2 * 3600, "b": 3 * 3600, "c": 8 * 3600}
 
 
+@contextlib.contextmanager
+def _run_heartbeat(conn: sqlite3.Connection, run_uid: str, every_s: float = 300.0):
+    """Keep a running row's `updated_at` fresh, so a run longer than RUN_STALE_S is not taken for dead."""
+    db = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+    done = threading.Event()
+
+    def beat() -> None:
+        while not done.wait(every_s):
+            with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(db, timeout=30)) as c:
+                c.execute("UPDATE ci_runs SET updated_at = ? WHERE uid = ? AND status = 'running'", (now_utc(), run_uid))
+                c.commit()
+    t = threading.Thread(target=beat, daemon=True)
+    if db:
+        t.start()
+    try:
+        yield
+    finally:
+        done.set()
+        if db:
+            t.join()
+
+
 def active_run_for_project(conn: sqlite3.Connection, slug: str, *, stale_s: float | None = None,
-                           exclude_uid: str = "") -> dict[str, Any] | None:
-    """Newest still-fresh `running` ci_runs row for a project (one live run per slug, #309)."""
+                           exclude_uid: str = "", host: str = "") -> dict[str, Any] | None:
+    """Newest still-fresh `running` ci_runs row for a project, on HOST when given."""
     rows = conn.execute(
         "SELECT * FROM ci_runs WHERE project_slug = ? AND status = 'running' ORDER BY started_at DESC", (slug,),
     ).fetchall()
     now = time.time()
     for r in rows:
         if exclude_uid and r["uid"] == exclude_uid:
+            continue
+        if host and r["runner_host"] and r["runner_host"] != host:
             continue
         limit = stale_s if stale_s is not None else RUN_STALE_S.get(str(r["stage"] or "a"), 2 * 3600)
         ts = _parse_iso_utc(str(r["updated_at"] or r["started_at"] or "")) or _parse_iso_utc(str(r["started_at"] or ""))
@@ -2152,10 +2230,9 @@ def run_project_ci(
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
 
-    # One live run per project: a second concurrent run (e.g. two Stage c runs queued on a busy
-    # homebase) would only fight the first for simq and media (#309).
+    # One live run per project and machine: a second would only fight the first for simq and media.
     if not dry_run:
-        live = active_run_for_project(conn, slug)
+        live = active_run_for_project(conn, slug, host=host)
         if live is not None:
             live["deduped"] = True
             live["dedupe_reason"] = f"run {live['uid']} ({live['stage']}) already running for '{slug}'"
@@ -2176,12 +2253,13 @@ def run_project_ci(
     conn.commit()
 
     try:
-        return _execute_project_ci_body(
-            conn, proj, slug, eff_stage, run_uid, ts_start, cdir, croot, cno_sha, cno_build,
-            sep_sha, seq, region, from_s, to_s, skip_mix=skip_mix, deliver=deliver,
-            dry_run=dry_run, auto_fix=auto_fix, use_simq=use_simq, cno_bin=cno_bin,
-            share_fn=share_fn, order_fn=order_fn,
-        )
+        with _run_heartbeat(conn, run_uid):
+            return _execute_project_ci_body(
+                conn, proj, slug, eff_stage, run_uid, ts_start, cdir, croot, cno_sha, cno_build,
+                sep_sha, seq, region, from_s, to_s, skip_mix=skip_mix, deliver=deliver,
+                dry_run=dry_run, auto_fix=auto_fix, use_simq=use_simq, cno_bin=cno_bin,
+                share_fn=share_fn, order_fn=order_fn,
+            )
     except Exception as exc:
         ts_err = now_utc()
         err_detail = f"{type(exc).__name__}: {exc}"[-600:]
@@ -2232,7 +2310,9 @@ def _execute_project_ci_body(
     order_fn: Callable[..., dict[str, Any]] | None,
 ) -> dict[str, Any]:
     # Prepare isolated project clone from origin/main
-    proj_path, proj_sha, media_sig, prep_err = prepare_isolated_project(proj, croot)
+    proj_path, proj_sha, media_sig, prep_err = prepare_isolated_project(proj, croot, run_uid)
+    with contextlib.suppress(Exception):
+        prune_run_checkouts(conn, slug, croot)
     if not proj_path:
         ts_end = now_utc()
         conn.execute(
@@ -2330,7 +2410,7 @@ def _execute_project_ci_body(
                     mix_cmd += ["--profile-json", str(mix_prof_path)]
                 t_mix = time.monotonic()
                 mix_timing: dict[str, float] = {}
-                r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing)
+                r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing, cwd=proj_path.parent)
                 mw = round(time.monotonic() - t_mix, 3)
                 mwait = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
                 mrun = round(float(mix_timing.get("run_s", mw)), 3)
@@ -2370,7 +2450,7 @@ def _execute_project_ci_body(
                 check_cmd += ["--no-render"]
             t_chk = time.monotonic()
             chk_timing: dict[str, float] = {}
-            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), use_simq=use_simq and has_media, heavy=False, timing_out=chk_timing)
+            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), use_simq=use_simq and has_media, heavy=False, timing_out=chk_timing, cwd=proj_path.parent)
             cw = round(time.monotonic() - t_chk, 3)
             cwait = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
             crun = round(float(chk_timing.get("run_s", cw)), 3)
@@ -2438,7 +2518,7 @@ def _execute_project_ci_body(
                 mix_cmd += ["--dump-stems", str(stems_tmp_dir)]
             t_mix = time.monotonic()
             mix_timing: dict[str, float] = {}
-            r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing)
+            r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing, cwd=proj_path.parent)
             mix_wall_s = round(time.monotonic() - t_mix, 3)
             mix_wait_s = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
             mix_run_s = round(float(mix_timing.get("run_s", mix_wall_s)), 3)
@@ -2467,7 +2547,7 @@ def _execute_project_ci_body(
             rend_cmd += ["--out", str(render_wav_path)]
             t_rend = time.monotonic()
             rend_timing: dict[str, float] = {}
-            r_rend = _run_cmd(rend_cmd, env=run_env, timeout=300, use_simq=use_simq, heavy=False, timing_out=rend_timing)
+            r_rend = _run_cmd(rend_cmd, env=run_env, timeout=300, use_simq=use_simq, heavy=False, timing_out=rend_timing, cwd=proj_path.parent)
             rend_wall_s = round(time.monotonic() - t_rend, 3)
             rend_wait_s = round(float(rend_timing.get("queue_wait_s", 0.0)), 3)
             rend_run_s = round(float(rend_timing.get("run_s", rend_wall_s)), 3)
@@ -2517,7 +2597,7 @@ def _execute_project_ci_body(
             # When --wav is already rendered, cno check reads the WAV directly (~1s) — no extra simq queue trip needed.
             t_chk = time.monotonic()
             chk_timing: dict[str, float] = {}
-            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing)
+            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing, cwd=proj_path.parent)
             chk_wall_s = round(time.monotonic() - t_chk, 3)
             chk_wait_s = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
             chk_run_s = round(float(chk_timing.get("run_s", chk_wall_s)), 3)
@@ -5809,8 +5889,18 @@ def _extract_check_json(text: str) -> dict[str, Any]:
     return best
 
 
+def _path_in_project(named: str, project_dir: Path) -> str:
+    """NAMED as a path inside PROJECT_DIR, or "". An absolute path from another folder keeps its longest tail
+    that exists here, the rule cno itself opens it by (`relocate_beside`)."""
+    named = named.replace("\\", "/")
+    if not named.startswith(("/", "~")):
+        return named.removeprefix("./")
+    parts = [p for p in named.split("/") if p]
+    return next((tail for i in range(len(parts)) if (project_dir / (tail := "/".join(parts[i:]))).exists()), "")
+
+
 def _region_media_files(proj_path: Path | None, seq: str, region: str) -> list[str]:
-    """Query the local .cno SQLite DB for relative Media/ asset paths needed by (seq, region)."""
+    """Query the local .cno SQLite DB for the asset paths, relative to the project, that (seq, region) needs."""
     if not proj_path or not proj_path.is_file():
         return []
     files: set[str] = set()
@@ -5857,8 +5947,8 @@ def _region_media_files(proj_path: Path | None, seq: str, region: str) -> list[s
                         (seq_id,),
                     ).fetchall()
                 for src, ref_seq, ref_reg in rows:
-                    if src and not str(src).startswith(("/", "~")):
-                        files.add(str(src).replace("\\", "/").lstrip("./"))
+                    if src and (inside := _path_in_project(str(src), proj_path.parent)):
+                        files.add(inside)
                     if ref_seq:
                         queue.append((str(ref_seq), str(ref_reg or ""), None))
                 # Follow embedded sequences (`embed` table) and `through` sequences preserving region bounds.
@@ -5879,8 +5969,9 @@ def _region_media_files(proj_path: Path | None, seq: str, region: str) -> list[s
                     (seq_id,),
                 ).fetchall():
                     tval = str(txt or "").strip()
-                    if tval and not tval.startswith(("/", "~")) and tval.lower().endswith((".wav", ".aif", ".aiff", ".flac", ".caf")):
-                        files.add(tval.replace("\\", "/").lstrip("./"))
+                    if tval.lower().endswith((".wav", ".aif", ".aiff", ".flac", ".caf")) \
+                            and (inside := _path_in_project(tval, proj_path.parent)):
+                        files.add(inside)
         finally:
             conn.close()
     except Exception:
@@ -6066,11 +6157,14 @@ def _deliver_ops_mix(
     """Put the project ops mixed into the isolated clone and deliver it; a failure is recorded on the run."""
     try:
         mixed = Path(str(ext.get("mixed_project_path") or ""))
-        clone = _locate_existing_isolated_project(proj, cache_root)
-        if clone is None:
-            clone, _, _, _ = prepare_isolated_project(proj, cache_root)
-        if not mixed.is_file() or clone is None:
+        if not mixed.is_file():
             raise RuntimeError("ops returned no mixed project, so there is nothing new to deliver")
+        if proj.get("repo") or proj.get("local_dir"):
+            clone, _, _, why = prepare_isolated_project(proj, cache_root, rec["uid"])
+        else:
+            clone, why = _locate_existing_isolated_project(proj, cache_root), "no clone"
+        if clone is None:
+            raise RuntimeError(f"no checkout to deliver the ops mix from: {why}")
         with contextlib.closing(sqlite3.connect(f"file:{mixed}?mode=ro", uri=True)) as c:
             if c.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise RuntimeError("the mixed project from ops is damaged")
@@ -6356,15 +6450,16 @@ def run_ci_parallel(
                     )
                     cl.commit()
                 try:
-                    ext = (
-                        ops_exec_fn(proj, eff_stage, cno_info=cno_info, cache_root=croot)
-                        if ops_exec_fn is not None
-                        else _run_project_on_ops(
-                            proj, eff_stage, cno_info=cno_info, cache_root=croot, cloud_slug=c_slug,
-                            ops_cno_sha=str(runner.get("cno_sha") or ""),
-                            ops_cno_build=str(runner.get("cno_build") or ""),
+                    with contextlib.closing(conn_factory()) as ch, _run_heartbeat(ch, live_uid):
+                        ext = (
+                            ops_exec_fn(proj, eff_stage, cno_info=cno_info, cache_root=croot)
+                            if ops_exec_fn is not None
+                            else _run_project_on_ops(
+                                proj, eff_stage, cno_info=cno_info, cache_root=croot, cloud_slug=c_slug,
+                                ops_cno_sha=str(runner.get("cno_sha") or ""),
+                                ops_cno_build=str(runner.get("cno_build") or ""),
+                            )
                         )
-                    )
                 finally:
                     with contextlib.closing(conn_factory()) as cl:
                         cl.execute("DELETE FROM ci_runs WHERE uid = ?", (live_uid,))

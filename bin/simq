@@ -313,6 +313,16 @@ def _read_holder():
         return 0, 0.0
 
 
+_waiting_entry = None  # queue file of the job this simq is waiting to start
+
+
+def _heartbeat():
+    """Proves this simq is still polling, also while it waits for a contended queue lock."""
+    if _waiting_entry is not None:
+        with contextlib.suppress(OSError):
+            os.utime(_waiting_entry)
+
+
 def _acquire_lock():
     """Takes the queue lock, self-healing a stale one: a holder that kept it past LOCK_STALE_SEC
     (a stopped or wedged simq) is killed, and a lock nobody we can kill still holds is replaced
@@ -327,6 +337,7 @@ def _acquire_lock():
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             f.close()
+            _heartbeat()
             hpid, hat = _read_holder()
             now = time.time()
             holder_key = (hpid, hat) if hpid and hat else None
@@ -2373,6 +2384,7 @@ def run(argv):
     cmd = ["nice", "-n", nice_level, *argv] if kind == "heavy" and argv[0] != "nice" else argv
     while True:
         wait_for_slot(job, path, finish, wait_limit)
+        globals()["_waiting_entry"] = None
         if kind == "sim":
             reap()  # a killed job's simulators, before this one can start using them
         code = run_in_slot(job, path, cmd, timeout, run_limit)
@@ -2392,6 +2404,8 @@ def run(argv):
 def wait_for_slot(job, path, finish, wait_limit):
     """Waits until JOB is first in line with a slot free; a high-priority job with
     no slot free asks the normal job that started last to step aside."""
+    global _waiting_entry
+    _waiting_entry = path
     said = None
     warned = False
     while True:
@@ -2475,8 +2489,7 @@ def wait_for_slot(job, path, finish, wait_limit):
                 os.execv(sys.executable, [sys.executable, str(_SCRIPT_PATH), *sys.argv[1:]])
             except OSError:
                 os.environ.pop("SIMQ_RESUME_ID", None)
-        with contextlib.suppress(OSError):
-            os.utime(path)  # heartbeat: proves this simq is still polling
+        _heartbeat()
         time.sleep(POLL)
 
 
