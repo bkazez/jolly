@@ -81,6 +81,8 @@ page ltcard cards
 "$root/bin/board" post -b hall --from cy "@ann ours to settle" >/dev/null
 page rooms
 page swipe
+webkit_check swipe 390x844 webkit-tabs.js
+webkit_check swipe 1280x800 webkit-tabs.js
 for room in alps brook cedar delta ember fjord; do "$root/bin/board" post -b "$room" --from cy "hello" >/dev/null; done
 if want webkit && [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
   swift "$root/test/page/webkit-rooms.swift" "http://127.0.0.1:$port/" || failed+=(webkit)

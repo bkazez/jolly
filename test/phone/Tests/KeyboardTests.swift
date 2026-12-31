@@ -42,7 +42,7 @@ final class KeyboardTests: XCTestCase {
     sleep(2)
   }
 
-  func testASwipeOpensTheRoomBeside() {
+  func testASwipeOpensTheTabBeside() {
     let first = "the first room", other = "the other room"
     func shows(_ text: String) -> Bool {
       safari.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch.exists
@@ -50,10 +50,10 @@ final class KeyboardTests: XCTestCase {
     XCTAssert(shows(first) && shows(other), "it did not open on @ben, which holds what is addressed to Ben in every room")
     let typing = safari.keyboards.firstMatch.exists
     drag((0.2, 0.4), (0.8, 0.42))
-    XCTAssert(shows(first), "a swipe past the first room left it")
+    XCTAssert(shows(first), "a swipe past the first tab left it")
     drag((0.8, 0.4), (0.2, 0.42))
     print("PHONE swiped left: first \(shows(first)), beside \(shows(other)); keyboard before \(typing), after \(safari.keyboards.firstMatch.exists)")
-    XCTAssert(shows(other) && !shows(first), "a swipe left did not open the next room")
+    XCTAssert(shows(other) && !shows(first), "a swipe left did not go from @ to the last room")
     XCTAssertEqual(safari.keyboards.firstMatch.exists, typing, "a swipe opened or closed the keyboard")
     drag((0.5, 0.3), (0.55, 0.6))
     XCTAssert(shows(other), "a pull down changed the room")

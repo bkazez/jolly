@@ -53,6 +53,16 @@ let web = WKWebView(frame: frame)
 web.navigationDelegate = runner
 let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
 window.contentView = web
+// WebKit stops animation frames and slows timers in a window that is not on screen: show it, too faint to see and deaf to clicks.
+window.alphaValue = 0.01
+window.ignoresMouseEvents = true
+window.level = .screenSaver
+let occlusion = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
+if web.responds(to: occlusion) {
+    typealias Set = @convention(c) (AnyObject, Selector, Bool) -> Void
+    unsafeBitCast(web.method(for: occlusion), to: Set.self)(web, occlusion, false)
+}
+window.orderFrontRegardless()
 web.load(URLRequest(url: url))
 DispatchQueue.main.asyncAfter(deadline: .now() + 60) { runner.fail("timed out after 60 s") }
 app.run()

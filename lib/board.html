@@ -359,6 +359,7 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
   opacity: 1;
 }
 .chat {
+  overflow-x: clip;  /* a tab sliding in or out never widens the page */
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -774,9 +775,9 @@ h1 {
   padding: 0 12px;
 }
 /* Up and down is the browser's; across is ours, except inside something that scrolls across itself or when zoomed. */
-.stream { touch-action: pan-y pinch-zoom; overflow-x: hidden; }
-.stream.zoomed { touch-action: auto; }
-.stream.next-room { position: fixed; overflow: hidden; background: var(--bg); }
+.stream, .active-view, .ci-view { touch-action: pan-y pinch-zoom; overflow-x: hidden; }
+.zoomed :is(.stream, .active-view, .ci-view) { touch-action: auto; }
+.next-tab { position: fixed; overflow: hidden; background: var(--bg); }
 .msgs {
   list-style: none;
   margin: 0;
@@ -4205,6 +4206,7 @@ const state = {
   focusOrder: '',
   side: 'ci',
   room: LIVE ? sessionStorage.getItem('room') || '' : '',
+  lastRoom: '',
   worker: '',
   workerHost: '',
   workerReturn: 'active',
@@ -8931,6 +8933,7 @@ function render(scrollToBottom = false) {
   if (!state.room || !rooms.some((r) => r.name === state.room)) {
     state.room = rooms[0].name;
   }
+  if (state.room !== FOR_YOU) state.lastRoom = state.room;
   const isSplit = WIDE_2_MQ.matches;
   const viewingOutput = Boolean(state.worker || state.job);
   if ((isSplit || state.view === 'room') && !viewingOutput) {
@@ -9322,52 +9325,123 @@ function openRoom(name, { type = true, push = true } = {}) {
 }
 
 let dropSwipe = () => {};
-// A swipe across the chat goes to the room beside it in the row, which follows the finger in.
+// A swipe across, by finger or trackpad, goes to the tab beside this one (@, #, Jobs, CI), which follows the finger in.
+// Where two panes stand side by side, each one swipes between its own two tabs.
 {
-  const stream = $('stream');
+  const workspace = $('workspace');
+  const TABS = ['ben', 'room', 'active', 'ci'];
+  const PANE = { ben: 'chat-pane', room: 'chat-pane', active: 'active-pane', ci: 'ci-pane' };
   let swipe = null;
   let pinchUntil = 0;
   const PINCH_COOLDOWN_MS = 450;
   const isZoomed = () => (window.visualViewport?.scale || 1) > 1.02;
   const markPinch = () => { pinchUntil = Math.max(pinchUntil, Date.now() + PINCH_COOLDOWN_MS); };
-  const scrollsAcross = (el) => {
-    for (let n = el && el.nodeType === 1 ? el : el?.parentElement; n && n !== stream; n = n.parentElement) {
-      if (n.matches('input, textarea, select, video, audio, .mix-bar')
+  const blocked = () => isZoomed() || Date.now() < pinchUntil;
+  const roomOf = (tab) => {
+    if (tab === 'ben') return FOR_YOU;
+    const rooms = getRooms(activePosts()).slice(1);
+    return (rooms.find((r) => r.name === state.lastRoom) || rooms[0])?.name || '';
+  };
+  const openTab = (tab) => {
+    if (tab === 'active') openActive();
+    else if (tab === 'ci') openCi();
+    else openRoom(roomOf(tab), { type: false });
+  };
+  const scrollsAcross = (el, end) => {
+    for (let n = el; n && n !== end; n = n.parentElement) {
+      if (n.matches('input, textarea, select, video, audio, .mix-bar, [data-ag-plot], [data-drag-handle]')
         || (n.scrollWidth > n.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(n).overflowX))) return true;
     }
     return false;
   };
-  const beside = (step) => {
-    const rooms = getRooms(activePosts()), at = rooms.findIndex((r) => r.name === state.room);
-    return at < 0 ? '' : rooms[at + step]?.name || '';
+  // What a swipe starting on this element would move, or null where the drag belongs to something else.
+  const startAt = (target) => {
+    const el = target?.nodeType === 1 ? target : target?.parentElement;
+    const view = el?.closest('.stream, .active-view, .ci-view');
+    if (!view || state.query || scrollsAcross(el, view)) return null;
+    const tab = view.id === 'ci-view' ? 'ci' : (view.id === 'active-view' ? 'active' : (state.room === FOR_YOU ? 'ben' : 'room'));
+    const side = TABS.indexOf(tab) < 2 ? 0 : 2;
+    const tabs = WIDE_2_MQ.matches ? TABS.slice(side, side + 2) : TABS;
+    const beside = (step) => {
+      const to = tabs[tabs.indexOf(tab) + step] || '';
+      return to === 'room' && !roomOf(to) ? '' : to;
+    };
+    return { tab, view, beside, from: view, step: 0, to: '', next: null, across: false, scrollTop: view.scrollTop, width: view.clientWidth };
   };
   const place = (x, ease) => {
-    for (const [el, from] of [[stream, 0], [swipe.next, swipe.step * swipe.width]]) {
+    for (const [el, at] of [[swipe.from, x], [swipe.next, swipe.step * swipe.width + x]]) {
       if (!el) continue;
-      el.style.transition = ease ? 'transform .22s cubic-bezier(.2, .8, .3, 1)' : 'none';
-      el.style.transform = `translateX(${from + x}px)`;
+      const how = '.22s cubic-bezier(.2, .8, .3, 1)';
+      el.style.transition = ease ? `transform ${how}, clip-path ${how}` : 'none';
+      el.style.transform = `translateX(${at}px)`;
+      // Each stays inside its own pane, so nothing slides over the pane next to it.
+      el.style.clipPath = `inset(0 ${Math.max(0, at)}px 0 ${Math.max(0, -at)}px)`;
     }
   };
+  const clearFrom = () => { for (const k of ['transition', 'transform', 'clipPath']) swipe.from.style[k] = ''; };
+  const fillRoom = (list, tab) => { list.innerHTML = roomMessages(activePosts(), roomOf(tab), '', 20).join('') || NO_MESSAGES; };
   const showNext = (step) => {
     swipe.next?.remove();
-    Object.assign(swipe, { step, room: beside(step), next: null });
-    if (!swipe.room) return;
-    const box = stream.getBoundingClientRect(), next = swipe.next = document.createElement('div');
-    next.className = 'stream next-room';
+    clearFrom();
+    Object.assign(swipe, { step, to: swipe.beside(step), next: null, from: swipe.view });
+    if (!swipe.to) return;
+    const samePane = PANE[swipe.to] === PANE[swipe.tab];
+    if (!samePane) swipe.from = $(PANE[swipe.tab]);
+    const box = swipe.from.getBoundingClientRect();
+    let next;
+    if (samePane) {
+      next = document.createElement('div');
+      next.className = 'stream';
+      next.innerHTML = '<ul class="msgs"></ul>';
+      fillRoom(next.firstChild, swipe.to);
+    } else {
+      next = $(PANE[swipe.to]).cloneNode(true);
+      next.hidden = false;
+      const view = next.querySelector('.stream, .active-view, .ci-view');
+      view.hidden = false;
+      if (swipe.to === 'ben' || swipe.to === 'room') {
+        fillRoom(view.querySelector('.msgs'), swipe.to);
+        if (LIVE) next.querySelector('.compose-bar').hidden = false;
+      }
+    }
+    next.classList.add('next-tab');
+    next.inert = true;
     next.style.cssText = `left:${box.left}px;top:${box.top}px;width:${box.width}px;height:${box.height}px`;
-    next.innerHTML = `<ul class="msgs">${roomMessages(activePosts(), swipe.room, '', 20).join('') || NO_MESSAGES}</ul>`;
-    stream.after(next);
-    next.scrollTop = next.scrollHeight;
+    swipe.width = box.width;
+    swipe.next = next;
+    // After the real one, so a lookup by id still finds the real one.
+    (samePane ? swipe.from : workspace.lastElementChild).after(next);
+    const list = next.matches('.stream') ? next : next.querySelector('.stream');
+    if (list) list.scrollTop = list.scrollHeight;
   };
   const drop = () => {
-    swipe?.next?.remove();
-    stream.style.transition = stream.style.transform = '';
+    if (!swipe) return;
+    swipe.next?.remove();
+    clearFrom();
     swipe = null;
   };
   dropSwipe = drop;
+  const move = (dx) => {
+    const step = dx < 0 ? 1 : -1;
+    if (step !== swipe.step) showNext(step);
+    place(swipe.to ? dx : dx / 4);
+  };
+  const settle = (go) => {
+    const at = swipe, { to } = swipe;
+    at.leaving = true;
+    place(go ? -at.step * at.width : 0, true);
+    setTimeout(() => {
+      if (swipe !== at) return;
+      if (!go) return drop();
+      openTab(to);
+      // The tab that slid in covers the pane until the pane shows it too.
+      clearFrom();
+      requestAnimationFrame(() => requestAnimationFrame(() => { if (swipe === at) drop(); }));
+    }, 230);
+  };
   const syncZoom = () => {
     const zoomed = isZoomed();
-    stream.classList.toggle('zoomed', zoomed);
+    workspace.classList.toggle('zoomed', zoomed);
     if (zoomed && swipe && !swipe.leaving) drop();
   };
   syncZoom();
@@ -9384,57 +9458,85 @@ let dropSwipe = () => {};
   for (const on of ['gesturestart', 'gesturechange']) {
     document.addEventListener(on, abortPinch, { passive: true });
   }
-  stream.addEventListener('touchstart', (e) => {
+  workspace.addEventListener('touchstart', (e) => {
     if (e.touches.length > 1) { abortPinch(); return; }
     if (swipe) { if (!swipe.leaving) drop(); return; }
     syncZoom();
-    if (state.view !== 'room' || isZoomed() || Date.now() < pinchUntil) return;
+    if (blocked()) return;
     const t = e.touches[0], { clientX: x, clientY: y } = t;
     // The screen's own edges are the browser's way back.
-    if (x < 20 || x > innerWidth - 20 || scrollsAcross(e.target)) return;
-    swipe = { id: t.identifier, x, y, width: stream.clientWidth, scrollTop: stream.scrollTop, step: 0, across: false, trail: [] };
+    if (x < 20 || x > innerWidth - 20) return;
+    const at = startAt(e.target);
+    if (at) swipe = Object.assign(at, { id: t.identifier, x, y, trail: [] });
   }, { passive: true });
-  stream.addEventListener('touchmove', (e) => {
-    if (!swipe || swipe.leaving) return;
+  workspace.addEventListener('touchmove', (e) => {
+    if (!swipe || swipe.leaving || swipe.wheel) return;
     if (e.touches.length > 1) { abortPinch(); return; }
-    if (isZoomed() || Date.now() < pinchUntil || !e.touches.length || e.touches[0].identifier !== swipe.id) { drop(); return; }
+    if (blocked() || !e.touches.length || e.touches[0].identifier !== swipe.id) { drop(); return; }
     const dx = e.touches[0].clientX - swipe.x, dy = e.touches[0].clientY - swipe.y;
     if (!swipe.across) {
-      if (Math.abs(dy) > 14 || Math.abs(stream.scrollTop - swipe.scrollTop) > 4) { swipe = null; return; }
+      if (Math.abs(dy) > 14 || Math.abs(swipe.view.scrollTop - swipe.scrollTop) > 4) { swipe = null; return; }
       if (Math.abs(dx) < 24) return;
       if (Math.abs(dx) < Math.abs(dy) * 2.2) { swipe = null; return; }
       swipe.across = true;
     }
     if (e.cancelable) e.preventDefault();
-    const step = dx < 0 ? 1 : -1;
-    if (step !== swipe.step) showNext(step);
     swipe.trail = [...swipe.trail, [e.timeStamp, dx]].slice(-5);
-    place(swipe.room ? dx : dx / 4);
+    move(dx);
   }, { passive: false });
   const end = (cancelled) => {
-    if (!swipe || swipe.leaving) return;
+    if (!swipe || swipe.leaving || swipe.wheel) return;
     if (!swipe.across || !swipe.trail.length) { drop(); return; }
     const [[t0, x0], [t1, x1]] = [swipe.trail[0], swipe.trail.at(-1)];
     const toward = -swipe.step * x1, speed = -swipe.step * (x1 - x0) / Math.max(1, t1 - t0);
     const minFlick = Math.max(64, swipe.width * 0.22);
-    const go = !cancelled && !isZoomed() && Date.now() >= pinchUntil && swipe.room
-      && ((toward > swipe.width * 0.42 && speed > -0.1) || (toward > minFlick && speed > 0.45));
-    swipe.leaving = true;
-    place(go ? -swipe.step * swipe.width : 0, true);
-    const { room } = swipe;
-    setTimeout(() => {
-      if (!go) return drop();
-      openRoom(room, { type: false });
-      // The room that slid in covers the chat until the chat shows it too, scrolled to its end.
-      stream.style.transition = stream.style.transform = '';
-      requestAnimationFrame(() => requestAnimationFrame(drop));
-    }, 230);
+    settle(!!(!cancelled && !blocked() && swipe.to
+      && ((toward > swipe.width * 0.42 && speed > -0.1) || (toward > minFlick && speed > 0.45))));
   };
-  stream.addEventListener('touchend', (e) => {
+  workspace.addEventListener('touchend', (e) => {
     if (e.touches && e.touches.length > 0) { abortPinch(); return; }
     end(false);
   });
-  stream.addEventListener('touchcancel', () => end(true));
+  workspace.addEventListener('touchcancel', () => end(true));
+
+  // A trackpad sends wheel events, and keeps sending them as the push dies away after the fingers lift. One push moves
+  // one tab: the rest of it is swallowed until it stops, or until it speeds up again, which only fingers can do.
+  const WHEEL_QUIET_MS = 120, WHEEL_COMMIT = 140;
+  let wheel = null, wheelQuiet = 0;
+  workspace.addEventListener('wheel', (e) => {
+    if (e.ctrlKey || e.deltaMode !== 0) return;
+    const size = Math.abs(e.deltaX), across = size > Math.abs(e.deltaY);
+    if (wheel?.done && across && size > 12 && size > wheel.size * 1.8 && e.timeStamp - wheel.done > 300) wheel = null;
+    if (!wheel) {
+      const at = blocked() || swipe ? null : startAt(e.target);
+      wheel = { at, x: 0, y: 0, size, done: at ? 0 : e.timeStamp, yields: !at };
+    }
+    wheel.size = size;
+    clearTimeout(wheelQuiet);
+    wheelQuiet = setTimeout(() => {
+      wheel = null;
+      if (swipe?.wheel && !swipe.leaving) settle(false);
+    }, WHEEL_QUIET_MS);
+    if (wheel.yields) return;
+    if (wheel.done) { if (across) e.preventDefault(); return; }
+    wheel.x -= e.deltaX;
+    wheel.y += Math.abs(e.deltaY);
+    if (!swipe) {
+      // With no tab that way, the push stays the browser's own way back or forward.
+      if (Math.abs(wheel.x) + wheel.y >= 10 && Math.abs(wheel.x) < wheel.y * 2.2) { wheel.yields = true; return; }
+      if (!wheel.at.beside(wheel.x < 0 ? 1 : -1)) return;
+      if (across) e.preventDefault();
+      if (Math.abs(wheel.x) < 10) return;
+      swipe = Object.assign(wheel.at, { wheel: true });
+    }
+    if (!swipe.wheel || swipe.leaving) return;
+    e.preventDefault();
+    move(wheel.x);
+    if (swipe.to && Math.abs(wheel.x) >= Math.min(WHEEL_COMMIT, swipe.width * 0.3)) {
+      wheel.done = e.timeStamp;
+      settle(true);
+    }
+  }, { passive: false });
 }
 
 document.addEventListener('click', async (e) => {

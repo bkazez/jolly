@@ -1,6 +1,8 @@
-// Mobile room-swipe must stay out of the way of pinch-zoom, zoomed panning, diagonal scroll, jitter, and scrollable media,
-// while still switching rooms cleanly on a deliberate unzoomed single-finger swipe.
+// The swipe between tabs (@, #, Jobs, CI) must stay out of the way of pinch-zoom, zoomed panning, diagonal scroll, jitter,
+// and scrollable media, while still switching cleanly on a deliberate unzoomed single-finger swipe.
 const puppeteer = require('puppeteer');
+const fs = require('fs');
+const path = require('path');
 const base = process.argv[2];
 let failed = 0;
 const check = (what, ok, detail) => {
@@ -49,7 +51,7 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
         target.dispatchEvent(ev);
         return {
           defaultPrevented: ev.defaultPrevented,
-          hasNext: !!document.querySelector('.stream.next-room'),
+          hasNext: !!document.querySelector('.next-tab'),
           room: state.room,
         };
       };
@@ -76,7 +78,7 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
         if (r.hasNext) sawNext = true;
       }
       await pause(350);
-      await page.waitForFunction(() => !document.querySelector('.stream.next-room'), { timeout: 2000 }).catch(() => {});
+      await page.waitForFunction(() => !document.querySelector('.next-tab'), { timeout: 2000 }).catch(() => {});
       return { prevented, sawNext, room: await curRoom() };
     };
 
@@ -114,11 +116,11 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
       window.__touch(s, 'touchstart', [{ id: 1, x: 320, y: 320 }]);
       window.__touch(s, 'touchmove', [{ id: 1, x: 265, y: 320 }]);
     });
-    const engagedBeforeZoom = await page.evaluate(() => !!document.querySelector('.stream.next-room'));
+    const engagedBeforeZoom = await page.evaluate(() => !!document.querySelector('.next-tab'));
     await page.evaluate(() => window.__setZoom(1.6));
     const afterMidZoom = await page.evaluate(() => {
       const s = document.querySelector('#stream');
-      const hasNextAfterResize = !!document.querySelector('.stream.next-room');
+      const hasNextAfterResize = !!document.querySelector('.next-tab');
       const mv = window.__touch(s, 'touchmove', [{ id: 1, x: 70, y: 320 }]);
       const end = window.__touch(s, 'touchend', [], [{ id: 1, x: 70, y: 320 }]);
       return { hasNextAfterResize, mv, end };
@@ -240,6 +242,18 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
     ]);
     check('deliberate unzoomed single-finger swipe right switches back to the previous room',
       swipeRight.room === startRoom && swipeRight.sawNext, { startRoom, adjacentRoom, swipeRight });
+
+    // The walk through all four tabs, by finger and trackpad, on a phone and with two panes side by side.
+    const tabs = fs.readFileSync(path.join(__dirname, 'webkit-tabs.js'), 'utf8');
+    for (const viewport of [{ width: 390, height: 844, hasTouch: true, isMobile: true }, { width: 1280, height: 800 }]) {
+      const p = await browser.newPage();
+      p.on('pageerror', (e) => check('no script error', false, e.message));
+      await p.setViewport(viewport);
+      await p.goto(base, { waitUntil: 'load' });
+      for (const [what, ok, detail] of await p.evaluate(`(async () => {${tabs}\n})()`)) check(what, ok, detail);
+      await p.close();
+    }
+    await page.bringToFront();
 
     // 8. Portrait <-> Landscape rotation stability (#5212): no text-size inflation, no stale portrait --screen-height,
     // phone layout stays active in landscape (844x390), and pinch-zoom remains enabled after rotating.
