@@ -21,6 +21,20 @@ final class KeyboardTests: XCTestCase {
     XCTAssert((0...150).contains(gap), "\(moment): the field is \(gap) from the keyboard")
   }
 
+  /// Taps Send once typing's own slide of the keyboard, away and back, has ended: a tap during it misses.
+  func send() {
+    let button = safari.webViews.buttons["Send"].firstMatch, keyboard = safari.keyboards.firstMatch
+    var last = CGRect.null
+    let still = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+      guard button.exists, keyboard.exists, keyboard.frame.minY < self.safari.frame.maxY - 100 else { last = .null; return false }
+      defer { last = button.frame }
+      return button.frame == last
+    }, object: nil)
+    XCTAssertEqual(XCTWaiter.wait(for: [still], timeout: 15), .completed, "Send never came to rest above the keyboard")
+    button.tap()
+    XCTAssert(button.waitForNonExistence(timeout: 5), "the text was still in the box after Send")
+  }
+
   func drag(_ from: (Double, Double), _ to: (Double, Double)) {
     let page = safari.webViews.firstMatch
     page.coordinate(withNormalizedOffset: CGVector(dx: from.0, dy: from.1))
@@ -53,7 +67,7 @@ final class KeyboardTests: XCTestCase {
     XCTAssert(safari.keyboards.firstMatch.waitForExistence(timeout: 10))
     sleep(2); check("tapped")
     field.typeText("hello from the phone test")
-    safari.webViews.buttons["Send"].firstMatch.tap()
+    send()
     sleep(3); check("sent")
     XCTAssert(safari.keyboards.firstMatch.exists, "Send closed the keyboard")
     XCTAssert(safari.webViews.staticTexts["hello from the phone test"].firstMatch.exists, "the message is not in the chat")
@@ -74,7 +88,7 @@ final class KeyboardTests: XCTestCase {
     XCTAssert(safari.keyboards.firstMatch.waitForExistence(timeout: 10))
     sleep(2)
     // A room with unread messages opens at the first of them; sending one goes to the end.
-    field.typeText("to the end"); safari.webViews.buttons["Send"].firstMatch.tap(); sleep(3)
+    field.typeText("to the end"); send(); sleep(3)
     let short = field.frame, gap = short.minY - message(30).maxY
     field.typeText(more); sleep(1)
     let tall = field.frame, after = tall.minY - message(30).maxY
@@ -82,8 +96,7 @@ final class KeyboardTests: XCTestCase {
     XCTAssertGreaterThan(tall.height, short.height + 30, "the box did not grow")
     XCTAssertEqual(after, gap, accuracy: 3, "the newest message moved behind the box")
 
-    // The keyboard slides away and back around typeText, and a tap meanwhile misses.
-    sleep(3); safari.webViews.buttons["Send"].firstMatch.tap(); sleep(3)
+    send(); sleep(3)
     print("PHONE sent the long one: box \(Int(field.frame.height)), holding \((field.value as? String ?? "").count) letters")
     XCTAssertEqual(field.frame.height, short.height, accuracy: 1, "the box did not shrink after Send")
     drag((0.5, 0.25), (0.5, 0.5))
@@ -95,6 +108,6 @@ final class KeyboardTests: XCTestCase {
     print("PHONE typing scrolled back: box \(Int(small)) to \(Int(field.frame.height)), message \(read) at \(Int(before)) then \(Int(message(read).minY))")
     XCTAssertGreaterThan(field.frame.height, small + 30, "the box did not grow")
     XCTAssertEqual(message(read).minY, before, accuracy: 3, "what he was reading moved")
-    safari.webViews.buttons["Send"].firstMatch.tap(); sleep(2)
+    send(); sleep(2)
   }
 }

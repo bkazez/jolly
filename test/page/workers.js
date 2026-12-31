@@ -168,7 +168,8 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     const q1 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued alpha task', '--deliverable', 'Alpha', '--room', 'team', '--note', 'Scheduled: surplus budget only', '--json'], { encoding: 'utf8' })).id;
     const q2 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued beta task', '--deliverable', 'Beta', '--room', 'team', '--json'], { encoding: 'utf8' })).id;
     try {
-      await page.evaluate(() => refreshActive());
+      // Forced: for 4 s after a tap, such as the sort above, an ordinary refresh leaves the rows alone.
+      await page.evaluate(() => refreshActive({ force: true }));
       await page.waitForSelector(`#active-tasks [data-order="${q2}"] [data-order-move="${q2}"][data-dir="up"]`, { timeout: 5000 });
       const beforeReorder = await page.evaluate((ids) => {
         const rows = [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')];
@@ -316,7 +317,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     } finally {
       execFileSync(boardBin, ['order', 'cancel', String(q1), 'test cleanup']);
       execFileSync(boardBin, ['order', 'cancel', String(q2), 'test cleanup']);
-      await page.evaluate(() => refreshActive());
+      await page.evaluate(() => refreshActive({ force: true }));
       await page.waitForFunction((id1, id2) => !document.querySelector(`#active-tasks [data-order="${id1}"]`) && !document.querySelector(`#active-tasks [data-order="${id2}"]`), { timeout: 5000 }, q1, q2);
     }
 
