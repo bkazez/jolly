@@ -4280,6 +4280,13 @@ function fmtAgo(iso) {
   return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
+// "5 min ago" in a sentence, or the plain date ("Dec 29") once it is more than a day.
+function fmtSince(iso) {
+  const t = fmtAgo(iso), [, n, unit] = t.match(/^(\d+)([smh])$/) || [];
+  if (!unit) return t;
+  return unit === 's' ? 'just now' : `${n} ${unit === 'm' ? 'min' : (n === '1' ? 'hour' : 'hours')} ago`;
+}
+
 function fmtDuration(sec) {
   const s = Math.max(0, Math.floor(sec));
   if (s < 60) return `${s}s`;
@@ -8503,7 +8510,7 @@ function renderCiSentinelsSlot(slot, p) {
     const sKey = `${p.slug}|${s.mix_key}`;
     const { primary, secondary } = ciSentinelLabelParts(s, isMultiMix);
     const sStatus = String(s.status || 'pending');
-    const ageTxt = s.rendered_at ? `${fmtAgo(s.rendered_at)} ago` : '';
+    const ageTxt = fmtSince(s.rendered_at);
     const ageTip = s.rendered_at ? `Rendered ${s.rendered_at}` : '';
     const statusHtml = sStatus === 'fail'
       ? '<span class="ci-sentinel-status fail">Fail</span>'
@@ -8814,9 +8821,9 @@ function renderCi() {
         spanBits ? `<span>${esc(spanBits)}${rangeBit ? ` (${esc(rangeBit)})` : ''}</span>` : '',
         p.last_cno_sha ? `<span>cno <code>${esc(p.last_cno_sha.slice(0, 7))}</code>${originShort ? ` / origin <code>${esc(originShort)}</code>` : ''}</span>` : '',
         latestRun?.runner_host ? `<span>runner <code>${esc(latestRun.runner_host)}</code></span>` : '',
-        latestRun?.finished_at ? `<span>${esc(fmtAgo(latestRun.finished_at))} ago</span>` : '',
+        latestRun?.finished_at ? `<span>${esc(fmtSince(latestRun.finished_at))}</span>` : '',
         deltaBits ? `<span>Δ ${esc(deltaBits)}</span>` : '',
-        deliverLabel ? `<span>Stage c → ${p.last_delivered_url ? `<a href="${esc(p.last_delivered_url)}" target="_blank" rel="noopener">${esc(deliverLabel)}</a>` : esc(deliverLabel)}${p.last_delivered_at ? ` · delivered ${esc(fmtAgo(p.last_delivered_at))} ago` : ''}</span>` : '',
+        deliverLabel ? `<span>Stage c → ${p.last_delivered_url ? `<a href="${esc(p.last_delivered_url)}" target="_blank" rel="noopener">${esc(deliverLabel)}</a>` : esc(deliverLabel)}${p.last_delivered_at ? ` · delivered ${esc(fmtSince(p.last_delivered_at))}` : ''}</span>` : '',
         latestRun?.ab_share_post_id ? `<span>A/B #${latestRun.ab_share_post_id}</span>` : '',
         fixOrderId ? `<span>Fix Order #${fixOrderId}${owner?.worker ? ` (${esc(owner.worker)})` : ''}</span>` : '',
       ].filter(Boolean).join('');

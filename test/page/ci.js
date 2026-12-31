@@ -765,6 +765,27 @@ const check = (what, ok, detail) => {
           m);
       }
     }
+
+    // A date reads as a person says it: "5 min ago" for a recent run, "Dec 29" for an old one, never "Dec 29 ago"
+    const dates = await page.evaluate(() => {
+      const saved = DATA.ci, open = [...ciUi.expanded];
+      const at = (sec) => new Date(Date.now() - sec * 1000).toISOString();
+      const read = (sec) => {
+        DATA.ci = structuredClone(saved);
+        for (const r of DATA.ci.runs) r.finished_at = at(sec);
+        for (const p of DATA.ci.projects) { p.last_delivered_at = at(sec); for (const m of p.sentinels || []) m.rendered_at = at(sec); }
+        ciUi.expanded.add('demo-guitar');
+        renderCi();
+        return document.querySelector('.ci-row[data-ci-slug="demo-guitar"]').textContent;
+      };
+      try {
+        return { min: read(300), hour: read(3700), hours: read(3 * 3600), old: read(3 * 86400), day: new Date(Date.now() - 3 * 86400e3).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) };
+      } finally { DATA.ci = saved; ciUi.expanded = new Set(open); renderCi(); }
+    });
+    const times = (text, what) => text.split(what).length - 1;
+    check('CI dates read naturally: "5 min ago", "1 hour ago", "3 hours ago", then the plain date',
+      times(dates.min, '5 min ago') === 3 && times(dates.hour, '1 hour ago') === 3 && times(dates.hours, '3 hours ago') === 3
+      && times(dates.old, dates.day) === 3 && !/ ago/.test(dates.old), dates);
   } finally {
     await browser.close();
   }
