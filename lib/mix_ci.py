@@ -3025,8 +3025,7 @@ def maybe_trigger_ci_rerun(
             if spawn_fn is not None:
                 spawn_fn(cmd)
             else:
-                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                spawn_ci_runner(cmd, state_dir)
             stamp_path.write_text(f"{cur_sha}\n{now_utc()}\n")
             res: dict[str, Any] = {"triggered": True, "cno_sha": cur_sha, "cmd": cmd, "reason": "cno_advanced"}
             if pause_chk.get("auto_resumed"):
@@ -3035,6 +3034,17 @@ def maybe_trigger_ci_rerun(
         finally:
             with contextlib.suppress(OSError):
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def spawn_ci_runner(cmd: list[str], state_dir: Path) -> subprocess.Popen:
+    """Start a detached CI runner whose output, or crash, lands in STATE_DIR/ci-runner.log."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with open(state_dir / "ci-runner.log", "a") as log:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                start_new_session=True,
+                                env={**os.environ, "PYTHONFAULTHANDLER": "1", "PYTHONUNBUFFERED": "1"})
+        log.write(f"== {now_utc()} runner {proc.pid} started: {' '.join(cmd)}\n")
+    return proc
 
 
 def run_ci_tick(

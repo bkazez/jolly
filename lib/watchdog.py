@@ -3041,11 +3041,7 @@ def run_watchdog(
             else:
                 board_bin = shutil.which("board") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board")
                 with contextlib.suppress(OSError):
-                    subprocess.Popen(
-                        [board_bin, "ci", "run", "--changed"],
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
+                    mix_ci.spawn_ci_runner([board_bin, "ci", "run", "--changed"], _default_board_state_dir())
                     actions.append({"action": "trigger_ci_run", "spawned": True})
                     inline_resolved_codes.add("ops_idle_with_work")
 

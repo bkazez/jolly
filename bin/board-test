@@ -4903,6 +4903,10 @@ def test_overflow(atmp):
                     cno_info={"origin_sha": "cafebabe0123456789abcdef0123456789abcdef", "installed_sha": "cafebab", "up_to_date": True},
                     min_interval_sec=0.0, board_bin="board-test-bin", spawn_fn=spawned.append,
                 )
+                mci.spawn_ci_runner([sys.executable, "-c", "raise SystemExit('planted crash')"], auto_state).wait(timeout=20)
+                runner_log = (auto_state / "ci-runner.log").read_text()
+                check("a background CI runner that dies leaves its last words in ci-runner.log",
+                      "planted crash" in runner_log and " started: " in runner_log, runner_log)
                 # CLI `board ci run --changed --dry-run --json` works cleanly
                 r_cli_changed = json.loads(run(
                     {**ci_env, "BOARD_CI_CONTINUO_DIR": str(fake_cno_repo)},
