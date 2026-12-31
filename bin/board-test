@@ -6829,6 +6829,111 @@ def test_liveness(_tmp):
 
 
 # 29. ops-cno-worker version-lag subsystem eligibility, file_count=0 guard, code auto-reload, and deterministic `board watchdog` (#6546)
+def test_same_recording(tmp):
+    from datetime import datetime, timezone
+    sys.path.insert(0, str(BOARD.parent.parent / "lib"))
+    import mix_ci as mci
+    import watchdog as wd
+
+    env = {**os.environ, "BOARD_DB": str(Path(tmp) / "same.db"), "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1", "BOARD_NO_CONTINUO": "1"}
+    for slug, name, repo, cno, stage in (
+        ("hugo", "Hugo", "music-2025-07-20-hugo", "2025-07-20 Hugo.cno", "c"),
+        ("brian", "Brian", "music-2026-01-11-brian", "2026-01-11 Brian.cno", "c"),
+        ("laurens-cd", "Laurens CD", "music-2025-03-30-laurens-cd", "2025-03-30 Laurens CD.cno", "a"),
+        ("laurens-cd-vln", "Laurens CD - Violin", "music-2025-03-30-laurens-cd", "2025-03-30 Laurens CD.cno", "c"),
+    ):
+        run(env, "ci", "register", slug, "--name", name, "--repo", f"demo/{repo}", "--file", cno, "--stage", stage, "--status", "active")
+
+    def add(title):
+        res = run(env, "order", "add", title, "--deliverable", "x", "--allow-ci-work", "test", "--json")
+        return json.loads(res.stdout)["id"], res.stderr
+
+    album, quiet = add("Hugo: the whole album, built by CI, plays on continuo.fm")
+    brian, _ = add("Brian: the whole album, built by CI, plays on continuo.fm")
+    video, _ = add("Hugo videos: warm natural skin-tone color grade")
+    red, _ = add("Mix CI red (Hugo stage c): reverb assertion")
+    run(env, "order", "assign", str(album), "w-album")
+    run(env, "order", "assign", str(brian), "w-album")
+    reverb, told = add("Hugo recital: raise the reverb predelay")
+    voc, _ = add("Laurens CD voc: shorter predelay in the hall")
+    vln, _ = add("Automixer boom prep: protect resonances + advance laurens-cd vln to Stage C export")
+    check("a new task that will change a running album's sound says so at once, on stderr",
+          quiet == "" and f"Hugo: #{album} (" in told and "is running, and" in told
+          and f"#{reverb} (Hugo recital: raise the reverb predelay) would make it be done again" in told, told)
+
+    db = sqlite3.connect(env["BOARD_DB"])
+    db.row_factory = sqlite3.Row
+    with contextlib.closing(db):
+        held = {s: [o["id"] for o in mci.sound_tasks(db, s)] for s in ("hugo", "brian", "laurens-cd", "laurens-cd-vln")}
+        check("only tasks that change that recording's sound hold its album: not a video grade, a red-CI fixer, or the album itself",
+              held == {"hugo": [reverb], "brian": [], "laurens-cd": [voc], "laurens-cd-vln": [vln]}, held)
+
+        posts = []
+
+        def hourly(act=True):
+            res = wd.run_watchdog(
+                db, now_dt=datetime.now(timezone.utc), active_work={}, cno_info={}, continuo_dir=Path(tmp) / "none",
+                disk_free_gb_override=500.0, ci_procs=[], code_paths=[], act=act, auto_resume_fn=lambda: {},
+                spawn_fix_worker_fn=lambda spec: posts.append(("SPAWNED", str(spec))) or {"spawned": True},
+                post_alert_fn=lambda t, b: posts.append((t, b)) or len(posts), state_dir=Path(tmp),
+            )
+            return [f for f in res["findings"] if f["code"] == "same_recording"]
+
+        looked, first, second = hourly(act=False), hourly(), hourly()
+        check("the hourly post names the pair once, a plain look does not use it up, and it starts no fixer",
+              len(looked) == len(first) == 1 and second == [] and first[0]["severity"] == "warn"
+              and [p["order_id"] for p in first[0]["details"]["pairs"]] == [reverb]
+              and "would make it be done again" in posts[0][1] and all(p[0] != "SPAWNED" for p in posts),
+              json.dumps([looked, first, second], default=str))
+
+        mixes = []
+        body = mci._execute_project_ci_body
+
+        def album_mix(conn, proj, slug, stage, run_uid, *a, **k):
+            mixes.append((slug, stage))
+            conn.execute("UPDATE ci_runs SET status = 'pass' WHERE uid = ?", (run_uid,))
+            conn.execute("UPDATE ci_projects SET last_status = 'pass' WHERE slug = ?", (slug,))
+            conn.commit()
+            return {"status": "pass"}
+
+        def ci(slug, stage, **k):
+            return mci.run_project_ci(db, slug, stage=stage, use_simq=False, continuo_dir=Path(tmp) / "none", cache_root=Path(tmp) / "cache", **k)
+
+        def factory():
+            c = sqlite3.connect(env["BOARD_DB"])
+            c.row_factory = sqlite3.Row
+            return c
+
+        on_ops = []
+        runners, plan = mci.select_ci_runners, mci.plan_parallel_assignments
+        ops = {"id": "ops-cno-worker", "kind": "ops", "slots": 1, "ready": True}
+        mci._execute_project_ci_body = album_mix
+        mci.select_ci_runners = lambda **k: {"runners": [ops]}
+        mci.plan_parallel_assignments = lambda projects, *a, **k: [(p, ops) for p in projects]
+        try:
+            before = dict(mci.get_project(db, "hugo"))
+            waits, again = ci("hugo", "c"), ci("hugo", "c")
+            cloud = mci.run_ci_parallel(factory, ["hugo"], stage="c", use_simq=False, continuo_dir=Path(tmp) / "none",
+                                        cache_root=Path(tmp) / "cache", ops_exec_fn=lambda *a, **k: on_ops.append(a))
+            after = dict(mci.get_project(db, "hugo"))
+            check("a full album waits for the task that will change its sound, names it, writes one row however often it is asked, and stays due",
+                  waits["status"] == "skipped" and f"waiting for #{reverb} (" in waits["skipped_reason"] and mixes == [] and on_ops == []
+                  and again["uid"] == waits["uid"] == cloud[0]["uid"]
+                  and (before["last_status"], before["last_cno_sha"]) == (after["last_status"], after["last_cno_sha"]),
+                  json.dumps([waits, again, cloud, mixes, len(on_ops)], default=str))
+            ci("hugo", "a")
+            ci("brian", "c")
+            ci("laurens-cd-vln", "c", for_order=vln)
+            ci("hugo", "c", for_order=vln)
+            check("short passages still run, so does an album nothing will change, and so does the album a task makes for itself",
+                  mixes == [("hugo", "a"), ("brian", "c"), ("laurens-cd-vln", "c")], mixes)
+            run(env, "order", "done", str(reverb))
+            ci("hugo", "c")
+            check("the album starts once that task is closed", mixes[-1] == ("hugo", "c"), mixes)
+        finally:
+            mci._execute_project_ci_body, mci.select_ci_runners, mci.plan_parallel_assignments = body, runners, plan
+
+
 def test_watchdog(_wd_tmp_s):
     sys.path.insert(0, str(BOARD.parent.parent / "lib"))
     import mix_ci as _mci29
@@ -14554,6 +14659,7 @@ GROUPS = {
     "audio": test_audio,
     "liveness": test_liveness,
     "watchdog": test_watchdog,
+    "same_recording": test_same_recording,
     "queue": test_queue,
     "attention": test_attention,
     "eval_push": test_eval_push,

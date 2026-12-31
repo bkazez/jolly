@@ -19,8 +19,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
@@ -2196,6 +2198,7 @@ def run_project_ci(
     cno_bin: str = "cno",
     share_fn: Callable[..., int | None] | None = None,
     order_fn: Callable[..., dict[str, Any]] | None = None,
+    for_order: int | None = None,
 ) -> dict[str, Any]:
     """Execute one deterministic staged Mix CI run for a project and record all SQLite rows."""
     ensure_ci_schema(conn)
@@ -2255,6 +2258,22 @@ def run_project_ci(
                 skipped_reason, runner_host, summary, started_at, finished_at, updated_at
             ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (run_uid, slug, eff_stage, trigger, cno_sha, cno_build, reason, host, reason, ts_start, ts_start, ts_start),
+        )
+        conn.commit()
+        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+    # last_status and last_cno_sha stay as they are, so the album starts once those tasks close.
+    hold = album_hold(conn, slug, eff_stage, for_order=for_order)
+    if hold:
+        last = conn.execute("SELECT * FROM ci_runs WHERE project_slug = ? ORDER BY started_at DESC, rowid DESC LIMIT 1", (slug,)).fetchone()
+        if last is not None and last["skipped_reason"] == hold:
+            return _decode_run_row(last)
+        conn.execute(
+            """INSERT INTO ci_runs (
+                uid, project_slug, stage, status, trigger, cno_sha, cno_build,
+                skipped_reason, runner_host, summary, started_at, finished_at, updated_at
+            ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_uid, slug, eff_stage, trigger, cno_sha, cno_build, hold, host, hold, ts_start, ts_start, ts_start),
         )
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
@@ -3996,6 +4015,136 @@ def _is_ci_fixer_order(order: dict[str, Any]) -> bool:
     note = str(order.get("note") or "").lower()
     title = str(order.get("title") or "").lower()
     return any(m in note for m in _FIXER_NOTE_MARKERS) or title.startswith("mix ci red")
+
+
+def norm_project_tokens(text: str) -> tuple[str, str]:
+    """Return (ascii_spaced, ascii_compact) for accent- and punctuation-insensitive matching."""
+    folded = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii").lower()
+    spaced = re.sub(r"[^a-z0-9]+", " ", folded).strip()
+    compact = spaced.replace(" ", "")
+    return spaced, compact
+
+
+_DATE_PREFIX_RE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}[\s_-]*")
+
+
+def _ci_project_keys(r) -> set[str]:
+    """Normalized (spaced) names a registered ci_projects row answers to; drives 100% from the registry."""
+    keys: set[str] = set()
+
+    def add(raw: str) -> None:
+        raw = _DATE_PREFIX_RE.sub("", (raw or "").strip())
+        raw = re.sub(r"\.(cno|json|toml|ya?ml)$", "", raw, flags=re.I)
+        sp, comp = norm_project_tokens(raw)
+        if len(comp) >= 4:
+            keys.add(sp)
+
+    add(str(r["slug"] or ""))
+    add(str(r["name"] or ""))
+    add(Path(str(r["project_file"] or "")).stem)
+    repo = str(r["repo"] or "").rsplit("/", 1)[-1]
+    add(re.sub(r"^music-", "", repo, flags=re.I))
+    return keys
+
+
+def project_hits(rows, text: str) -> dict[str, str]:
+    """slug -> longest matched key for rows whose key appears word-bounded in text."""
+    hs, _ = norm_project_tokens(text or "")
+    if not hs:
+        return {}
+    hits: dict[str, str] = {}
+    for r in rows:
+        best = ""
+        for k in _ci_project_keys(r):
+            if _token_in_text(k, hs) and len(k) > len(best):
+                best = k
+        if best:
+            hits[str(r["slug"])] = best
+    # a project whose matched key is a word-subset of another hit's key is shadowed (leuven vs leuven cd)
+    # and two projects in one .cno share its file name: the one whose own slug it is wins
+    own = {norm_project_tokens(slug)[0] for slug in hits}
+    out = {}
+    for slug, k in hits.items():
+        kw = set(k.split())
+        if k in own and norm_project_tokens(slug)[0] != k:
+            continue
+        if any(o != slug and k != ok and kw < set(ok.split()) for o, ok in hits.items()):
+            continue
+        out[slug] = k
+    return out
+
+
+_SOUND_TASK_RE = re.compile(
+    r"\b(reverbs?|halls?|rooms?|bloom|(?:pre-?)?delay(?:ed|s)?|reflections?|balance|dynamics?|ducking|compress\w*|"
+    r"loud\w*|quiet\w*|congest\w*|stereo|cent(?:er|re)|distance|presence|harsh\w*|dull|bright\w*|boomy?|resonances?|"
+    r"eq|bleed|unbleed|crossfades?|retouch|noise|clicks?|voc|vox|voices?|vocals?|re-?mix|remaster)\b", re.I)
+_ALBUM_TASK_RE = re.compile(r"\b(albums?|(?:whole|full|entire) (?:record|recording|cd)|publish\w*|stage c)\b", re.I)
+
+
+def _task_label(order: dict[str, Any]) -> str:
+    return f"#{order['id']} ({textwrap.shorten(str(order['title']), 80, placeholder='...')})"
+
+
+def _is_sound_task(order: dict[str, Any]) -> bool:
+    """Will finishing this task change how its recording sounds? A red-CI fixer does not count: it repairs the run itself."""
+    if _is_ci_fixer_order(order):
+        return False
+    title = str(order.get("title") or "")
+    if title.startswith("Mix feedback (") or _SOUND_TASK_RE.search(title):
+        return True
+    first = str(order.get("ben_words") or "").strip().split("\n", 1)[0]
+    return first.startswith("Mix CI feedback:") and "(approved)" not in first and not _ALBUM_TASK_RE.search(title)
+
+
+def _task_projects(projects: list[dict[str, Any]], order: dict[str, Any]) -> set[str]:
+    text = f"{order.get('title') or ''}\n{Path(str(order.get('worktree') or '')).name}"
+    return set(project_hits(projects, text))
+
+
+def sound_tasks(conn: sqlite3.Connection, slug: str) -> list[dict[str, Any]]:
+    """Unfinished tasks that will change how this recording sounds, so an album made before them is made twice."""
+    projects = list_projects(conn)
+    return [o for o in _load_open_orders_from_conn(conn) if _is_sound_task(o) and slug in _task_projects(projects, o)]
+
+
+def album_hold(conn: sqlite3.Connection, slug: str, stage: str, *, for_order: int | None = None) -> str:
+    """Why a full album may not start yet, or "". FOR_ORDER is the task that is itself making this album."""
+    if stage != "c":
+        return ""
+    waits = [o for o in sound_tasks(conn, slug) if int(o["id"]) != for_order]
+    return "waiting for " + ", ".join(_task_label(o) for o in waits) if waits else ""
+
+
+def same_recording_pairs(conn: sqlite3.Connection, *, order_id: int | None = None) -> list[dict[str, Any]]:
+    """Each album or publish that runs while another task will change the same recording's sound.
+
+    With ORDER_ID, only the pairs that task is part of, and its own album counts before it starts.
+    """
+    projects = list_projects(conn)
+    orders = _load_open_orders_from_conn(conn)
+    albums: dict[str, dict[str, Any]] = {}
+    for p in projects:
+        run = active_run_for_project(conn, p["slug"])
+        if run is not None and run["stage"] == "c":
+            albums[p["slug"]] = {"key": f"run {run['uid']}", "id": None, "what": "its full album mix"}
+    for o in orders:
+        if (o["status"] == "running" or o["id"] == order_id) and _ALBUM_TASK_RE.search(o["title"]) and not _is_ci_fixer_order(o):
+            for slug in _task_projects(projects, o):
+                albums[slug] = {"key": f"#{o['id']}", "id": o["id"], "what": _task_label(o), "status": o["status"]}
+    names = {p["slug"]: p["name"] for p in projects}
+    pairs = []
+    for slug, album in albums.items():
+        verb = "is running" if album.get("status", "running") == "running" else "is planned"
+        for o in orders:
+            if o["id"] == album["id"] or not _is_sound_task(o) or slug not in _task_projects(projects, o):
+                continue
+            if order_id is not None and order_id not in (o["id"], album["id"]):
+                continue
+            pairs.append({
+                "slug": slug, "album": album["key"], "order_id": o["id"],
+                "line": f"{names[slug]}: {album['what']} {verb}, and {_task_label(o)} would make it be done again",
+            })
+    return pairs
 
 
 _MUSIC_CONTEXT_TOKENS = (
@@ -6693,6 +6842,7 @@ def run_ci_parallel(
     peer_exec_fn: Callable[..., dict[str, Any] | None] | None = None,
     code_fingerprint: tuple[tuple[str, int, int], ...] | None = None,
     reload_signal: list[bool] | None = None,
+    for_order: int | None = None,
 ) -> list[dict[str, Any]]:
     """Run independent Mix CI projects concurrently across homebase, ops-cno-worker, and idle AC peers."""
     if not slugs:
@@ -6747,6 +6897,8 @@ def run_ci_parallel(
                 with contextlib.closing(conn_factory()) as cg:
                     if active_run_for_project(cg, slug) is not None:
                         return None  # one live run per project
+                    if album_hold(cg, slug, eff_stage, for_order=for_order):
+                        rkind = "local"  # run_project_ci records what it waits for
             if rkind == "ops" and not dry_run:
                 c_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=eff_ops_slugs, ops_cloud_repos=detected_repos) or slug
                 # A visible running row keeps the tick from starting the same project again while ops works.
@@ -6819,6 +6971,7 @@ def run_ci_parallel(
                     cno_bin=cno_bin,
                     share_fn=share_fn,
                     order_fn=order_fn,
+                    for_order=for_order,
                 )
 
     if max_workers <= 1 or len(assignments) <= 1:
@@ -7137,7 +7290,6 @@ def build_ci_state(
 
 def normalize_mix_key(raw: str) -> str:
     """Deterministic slug matching continuo-web's normalizeMixKey()."""
-    import unicodedata
     s = unicodedata.normalize("NFKD", str(raw or "").strip().lower())
     s = "".join(ch for ch in s if not unicodedata.combining(ch))
     s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:80]

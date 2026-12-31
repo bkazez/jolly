@@ -2130,15 +2130,6 @@ _NON_PROJECT_ROOMS = {
 }
 
 
-def _norm_project_tokens(text: str) -> tuple[str, str]:
-    """Return (ascii_spaced, ascii_compact) for accent- and punctuation-insensitive matching."""
-    import unicodedata
-    folded = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii").lower()
-    spaced = re.sub(r"[^a-z0-9]+", " ", folded).strip()
-    compact = spaced.replace(" ", "")
-    return spaced, compact
-
-
 def _extract_matching_phrase(text_spaced: str, repo_compact: str) -> str:
     """If consecutive words in text_spaced concatenate to repo_compact (e.g. 'absurdly optimized' -> 'absurdlyoptimized'), return hyphenated form."""
     words = text_spaced.split()
@@ -2183,21 +2174,21 @@ def resolve_order_project_room(
     ]
     board_by_compact: dict[str, str] = {}
     for b in active_boards:
-        _, bc = _norm_project_tokens(b)
+        _, bc = mix_ci.norm_project_tokens(b)
         if bc and len(bc) >= 4:
             board_by_compact.setdefault(bc, b)
 
     # Build candidate map: compact_key -> (canonical_slug_or_None, spaced_form, repo_slug)
     candidates: dict[str, tuple[str | None, str, str]] = {}
     for b in active_boards:
-        bs, bc = _norm_project_tokens(b)
+        bs, bc = mix_ci.norm_project_tokens(b)
         if len(bc) >= 4:
             candidates[bc] = (b, bs, b)
     for repo in list_project_repos():
         rl = repo.lower()
         if rl in _NON_PROJECT_ROOMS or rl.startswith(("music-", "continuo-", "jolly-", "arc-")):
             continue
-        rs, rc = _norm_project_tokens(rl)
+        rs, rc = mix_ci.norm_project_tokens(rl)
         if len(rc) < 4:
             continue
         if rc not in candidates:
@@ -2206,7 +2197,7 @@ def resolve_order_project_room(
     for haystack in (title or "", ben_words or ""):
         if not haystack.strip():
             continue
-        hs, _ = _norm_project_tokens(haystack)
+        hs, _ = mix_ci.norm_project_tokens(haystack)
         if not hs:
             continue
         matched: dict[str, str] = {}
@@ -2234,51 +2225,6 @@ def resolve_order_project_room(
 
 # ---- Mix feedback auto-routing (#350)
 
-_DATE_PREFIX_RE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}[\s_-]*")
-
-
-def _ci_project_keys(r) -> set[str]:
-    """Normalized (spaced) names a registered ci_projects row answers to; drives 100% from the registry."""
-    keys: set[str] = set()
-
-    def add(raw: str) -> None:
-        raw = _DATE_PREFIX_RE.sub("", (raw or "").strip())
-        raw = re.sub(r"\.(cno|json|toml|ya?ml)$", "", raw, flags=re.I)
-        sp, comp = _norm_project_tokens(raw)
-        if len(comp) >= 4:
-            keys.add(sp)
-
-    add(str(r["slug"] or ""))
-    add(str(r["name"] or ""))
-    add(Path(str(r["project_file"] or "")).stem)
-    repo = str(r["repo"] or "").rsplit("/", 1)[-1]
-    add(re.sub(r"^music-", "", repo, flags=re.I))
-    return keys
-
-
-def _project_hits(rows, text: str) -> dict[str, str]:
-    """slug -> longest matched key for rows whose key appears word-bounded in text."""
-    hs, _ = _norm_project_tokens(text or "")
-    if not hs:
-        return {}
-    hits: dict[str, str] = {}
-    for r in rows:
-        best = ""
-        for k in _ci_project_keys(r):
-            if re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", hs) and len(k) > len(best):
-                best = k
-        if best:
-            hits[str(r["slug"])] = best
-    # a project whose matched key is a word-subset of another hit's key is shadowed (leuven vs leuven cd)
-    out = {}
-    for slug, k in hits.items():
-        kw = set(k.split())
-        if any(o != slug and k != ok and kw < set(ok.split()) for o, ok in hits.items()):
-            continue
-        out[slug] = k
-    return out
-
-
 def match_ci_project(conn: sqlite3.Connection, text: str, thread_posts=()) -> str | None:
     """Deterministically map a post (then its thread context, nearest first) to exactly one ci_projects slug.
 
@@ -2291,7 +2237,7 @@ def match_ci_project(conn: sqlite3.Connection, text: str, thread_posts=()) -> st
     if not rows:
         return None
     for chunk in (text, *thread_posts):
-        hits = _project_hits(rows, chunk or "")
+        hits = mix_ci.project_hits(rows, chunk or "")
         if len(hits) == 1:
             return next(iter(hits))
         if len(hits) > 1:
@@ -2368,7 +2314,7 @@ def route_mix_feedback(
         return None
 
     def names_project(*texts: str) -> bool:
-        return _project_hits([proj], "\n".join(t for t in texts if t)) != {}
+        return mix_ci.project_hits([proj], "\n".join(t for t in texts if t)) != {}
 
     def finish(action: str, target: str = "", order_id: int | None = None) -> dict:
         with conn:
@@ -5767,6 +5713,7 @@ def cmd_ci(args) -> int:
                         share_fn=lambda folder, **kw: _ci_share_ab(conn, folder, **kw),
                         order_fn=lambda **kw: _ci_create_order(conn, **kw),
                         code_fingerprint=initial_fp,
+                        for_order=args.for_order,
                         reload_signal=reload_sig,
                     )
                 else:
@@ -5783,6 +5730,7 @@ def cmd_ci(args) -> int:
                             use_simq=not bool(args.no_simq), host=local_host(),
                             share_fn=lambda folder, **kw: _ci_share_ab(conn, folder, **kw),
                             order_fn=lambda **kw: _ci_create_order(conn, **kw),
+                            for_order=args.for_order,
                         )
                         runs.append(r)
             if reload_sig and _maybe_reexec_ci(conn):
@@ -6008,6 +5956,9 @@ def cmd_order(args) -> int:
                 )
                 _auto_place_order_in_queue(conn, int(cur.lastrowid), priority)
             row = conn.execute("SELECT * FROM orders WHERE id = ?", (cur.lastrowid,)).fetchone()
+            mix_ci.ensure_ci_schema(conn)
+            for pair in mix_ci.same_recording_pairs(conn, order_id=row["id"]):
+                print(pair["line"], file=sys.stderr)
             refresh_html_snapshot(conn)
             trigger_bg_sync()
             if args.json:
@@ -16569,8 +16520,6 @@ def cmd_serve(args) -> int:
                     else:
                         if not mix_ci.get_project(conn, slug):
                             raise KeyError(f"unknown CI project '{slug}'")
-                        conn.execute("UPDATE ci_projects SET last_status='running', updated_at=? WHERE slug=?", (now_utc(), slug))
-                        conn.commit()
                         def _bg_ci_run(s=slug, st=stage, sm=skip_mix):
                             with contextlib.closing(connect()) as c2:
                                 mix_ci.run_project_ci(
@@ -17335,6 +17284,8 @@ def build_parser() -> argparse.ArgumentParser:
     ci_rn.add_argument("--changed", action="store_true", help="run active projects affected since their last recorded cno SHA")
     ci_rn.add_argument("--stage", choices=("a", "b", "c"), default=None)
     ci_rn.add_argument("--changed-since", default="")
+    ci_rn.add_argument("--for-order", type=int, default=None, metavar="ID",
+                       help="the order this album is made for: a full album waits for every other task that changes its sound")
     ci_rn.add_argument("--dry-run", action="store_true")
     ci_rn.add_argument("--skip-mix", action="store_true")
     ci_rn.add_argument("--deliver", action="store_true", help="run cno deliver on green stage c")

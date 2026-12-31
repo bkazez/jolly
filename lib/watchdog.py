@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS watchdog_runs (
     alert_post_id     INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_watchdog_runs_checked ON watchdog_runs(checked_at DESC);
+CREATE TABLE IF NOT EXISTS watchdog_told_pairs (
+    album TEXT NOT NULL,
+    order_id INTEGER NOT NULL,
+    told_at TEXT NOT NULL,
+    PRIMARY KEY (album, order_id)
+);
 """
 
 # Deterministic thresholds (plain, auditable defaults)
@@ -2643,6 +2649,16 @@ def run_watchdog(
     )
     findings.extend(order_findings)
 
+    told = {(r[0], r[1]) for r in conn.execute("SELECT album, order_id FROM watchdog_told_pairs")}
+    pairs = [p for p in mix_ci.same_recording_pairs(conn) if (p["album"], p["order_id"]) not in told]
+    if pairs:
+        findings.append({
+            "code": "same_recording",
+            "severity": "warn",
+            "summary": "; ".join(p["line"] for p in pairs),
+            "details": {"pairs": pairs},
+        })
+
     # 2. Runner utilization: ops-cno-worker + stale CI daemon + AC laptop
     projects = mix_ci.list_projects(conn)
     active_projects = [p for p in projects if p.get("status") == "active"]
@@ -2674,7 +2690,9 @@ def run_watchdog(
             and p.get("last_status") in ("pass", "skipped")
         )
     ]
-    actionable_stale_ci = [] if ci_paused else stale_ci_projects
+    actionable_stale_ci = [] if ci_paused else [
+        p for p in stale_ci_projects if not mix_ci.album_hold(conn, p["slug"], p["stage"])
+    ]
     ops_cloud_slugs, ops_cloud_repos = mix_ci._extract_ops_cloud_maps(ops_worker)
     empty_cloud_slugs = mix_ci._extract_ops_empty_cloud_slugs(ops_worker)
     missing_cloud_active = sorted(
@@ -3112,6 +3130,10 @@ def run_watchdog(
             fleet_rows=fleet_rows, worker_introspection=worker_introspection,
         )
         alert_post_id = post_alert_fn(title, body)
+        if alert_post_id is not None:
+            conn.executemany("INSERT OR IGNORE INTO watchdog_told_pairs VALUES (?, ?, ?)",
+                             [(p["album"], p["order_id"], checked_at) for p in pairs])
+            conn.commit()
 
     run_uid = f"wd-{local_host}-{uuid.uuid4().hex[:10]}"
     all_metrics = {
