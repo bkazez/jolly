@@ -9290,6 +9290,21 @@ async function refresh(sync = false) {
   }
 }
 
+// iPhone Safari drops a request now and then, at once, with "Load failed". The message goes again under the
+// same key, so the server keeps one copy even where only its answer was lost.
+async function sendPost(payload) {
+  const key = `web:${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const body = JSON.stringify({ ...payload, source: 'web', external_reply_id: key });
+  for (const wait of [300, 1000, 2500, 0]) {
+    try {
+      return await fetch('/api/posts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    } catch (err) {
+      if (!wait) throw err;
+      await new Promise((done) => setTimeout(done, wait));
+    }
+  }
+}
+
 async function checkVersion() {
   if (!LIVE || refreshInFlight > 0 || boardMutationInFlight > 0) return;
   const now = Date.now();
@@ -10326,7 +10341,7 @@ document.addEventListener('submit', async (e) => {
   try {
     const payload = { board, body, author: ME_LOWER };
     if (postId) payload.reply = postId;
-    const r = await fetch('/api/posts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const r = await sendPost(payload);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     delete simqUi.orderReplyDrafts[id];
     if (ta) ta.value = '';
@@ -10605,11 +10620,7 @@ async function submitBlindVote(postId, choice) {
   }
   render('keep');
   try {
-    const r = await fetch('/api/posts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ board: post.channel, body: replyBody, author: ME_LOWER, reply: Number(post.id) }),
-    });
+    const r = await sendPost({ board: post.channel, body: replyBody, author: ME_LOWER, reply: Number(post.id) });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     if (r.status === 202) return;
     const saved = await r.json();
@@ -11083,10 +11094,7 @@ if (LIVE) {
     viewReadSnap = { ...state.read };
     render(wasNearBottom ? true : 'keep');
     try {
-      const r = await fetch('/api/posts', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ board: room, body: sendBody, author: ME_LOWER, reply: replyId }),
-      });
+      const r = await sendPost({ board: room, body: sendBody, author: ME_LOWER, reply: replyId });
       if (!r.ok) throw new Error('send failed');
       if (r.status === 202) {
         return;  // homebase is behind: the message is kept, and goes out when it is back

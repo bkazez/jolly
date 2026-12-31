@@ -140,6 +140,28 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
       beforeSendBottom.gap < 3 && afterSendBottom.gap < 3 && lastBody.includes(msgBottom),
       { beforeSendBottom, afterSendBottom, lastBody: lastBody.slice(-80) });
 
+    // A request the phone drops is sent again: the box stays empty and the board holds the message once.
+    for (const lost of ['before the board has it', 'after the board has it']) {
+      const words = `dropped ${lost} ${screen} ${Date.now()}`;
+      const got = await page.evaluate(async (txt, reaches) => {
+        const real = window.fetch; let tries = 0;
+        window.fetch = async (url, how) => {
+          if (url !== '/api/posts' || ++tries > 1) return real(url, how);
+          if (reaches) await real(url, how);
+          throw new TypeError('Load failed');
+        };
+        const ta = document.getElementById('msg-input');
+        ta.value = txt; ta.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('compose-bar').requestSubmit();
+        await new Promise((done) => setTimeout(done, 1500));
+        window.fetch = real;
+        const all = await (await real('/api/state')).json();
+        return { tries, box: ta.value, onBoard: all.posts.filter((p) => p.body === txt).length, onPage: DATA.posts.filter((p) => p.body === txt).length };
+      }, words, lost.startsWith('after'));
+      check(`${screen}: a message whose request is lost ${lost} is sent again, once`, got.tries === 2 && !got.box && got.onBoard === 1 && got.onPage === 1, got);
+      await empty();
+    }
+
     // 5. Shorter window (e.g. mobile keyboard opening) keeps end when at bottom AND stays put when scrolled up
     await back(750);
     const beforeKbUp = await at();
