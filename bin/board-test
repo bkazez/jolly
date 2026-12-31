@@ -9918,7 +9918,7 @@ const pid = {pid_multi};
         const li = document.querySelector(`#msgs .msg[data-id="${{id}}"]`);
         const mixes = [...li.querySelectorAll(".mix")];
         const takes = mixes[0] ? [...mixes[0].querySelectorAll(".mix-take")].map((b) => b.textContent.trim()) : [];
-        const choices = [...li.querySelectorAll(".att-choice-btn")].map((b) => b.textContent.trim());
+        const choices = [...li.querySelectorAll("[data-att-choice]")].map((b) => b.textContent.trim());
         const attBlocks = li.querySelectorAll(".att-block").length;
         const text = li.innerText || "";
         const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
