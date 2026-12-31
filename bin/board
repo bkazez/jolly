@@ -7286,6 +7286,34 @@ def simq_action(action: str, data: dict) -> dict:
     raise ValueError(f"unknown simq action: {action}")
 
 
+def _read_simq_jobs_from_disk() -> list[dict]:
+    """Read live running/waiting simq jobs directly from disk if `simq ls --json` fails or times out."""
+    base = Path(os.environ.get("SIMQ_DIR") or str(Path.home() / ".cache/simq")).expanduser()
+    jobs_dir = base / "jobs"
+    if not jobs_dir.is_dir():
+        return []
+    raw: list[dict] = []
+    for p in sorted(jobs_dir.glob("*.json")):
+        try:
+            j = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(j, dict):
+            continue
+        if str(j.get("state") or "").lower() not in ("running", "waiting"):
+            continue
+        pid = j.get("pid")
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except PermissionError:
+                pass
+            except OSError:
+                continue
+        raw.append(j)
+    return _normalize_simq_jobs(raw)
+
+
 def collect_simq_snapshot() -> dict:
     """Return running/waiting simq jobs and hardware-adaptive host_load in one call."""
     cpus = os.cpu_count() or 4
@@ -7319,19 +7347,21 @@ def collect_simq_snapshot() -> dict:
             "jobs": [],
             "host_load": _normalize_host_load(load_override, fallback_load_1m=load_1m, fallback_cpus=cpus, waiting_count=0),
         }
+    def _disk_fallback() -> dict:
+        jobs_norm = _read_simq_jobs_from_disk()
+        waiting = sum(1 for j in jobs_norm if j.get("state") == "waiting")
+        hl_out = _normalize_host_load(load_override, fallback_load_1m=load_1m, fallback_cpus=cpus, waiting_count=waiting)
+        if hl_out.get("local_hour") is None:
+            hl_out["local_hour"] = datetime.now().hour
+        return {"jobs": jobs_norm, "host_load": hl_out}
+
     simq_bin = _simq_bin()
     if not simq_bin:
-        return {
-            "jobs": [],
-            "host_load": _normalize_host_load(load_override, fallback_load_1m=load_1m, fallback_cpus=cpus, waiting_count=0),
-        }
+        return _disk_fallback()
     try:
-        res = subprocess.run([simq_bin, "ls", "--json"], capture_output=True, text=True, timeout=2.5)
+        res = subprocess.run([simq_bin, "ls", "--json"], capture_output=True, text=True, timeout=8.0)
         if res.returncode != 0 or not res.stdout.strip():
-            return {
-                "jobs": [],
-                "host_load": _normalize_host_load(load_override, fallback_load_1m=load_1m, fallback_cpus=cpus, waiting_count=0),
-            }
+            return _disk_fallback()
         parsed = json.loads(res.stdout)
         raw_jobs = parsed.get("jobs", []) if isinstance(parsed, dict) else parsed
         jobs_norm = _normalize_simq_jobs(raw_jobs) if isinstance(raw_jobs, list) else []
@@ -7345,10 +7375,7 @@ def collect_simq_snapshot() -> dict:
             "host_load": hl_out,
         }
     except (OSError, ValueError, subprocess.SubprocessError):
-        return {
-            "jobs": [],
-            "host_load": _normalize_host_load(load_override, fallback_load_1m=load_1m, fallback_cpus=cpus, waiting_count=0),
-        }
+        return _disk_fallback()
 
 
 def list_simq_jobs() -> list[dict]:

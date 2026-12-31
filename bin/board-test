@@ -7012,6 +7012,38 @@ def test_watchdog(_wd_tmp_s):
             json.dumps([_r4["findings"], _r5["findings"]]),
         )
 
+    # (c3) collect_simq_snapshot falls back to SIMQ_DIR/jobs/*.json when simq CLI fails, filtering dead PIDs
+    _sq_dir = _wd_tmp / "simq-fallback"
+    (_sq_dir / "jobs").mkdir(parents=True, exist_ok=True)
+    _live_pid = os.getpid()
+    (_sq_dir / "jobs" / "101.json").write_text(json.dumps({"id": 101, "pid": _live_pid, "state": "running", "kind": "heavy", "label": "cno mix a"}))
+    (_sq_dir / "jobs" / "102.json").write_text(json.dumps({"id": 102, "pid": _live_pid, "state": "waiting", "kind": "heavy", "label": "cno mix b"}))
+    (_sq_dir / "jobs" / "103.json").write_text(json.dumps({"id": 103, "pid": 99999999, "state": "waiting", "kind": "heavy", "label": "dead job"}))
+    _fake_simq = _wd_tmp / "fail-simq"
+    _fake_simq.write_text("#!/bin/sh\nexit 1\n")
+    _fake_simq.chmod(0o755)
+    _fb_env = dict(_wd_env)
+    _fb_env.pop("BOARD_NO_SIMQ", None)
+    _fb_env.pop("BOARD_SIMQ_JSON", None)
+    _fb_env["SIMQ_DIR"] = str(_sq_dir)
+    _fb_env["BOARD_SIMQ_BIN"] = str(_fake_simq)
+    _fb_out = subprocess.run(
+        [sys.executable, "-c",
+         "import importlib.machinery, importlib.util, json; "
+         f"l=importlib.machinery.SourceFileLoader('bm',{str(BOARD)!r}); "
+         "m=importlib.util.module_from_spec(importlib.util.spec_from_loader('bm',l)); l.exec_module(m); "
+         "print(json.dumps(m.collect_simq_snapshot()))"],
+        env=_fb_env, capture_output=True, text=True, check=True,
+    )
+    _fb_snap = json.loads(_fb_out.stdout)
+    _fb_states = sorted(j["state"] for j in _fb_snap["jobs"])
+    _fb_ids = sorted(j["id"] for j in _fb_snap["jobs"])
+    check(
+        "collect_simq_snapshot falls back to SIMQ_DIR/jobs when simq CLI fails and skips dead PIDs",
+        _fb_states == ["running", "waiting"] and _fb_ids == [101, 102],
+        json.dumps(_fb_snap),
+    )
+
     # CLI degraded exit code (2) + --exit-zero (0) + --history
     _wd_deg_cli = run(_wd_env, "watchdog", "--json", expect_ok=False)
     _wd_ez_cli = run(_wd_env, "watchdog", "--json", "--exit-zero")
