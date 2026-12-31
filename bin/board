@@ -33,7 +33,7 @@
   board export / import         JSONL export/import for cross-machine sync
   board hook                    SessionStart/UserPromptSubmit/PreInvocation/PreToolUse hook
   board status                  board overview and active rooms
-  board watchdog [--act] [--json]  deterministic hourly fleet & perf check (zero LLM tokens when healthy)
+  board watchdog [--act] [--json]  deterministic hourly fleet & perf check; --act wakes @overlord hourly with per-host CPU/RAM/queue table
   board sql [QUERY]             read-only SQL query, or schema + column hints when omitted
 
 State lives in ~/.local/state/board/board.db (override with BOARD_DB).
@@ -3368,6 +3368,36 @@ def local_host_load() -> list[float]:
         return [0.0, 0.0, 0.0]
 
 
+def local_ram_gb() -> tuple[float | None, float | None]:
+    """(used_gb, total_gb) of physical RAM on this host; (None, None) when unreadable."""
+    ov = os.environ.get("BOARD_TEST_RAM_GB", "").strip()
+    if ov:
+        with contextlib.suppress(ValueError):
+            u, t = ov.split("/")
+            return round(float(u), 1), round(float(t), 1)
+    try:
+        if sys.platform.startswith("linux"):
+            kb: dict[str, int] = {}
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    k, _, v = line.partition(":")
+                    if k in ("MemTotal", "MemAvailable"):
+                        kb[k] = int(v.split()[0])
+            if "MemTotal" in kb and "MemAvailable" in kb:
+                return round((kb["MemTotal"] - kb["MemAvailable"]) / 1048576, 1), round(kb["MemTotal"] / 1048576, 1)
+        elif sys.platform == "darwin":
+            total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3).stdout.strip())
+            vm = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=3).stdout
+            m = re.search(r"page size of (\d+) bytes", vm)
+            page = int(m.group(1)) if m else 16384
+            pg = {k: int(v) for k, v in re.findall(r"Pages (free|inactive|speculative|purgeable):\s+(\d+)", vm)}
+            avail = sum(pg.get(k, 0) for k in ("free", "inactive", "speculative", "purgeable")) * page
+            return round(max(0, total - avail) / 1024 ** 3, 1), round(total / 1024 ** 3, 1)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None, None
+
+
 def local_disk_free_gb() -> float | None:
     override = os.environ.get("BOARD_TEST_DISK_FREE_GB", "").strip()
     if override:
@@ -4980,6 +5010,10 @@ def cmd_watchdog(args) -> int:
         aw = merged_active_work(conn, include_live=True)
         maybe_record_active_metrics(conn, list_orders(conn, reconcile=False), aw)
         me = local_host()
+        for _h in aw.get("hosts") or []:
+            _hl = _h.get("host_load")
+            if _h.get("local") and isinstance(_hl, dict) and _hl.get("cpu_busy_pct") is None:
+                _hl["cpu_busy_pct"] = _quick_cpu_busy_pct()
 
         def _post_alert(title: str, body: str) -> int | None:
             row = create_post_record(
@@ -5046,9 +5080,9 @@ def cmd_watchdog(args) -> int:
             for a in res["actions"]:
                 print(f"  [ACTION] {a.get('action')}: {json.dumps({k: v for k, v in a.items() if k != 'action'})}")
             if res.get("alert_post_id"):
-                print(f"  [ALERT] posted #{res['alert_post_id']} to #agent-ops (@overlord)")
+                print(f"  [ALERT] hourly fleet table posted #{res['alert_post_id']} to #agent-ops (@overlord)")
             elif res.get("alert_deduped"):
-                print("  [ALERT] suppressed (matching alert already posted within 4h)")
+                print("  [ALERT] suppressed")
         if getattr(args, "exit_zero", False):
             return 0
         return 0 if res["status"] == "ok" else (1 if res["status"] == "warn" else 2)
@@ -7649,6 +7683,8 @@ def merged_active_work(
         "load_cap": local_hl["load_cap"],
         "cpus": local_hl["cpus"],
         "disk_free_gb": local_disk_gb,
+        "ram_used_gb": local_ram_gb()[0],
+        "ram_total_gb": local_ram_gb()[1],
         "host_load": local_hl,
         "simq_slots": int(aw["simq_slots"]),
         "workers": len(local_w),
@@ -7707,6 +7743,8 @@ def merged_active_work(
             "load_cap": r_hl["load_cap"],
             "cpus": r_hl["cpus"],
             "disk_free_gb": r_disk_gb,
+            "ram_used_gb": hs.get("ram_used_gb"),
+            "ram_total_gb": hs.get("ram_total_gb"),
             "host_load": r_hl,
             "simq_slots": r_slots,
             "workers": len(r_workers),
@@ -12632,6 +12670,8 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
         "load": local_host_load(),
         "cpus": local_aw["cpus"],
         "disk_free_gb": local_disk_free_gb(),
+        "ram_used_gb": local_ram_gb()[0],
+        "ram_total_gb": local_ram_gb()[1],
     }
     if local_ops is not None:
         hs_payload["ops_worker"] = local_ops

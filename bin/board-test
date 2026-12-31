@@ -6822,13 +6822,15 @@ def test_watchdog(_wd_tmp_s):
             post_alert_fn=lambda t, b: (_healthy_alerts.append((t, b)), 999)[1],
         )
         check(
-            "run_watchdog healthy fleet returns ok, parses profile_json phase, and sends zero alerts even with --act",
+            "run_watchdog healthy fleet returns ok, parses profile_json phase, and still posts exactly one hourly fleet table under --act",
             _res_ok["status"] == "ok"
             and _res_ok["findings"] == []
             and _res_ok["metrics"]["ci"]["median_s"] == 25.0
             and _res_ok["metrics"]["ci"]["top_phase"] == "separate"
             and _res_ok["metrics"]["orders"]["delivered_24h"] == 1
-            and len(_healthy_alerts) == 0,
+            and len(_healthy_alerts) == 1
+            and "all clear" in _healthy_alerts[0][0]
+            and "homebase" in _healthy_alerts[0][1] and "ops-cno-worker" in _healthy_alerts[0][1],
             json.dumps(_res_ok),
         )
 
@@ -6900,11 +6902,11 @@ def test_watchdog(_wd_tmp_s):
             "ops_idle_with_work", "stale_ci_daemon", "laptop_ac_underutilized",
             "simq_stale_heavy", "homebase_low_disk", "cno_drift",
         }
-        # Second immediate run should suppress duplicate alert within 4h window
+        # Second run (same findings) must still post: the hourly wake-up is never deduped
         _res_deg2 = _wd29.run_watchdog(_wc, **_deg_kwargs)
 
         check(
-            "run_watchdog detects all degraded conditions, runs safe remediations under --act, and deduplicates repeat alerts",
+            "run_watchdog detects all degraded conditions, runs safe remediations under --act, and folds findings into every hourly post (never deduped)",
             _res_deg["status"] == "degraded"
             and _expected_codes.issubset(_deg_codes)
             and _res_deg["metrics"]["ci"]["top_phase"] == "separate"
@@ -6912,11 +6914,90 @@ def test_watchdog(_wd_tmp_s):
             and _restarted == [[54321], [54321]]
             and len(_reclaimed) == 2
             and len(_synced_ops) == 2
-            and len(_deg_alerts) == 1
+            and len(_deg_alerts) == 2
             and _res_deg["alert_post_id"] == 777
-            and _res_deg2["alert_post_id"] is None
-            and _res_deg2["alert_deduped"] is True,
+            and _res_deg2["alert_post_id"] == 777
+            and _res_deg2["alert_deduped"] is False
+            and "ops_idle_with_work" in _deg_alerts[1][1],
             json.dumps({"codes": sorted(_deg_codes), "alerts": len(_deg_alerts), "dedup": _res_deg2["alert_deduped"]}),
+        )
+
+        # (#352) Hourly deterministic hardware/queue wake-up + ops_idle_with_work waiting-count fix + ops_underutilized
+        def _fleet_aw(*, ops_cpu, ops_workers, waiting, ops_cno_idle=True):
+            simq = [{"id": 1, "state": "running", "kind": "heavy", "label": "cno mix a", "host": "homebase"}]
+            simq += [{"id": 100 + i, "state": "waiting", "kind": "heavy", "label": f"mix {i}", "project": "demo", "host": "homebase"} for i in range(waiting)]
+            return {
+                "ops_worker": {
+                    "ops": {"runner_id": "ops-cno-worker", "reachable": True, "cno_sha": "abcdef1", "cpu_pct": 3 if ops_cno_idle else 90,
+                            "active_proc": "" if ops_cno_idle else "cno mix", "manifest_current": True},
+                    "jobs": {"running": [], "queued": []},
+                    "cloud_projects": [{"slug": "demo-orch", "file_count": 1}],
+                    "homebase": {"short_sha": "abcdef1"},
+                },
+                "hosts": [
+                    {"host": "homebase", "ram_used_gb": 20.5, "ram_total_gb": 32.0, "load_1m": 3.2, "active_workers": 4, "parked_workers": 1,
+                     "host_load": {"cpu_busy_pct": 71.0}},
+                    {"host": "ops", "ram_used_gb": 2.1, "ram_total_gb": 16.0, "load_1m": 0.1, "active_workers": ops_workers, "parked_workers": 0,
+                     "host_load": {"cpu_busy_pct": ops_cpu}},
+                    {"host": "Beethovens-MacBook-Pro", "active_workers": 1, "parked_workers": 0, "host_load": {"cpu_busy_pct": 40.0, "on_battery": True}},
+                ],
+                "simq": simq,
+            }
+
+        def _fleet_run(aw, when, posts):
+            return _wd29.run_watchdog(
+                _wc, local_host="homebase", now_dt=when,
+                cno_info={"installed_sha": "abcdef1", "origin_sha": "abcdef1", "installed_build": "cno 4210"},
+                active_work=aw, disk_free_gb_override=42.0, ci_procs=[],
+                origin_commit_ts_override=(when - _td29(minutes=5)).timestamp(), act=True, record=False,
+                post_alert_fn=lambda t, b: (posts.append((t, b)), 500 + len(posts))[1],
+            )
+
+        _wc.execute("DELETE FROM orders WHERE status IN ('open','running')")
+        _wc.execute(
+            """INSERT INTO orders (uid, title, ben_words, deliverable, status, worker, host, created_at, updated_at)
+               VALUES ('hb-openx', 'Unassigned', 'z', 'z', 'open', '', 'homebase', '2026-12-28T23:00:00Z', '2026-12-28T23:00:00Z')"""
+        )
+        _wc.commit()
+        _hp: list[tuple[str, str]] = []
+        _busy_aw = _fleet_aw(ops_cpu=65.0, ops_workers=2, waiting=11)
+        _r1 = _fleet_run(_busy_aw, _now_wd, _hp)
+        _r2 = _fleet_run(_busy_aw, _now_wd + _td29(hours=1), _hp)   # identical findings one hour later
+        _body = _hp[0][1] if _hp else ""
+        check(
+            "hourly fleet wake-up posts to @overlord every hour even when findings are identical, with per-host CPU/RAM/load/workers/simq/CI rows",
+            len(_hp) == 2 and _r1["alert_post_id"] and _r2["alert_post_id"] and _r2["alert_deduped"] is False
+            and _body.startswith("@overlord")
+            and all(h in _body for h in ("homebase", "ops ", "Beethovens-MacBook-Pro", "ops-cno-worker"))
+            and "20.5/32.0" in _body and "71%" in _body and "4/1" in _body and "1/11" in _body,
+            _body,
+        )
+        _ru = [f for f in _r1["findings"] if f["code"] == "ops_underutilized"]
+        _ri = [f for f in _r1["findings"] if f["code"] == "ops_idle_with_work"]
+        check(
+            "ops_idle_with_work counts all 11 waiting heavy simq jobs (kind/label, not 'command') and does not fire ops_underutilized when ops is busy",
+            _ru == [] and len(_ri) == 1 and "11 waiting heavy simq job(s)" in _ri[0]["summary"]
+            and _ri[0]["details"]["simq_cloud_waiting"] == 11,
+            json.dumps(_r1["findings"]),
+        )
+        _idle_aw = _fleet_aw(ops_cpu=4.0, ops_workers=0, waiting=11)
+        _r3 = _fleet_run(_idle_aw, _now_wd, [])
+        _ru3 = [f for f in _r3["findings"] if f["code"] == "ops_underutilized"]
+        check(
+            "ops_underutilized fires when ops has 0 workers and <20% CPU while homebase queues heavy jobs / open orders exist",
+            len(_ru3) == 1 and "11 heavy simq job(s) waiting" in _ru3[0]["summary"] and "1 open order(s)" in _ru3[0]["summary"]
+            and _r3["status"] == "degraded",
+            json.dumps(_r3["findings"]),
+        )
+        _wc.execute("DELETE FROM orders WHERE status IN ('open','running')")
+        _wc.commit()
+        _r4 = _fleet_run(_fleet_aw(ops_cpu=4.0, ops_workers=0, waiting=0), _now_wd, [])
+        _r5 = _fleet_run(_fleet_aw(ops_cpu=4.0, ops_workers=0, waiting=3), _now_wd, [])
+        check(
+            "ops_underutilized stays quiet with no queue and no open orders, and fires on queue alone",
+            not [f for f in _r4["findings"] if f["code"] == "ops_underutilized"]
+            and len([f for f in _r5["findings"] if f["code"] == "ops_underutilized"]) == 1,
+            json.dumps([_r4["findings"], _r5["findings"]]),
         )
 
     # CLI degraded exit code (2) + --exit-zero (0) + --history

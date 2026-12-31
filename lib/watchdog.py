@@ -4,7 +4,7 @@ Runs zero LLM calls when healthy: computes Mix CI speed/RTF/profile_json metrics
 order velocity & stalls, ops-cno-worker & AC laptop utilization, stale simq heavy
 jobs, homebase disk free space, and cno version drift. Persists every snapshot in
 SQLite (`watchdog_runs`), runs safe deterministic remediations under `--act`, and
-posts a deduplicated alert to `@overlord` ONLY when a real threshold trips.
+posts ONE hourly per-host resource/queue table to `@overlord` under `--act` (findings folded in, never deduped).
 """
 from __future__ import annotations
 
@@ -1087,6 +1087,132 @@ def _default_relaunch_overlord(prompt: str) -> dict[str, Any]:
                 Path(tmp_path).unlink(missing_ok=True)
 
 
+# ---------------------------------------------------------------------------
+# Hourly deterministic hardware / queue table (#352)
+# ---------------------------------------------------------------------------
+EXPECTED_HOSTS = ("homebase", "ops", "Beethovens-MacBook-Pro")
+OPS_CNO_WORKER = "ops-cno-worker"
+_HEAVY_KINDS = frozenset({"heavy", "mix", "build"})
+_HEAVY_TOKENS = ("cno ", "cno-", "mix ci", "board ci", "bin/build", "cmake", "pytest", "heavy")
+
+
+def is_heavy_simq_job(j: dict[str, Any]) -> bool:
+    """A simq job that needs a heavy slot. Normalized board jobs carry `kind`/`label`/`project`
+    (never `command`), so judge by kind first, then by any text field."""
+    if bool(j.get("heavy") or j.get("is_heavy")):
+        return True
+    if str(j.get("kind") or "").lower() in _HEAVY_KINDS:
+        return True
+    text = " ".join(str(j.get(k) or "") for k in ("command", "cmd", "label", "project")).lower()
+    return any(tok in text for tok in _HEAVY_TOKENS)
+
+
+def simq_counts(jobs: list[dict[str, Any]], host: str | None = None, *, default_host: str = "") -> dict[str, int]:
+    """Running / waiting / heavy-waiting simq job counts, optionally for one host (jobs without host -> default_host)."""
+    want = (host or "").strip().lower()
+    out = {"running": 0, "waiting": 0, "heavy_waiting": 0}
+    for j in jobs:
+        if not isinstance(j, dict):
+            continue
+        if want and str(j.get("host") or default_host).strip().lower() != want:
+            continue
+        st = str(j.get("state") or "").lower()
+        if st == "running":
+            out["running"] += 1
+        elif st == "waiting":
+            out["waiting"] += 1
+            if is_heavy_simq_job(j):
+                out["heavy_waiting"] += 1
+    return out
+
+
+def _num(v: Any) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _active_ci_runs_by_host(conn: sqlite3.Connection, local_host: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    with contextlib.suppress(sqlite3.Error):
+        for r in conn.execute("SELECT runner_host, COUNT(*) AS n FROM ci_runs WHERE status = 'running' GROUP BY runner_host"):
+            k = (str(r[0] or "").strip() or local_host).lower()
+            out[k] = out.get(k, 0) + int(r[1])
+    return out
+
+
+def build_fleet_table(
+    conn: sqlite3.Connection,
+    *,
+    hosts: list[dict[str, Any]],
+    simq_jobs: list[dict[str, Any]],
+    ops_raw: dict[str, Any],
+    ops_jobs: dict[str, Any],
+    ops_reach: bool,
+    local_host: str,
+) -> list[dict[str, Any]]:
+    """One deterministic row per host (every expected host always present) + ops-cno-worker."""
+    ci_by_host = _active_ci_runs_by_host(conn, local_host)
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    entries = [h for h in hosts if isinstance(h, dict) and h.get("host")]
+    by_name = {str(h["host"]).lower(): h for h in entries}
+    names = [str(h["host"]) for h in entries if str(h["host"]).lower() != OPS_CNO_WORKER]
+    for exp in EXPECTED_HOSTS:
+        if exp.lower() not in {n.lower() for n in names}:
+            names.append(exp)
+    for name in names:
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        h = by_name.get(key)
+        if h is None:
+            rows.append({"host": name, "reachable": False, "cpu_pct": None, "ram_used_gb": None, "ram_total_gb": None,
+                         "load_1m": None, "active_workers": None, "parked_workers": None,
+                         "simq_running": None, "simq_waiting": None, "ci_runs": ci_by_host.get(key, 0)})
+            continue
+        hl = h.get("host_load") if isinstance(h.get("host_load"), dict) else {}
+        sc = simq_counts(simq_jobs, name, default_host=local_host)
+        rows.append({
+            "host": name, "reachable": True,
+            "cpu_pct": _num(hl.get("cpu_busy_pct") if hl.get("cpu_busy_pct") is not None else h.get("cpu_busy_pct")),
+            "ram_used_gb": _num(h.get("ram_used_gb")), "ram_total_gb": _num(h.get("ram_total_gb")),
+            "load_1m": _num(h.get("load_1m") if h.get("load_1m") is not None else hl.get("load_1m")),
+            "active_workers": int(h.get("active_workers") or 0), "parked_workers": int(h.get("parked_workers") or 0),
+            "simq_running": sc["running"], "simq_waiting": sc["waiting"], "ci_runs": ci_by_host.get(key, 0),
+        })
+    q = ops_jobs.get("queued") if isinstance(ops_jobs, dict) else None
+    rows.append({
+        "host": OPS_CNO_WORKER, "reachable": ops_reach,
+        "cpu_pct": _num(ops_raw.get("cpu_pct")),
+        "ram_used_gb": _num(ops_raw.get("ram_used_gb")), "ram_total_gb": _num(ops_raw.get("ram_total_gb")),
+        "load_1m": _num(ops_raw.get("load_1m")),
+        "active_workers": None, "parked_workers": None,
+        "simq_running": len(ops_jobs.get("running") or []) if ops_reach and isinstance(ops_jobs, dict) else None,
+        "simq_waiting": len(q or []) if ops_reach and isinstance(q, list) else (0 if ops_reach else None),
+        "ci_runs": ci_by_host.get(OPS_CNO_WORKER, 0),
+    })
+    return rows
+
+
+def format_fleet_table(rows: list[dict[str, Any]]) -> str:
+    def f(v: Any, fmt: str = "{:g}", suffix: str = "") -> str:
+        return (fmt.format(v) + suffix) if v is not None else "-"
+
+    out = [f"{'host':<24}{'CPU':>5} {'RAM GB':>11} {'load':>6} {'wrk a/p':>8} {'simq r/w':>9} {'CI':>3}"]
+    for r in rows:
+        if not r["reachable"]:
+            out.append(f"{r['host'][:23]:<24}(no fresh data / offline)  CI={r['ci_runs']}")
+            continue
+        ram = f"{r['ram_used_gb']:.1f}/{r['ram_total_gb']:.1f}" if r["ram_used_gb"] is not None and r["ram_total_gb"] is not None else "-"
+        wk = f"{r['active_workers']}/{r['parked_workers']}" if r["active_workers"] is not None else "-"
+        sq = f"{r['simq_running']}/{r['simq_waiting']}" if r["simq_running"] is not None else "-"
+        out.append(
+            f"{r['host'][:23]:<24}{f(r['cpu_pct'], '{:.0f}', '%'):>5} {ram:>11} {f(r['load_1m'], '{:.1f}'):>6} "
+            f"{wk:>8} {sq:>9} {r['ci_runs']:>3}"
+        )
+    return "\n".join(out)
+
+
 def run_watchdog(
     conn: sqlite3.Connection,
     *,
@@ -1210,11 +1336,17 @@ def run_watchdog(
     )
     ops_runner = next((r for r in runner_plan["runners"] if r["kind"] == "ops"), {})
 
+    # Count ALL waiting heavy simq jobs across every host. Normalized jobs have `kind`/`label`, not `command`;
+    # the old "cno mix" substring match on command/label counted 0 while 11 heavy jobs waited (#352).
     simq_cloud_waiting = [
         j for j in simq_jobs
-        if str(j.get("state") or "").lower() == "waiting"
-        and any(tok in str(j.get("command") or j.get("label") or "").lower() for tok in ("cno mix", "cno render", "cno brief", "cno check"))
+        if isinstance(j, dict) and str(j.get("state") or "").lower() == "waiting" and is_heavy_simq_job(j)
     ]
+    hb_queue = simq_counts(simq_jobs, "homebase", default_host=local_host)
+    fleet_rows = build_fleet_table(
+        conn, hosts=hosts, simq_jobs=simq_jobs, ops_raw=ops_raw, ops_jobs=ops_jobs,
+        ops_reach=ops_reach, local_host=local_host,
+    )
 
     ops_idle_flagged = False
     ops_causes: list[str] = []
@@ -1238,7 +1370,7 @@ def run_watchdog(
                 "severity": "degraded",
                 "summary": (
                     f"ops-cno-worker idle ({ops_cpu if ops_cpu is not None else 0}% CPU, 0 jobs) with "
-                    f"{len(stale_ci_projects)} stale CI project(s) & {len(simq_cloud_waiting)} waiting simq cno job(s): "
+                    f"{len(stale_ci_projects)} stale CI project(s) & {len(simq_cloud_waiting)} waiting heavy simq job(s): "
                     + "; ".join(ops_causes)
                 ),
                 "details": {
@@ -1250,6 +1382,28 @@ def run_watchdog(
                     "stale_daemons": stale_daemons,
                 },
             })
+
+    # ops (coding host) idle while work is queued/open (#352)
+    ops_row = next((r for r in fleet_rows if r["host"].lower() == "ops"), None)
+    ops_underutilized = False
+    open_ready = order_metrics["open_unassigned_ready"]
+    if (
+        ops_row and ops_row["reachable"] and ops_row["active_workers"] == 0
+        and ops_row["cpu_pct"] is not None and ops_row["cpu_pct"] < DEFAULT_OPS_IDLE_CPU_PCT
+        and (open_ready or hb_queue["heavy_waiting"] > 0)
+    ):
+        ops_underutilized = True
+        findings.append({
+            "code": "ops_underutilized",
+            "severity": "degraded",
+            "summary": (
+                f"ops idle ({ops_row['cpu_pct']:.0f}% CPU, 0 active workers) while {len(open_ready)} open order(s) "
+                f"sit unassigned and homebase has {hb_queue['heavy_waiting']} heavy simq job(s) waiting "
+                f"({hb_queue['running']} running)"
+            ),
+            "details": {"cpu_pct": ops_row["cpu_pct"], "open_orders": len(open_ready),
+                        "homebase_heavy_waiting": hb_queue["heavy_waiting"], "homebase_running": hb_queue["running"]},
+        })
 
     if stale_daemons:
         findings.append({
@@ -1494,17 +1648,16 @@ def run_watchdog(
     max_sev = max((_SEV_RANK.get(f["severity"], 0) for f in findings), default=0)
     status = "degraded" if max_sev >= 2 else ("warn" if max_sev == 1 else "ok")
 
-    # Deduplicated alert to @overlord ONLY when status != ok and --act
+    # Hourly deterministic wake-up: ALWAYS one post to @overlord per --act run with the per-host
+    # resource/queue table; degraded findings are folded into the same post (never 4h-deduped, #352).
     alert_post_id: int | None = None
     alert_deduped = False
     fp = _findings_fingerprint(findings)
-    if act and status != "ok" and post_alert_fn is not None:
-        if _recently_alerted(conn, fp, status, now_dt=now):
-            alert_deduped = True
-        else:
-            title = f"Watchdog {status}: {', '.join(sorted({f['code'] for f in findings}))[:90]}"
-            body = format_alert_body(status, findings, actions, ci_metrics, order_metrics, hb_disk_gb, ops_cpu)
-            alert_post_id = post_alert_fn(title, body)
+    if act and post_alert_fn is not None:
+        codes = ", ".join(sorted({f["code"] for f in findings}))[:80]
+        title = f"Hourly fleet {status}" + (f": {codes}" if codes else " - all clear")
+        body = format_alert_body(status, findings, actions, ci_metrics, order_metrics, hb_disk_gb, ops_cpu, fleet_rows=fleet_rows)
+        alert_post_id = post_alert_fn(title, body)
 
     run_uid = f"wd-{local_host}-{uuid.uuid4().hex[:10]}"
     all_metrics = {
@@ -1520,7 +1673,9 @@ def run_watchdog(
             "idle_flagged": ops_idle_flagged,
             "causes": ops_causes,
             "missing_cloud_media": missing_cloud_active,
+            "underutilized": ops_underutilized,
         },
+        "fleet": fleet_rows,
         "simq": {"stale_heavy_count": len(stale_simq), "stale_heavy": stale_simq},
         "disk": {"homebase_free_gb": hb_disk_gb},
         "cno": {"origin_sha": origin_sha[:7], "homebase_sha": hb_sha[:7], "ops_sha": ops_sha[:7], "drift_min": drift_min},
@@ -1606,8 +1761,11 @@ def format_alert_body(
     order_metrics: dict[str, Any],
     hb_disk_gb: float | None,
     ops_cpu: Any,
+    fleet_rows: list[dict[str, Any]] | None = None,
 ) -> str:
-    lines = [f"@overlord Hourly deterministic watchdog flagged **{status}** ({len(findings)} finding(s)):"]
+    lines = [f"@overlord Hourly fleet watchdog: **{status}** ({len(findings)} finding(s))"]
+    if fleet_rows:
+        lines.append("```\n" + format_fleet_table(fleet_rows) + "\n```")
     for f in findings:
         lines.append(f"- **[{f['severity'].upper()}] `{f['code']}`**: {f['summary']}")
     if actions:
