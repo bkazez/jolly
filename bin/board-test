@@ -5117,12 +5117,22 @@ def test_overflow(atmp):
                     {"summary": "FAIL (1): simq: #5336 on homebase done: waited 523s, ran 0s, exit 75"},
                     [{"assertion_id": "cno_mix_error", "ok": False, "detail": "simq: #5336 was removed from the queue\nsimq: #5336 on homebase done: waited 523s, ran 0s, exit 75"}],
                 )
+                fg_simq_sigterm_waiting = mci.classify_failure_group(
+                    {"slug": "laf-mondonville"},
+                    {"summary": "FAIL (1): simq: #5640 waiting, 11 in line, held back: cores 12 of 8"},
+                    [{"assertion_id": "cno_mix_error", "ok": False, "detail": "simq: #5640 waiting, 11 in line, held back: cores 12 of 8; running: #5601 pid 49879"}],
+                )
+                fg_simq_waited_then_cno_err = mci.classify_failure_group(
+                    {"slug": "laf-mondonville"},
+                    {"summary": "FAIL (1): cno: stem self-check failed"},
+                    [{"assertion_id": "cno_mix_error", "ok": False, "detail": "simq: #5640 waiting, 4 in line, held back: cores 10 of 8\ncno: stem self-check failed"}],
+                )
                 fg_simq_waited_then_ran_past = mci.classify_failure_group(
                     {"slug": "demo-album"},
                     {"summary": "FAIL (1): simq: #3024 ran past 30 minutes; exit 124"},
                     [{"assertion_id": "cno_mix_error", "ok": False, "detail": "simq: #3024 waiting, 4 in line, held back: cores 10 of 8\nsimq: #3024 ran past 30 minutes; stopping it\nsimq: #3024 done: exit 124"}],
                 )
-                check("classify_failure_group separates transient git fetch, GPU-lock, and simq queue-wait timeouts (skip_sweep=True) from genuine cno mix timeouts",
+                check("classify_failure_group separates transient git fetch, GPU-lock, and simq queue-wait timeouts/evictions (skip_sweep=True) from genuine cno errors/timeouts",
                       fg_git_to["key"] == "infra:git_fetch_error" and fg_git_to.get("skip_sweep") is True
                       and fg_git_clean["key"] == "infra:git_fetch_error" and fg_git_clean.get("skip_sweep") is True
                       and fg_gpu_lock_to["key"] == "infra:gpu_lock_contention" and fg_gpu_lock_to.get("skip_sweep") is True
@@ -5131,10 +5141,14 @@ def test_overflow(atmp):
                       and fg_simq_wait_to.get("is_upstream") is False
                       and fg_simq_removed["key"] == "infra:simq_queue_timeout" and fg_simq_removed.get("skip_sweep") is True
                       and fg_simq_removed.get("is_upstream") is False
+                      and fg_simq_sigterm_waiting["key"] == "infra:simq_queue_timeout" and fg_simq_sigterm_waiting.get("skip_sweep") is True
+                      and fg_simq_sigterm_waiting.get("is_upstream") is False
+                      and fg_simq_waited_then_cno_err["key"] == "upstream:cno_mix_error" and not fg_simq_waited_then_cno_err.get("skip_sweep")
                       and fg_cno_to["key"] == "upstream:cno_mix_timeout" and not fg_cno_to.get("skip_sweep")
                       and fg_simq_waited_then_ran_past["key"] == "upstream:cno_mix_timeout" and not fg_simq_waited_then_ran_past.get("skip_sweep"),
                       json.dumps({"git_to": fg_git_to, "git_clean": fg_git_clean, "gpu_lock_to": fg_gpu_lock_to,
                                   "simq_wait_to": fg_simq_wait_to, "simq_removed": fg_simq_removed,
+                                  "sigterm_waiting": fg_simq_sigterm_waiting, "waited_then_cno_err": fg_simq_waited_then_cno_err,
                                   "waited_then_ran_past": fg_simq_waited_then_ran_past, "cno_to": fg_cno_to}))
 
                 fg_sql_lock = mci.classify_failure_group(

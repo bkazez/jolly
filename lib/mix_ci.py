@@ -4069,11 +4069,16 @@ def classify_failure_group(
             "concise_error": concise_err,
             "assertions": fail_ids or ["cno_mix_error"],
         }
+    _simq_waiting = bool(re.search(r"simq:\s*#\d+\s+waiting\b", combined)) or "held back:" in combined
+    _cno_err_in_detail = bool(re.search(r"(?:^|\n)\s*cno:", details)) or "traceback" in details
     if "ran past " not in combined and (
-        any(tok in combined for tok in ("was removed from the queue", "ran 0s, exit 75", "simq was killed"))
+        any(tok in combined for tok in (
+            "was removed from the queue", "ran 0s, exit 75", "simq was killed",
+            "stopped: somebody took it out of the queue",
+        ))
         or (
-            any(tok in combined for tok in ("timed out", "exit 124"))
-            and (bool(re.search(r"simq:\s*#\d+\s+waiting\b", combined)) or "held back:" in combined)
+            _simq_waiting
+            and (any(tok in combined for tok in ("timed out", "exit 124")) or not _cno_err_in_detail)
         )
     ):
         return {
