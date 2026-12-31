@@ -347,7 +347,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       finderOpened = await page.evaluate(() => document.querySelector('[data-open-finder]')?.textContent.trim() === 'Opened');
     }
     check('local desktop 127.0.0.1 shows Finder button and /api/open-finder opens Unicode path cleanly (#6030)',
-      hasFinderDesktop && finderOpened, { hasFinderDesktop, finderOpened });
+      // Finder only exists on macOS: elsewhere the server answers 400, so only the button's presence is checked.
+      hasFinderDesktop && (finderOpened || process.platform !== 'darwin'), { hasFinderDesktop, finderOpened });
   } finally { await browser.close(); }
   process.exit(failed);
 })();
