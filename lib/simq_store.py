@@ -81,37 +81,26 @@ def read_jobs():
     return [j for j in (read_json(job_path(i)) for i in job_ids()) if j]
 
 
-def claim(job_id=None):
+def claim():
     """(id, its lock, held). The file appears with the lock already taken, so nobody sees a new job as a dead one."""
     make_dirs()
     tmp = LOCKS / f".{uuid.uuid4().hex}"
     lock = open(tmp, "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
-        n = job_id or 1 + max([0, *job_ids(), *(int(p.name) for p in LOCKS.iterdir() if p.name.isdigit()),
-                               int(read_json(DIR / "counter", 0))])
+        n = 1 + max([0, *job_ids(), *(int(p.name) for p in LOCKS.iterdir() if p.name.isdigit())])
         while True:
             try:
                 os.link(tmp, LOCKS / str(n))
                 return n, lock
             except FileExistsError:
-                if job_id:
-                    raise
                 n += 1
     finally:
         tmp.unlink()
 
 
-def is_legacy(job):
-    """Queued by the simq from before 2027, which had no lock file: its own simq still runs it by the old rules."""
-    return not (LOCKS / str(job["id"])).exists()
-
-
 def alive(job):
-    held = locked_elsewhere(LOCKS / str(job["id"]))
-    if held is not None:
-        return held
-    return not machine.gone(job["pid"], job.get("pid_start"))
+    return bool(locked_elsewhere(LOCKS / str(job["id"])))
 
 
 def beat_age():
@@ -156,7 +145,7 @@ def ensure_leader():
             return
         # Its own few variables: a CI runner kills whatever carries its RUNNER_TRACKING_ID when the CI job ends.
         env = {k: v for k, v in os.environ.items()
-               if k in ("HOME", "PATH", "USER", "LANG", "TMPDIR") or k.startswith("SIMQ_") and k not in ("SIMQ_JOB", "SIMQ_RESUME_ID")}
+               if k in ("HOME", "PATH", "USER", "LANG", "TMPDIR") or k.startswith("SIMQ_") and k != "SIMQ_JOB"}
         with open(DIR / "leader.log", "a") as log:
             subprocess.run([sys.executable, str(SCRIPT), "lead"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                            env=env, cwd="/", start_new_session=True)

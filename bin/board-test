@@ -10,6 +10,7 @@ dumb tmux Workers (spawn/worktree/ls/tail/send/kill), and live worker HTTP APIs.
     board-test orders workers
 """
 import argparse
+import atexit
 import concurrent.futures
 import contextlib
 import gzip
@@ -23,6 +24,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import sqlite3
 import struct
@@ -53,6 +55,42 @@ os.environ.setdefault("JOLLY_NO_CONFIG", "1")
 os.environ.setdefault("BOARD_WATCHDOG_NO_SPAWN", "1")
 
 failures = []
+
+
+fake_job_pids = {}
+
+
+def end_fake_job(key):
+    with contextlib.suppress(KeyError, ProcessLookupError):
+        os.kill(fake_job_pids.pop(key), signal.SIGKILL)
+
+
+atexit.register(lambda: [end_fake_job(key) for key in list(fake_job_pids)])
+
+
+def queue_job(simq_dir, job):
+    """A job as simq leaves it, on a `sleep` of its own that holds the job's lock, so the lock goes when the job does.
+    A running one fills the machine: the leader leaves the waiting ones queued after it waiting."""
+    for d in ("jobs", "locks", "runs"):
+        (simq_dir / d).mkdir(parents=True, exist_ok=True)
+    key = (str(simq_dir), job["id"])
+    end_fake_job(key)
+    with open(simq_dir / "locks" / str(job["id"]), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Its parent ends at once: a killed child of this test would stay in the process table until it is waited for.
+        pid = int(subprocess.check_output(
+            [sys.executable, "-c", "import subprocess; print(subprocess.Popen(['sleep', '900'], start_new_session=True, close_fds=False, "
+             "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)"],
+            pass_fds=(lock.fileno(),), text=True))
+    fake_job_pids[key] = pid
+    job = {"req_cores": 64 if job["state"] == "running" else 1, "req_ram_gb": 1, **job, "pid": pid}
+    order, start = json.loads(subprocess.check_output(
+        [sys.executable, "-c", "import json, sys, simq_lead, simq_machine; job = json.loads(sys.argv[1]); "
+         "print(json.dumps([simq_lead.order_number(job), simq_machine.started(job['pid'])]))", json.dumps(job)],
+        cwd=BOARD.resolve().parent.parent / "lib", text=True))
+    if job["state"] == "running":
+        (simq_dir / "runs" / f"{job['id']}.json").write_text(json.dumps({"pgid": pid, "start": start}))
+    (simq_dir / "jobs" / f"{job['id']}.json").write_text(json.dumps({**job, "at": order, "pid_start": start}))
 
 
 def check(label, ok, detail=""):
@@ -1460,8 +1498,6 @@ def test_simq(tmp):
     try:
         # Interactive simq queue API: priority, due, rm (waiting + running), strict validation, CSRF, and remote SSH routing
         simq_dir = Path(tmp) / "simq-api"
-        simq_jobs_dir = simq_dir / "jobs"
-        simq_jobs_dir.mkdir(parents=True)
         ssh_log = Path(tmp) / "mock-ssh.jsonl"
         mock_ssh = Path(tmp) / "mock-ssh"
         mock_ssh.write_text(
@@ -1471,18 +1507,13 @@ def test_simq(tmp):
             "print('simq: remote ok')\n"
         )
         mock_ssh.chmod(0o755)
-        p_run_pid = int(subprocess.check_output(
-            [sys.executable, "-c", "import subprocess; p = subprocess.Popen(['sleep', '60'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)"],
-            text=True,
-        ).strip())
-        p_wait = subprocess.Popen(["sleep", "60"], start_new_session=True)
         now_s = time.time()
         for j in (
-            {"id": 11, "pid": p_run_pid, "pgid": p_run_pid, "state": "running", "kind": "heavy", "priority": "normal", "session": "", "label": "Build app", "cwd": "/tmp/app", "started": now_s - 60, "enqueued": now_s - 70},
-            {"id": 12, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "session": "", "label": "Slow encode", "cwd": "/tmp/vid", "enqueued": now_s - 50},
-            {"id": 13, "pid": p_wait.pid, "state": "waiting", "kind": "sim", "priority": "low", "session": "", "label": "UI test", "cwd": "/tmp/ui", "enqueued": now_s - 30},
+            {"id": 11, "state": "running", "kind": "heavy", "priority": "normal", "session": "", "label": "Build app", "cwd": "/tmp/app", "started": now_s - 60, "enqueued": now_s - 70},
+            {"id": 12, "state": "waiting", "kind": "heavy", "priority": "normal", "session": "", "label": "Slow encode", "cwd": "/tmp/vid", "enqueued": now_s - 50},
+            {"id": 13, "state": "waiting", "kind": "sim", "priority": "low", "session": "", "label": "UI test", "cwd": "/tmp/ui", "enqueued": now_s - 30},
         ):
-            (simq_jobs_dir / f"{j['id']}.json").write_text(json.dumps(j))
+            queue_job(simq_dir, j)
         with socket.create_server(("127.0.0.1", 0)) as free2:
             port2 = free2.getsockname()[1]
         simq_srv_env = {
@@ -1513,7 +1544,7 @@ def test_simq(tmp):
             sq0 = {}
             for _ in range(40):
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port2}/api/simq", timeout=1) as resp:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port2}/api/simq", timeout=15) as resp:
                         sq0 = json.loads(resp.read().decode())
                         break
                 except Exception:
@@ -1586,11 +1617,6 @@ def test_simq(tmp):
         finally:
             simq_srv.terminate()
             simq_srv.wait(timeout=5)
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(p_run_pid, 9)
-            if p_wait.poll() is None:
-                p_wait.kill()
-                p_wait.wait()
 
     finally:
         subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
@@ -1683,14 +1709,12 @@ def test_multihost(tmp):
         mh_hb_simq = Path(tmp) / "mh_hb_simq"
         for d in (mh_lap_tmux, mh_hb_tmux, mh_lap_simq / "jobs", mh_hb_simq / "jobs"):
             d.mkdir(parents=True)
-        p_lap_sq = cleanup.enter_context(subprocess.Popen(["sleep", "60"], start_new_session=True))
-        cleanup.callback(p_lap_sq.kill)
         now_mh = time.time()
         for j in (
-            {"id": 201, "pid": p_lap_sq.pid, "state": "running", "kind": "heavy", "priority": "normal", "session": "", "label": "Laptop Mix T4", "cwd": "/tmp/demo-album", "started": now_mh - 40, "enqueued": now_mh - 50},
-            {"id": 202, "pid": p_lap_sq.pid, "state": "waiting", "kind": "heavy", "priority": "low", "session": "", "label": "Laptop Encode Clip", "cwd": "/tmp/demo-concert", "enqueued": now_mh - 20},
+            {"id": 201, "state": "running", "kind": "heavy", "priority": "normal", "session": "", "label": "Laptop Mix T4", "cwd": "/tmp/demo-album", "started": now_mh - 40, "enqueued": now_mh - 50},
+            {"id": 202, "state": "waiting", "kind": "heavy", "priority": "low", "session": "", "label": "Laptop Encode Clip", "cwd": "/tmp/demo-concert", "enqueued": now_mh - 20},
         ):
-            (mh_lap_simq / "jobs" / f"{j['id']}.json").write_text(json.dumps(j))
+            queue_job(mh_lap_simq, j)
         lap_sub_fixture = json.dumps([
             {"id": "sub-lap-1", "short_id": "sub-lap-", "kind": "subagent", "role": "Laptop DSP Tuner", "status_line": "Auditing hall tail", "state": "running", "project": "continuo", "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ctx_k": 42},
         ])
@@ -12903,12 +12927,11 @@ def test_waiting_status_359(tmp):
         run(spawn_env, "worker", "spawn", "emma-wait", "--dir", str(wdir), "--order", str(o_emma["id"]))
         time.sleep(0.3)
         now_t = time.time()
-        job_file = simq_dir / "jobs" / "5185.json"
-        job_file.write_text(json.dumps({
-            "id": 5185, "pid": os.getpid(), "state": "waiting", "kind": "heavy", "priority": "high",
+        queue_job(simq_dir, {
+            "id": 5185, "state": "waiting", "kind": "heavy", "priority": "high",
             "worker": "w-emma-wait", "label": "laurens-emma-restamp", "cwd": str(wdir),
             "enqueued": now_t - 60, "queue_pos": 1,
-        }))
+        })
         w_ls_wait = json.loads(run(env, "worker", "ls", "--json").stdout)
         w_ls_txt = run(env, "worker", "ls").stdout
         w_ls_only_wait = json.loads(run(env, "worker", "ls", "--waiting", "--json").stdout)
@@ -12921,11 +12944,11 @@ def test_waiting_status_359(tmp):
         o_rec_wait = next((o for o in o_ls_wait if o["id"] == o_emma["id"]), None)
 
         # Flip simq job #5185 from waiting -> running: worker returns to active, order returns to running!
-        job_file.write_text(json.dumps({
-            "id": 5185, "pid": os.getpid(), "state": "running", "kind": "heavy", "priority": "high",
+        queue_job(simq_dir, {
+            "id": 5185, "state": "running", "kind": "heavy", "priority": "high",
             "worker": "w-emma-wait", "label": "laurens-emma-restamp", "cwd": str(wdir),
             "enqueued": now_t - 60, "started": now_t,
-        }))
+        })
         w_ls_run = json.loads(run(env, "worker", "ls", "--json").stdout)
         o_ls_run = json.loads(run(env, "order", "ls", "--json").stdout)
         st_run = json.loads(run(env, "status", "--json").stdout)
@@ -13029,36 +13052,35 @@ def test_bare_cmd_output_362(tmp):
           and "line-0599-" in big_log.read_text() and "line-0000-" not in big_log.read_text(),
           {"size": big_log.stat().st_size if big_log.is_file() else -1})
 
+    # Live running job fixture (with real log_path pointing to captured log from job `jid`) + legacy running job (no log_path)
+    jid = 887   # a job of its own: the finished one is over, whatever its file says
+    running_job = {
+        "id": jid, "state": "running", "priority": "high", "kind": "heavy",
+        "label": "python3 -c print_both_streams", "cwd": str(tmp),
+        "enqueued": time.time() - 30, "started": time.time() - 25,
+        "log_path": str(log_file),
+    }
+    legacy_job = {
+        "id": 889, "state": "running", "priority": "normal", "kind": "heavy",
+        "label": "legacy_cmd --no-log-capture", "cwd": str(tmp),
+        "enqueued": time.time() - 40, "started": time.time() - 35,
+    }
+    queue_job(sq_dir, running_job)
+    queue_job(sq_dir, legacy_job)
+
     # Control: queued job & non-existent job via `simq log`
-    (sq_dir / "jobs").mkdir(parents=True, exist_ok=True)
     waiting_job = {
-        "id": 888, "pid": os.getpid(), "state": "waiting", "priority": "normal", "kind": "heavy",
+        "id": 888, "state": "waiting", "priority": "normal", "kind": "heavy",
         "label": "python3 queued_task.py", "cwd": str(tmp), "enqueued": time.time() - 12,
         "log_path": str(sq_dir / "logs" / "888.log"),
     }
-    (sq_dir / "jobs" / "888.json").write_text(json.dumps(waiting_job))
+    queue_job(sq_dir, waiting_job)
     r_wait_log = subprocess.run([sys.executable, str(simq_bin), "log", "888"], env=sq_env, capture_output=True, text=True, timeout=15)
     r_miss_log = subprocess.run([sys.executable, str(simq_bin), "log", "999999"], env=sq_env, capture_output=True, text=True, timeout=15)
     check("simq #362: `simq log` handles waiting and missing jobs cleanly without crashing",
           r_wait_log.returncode == 0 and "queued" in r_wait_log.stdout.lower()
           and r_miss_log.returncode == 0 and "no log" in r_miss_log.stdout.lower(),
           {"wait": r_wait_log.stdout, "miss": r_miss_log.stdout})
-
-    # Live running job fixture (with real log_path pointing to captured log from job `jid`) + legacy running job (no log_path)
-    jid = 887   # a job of its own: the finished one is over, whatever its file says
-    running_job = {
-        "id": jid, "pid": os.getpid(), "state": "running", "priority": "high", "kind": "heavy",
-        "label": "python3 -c print_both_streams", "cwd": str(tmp),
-        "enqueued": time.time() - 30, "started": time.time() - 25,
-        "log_path": str(log_file),
-    }
-    legacy_job = {
-        "id": 889, "pid": os.getpid(), "state": "running", "priority": "normal", "kind": "heavy",
-        "label": "legacy_cmd --no-log-capture", "cwd": str(tmp),
-        "enqueued": time.time() - 40, "started": time.time() - 35,
-    }
-    (sq_dir / "jobs" / f"{jid}.json").write_text(json.dumps(running_job))
-    (sq_dir / "jobs" / "889.json").write_text(json.dumps(legacy_job))
 
     ls_res = subprocess.run([sys.executable, str(simq_bin), "ls", "--json"], env=sq_env, capture_output=True, text=True, timeout=15)
     ls_data = json.loads(ls_res.stdout) if ls_res.returncode == 0 and ls_res.stdout.strip() else {}
@@ -13197,7 +13219,7 @@ const runId = {json.dumps(str(jid))};
       await page.setViewport(vp);
       await page.goto(base + "/#active", {{ waitUntil: "domcontentloaded" }});
       await page.waitForSelector(`[data-open-job="simq"][data-job-id="${{runId}}"]`, {{ timeout: 8000 }});
-      await page.click(`[data-open-job="simq"][data-job-id="${{runId}}"]`);
+      await page.locator(`[data-open-job="simq"][data-job-id="${{runId}}"]`).setTimeout(8000).click();
       await page.waitForFunction(() => {{
         const t = document.getElementById("worker-tail");
         return t && !document.getElementById("worker-view").hidden && t.textContent.includes("hello-stdout") && t.textContent.includes("hello-stderr");
@@ -13223,13 +13245,13 @@ const runId = {json.dumps(str(jid))};
         }};
       }});
       runView.fontCount = Object.keys(await page.evaluate(collectFontSizes)).length;
-      await page.click("#worker-back");
+      await page.locator("#worker-back").setTimeout(8000).click();
       await page.waitForFunction(() => !document.getElementById("active-view").hidden, {{ timeout: 5000 }});
       await new Promise((r) => setTimeout(r, 150));
 
       // Waiting simq job
       await page.waitForSelector('[data-open-job="simq"][data-job-id="888"]', {{ timeout: 5000 }});
-      await page.click('[data-open-job="simq"][data-job-id="888"]');
+      await page.locator('[data-open-job="simq"][data-job-id="888"]').setTimeout(8000).click();
       await page.waitForFunction(() => {{
         const t = document.getElementById("worker-tail");
         return t && !document.getElementById("worker-view").hidden && t.textContent.toLowerCase().includes("queued");
@@ -13246,13 +13268,13 @@ const runId = {json.dumps(str(jid))};
         }};
       }});
       waitView.fontCount = Object.keys(await page.evaluate(collectFontSizes)).length;
-      await page.click("#worker-back");
+      await page.locator("#worker-back").setTimeout(8000).click();
       await page.waitForFunction(() => !document.getElementById("active-view").hidden, {{ timeout: 5000 }});
       await new Promise((r) => setTimeout(r, 150));
 
       // Ops cloud job
       await page.waitForSelector('[data-open-job="ops"][data-job-id="job-ops-42"]', {{ timeout: 5000 }});
-      await page.click('[data-open-job="ops"][data-job-id="job-ops-42"]');
+      await page.locator('[data-open-job="ops"][data-job-id="job-ops-42"]').setTimeout(8000).click();
       await page.waitForFunction(() => {{
         const t = document.getElementById("worker-tail");
         return t && !document.getElementById("worker-view").hidden && t.textContent.includes("ops-line-1");
@@ -13939,17 +13961,14 @@ def test_order_priority_dnd_361(tmp: str):
 
     # 6. HTTP API + Puppeteer desktop & mobile touch drag-and-drop for both orders (open+blocked) and simq (same-tier)
     simq_dir = Path(tmp) / "simq361"
-    jobs_dir = simq_dir / "jobs"
-    jobs_dir.mkdir(parents=True, exist_ok=True)
-    p_wait = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     now_t = time.time()
     for j in (
-        {"id": 501, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Simq alpha", "cwd": "/tmp/a", "enqueued": now_t - 60},
-        {"id": 502, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Simq beta", "cwd": "/tmp/b", "enqueued": now_t - 40},
-        {"id": 503, "pid": p_wait.pid, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Simq gamma", "cwd": "/tmp/c", "enqueued": now_t - 20},
+        {"id": 500, "state": "running", "kind": "heavy", "priority": "normal", "label": "Simq build", "cwd": "/tmp/r", "enqueued": now_t - 80, "started": now_t - 70},
+        {"id": 501, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Simq alpha", "cwd": "/tmp/a", "enqueued": now_t - 60},
+        {"id": 502, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Simq beta", "cwd": "/tmp/b", "enqueued": now_t - 40},
+        {"id": 503, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Simq gamma", "cwd": "/tmp/c", "enqueued": now_t - 20},
     ):
-        (jobs_dir / f"{j['id']}.json").write_text(json.dumps(j))
+        queue_job(simq_dir, j)
 
     srv_env = {**env, "SIMQ_DIR": str(simq_dir), "SIMQ_SKIP_CNO_CHECK": "1"}
     sock = socket.socket()
@@ -13982,7 +14001,7 @@ def test_order_priority_dnd_361(tmp: str):
               st_p == 200 and d_p.get("ok") and d_p["order"]["priority"] == "multiplier")
 
         st_sr, d_sr = post_api("/api/simq/reorder", {"ids": [503, 501, 502], "moved_id": 503})
-        simq_after_api = [j["id"] for j in d_sr.get("active_work", {}).get("simq", [])]
+        simq_after_api = [j["id"] for j in d_sr.get("active_work", {}).get("simq", []) if j["state"] == "waiting"]
         check("POST /api/simq/reorder reorders same-tier waiting simq jobs cleanly",
               st_sr == 200 and d_sr.get("ok") and simq_after_api == [503, 501, 502],
               json.dumps(simq_after_api))
@@ -14234,11 +14253,8 @@ const assert = require('assert');
                   pr.returncode == 0, pr.stderr or pr.stdout)
     finally:
         srv.terminate()
-        p_wait.terminate()
         with contextlib.suppress(Exception):
             srv.wait(timeout=3)
-        with contextlib.suppress(Exception):
-            p_wait.wait(timeout=3)
 
 
 def test_ui_worker_expand_367(tmp):

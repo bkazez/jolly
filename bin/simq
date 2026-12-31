@@ -397,45 +397,34 @@ def run(args):
     if not shutil.which(argv[0]):
         say(f"{argv[0]}: no such command")
         sys.exit(127)
-    resuming = int(os.environ.pop("SIMQ_RESUME_ID", None) or 0)
-    if not resuming:
-        refused = simq_cno.refuse_on_red_main(argv)
-        if refused is not None:
-            sys.exit(refused)
+    refused = simq_cno.refuse_on_red_main(argv)
+    if refused is not None:
+        sys.exit(refused)
     table = machine.processes() or {}
     above = set(machine.ancestors(os.getpid(), table))
     if os.environ.get("SIMQ") == "off" or os.environ.get("SIMQ_JOB") \
             or any(j.get("held") and j["state"] == "running" and j["pid"] in above for j in store.read_jobs()):
         os.execvp(argv[0], argv)
-    if not resuming:
-        if opts["kind"] == "sim" and machine.read()["on_battery"]:
-            sys.exit("simq: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\n"
-                     "Push your branch and run it on homebase: ssh homebase '~/bin/simq run -- bash -c \"cd DIR && CMD\"'")
-        handled = simq_cno.preflight_cno_and_offload(argv, kind=opts["kind"], cwd=os.getcwd(), ops_slug=opts["ops_slug"],
-                                                     no_auto_offload=opts["no_auto_offload"])
-        if handled is not None:
-            sys.exit(handled)
+    if opts["kind"] == "sim" and machine.read()["on_battery"]:
+        sys.exit("simq: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\n"
+                 "Push your branch and run it on homebase: ssh homebase '~/bin/simq run -- bash -c \"cd DIR && CMD\"'")
+    handled = simq_cno.preflight_cno_and_offload(argv, kind=opts["kind"], cwd=os.getcwd(), ops_slug=opts["ops_slug"],
+                                                 no_auto_offload=opts["no_auto_offload"])
+    if handled is not None:
+        sys.exit(handled)
     label = opts["label"] or " ".join(argv)[:160]
     try:
         wait_limit, run_limit = profiler().simq_limits(label)
     except Exception:
         wait_limit = run_limit = math.inf
-    limits = {"timeout_min": opts["timeout"], "est_sec": round(min(opts["timeout"] * 60, run_limit), 1), **reservation(argv, opts)}
-    old = store.read_json(store.job_path(resuming)) if resuming else None
-    if resuming and not old:
-        say(f"#{resuming} was removed from the queue")
-        sys.exit(REMOVED)
-    if old:
-        job, (_, lock) = {**old, **limits}, store.claim(resuming)
-        store.ask([{"id": resuming, "set": {**limits, "pid_start": machine.started(os.getpid()), "hb": None}}])
-    else:
-        job = {"pid": os.getpid(), "priority": opts["priority"], "kind": opts["kind"], "label": label, "cwd": os.getcwd(),
-               "session": session_name(os.getpid(), table), "worker": worker_name(),
-               "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("LC_CLAUDE_SESSION_ID"),
-               "caller": os.environ.get("SSH_CLIENT", "").split(" ")[0] or None, **limits,
-               **({"calm": True, "calm_minutes": opts["calm"]} if opts["calm"] else {}),
-               **({"due_at": opts["due"]} if opts["due"] else {}), **({"max_ram_gb": opts["max_ram"]} if opts["max_ram"] else {})}
-        lock = publish(job)
+    job = {"pid": os.getpid(), "priority": opts["priority"], "kind": opts["kind"], "label": label, "cwd": os.getcwd(),
+           "session": session_name(os.getpid(), table), "worker": worker_name(),
+           "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("LC_CLAUDE_SESSION_ID"),
+           "caller": os.environ.get("SSH_CLIENT", "").split(" ")[0] or None,
+           "timeout_min": opts["timeout"], "est_sec": round(min(opts["timeout"] * 60, run_limit), 1), **reservation(argv, opts),
+           **({"calm": True, "calm_minutes": opts["calm"]} if opts["calm"] else {}),
+           **({"due_at": opts["due"]} if opts["due"] else {}), **({"max_ram_gb": opts["max_ram"]} if opts["max_ram"] else {})}
+    lock = publish(job)
     granted = wait_for_room(job, wait_limit)
     if not granted:
         say(f"#{job['id']} was removed from the queue")
@@ -485,7 +474,7 @@ def everything():
     """(running, waiting in order, what the leader last said). With no leader the machine is read here."""
     jobs = [j for j in store.read_jobs() if store.alive(j)]
     for j in jobs:
-        simq_lead.fill_in(j)
+        simq_lead.time_held(j)
     running = [j for j in jobs if j["state"] == "running"]
     line = store.read_json(store.LINE)
     if not line or not 0 <= machine.clock() - line["beat"] <= 10:

@@ -154,8 +154,7 @@ def gone(pid, start):
     except PermissionError:
         pass
     now = started(pid)
-    # The simq from before 2027 wrote Linux's clock ticks, a number, which says nothing here.
-    return bool(now) and isinstance(start, str) and bool(start) and not same_start(now, start)
+    return bool(now and start) and not same_start(now, start)
 
 
 def started(pid):

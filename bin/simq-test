@@ -206,7 +206,6 @@ def case_machine(_):
     table = {10: proc(1, 10), 11: proc(10, 10), 12: proc(11, 12), 13: proc(1, 10), 20: proc(1, 20)}
     check("a job is its group and every descendant", machine.family(10, day.format(1), table) == {10, 11, 12, 13})
     check("a pid used again is not the job", machine.family(10, day.format(9), table) == set())
-    check("a start time from the old Linux simq, a number, is no proof of death", not machine.gone(os.getpid(), 12345))
     check("another start time is", machine.gone(os.getpid(), day.format(1).replace("2026", "2001")))
     check("a wrapped CPU counter is no reading", machine.busy_pct((5, 9), (1, 2)) is None and machine.busy_pct((0, 0), (1, 4)) == 25.0)
     base = {**MACHINE, "has_battery": False, "on_battery": False, "not_charging": False, "battery_pct": None, "user_active": False}
@@ -416,24 +415,6 @@ def case_rm(q):
     check("removing nothing says so", "no job #999" in q.ask("rm", 999)[1])
 
 
-def case_rm_old(q):
-    """An old job's whole group goes, not only its first process."""
-    (q.dir / "jobs").mkdir(parents=True)
-    its_simq = subprocess.Popen(["sleep", "300"])
-    old = subprocess.Popen(["bash", "-c", f"sleep 300 & echo $! > {q.root}/child; wait"], start_new_session=True)
-    child = q.file("child")
-    (q.dir / "jobs/7.json").write_text(json.dumps({"id": 7, "pid": its_simq.pid, "pid_start": machine.started(its_simq.pid), "pgid": old.pid, "state": "running",
-                                                  "priority": "normal", "kind": "heavy", "label": "old", "cwd": "/", "started": time.time(), "enqueued": time.time()}))
-    try:
-        q.ask("rm", 7)
-        check("removing an old job stops all of it", old.wait(WAIT_SEC) == -15 and until(lambda: not running(child), 5))
-    finally:
-        its_simq.kill()
-        its_simq.wait()
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(old.pid, signal.SIGKILL)
-
-
 def case_stuck_reap(q):
     q.machine["reap_turn_sec"] = 2
     q.dir.mkdir()
@@ -573,38 +554,6 @@ def case_replaced(q):
     for f in (ROOT / "lib").glob("*.py"):
         shutil.copy(f, copy / "lib")
     check("jobs in line then still run", q.end(after)[0] == 0)
-
-
-def case_old_jobs(q):
-    """Beside jobs queued by the simq from before 2027."""
-    (q.dir / "jobs").mkdir(parents=True)
-    (q.dir / "counter").write_text("41")
-    old = [subprocess.Popen(["sleep", "300"], start_new_session=True) for _ in range(2)]
-    files = {}
-    for n, (p, state) in enumerate(zip(old, ("running", "waiting")), 40):
-        entry = {"id": n, "pid": p.pid, "pid_start": machine.started(p.pid), "state": state, "priority": "normal", "kind": "heavy",
-                 "label": f"old {state}", "cwd": "/", "session": "", "enqueued": time.time() - 60, "timeout_min": 600}
-        if state == "running":
-            entry.update(started=time.time() - 50, pgid=p.pid)
-        files[n] = json.dumps(entry)
-        (q.dir / f"jobs/{n}.json").write_text(files[n])
-    try:
-        p = q.run("--cores", "4", sh="exit 0")
-        check("a new job gets a number no old one had", p.id == 42, str(p.id))
-        check("and waits for the room an old one holds", "cores" in q.why(p), q.why(p))
-        time.sleep(3)
-        check("the old ones are left as they are", all((q.dir / f"jobs/{n}.json").read_text() == t for n, t in files.items())
-              and all(x.poll() is None for x in old))
-        for x in old:
-            x.kill()
-            x.wait()
-        check("once they are over the new one runs", q.end(p)[0] == 0)
-        check("and nothing of them is left", q.empty())
-    finally:
-        for x in old:
-            if x.poll() is None:
-                x.kill()
-                x.wait()
 
 
 GREEDY = [sys.executable, "-c", "import time; held = bytearray(b'x') * (500 << 20); time.sleep(300)"]

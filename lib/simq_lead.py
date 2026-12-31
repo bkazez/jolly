@@ -199,11 +199,9 @@ class Leader:
                     del jobs[job["id"]]
                 elif job.get("held"):
                     signal_all([job["holder"]] if job.get("holder") else [], signal.SIGTERM)
-                elif store.is_legacy(job):
-                    signal_all([-job["pgid"] if job.get("pgid") else job["pid"]], signal.SIGTERM)
                 else:
                     self.stop(job, "removed", "stopped: somebody took it out of the queue")
-            elif job and not (store.is_legacy(job) and job["state"] == "running"):
+            elif job:
                 changes = r.get("set", {})
                 job.update(changes)
                 for k in [k for k, v in changes.items() if v is None]:
@@ -224,37 +222,35 @@ class Leader:
         ticks = machine.cpu_ticks()
         self.busy, self.ticks = machine.busy_pct(self.ticks, ticks) or self.busy, ticks
 
-        with old_queue_lock() as may_start:
-            jobs = {j["id"]: self.unsaved.get(j["id"], j) for j in store.read_jobs()}
-            unread = [i for i in store.job_ids() if i not in jobs]
-            for i in unread:   # a power cut leaves empty files, and one nobody holds would keep the queue shut for ever
-                if not store.locked_elsewhere(store.LOCKS / str(i)) and store.read_json(store.job_path(i)) is None:
-                    store.job_path(i).unlink(missing_ok=True)
-            for j in jobs.values():
-                fill_in(j)
-            self.heed(jobs)
-            waiting = []
-            running = [j for j in jobs.values() if j["state"] == "running"]
-            self.table = machine.processes() if running else {}
-            for j in running:
-                if not store.is_legacy(j) or not store.alive(j):
-                    self.tend(j)
-            self.relieve(running)
-            for j in jobs.values():
-                if j["state"] != "waiting":
-                    continue
-                if not store.alive(j):
-                    self.drop(j)
-                elif not store.is_legacy(j):
-                    waiting.append(j)
-            running = [j for j in running if store.job_path(j["id"]).exists()]
-            rules = machine.policy(self.machine)
-            barred = {j["id"]: rules["reason"] for j in waiting if RANK.index(j["priority"]) < RANK.index(rules["floor"])}
-            start, why = sched.plan(waiting, running, rules["budget"], time.time(), barred, rules["stop"])
-            if may_start and not unread:
-                for j in start:
-                    j.update(state="running", started=time.time())
-                    store.write_json(store.job_path(j["id"]), j)   # on a full disk nothing starts: its simq could not know
+        jobs = {j["id"]: self.unsaved.get(j["id"], j) for j in store.read_jobs()}
+        unread = [i for i in store.job_ids() if i not in jobs]
+        for i in unread:   # a power cut leaves empty files, and one nobody holds would keep the queue shut for ever
+            if not store.locked_elsewhere(store.LOCKS / str(i)) and store.read_json(store.job_path(i)) is None:
+                store.job_path(i).unlink(missing_ok=True)
+        for j in jobs.values():
+            time_held(j)
+        self.heed(jobs)
+        waiting = []
+        running = [j for j in jobs.values() if j["state"] == "running"]
+        self.table = machine.processes() if running else {}
+        for j in running:
+            self.tend(j)
+        self.relieve(running)
+        for j in jobs.values():
+            if j["state"] != "waiting":
+                continue
+            if store.alive(j):
+                waiting.append(j)
+            else:
+                self.drop(j)
+        running = [j for j in running if store.job_path(j["id"]).exists()]
+        rules = machine.policy(self.machine)
+        barred = {j["id"]: rules["reason"] for j in waiting if RANK.index(j["priority"]) < RANK.index(rules["floor"])}
+        start, why = sched.plan(waiting, running, rules["budget"], time.time(), barred, rules["stop"])
+        if not unread:
+            for j in start:
+                j.update(state="running", started=time.time())
+                store.write_json(store.job_path(j["id"]), j)   # on a full disk nothing starts: its simq could not know
         if now - self.tidied >= TIDY_SEC:
             self.tidied = now
             tidy()
@@ -291,29 +287,10 @@ class Leader:
             time.sleep(PASS_SEC)
 
 
-def fill_in(job):
-    """What a job queued by the simq from before 2027 lacks, and the running time of those nothing else counts."""
-    if job.get("req_cores") is None:
-        job["req_cores"], job["req_ram_gb"] = (4.0, 4.0) if job.get("kind") == "heavy" else (1.0, 1.5)
-    if job.get("at") is None:
-        job["at"] = order_number(job)
-    if (store.is_legacy(job) or job.get("held")) and job.get("started"):
+def time_held(job):
+    """Nothing counts the time of room somebody holds, so it is all of the time since."""
+    if job.get("held") and job.get("started"):
         job["ran"] = time.time() - job["started"]
-
-
-@contextlib.contextmanager
-def old_queue_lock():
-    """While a job from before 2027 is left, its simq decides under `lock`; starting anything needs that lock too."""
-    if not any(store.is_legacy(j) for j in store.read_jobs()):
-        yield True
-        return
-    with open(store.DIR / "lock", "a") as f:
-        for _ in range(20):
-            if store.try_lock(f, fcntl.LOCK_EX):
-                yield True
-                return
-            time.sleep(0.05)
-        yield False
 
 
 def tidy():
@@ -335,8 +312,6 @@ def main(args):
     store.make_dirs()
     if args == ["--check"]:
         jobs = store.read_jobs()
-        for j in jobs:
-            fill_in(j)
         m = machine.read()
         sched.plan([j for j in jobs if j["state"] == "waiting"], [j for j in jobs if j["state"] == "running"],
                    machine.policy(m)["budget"], time.time())
