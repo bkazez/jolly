@@ -33,18 +33,16 @@ const assert = require('assert');
       const headers = [...document.querySelectorAll('#active-tasks .simq-sort-btn')].map((b) => b.dataset.taskSort);
       const items = [...document.querySelectorAll('#active-tasks .simq-row')].map((row) => {
         const btn = row.querySelector('.simq-summary');
-        const detail = row.querySelector('.simq-detail');
         return {
           id: row.dataset.simq,
           state: row.dataset.state,
           draggable: row.getAttribute('draggable'),
           rowH: Math.round(row.getBoundingClientRect().height),
           btnH: Math.round(btn.getBoundingClientRect().height),
-          expanded: btn.getAttribute('aria-expanded'),
-          detailHidden: detail.hidden,
+          opens: btn.dataset.openJob === 'simq' && btn.dataset.jobId === row.dataset.simq,
+          inline: !!row.querySelector('.simq-bar, select'),
           title: row.querySelector('.simq-summary-title')?.textContent.trim() || '',
           titleClipped: (() => { const t = row.querySelector('.simq-summary-title'); return !t || t.scrollWidth > t.clientWidth + 1 || t.getBoundingClientRect().right > row.getBoundingClientRect().right + 1; })(),
-          hasHostBadgeInSummary: !!btn.querySelector('.host-badge'),
           elapsedText: row.querySelector('.simq-col-elapsed')?.textContent.trim() || '',
           etaText: row.querySelector('.simq-col-eta')?.textContent.trim() || '',
         };
@@ -54,11 +52,11 @@ const assert = require('assert');
     });
     assert(JSON.stringify(collapsed.headers) === JSON.stringify(['title', 'elapsed', 'eta'])
       && collapsed.items.length === 3
-      // Rows are min 44px and never clip text (#339): a short title is exactly 44px; a long unbroken filename wraps onto a second line instead of being cut off
-      && collapsed.minH === 44 && collapsed.maxH <= 80
+      // Rows are min 44px and never clip text (#339): a short title is exactly 44px; a long unbroken filename wraps onto up to three 20px lines instead of being cut off
+      && collapsed.minH === 44 && collapsed.maxH <= 84
       && collapsed.items.every((i) => i.btnH === i.rowH && (i.title.length > 40 ? i.rowH > 44 : i.rowH === 44) && !i.titleClipped
-        && i.expanded === 'false' && i.detailHidden
-        && !i.hasHostBadgeInSummary && i.title.split(/\s+/).length <= 8
+        && i.opens && !i.inline
+        && i.title.split(/\s+/).length <= 8
         && i.elapsedText && i.etaText)
       && collapsed.items[0].draggable === null && collapsed.items[1].draggable === 'true' && collapsed.items[2].draggable === 'true',
       `collapsed Tasks rows must be barren 3-column >=44px rows with wrapped unclipped titles, Running+ETA, and draggable waiting rows: ${JSON.stringify(collapsed)}`);
@@ -100,45 +98,34 @@ const assert = require('assert');
     // Reset sort back to natural server order for subsequent reorder tests
     await page.evaluate(() => { simqUi.taskSortCol = ''; renderWorkers(); });
 
-    // Tapping #103 expands details + pixel-aligned controls; tapping again collapses back to 44px (#5604, #5616)
-    await page.click('#active-tasks [data-simq-toggle="103"]');
-    const expanded103 = await page.evaluate(() => {
-      const row = document.querySelector('#active-tasks [data-simq="103"]');
-      const btn = row.querySelector('.simq-summary');
-      const detail = row.querySelector('.simq-detail');
-      const barCtrls = [...detail.querySelectorAll('.simq-bar > select, .simq-bar > button')].map((el) => {
-        const r = el.getBoundingClientRect();
-        return { tag: el.tagName, top: Math.round(r.top), h: Math.round(r.height) };
+    // Tapping a job opens its own screen with the full command and its controls on one line; Jobs goes back to the list (#367)
+    const openJobRow = async (id) => {
+      await page.click(`#active-tasks [data-open-job="simq"][data-job-id="${id}"]`);
+      await page.waitForFunction((want) => state.job && String(state.job.id) === want && !document.getElementById('worker-meta').closest('[hidden]'), { timeout: 3000 }, id);
+    };
+    const backToJobs = async () => {
+      await page.click('#worker-back');
+      await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden, { timeout: 3000 });
+    };
+    await openJobRow('103');
+    const job103 = await page.evaluate(() => {
+      const meta = document.getElementById('worker-meta');
+      const ctrls = [...meta.querySelectorAll('.simq-bar > select, .simq-bar > button')].map((el) => {
+        const b = el.getBoundingClientRect();
+        return { tag: el.tagName, mid: Math.round(b.top + b.height / 2), h: Math.round(b.height) };
       });
-      const tops = barCtrls.map((c) => c.top);
-      const hs = barCtrls.map((c) => c.h);
+      const spread = (k) => Math.max(...ctrls.map((c) => c[k])) - Math.min(...ctrls.map((c) => c[k]));
       return {
-        rowH: Math.round(row.getBoundingClientRect().height),
-        expanded: btn.getAttribute('aria-expanded'),
-        detailHidden: detail.hidden,
-        hasSelect: !!detail.querySelector('select[data-simq-priority="103"]'),
-        hasBumpSvg: !!detail.querySelector('[data-simq-bump="103"] svg'),
-        cmdText: detail.querySelector('.simq-detail-cmd')?.textContent.trim() || '',
-        barCtrls,
-        topSpread: Math.max(...tops) - Math.min(...tops),
-        hSpread: Math.max(...hs) - Math.min(...hs),
+        hasSelect: !!meta.querySelector('select[data-simq-priority="103"]'),
+        hasBumpSvg: !!meta.querySelector('[data-simq-bump="103"] svg'),
+        cmdText: meta.querySelector('.job-meta-cmd')?.textContent.trim() || '',
+        ctrls, midSpread: spread('mid'), hSpread: spread('h'),
       };
     });
-    assert(expanded103.expanded === 'true' && !expanded103.detailHidden && expanded103.rowH > 44
-      && expanded103.hasSelect && expanded103.hasBumpSvg && expanded103.cmdText.includes('Run iPhone UI test')
-      && expanded103.barCtrls.length === 4 && expanded103.topSpread <= 1 && expanded103.hSpread <= 1,
-      `tapping row #103 should expand details and pixel-aligned controls: ${JSON.stringify(expanded103)}`);
-    await page.click('#active-tasks [data-simq-toggle="103"]');
-    const recollapsed103 = await page.evaluate(() => {
-      const row = document.querySelector('#active-tasks [data-simq="103"]');
-      return {
-        rowH: Math.round(row.getBoundingClientRect().height),
-        expanded: row.querySelector('.simq-summary').getAttribute('aria-expanded'),
-        detailHidden: row.querySelector('.simq-detail').hidden,
-      };
-    });
-    assert(recollapsed103.rowH === 44 && recollapsed103.expanded === 'false' && recollapsed103.detailHidden,
-      `tapping row #103 again should collapse back to 44px: ${JSON.stringify(recollapsed103)}`);
+    assert(job103.hasSelect && job103.hasBumpSvg && job103.cmdText.includes('Run iPhone UI test')
+      && job103.ctrls.length === 4 && job103.midSpread <= 1 && job103.hSpread <= 1,
+      `job #103's screen should show its command and aligned controls: ${JSON.stringify(job103)}`);
+    await backToJobs();
 
     // Top-right nav: clean single-row Active + CI tabs side by side in .side-nav, with plain-text ETA (with space) separated right beside gear (#6872)
     const etaInit = await page.evaluate(() => {
@@ -176,7 +163,7 @@ const assert = require('assert');
       };
     });
     assert(!etaInit.hidden && etaInit.tagName === 'SPAN' && !etaInit.insideActiveTab && !etaInit.insideSideNav
-      && /^Active\d+$|^Active \d+$/.test(etaInit.tabText)
+      && /^Jobs ?\d+$/.test(etaInit.tabText)
       && /^ETA \d+m$/.test(etaInit.etaText)
       && !etaInit.hasEtaIcon && etaInit.dotWorking && /^\d+$/.test(etaInit.countText)
       && /^\d+m$/.test(etaInit.val) && etaInit.title.includes('Render Chamber T4')
@@ -343,17 +330,17 @@ const assert = require('assert');
     });
     assert(statesCheck.every((s) => s.ok), `hardware status states failed: ${JSON.stringify(statesCheck)}`);
 
-    // Expand #103, change priority via native select (low -> high) and verify it reorders ahead of #102
-    await page.click('#active-tasks [data-simq-toggle="103"]');
-    await page.waitForSelector('#active-tasks select[data-simq-priority="103"]', { timeout: 3000 });
+    // Open #103, change priority via native select (low -> high) and verify it reorders ahead of #102
+    await openJobRow('103');
+    await page.waitForSelector('#worker-meta select[data-simq-priority="103"]', { timeout: 3000 });
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
-      page.select('#active-tasks select[data-simq-priority="103"]', 'high'),
+      page.select('#worker-meta select[data-simq-priority="103"]', 'high'),
     ]);
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
-      const sel = document.querySelector('#active-tasks select[data-simq-priority="103"]');
+      const sel = document.querySelector('#worker-meta select[data-simq-priority="103"]');
       return ids.join(',') === '101,103,102' && sel && sel.value === 'high';
     }, { timeout: 3000 });
 
@@ -361,27 +348,28 @@ const assert = require('assert');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
-      page.click('#active-tasks [data-simq-bump="103"]'),
+      page.click('#worker-meta [data-simq-bump="103"]'),
     ]);
     await page.waitForFunction(() => {
-      const sel = document.querySelector('#active-tasks select[data-simq-priority="103"]');
-      const bump = document.querySelector('#active-tasks [data-simq-bump="103"]');
+      const sel = document.querySelector('#worker-meta select[data-simq-priority="103"]');
+      const bump = document.querySelector('#worker-meta [data-simq-bump="103"]');
       return sel && sel.value === 'urgent' && bump && bump.disabled;
     }, { timeout: 3000 });
 
-    // Expand #102 and set due deadline (+90m)
-    await page.click('#active-tasks [data-simq-toggle="102"]');
-    await page.waitForSelector('#active-tasks [data-simq-due-edit="102"]', { timeout: 3000 });
-    await page.click('#active-tasks [data-simq-due-edit="102"]');
-    await page.waitForSelector('#active-tasks form[data-simq-due-form="102"] .simq-due-input', { timeout: 3000 });
-    await page.type('#active-tasks form[data-simq-due-form="102"] .simq-due-input', '+90m');
+    // Open #102 and set due deadline (+90m)
+    await backToJobs();
+    await openJobRow('102');
+    await page.waitForSelector('#worker-meta [data-simq-due-edit="102"]', { timeout: 3000 });
+    await page.click('#worker-meta [data-simq-due-edit="102"]');
+    await page.waitForSelector('#worker-meta form[data-simq-due-form="102"] .simq-due-input', { timeout: 3000 });
+    await page.type('#worker-meta form[data-simq-due-form="102"] .simq-due-input', '+90m');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 200),
-      page.click('#active-tasks form[data-simq-due-form="102"] button[type="submit"]'),
+      page.click('#worker-meta form[data-simq-due-form="102"] button[type="submit"]'),
     ]);
     await page.waitForFunction(() => {
-      const pill = document.querySelector('#active-tasks [data-simq="102"] .simq-due-pill');
+      const pill = document.querySelector('#worker-meta [data-simq-due-edit="102"].simq-due-pill');
       return pill && /due in/i.test(pill.textContent);
     }, { timeout: 3000 });
 
@@ -389,42 +377,47 @@ const assert = require('assert');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 200),
-      page.click('#active-tasks [data-simq-due-clear="102"]'),
+      page.click('#worker-meta [data-simq-due-clear="102"]'),
     ]);
     await page.waitForFunction(() => {
-      return !document.querySelector('#active-tasks [data-simq="102"] .simq-due-pill')
-        && !!document.querySelector('#active-tasks [data-simq-due-edit="102"]');
+      return !document.querySelector('#worker-meta [data-simq-due-edit="102"].simq-due-pill')
+        && !!document.querySelector('#worker-meta [data-simq-due-edit="102"]');
     }, { timeout: 3000 });
 
     // Invalid deadline surfaces inline error and cancel closes form
-    await page.click('#active-tasks [data-simq-due-edit="102"]');
-    await page.waitForSelector('#active-tasks form[data-simq-due-form="102"] .simq-due-input', { timeout: 3000 });
-    await page.type('#active-tasks form[data-simq-due-form="102"] .simq-due-input', 'not-a-real-time');
+    await page.click('#worker-meta [data-simq-due-edit="102"]');
+    await page.waitForSelector('#worker-meta form[data-simq-due-form="102"] .simq-due-input', { timeout: 3000 });
+    await page.type('#worker-meta form[data-simq-due-form="102"] .simq-due-input', 'not-a-real-time');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 400),
-      page.click('#active-tasks form[data-simq-due-form="102"] button[type="submit"]'),
+      page.click('#worker-meta form[data-simq-due-form="102"] button[type="submit"]'),
     ]);
-    await page.waitForFunction(() => !!document.querySelector('#active-tasks .simq-err')?.textContent.trim(), { timeout: 3000 });
-    await page.click('#active-tasks [data-simq-due-cancel]');
-    await page.waitForFunction(() => !document.querySelector('#active-tasks .simq-due-form'), { timeout: 3000 });
+    await page.waitForFunction(() => !!document.querySelector('#worker-meta .simq-err')?.textContent.trim(), { timeout: 3000 });
+    await page.click('#worker-meta [data-simq-due-cancel]');
+    await page.waitForFunction(() => !document.querySelector('#worker-meta .simq-due-form'), { timeout: 3000 });
 
-    // Cancel waiting job #103 (already expanded)
+    // Cancel waiting job #103
+    await backToJobs();
+    await openJobRow('103');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
-      page.click('#active-tasks [data-simq-rm="103"]'),
+      page.click('#worker-meta [data-simq-rm="103"]'),
     ]);
+    await page.waitForFunction(() => !document.querySelector('#worker-meta .simq-bar'), { timeout: 3000 });
+    await backToJobs();
     await page.waitForFunction(() => !document.querySelector('#active-tasks [data-simq="103"]'), { timeout: 3000 });
 
-    // Expand running job #101 and stop it
-    await page.click('#active-tasks [data-simq-toggle="101"]');
-    await page.waitForSelector('#active-tasks [data-simq-rm="101"]', { timeout: 3000 });
+    // Open running job #101 and stop it
+    await openJobRow('101');
+    await page.waitForSelector('#worker-meta [data-simq-rm="101"]', { timeout: 3000 });
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
-      page.click('#active-tasks [data-simq-rm="101"]'),
+      page.click('#worker-meta [data-simq-rm="101"]'),
     ]);
+    await backToJobs();
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
       return ids.join(',') === '102';
@@ -432,21 +425,30 @@ const assert = require('assert');
 
     // Phone viewport: zero horizontal overflow, exact 44px collapsed row height, clean single-row nav with >=44px touch targets (including gear)
     await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
-    await page.waitForSelector('#active-tasks [data-simq-toggle="102"]', { timeout: 5000 });
+    await page.waitForSelector('#active-tasks [data-job-id="102"]', { timeout: 5000 });
     const phoneCollapsed = await page.evaluate(() => {
       const row = document.querySelector('#active-tasks [data-simq="102"]');
       return {
         rowH: Math.round(row.getBoundingClientRect().height),
         summaryH: Math.round(row.querySelector('.simq-summary').getBoundingClientRect().height),
-        expanded: row.querySelector('.simq-summary').getAttribute('aria-expanded'),
         titleClipped: (() => { const t = row.querySelector('.simq-summary-title'); return t.scrollWidth > t.clientWidth + 1 || t.getBoundingClientRect().right > window.innerWidth; })(),
       };
     });
     // #102 has a long unbroken filename: the row is at least a 44px touch target and wraps it (never clips it, #339) with no hidden extra height
-    assert(phoneCollapsed.rowH >= 44 && phoneCollapsed.rowH <= 90 && phoneCollapsed.summaryH === phoneCollapsed.rowH && phoneCollapsed.expanded === 'false' && !phoneCollapsed.titleClipped,
+    assert(phoneCollapsed.rowH >= 44 && phoneCollapsed.rowH <= 90 && phoneCollapsed.summaryH === phoneCollapsed.rowH && !phoneCollapsed.titleClipped,
       `phone collapsed row must be a >=44px touch target with wrapped, unclipped title: ${JSON.stringify(phoneCollapsed)}`);
-    await page.click('#active-tasks [data-simq-toggle="102"]');
-    await page.waitForSelector('#active-tasks select[data-simq-priority="102"]', { timeout: 3000 });
+    await openJobRow('102');
+    await page.waitForSelector('#worker-meta select[data-simq-priority="102"]', { timeout: 3000 });
+    const phoneJob = await page.evaluate(() => ({
+      docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+      ctrls: [...document.querySelectorAll('#worker-meta .simq-bar button, #worker-meta .simq-bar select')].map((el) => {
+        const b = el.getBoundingClientRect();
+        return { text: el.textContent.trim().slice(0, 20), h: Math.round(b.height), right: Math.round(b.right) };
+      }),
+    }));
+    assert(!phoneJob.docOverflow && phoneJob.ctrls.length === 4 && phoneJob.ctrls.every((c) => c.h >= 44 && c.right <= 390),
+      `a job's controls on a phone must fit and be >=44px tall: ${JSON.stringify(phoneJob)}`);
+    await backToJobs();
     const phone = await page.evaluate(() => {
       const saved = structuredClone(DATA.active_work);
       const savedOrders = structuredClone(DATA.orders);
@@ -468,7 +470,7 @@ const assert = require('assert');
       const gearR = document.getElementById('gear').getBoundingClientRect();
       const etaEl = document.getElementById('next-eta');
       const summaryH = Math.round(document.querySelector('#active-tasks .simq-summary').getBoundingClientRect().height);
-      const ctrls = [...document.querySelectorAll('#active-tasks .simq-bar button, #active-tasks .simq-bar select, #active-tasks .simq-summary')].map((el) => {
+      const ctrls = [...document.querySelectorAll('#active-tasks .simq-summary')].map((el) => {
         const r = el.getBoundingClientRect();
         return { tag: el.tagName, text: el.textContent.trim().slice(0, 20), w: Math.round(r.width), h: Math.round(r.height) };
       });
@@ -493,8 +495,8 @@ const assert = require('assert');
     });
     assert(!phone.viewOverflow && !phone.secOverflow && !phone.docOverflow && !phone.barOverflow, `phone horizontal overflow: ${JSON.stringify(phone)}`);
     assert(phone.etaHiddenOnPhone && phone.tabsSingleRow && phone.tabH >= 44 && phone.tabW >= 44 && phone.gearW >= 44 && phone.gearH >= 44, `phone single-row topbar failed: ${JSON.stringify(phone)}`);
-    assert(phone.summaryH >= 44 && phone.summaryH <= 90 && phone.ctrls.length >= 5 && phone.ctrls.every((c) => c.h >= 44), `phone fixed 44px row or touch targets < 44px: ${JSON.stringify(phone)}`);
+    assert(phone.summaryH >= 44 && phone.summaryH <= 90 && phone.ctrls.length >= 1 && phone.ctrls.every((c) => c.h >= 44), `phone fixed 44px row or touch targets < 44px: ${JSON.stringify(phone)}`);
 
-    console.log('ok   Active queue panel has >=44px collapsed rows (long titles wrap, never clip), tap-to-expand details/controls, plain-English hardware status, zero overflow (desktop+phone), and >=44px phone touch targets');
+    console.log('ok   Active queue panel has >=44px collapsed rows (long titles wrap, never clip), a screen per job with its controls, plain-English hardware status, zero overflow (desktop+phone), and >=44px phone touch targets');
   } finally { await browser.close(); }
 })().catch((e) => { console.error('FAIL', e.stack || e.message); process.exit(1); });

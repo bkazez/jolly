@@ -793,6 +793,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         return res;
       };
       try {
+        await new Promise((r) => setTimeout(r, 600)); // a poll sent before the filler was added would swap the short tail back in
         await refreshWorkerTail(true);
         const tail = document.getElementById('worker-tail');
         tail.scrollTop = 120;

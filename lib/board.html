@@ -3057,7 +3057,6 @@ button.act-row:hover { background: var(--hover); }
   flex: none;
 }
 .order-worker-sub { color: var(--dim); }
-.simq-detail,
 .order-detail {
   padding: 2px 6px 16px 21px;
   display: flex;
@@ -3075,7 +3074,6 @@ button.act-row:hover { background: var(--hover); }
   color: var(--dim);
 }
 .order-detail .order-prio-select:hover { color: var(--fg); }
-.simq-detail[hidden],
 .order-detail[hidden] { display: none; }
 .order-detail-title {
   line-height: 1.45;
@@ -3102,20 +3100,6 @@ button.act-row:hover { background: var(--hover); }
   max-width: 100%;
 }
 .order-detail-brief.is-dim { color: var(--dim); }
-.simq-detail-cmd {
-  line-height: 1.45;
-  color: var(--fg);
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-.simq-detail-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
-  font-size: var(--font-size-sm);
-  color: var(--dim);
-}
 .simq-prio {
   -webkit-appearance: none;
   appearance: none;
@@ -3507,7 +3491,7 @@ button.act-row:hover { background: var(--hover); }
   }
   .order-move-btn svg { width: 14px; height: 14px; }
   .simq-sort-btn { min-height: 44px; }
-  .simq-detail, .order-detail { padding: 2px 2px 16px 17px; gap: 12px; }
+  .order-detail { padding: 2px 2px 16px 17px; gap: 12px; }
   .order-row[data-queue-reorderable="1"] > .order-detail { padding-left: 32px; }
   .order-detail .order-prio-select { margin-left: 0; height: 44px; min-height: 44px; }
   .order-workers { gap: 16px; }
@@ -6421,7 +6405,7 @@ function activeCount() {
 }
 
 const SIMQ_PRIOS = ['low', 'normal', 'high', 'urgent'];
-const simqUi = { dueEditId: '', dueDraft: '', busy: false, epoch: 0, error: '', notice: '', noticeTimer: null, expanded: new Set(), expandedOrders: new Set(), orderReplyDrafts: {}, taskSortCol: '', taskSortDir: 'asc', workerSortCol: '', workerSortDir: 'asc' };
+const simqUi = { dueEditId: '', dueDraft: '', busy: false, epoch: 0, error: '', notice: '', noticeTimer: null, expandedOrders: new Set(), orderReplyDrafts: {}, taskSortCol: '', taskSortDir: 'asc', workerSortCol: '', workerSortDir: 'asc' };
 const simqDrag = { id: '', host: '' };
 const orderDrag = { id: '' };
 const ptrDrag = {
@@ -9503,21 +9487,6 @@ document.addEventListener('click', async (e) => {
     openJob(openJobBtn.dataset.openJob, openJobBtn.dataset.jobId || '', openJobBtn.dataset.host || '');
     return;
   }
-  const simqToggle = e.target.closest('[data-simq-toggle]');
-  if (simqToggle) {
-    const id = String(simqToggle.dataset.simqToggle || '');
-    if (simqUi.expanded.has(id)) {
-      simqUi.expanded.delete(id);
-      if (simqUi.dueEditId === id) {
-        simqUi.dueEditId = '';
-        simqUi.dueDraft = '';
-      }
-    } else {
-      simqUi.expanded.add(id);
-    }
-    renderWorkers();
-    return;
-  }
   const orderLink = e.target.closest('a[data-order-link]');
   if (orderLink) {
     e.preventDefault();
@@ -9847,7 +9816,7 @@ function updatePtrDropTarget(clientY) {
 document.addEventListener('pointerdown', (e) => {
   if (!LIVE) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
-  if (e.target.closest('.order-move-btn, .order-detail, .simq-detail, input, select, textarea, a')) return;
+  if (e.target.closest('.order-move-btn, .order-detail, input, select, textarea, a')) return;
   const handle = e.target.closest('#active-tasks [data-drag-handle]');
   const orow = e.target.closest('#active-tasks .order-row[data-queue-reorderable="1"]');
   const srow = e.target.closest('#active-tasks .simq-row[data-queue-reorderable="1"]');
@@ -10470,7 +10439,7 @@ async function openTake(mix, n) {
   if (to.error || to.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) to.load();
   to.play().catch(() => {});  // now, inside the tap: later an iPhone refuses
   let lead = 0.05;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 8; i++) {
     const sought = once(to, 'seeked', 20000);
     await seekMix(to, () => from.currentTime + lead);
     await sought;
@@ -10939,8 +10908,6 @@ if (LIVE) {
     if (state.worker) {
       const targetWorker = state.worker;
       const targetHost = state.workerHost || '';
-      const tailEl = $('worker-tail');
-      const workerNearBottom = !tailEl || isNearBottom(tailEl, 40);
       ta.value = '';
       syncComposeAction();
       if (keepFocus) ta.focus({ preventScroll: true });
@@ -10954,10 +10921,10 @@ if (LIVE) {
         if (res.queued) {
           $('said').textContent = `Queued for ${hostLabel(res.host || targetHost || 'remote')} (~5s)`;
           setTimeout(() => { if ($('said').textContent.startsWith('Queued for ')) $('said').textContent = ''; }, 6000);
-          setTimeout(() => refreshWorkerTail(workerNearBottom), 2500);
-          setTimeout(() => refreshWorkerTail(workerNearBottom), 6000);
+          setTimeout(refreshWorkerTail, 2500);
+          setTimeout(refreshWorkerTail, 6000);
         } else {
-          setTimeout(() => refreshWorkerTail(workerNearBottom), 250);
+          setTimeout(refreshWorkerTail, 250);
         }
       } catch {
         ta.value = body;

@@ -252,10 +252,11 @@ const check = (what, ok, detail) => {
       const maxScroll = Math.max(0, cv.scrollHeight - cv.clientHeight);
       cv.scrollTop = Math.min(maxScroll, Math.max(60, pl.offsetTop - 40));
       window._ciTestAudio = pl.querySelector('audio');
+      window._ciTestAudio.currentTime = 0;
+      window._ciTestAudio.loop = true; // the 2 s tone would end by itself on a busy machine
       window._ciTestPlayer = pl;
       window._ciScrollBefore = cv.scrollTop;
       window._ciPlayerHBefore = Math.round(pl.getBoundingClientRect().height);
-      window._ciTimeBefore = window._ciTestAudio.currentTime;
     });
     const afterPoll = await page.evaluate(async () => {
       const cv = document.getElementById('ci-view');
@@ -272,7 +273,7 @@ const check = (what, ok, detail) => {
         scrollBefore: window._ciScrollBefore,
         scrollAfter: cv.scrollTop,
         sameNode: au === window._ciTestAudio && pl === window._ciTestPlayer && au.isConnected,
-        stillPlaying: !au.paused && au.currentTime >= window._ciTimeBefore,
+        stillPlaying: !au.paused && au.currentTime > 0,
         hBefore: window._ciPlayerHBefore,
         hAfter: Math.round(pl_r.height),
         inside: pl_r.left >= row_r.left - 1 && pl_r.right <= row_r.right + 1,
@@ -322,6 +323,7 @@ const check = (what, ok, detail) => {
 
     await page.evaluate(() => document.querySelector('#ci-view .ci-summary[data-ci-toggle="demo-piano"]')?.click());
     await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-piano"] .ci-detail');
+    await page.waitForFunction(() => !ciUi.busy); // every action is disabled until the Promote above has finished refreshing
     const brianBefore = await page.evaluate(() => {
       const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"]');
       const adv = row.querySelector('[data-ci-advance="demo-piano"]');

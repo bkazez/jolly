@@ -35,14 +35,15 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     let [one] = await now();
     check('a time in the question plays from just before it', one[0].on && one[0].at > 28 && one[0].at < 31, one);
 
-    // Every 5 ms: how many takes sound, and how far apart the two are when they trade.
+    // Every 5 ms: how many takes sound, and how far apart the two stood, read together, just before they traded.
     await page.evaluate(() => {
       const [a, b] = document.querySelectorAll('.mix audio'), log = window.trade = { silent: 0, apart: [], last: a };
       setInterval(() => {
         const on = [a, b].filter((x) => !x.paused && !x.muted);
         if (!on.length) log.silent += 1;
-        if (on.length === 1 && on[0] !== log.last) { log.apart.push(Math.round(1000 * (on[0].currentTime - log.at - (performance.now() - log.when) / 1000))); }
-        if (on.length === 1) { log.last = on[0]; log.at = on[0].currentTime; log.when = performance.now(); }
+        if (!a.paused && !b.paused && !a.seeking && !b.seeking) log.both = Math.round(1000 * ((log.last === a ? b : a).currentTime - log.last.currentTime));
+        if (on.length === 1 && on[0] !== log.last) log.apart.push(log.both);
+        if (on.length === 1) log.last = on[0];
       }, 5);
     });
     for (const n of [2, 1, 2]) { await tap(`[data-take="${n - 1}"]`); await wait(1800); }

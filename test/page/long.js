@@ -433,7 +433,7 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
       // Mobile keyboard-open viewport check (real 844->420 shrink): kb-open activates automatically on first open, waiting strip hides, textarea caps cleanly, and parent stream stays >=150px scrollable
       if (mobile) {
         await page.setViewport({ width: 390, height: 420, isMobile: true, hasTouch: true });
-        await pause(120);
+        await page.waitForFunction(() => document.documentElement.classList.contains('kb-open'), { timeout: 5000 }).catch(() => {});
         const kbState = await page.evaluate(() => {
           const ta = document.getElementById('msg-input');
           ta.value = Array.from({ length: 10 }, (_, i) => `Reply line ${i + 1} referencing the parent post above.`).join('\n');
