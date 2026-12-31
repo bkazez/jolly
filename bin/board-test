@@ -40,6 +40,7 @@ BOARD = Path(__file__).resolve().parent / "board"
 os.environ.setdefault("SIMQ_TEST_PLATFORM", "darwin")
 os.environ.setdefault("BOARD_TEST_PLATFORM", "darwin")
 os.environ.setdefault("JOLLY_NO_CONFIG", "1")
+os.environ.setdefault("BOARD_WATCHDOG_NO_SPAWN", "1")
 
 failures = []
 
@@ -13698,26 +13699,68 @@ def test_zero_sec_dead_jobs_363(tmp):
             "simq": [],
         }
         wd_triggers: list[int] = []
+        wd_spawns: list[dict] = []
         mci.pause_ci(st_dir, reason="hold for #240", until_new_cno=True, pinned_cno_sha=sha_c)
         wd_paused = bmod.watchdog.run_watchdog(
             c_ci, local_host="homebase", active_work=wd_aw, cno_info=info_c,
             ci_procs=[], code_paths=[], disk_free_gb_override=200.0,
             act=True, record=False, state_dir=st_dir,
+            post_alert_fn=lambda t, b: 901,
             trigger_ci_run_fn=lambda: (wd_triggers.append(1) or {"spawned": True}),
+            spawn_fix_worker_fn=lambda sp: (wd_spawns.append(sp), {"spawned": True, "host": "homebase", "error": ""})[1],
         )
-        check("watchdog --act skips trigger_ci_run while Mix CI is paused",
-              not wd_triggers and not any(a.get("action") == "trigger_ci_run" for a in wd_paused["actions"]),
-              json.dumps(wd_paused["actions"]))
+        check("watchdog --act skips trigger_ci_run, suppresses ops_idle_with_work, and spawns zero fix workers while Mix CI is paused",
+              not wd_triggers
+              and not any(a.get("action") == "trigger_ci_run" for a in wd_paused["actions"])
+              and not any(f.get("code") == "ops_idle_with_work" for f in wd_paused["findings"])
+              and not wd_spawns
+              and wd_paused["metrics"]["ops"].get("ci_paused") is True,
+              json.dumps({"actions": wd_paused["actions"], "findings": wd_paused["findings"], "spawns": wd_spawns}))
+
+        wd_aw_simq = {
+            **wd_aw,
+            "simq": [{"id": 99, "state": "waiting", "kind": "heavy", "label": "cno mix demo", "host": "homebase"}],
+        }
+        wd_paused_simq = bmod.watchdog.run_watchdog(
+            c_ci, local_host="homebase", active_work=wd_aw_simq, cno_info=info_c,
+            ci_procs=[], code_paths=[], disk_free_gb_override=200.0,
+            act=True, record=False, state_dir=st_dir,
+            post_alert_fn=lambda t, b: 902,
+            trigger_ci_run_fn=lambda: (wd_triggers.append(1) or {"spawned": True}),
+            spawn_fix_worker_fn=lambda sp: {"spawned": True, "host": "homebase", "error": ""},
+        )
+        _idle_simq_f = [f for f in wd_paused_simq["findings"] if f.get("code") == "ops_idle_with_work"]
+        check("watchdog while Mix CI paused still flags waiting heavy simq jobs without blaming no_ci_dispatcher",
+              len(_idle_simq_f) == 1
+              and _idle_simq_f[0]["details"]["stale_ci_projects"] == 0
+              and _idle_simq_f[0]["details"]["simq_cloud_waiting"] == 1
+              and _idle_simq_f[0]["details"]["ci_paused"] is True
+              and not any("no_ci_dispatcher" in c for c in _idle_simq_f[0]["details"]["causes"])
+              and not wd_triggers,
+              json.dumps({"findings": _idle_simq_f, "triggers": wd_triggers}))
+
         mci.resume_ci(st_dir)
         wd_resumed = bmod.watchdog.run_watchdog(
             c_ci, local_host="homebase", active_work=wd_aw, cno_info=info_c,
             ci_procs=[], code_paths=[], disk_free_gb_override=200.0,
             act=True, record=False, state_dir=st_dir,
+            post_alert_fn=lambda t, b: 903,
             trigger_ci_run_fn=lambda: (wd_triggers.append(1) or {"spawned": True}),
+            spawn_fix_worker_fn=lambda sp: (wd_spawns.append(sp), {"spawned": True, "host": "homebase", "error": ""})[1],
         )
-        check("watchdog --act fires trigger_ci_run once Mix CI is resumed (bidirectional control)",
-              len(wd_triggers) == 1 and any(a.get("action") == "trigger_ci_run" for a in wd_resumed["actions"]),
-              json.dumps(wd_resumed["actions"]))
+        check("watchdog --act fires trigger_ci_run once Mix CI is resumed and resolves ops_idle_with_work inline (bidirectional control)",
+              len(wd_triggers) == 1
+              and any(a.get("action") == "trigger_ci_run" for a in wd_resumed["actions"])
+              and any(f.get("code") == "ops_idle_with_work" for f in wd_resumed["findings"])
+              and not wd_spawns,
+              json.dumps({"actions": wd_resumed["actions"], "findings": wd_resumed["findings"], "spawns": wd_spawns}))
+
+        _no_spawn_res = bmod.watchdog._default_spawn_fix_worker({"worker": "wd-fix-test-guard", "dir": "~/Projects/jolly", "host": "homebase"})
+        check("board-test sets BOARD_WATCHDOG_NO_SPAWN=1 so in-process watchdog tests never spawn live tmux workers",
+              os.environ.get("BOARD_WATCHDOG_NO_SPAWN") == "1"
+              and _no_spawn_res["spawned"] is False
+              and ("BOARD_WATCHDOG_NO_SPAWN=1" in _no_spawn_res["error"] or "BOARD_NO_TMUX=1" in _no_spawn_res["error"]),
+              json.dumps(_no_spawn_res))
     finally:
         c_ci.close()
 

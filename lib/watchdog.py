@@ -2481,7 +2481,8 @@ def _default_spawn_fix_worker(spec: dict[str, Any], *, db_path: str = "") -> dic
     if worker.lower() in PROTECTED_WORKERS or f"w-{worker.lower()}" in PROTECTED_WORKERS:
         return {"spawned": False, "host": host, "error": f"refusing to touch protected worker {worker}"}
     if os.environ.get("BOARD_NO_TMUX") == "1" or os.environ.get("BOARD_WATCHDOG_NO_SPAWN") == "1":
-        return {"spawned": False, "host": host, "error": "spawning disabled (BOARD_NO_TMUX=1)"}
+        why = "BOARD_NO_TMUX=1" if os.environ.get("BOARD_NO_TMUX") == "1" else "BOARD_WATCHDOG_NO_SPAWN=1"
+        return {"spawned": False, "host": host, "error": f"spawning disabled ({why})"}
     board_bin = shutil.which("board") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board")
     target_dir = str(spec.get("dir") or "").strip() or "~/Projects"
     worktree = str(spec.get("worktree") or "").strip()
@@ -2638,8 +2639,11 @@ def run_watchdog(
         or ""
     ).strip()
     target_sha = str(cno.get("installed_sha") or origin_sha or "").strip()
+    conn_db = _conn_db_path(conn)
     if state_dir is not None:
         ci_state_dir = Path(state_dir)
+    elif conn_db:
+        ci_state_dir = Path(conn_db).parent
     elif os.environ.get("BOARD_DB"):
         ci_state_dir = Path(os.environ["BOARD_DB"]).expanduser().parent
     else:
@@ -2656,6 +2660,7 @@ def run_watchdog(
             and p.get("last_status") in ("pass", "skipped")
         )
     ]
+    actionable_stale_ci = [] if ci_paused else stale_ci_projects
     empty_cloud_slugs = mix_ci._extract_ops_empty_cloud_slugs(ops_worker)
     missing_cloud_active = sorted(p["slug"] for p in active_projects if p["slug"] in empty_cloud_slugs)
 
@@ -2698,7 +2703,7 @@ def run_watchdog(
     ops_idle_flagged = False
     ops_causes: list[str] = []
     if ops_reach and ops_running == 0 and not ops_active_proc and (ops_cpu is None or int(ops_cpu) < DEFAULT_OPS_IDLE_CPU_PCT):
-        has_work = bool(stale_ci_projects or simq_cloud_waiting)
+        has_work = bool(actionable_stale_ci or simq_cloud_waiting)
         if has_work:
             ops_idle_flagged = True
             if stale_daemons:
@@ -2708,8 +2713,8 @@ def run_watchdog(
                 ops_causes.append(f"version_lag (ops {ops_sha[:7]} vs {target_sha[:7]}, waiting {wait_step})")
             if missing_cloud_active:
                 ops_causes.append(f"missing_cloud_media ({len(missing_cloud_active)} projects: {', '.join(missing_cloud_active[:5])})")
-            if stale_ci_projects and not live_ci_procs:
-                ops_causes.append(f"no_ci_dispatcher ({len(stale_ci_projects)} stale CI project(s) waiting)")
+            if actionable_stale_ci and not live_ci_procs:
+                ops_causes.append(f"no_ci_dispatcher ({len(actionable_stale_ci)} stale CI project(s) waiting)")
             if not ops_causes:
                 ops_causes.append(ops_raw.get("idle_reason") or "no cloud-eligible job dispatched")
             findings.append({
@@ -2717,16 +2722,17 @@ def run_watchdog(
                 "severity": "degraded",
                 "summary": (
                     f"ops-cno-worker idle ({ops_cpu if ops_cpu is not None else 0}% CPU, 0 jobs) with "
-                    f"{len(stale_ci_projects)} stale CI project(s) & {len(simq_cloud_waiting)} waiting heavy simq job(s): "
+                    f"{len(actionable_stale_ci)} stale CI project(s) & {len(simq_cloud_waiting)} waiting heavy simq job(s): "
                     + "; ".join(ops_causes)
                 ),
                 "details": {
                     "cpu_pct": ops_cpu,
-                    "stale_ci_projects": len(stale_ci_projects),
+                    "stale_ci_projects": len(actionable_stale_ci),
                     "simq_cloud_waiting": len(simq_cloud_waiting),
                     "causes": ops_causes,
                     "missing_cloud_media": missing_cloud_active,
                     "stale_daemons": stale_daemons,
+                    "ci_paused": ci_paused,
                 },
             })
 
@@ -3038,7 +3044,7 @@ def run_watchdog(
                         if r.returncode == 0:
                             inline_resolved_codes.add("cno_drift")
 
-        if ops_idle_flagged and ops_runner.get("ready") and stale_ci_projects and not live_ci_procs and not stale_daemons and not ci_paused:
+        if ops_idle_flagged and ops_runner.get("ready") and actionable_stale_ci and not live_ci_procs and not stale_daemons and not ci_paused:
             if trigger_ci_run_fn is not None:
                 cres = trigger_ci_run_fn()
                 actions.append({"action": "trigger_ci_run", **cres})
@@ -3135,6 +3141,7 @@ def run_watchdog(
             "ready": bool(ops_runner.get("ready")),
             "lag_partial": bool(ops_runner.get("lag_partial")),
             "idle_flagged": ops_idle_flagged,
+            "ci_paused": ci_paused,
             "causes": ops_causes,
             "missing_cloud_media": missing_cloud_active,
             "underutilized": ops_underutilized,
