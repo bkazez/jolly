@@ -4311,11 +4311,11 @@ function applyHashInner(rawHash) {
     state.side = 'active';
     state.worker = '';
     state.job = null;
-    simqUi.expandedOrders.add(om[1]);
-    state.focusOrder = om[1];
+    linkOrder(om[1]);
     return true;
   }
   if (h.toLowerCase() === 'active') {
+    linkOrder();
     state.view = 'active';
     state.side = 'active';
     state.worker = '';
@@ -4800,10 +4800,12 @@ function linkifyPosts(text, hold) {
   });
 }
 
-// "Order #273" becomes a link straight to that task on the Active view.
+const orderLinkHtml = (id, label = `#${id}`) => `<a href="#active/${id}" class="order-link" data-order-link="${id}">${label}</a>`;
+
+// "Order #273" links straight to that Order in the Jobs list, and so does every number of "Orders #273, #274 and #275".
 function linkifyOrders(text, hold) {
-  return text.replace(/(^|[^\w&\/#-])(Order #(\d+))(?![\w-])/gi,
-    (m, pre, label, id) => `${pre}${hold(`<a href="#active/${id}" class="order-link" data-order-link="${id}">${label}</a>`)}`);
+  return text.replace(/(^|[^\w&\/#-])(Orders? #\d+(?:(?:\s*(?:,|&amp;|\/|\band\b|\bor\b))*\s*#\d+(?![\w-]))*)(?![\w-])/gi,
+    (m, pre, list) => pre + list.replace(/(?:Orders? )?#(\d+)/gi, (label, id) => hold(orderLinkHtml(id, label))));
 }
 
 function safeHref(url) {
@@ -6381,7 +6383,7 @@ function activeCount() {
 }
 
 const SIMQ_PRIOS = ['low', 'normal', 'high', 'urgent'];
-const simqUi = { dueEditId: '', dueDraft: '', busy: false, epoch: 0, error: '', notice: '', noticeTimer: null, expandedOrders: new Set(), orderReplyDrafts: {}, taskSortCol: '', taskSortDir: 'asc', workerSortCol: '', workerSortDir: 'asc' };
+const simqUi = { dueEditId: '', dueDraft: '', busy: false, epoch: 0, error: '', notice: '', noticeTimer: null, expandedOrders: new Set(), linked: '', linkedOrder: null, linkedFetch: '', litUntil: 0, orderReplyDrafts: {}, taskSortCol: '', taskSortDir: 'asc', workerSortCol: '', workerSortDir: 'asc' };
 const simqDrag = { id: '', host: '' };
 const orderDrag = { id: '' };
 const ptrDrag = {
@@ -6507,6 +6509,53 @@ async function reorderSimqByDrop(dragId, targetId, position = 'before') {
   } finally {
     if (simqUi.epoch === epoch) simqUi.busy = false;
   }
+}
+
+// The Order a link opened (#399). It is listed whatever its status, and stays in view until Ben touches the page.
+function linkOrder(id = '') {
+  simqUi.linked = String(id);
+  simqUi.linkedOrder = null;
+  simqUi.litUntil = 0;
+  state.focusOrder = simqUi.linked;
+  if (id) simqUi.expandedOrders.add(simqUi.linked);
+}
+
+// The linked Order when the list does not hold it: a delivered or cancelled one, or one newer than the list.
+function linkedOrderOutsideList() {
+  const id = simqUi.linked;
+  if (!id) return null;
+  if ((DATA.orders || []).some((o) => String(o?.id) === id)) { simqUi.linkedOrder = null; return null; }
+  if (!simqUi.linkedOrder && LIVE && simqUi.linkedFetch !== id) fetchLinkedOrder(id);
+  return simqUi.linkedOrder;
+}
+
+async function fetchLinkedOrder(id) {
+  simqUi.linkedFetch = id;
+  const r = await fetch(`/api/orders?id=${id}`).catch(() => null);
+  const d = r && r.ok ? await r.json().catch(() => null) : null;
+  if (simqUi.linkedFetch === id) simqUi.linkedFetch = '';
+  if (!Array.isArray(d?.orders) || simqUi.linked !== id) return;
+  if (d.orders.length) simqUi.linkedOrder = d.orders[0];
+  else { linkOrder(); setSimqNotice(`There is no Order #${id}`); }
+  if (!simqIsEditing()) renderWorkers();
+}
+
+function focusLinkedOrder() {
+  const view = $('active-view');
+  const row = simqUi.linked && view && view.clientHeight ? view.querySelector(`.order-row[data-order="${CSS.escape(simqUi.linked)}"]`) : null;
+  if (!row) return;
+  if (state.focusOrder) {
+    const at = row.getBoundingClientRect();
+    view.scrollTop += at.top - view.getBoundingClientRect().top - Math.max(12, (view.clientHeight - at.height) / 2);
+    if (!simqUi.litUntil) {
+      simqUi.litUntil = Date.now() + 2400;
+      setTimeout(() => document.querySelectorAll('.order-row.is-linked').forEach((e) => e.classList.remove('is-linked')), 2400);
+    }
+  }
+  row.classList.toggle('is-linked', Date.now() < simqUi.litUntil);
+}
+for (const ev of ['pointerdown', 'touchstart', 'wheel', 'keydown']) {
+  window.addEventListener(ev, () => { state.focusOrder = ''; }, { passive: true, capture: true });
 }
 
 function setSimqNotice(text) {
@@ -7452,7 +7501,8 @@ function renderWorkers() {
     });
   }
   const workerByName = new Map(workers.map((w) => [w.name, w]));
-  for (const o of orders) {
+  const linkedOutside = linkedOrderOutsideList();
+  for (const o of linkedOutside ? [...orders, linkedOutside] : orders) {
     const oParked = isOrderParked(o, workers);
     const effStatus = orderEffectiveStatus(o, workers);
     const oWaiting = effStatus === 'waiting';
@@ -7463,7 +7513,7 @@ function renderWorkers() {
     const elapsedSec = isStarted && !oWaiting && Number.isFinite(oRefMs) ? Math.max(0, (nowMs - oRefMs) / 1000) : -1;
     const oEta = isStarted ? orderEtaMs(o, nowMs, workers) : { ms: NaN, estimated: false, overdue: false, parked: oParked };
     const etaMs = isStarted && !oParked && Number.isFinite(oEta.ms) && oEta.ms > nowMs ? oEta.ms : Number.POSITIVE_INFINITY;
-    const groupRank = o.status === 'running' ? (effStatus === 'waiting' ? 2 : 1) : 3;
+    const groupRank = o === linkedOutside ? 4 : (o.status === 'running' ? (effStatus === 'waiting' ? 2 : 1) : 3);
     taskItems.push({
       kind: 'order',
       groupRank,
@@ -7482,7 +7532,7 @@ function renderWorkers() {
     });
   }
 
-  if (taskItems.length) {
+  if (taskItems.length || simqUi.notice) {
     if (simqUi.taskSortCol) {
       const dir = simqUi.taskSortDir === 'desc' ? -1 : 1;
       taskItems.sort((a, b) => {
@@ -7511,7 +7561,7 @@ function renderWorkers() {
       const arrow = active ? `<span class="simq-sort-dir" aria-hidden="true">${simqUi.taskSortDir === 'desc' ? '↓' : '↑'}</span>` : '';
       return `<button type="button" class="simq-sort-btn${isNum ? ' num' : ''}${active ? ' is-sorted' : ''}" data-task-sort="${col}" aria-sort="${ariaSort}">${label}${arrow}</button>`;
     };
-    const queuedOrderIds = taskItems.filter((it) => it.kind === 'order' && QUEUED_ORDER_STATUSES.has(it.o.status)).map((it) => it.o.id);
+    const queuedOrderIds = taskItems.filter((it) => it.kind === 'order' && it.o !== linkedOutside && QUEUED_ORDER_STATUSES.has(it.o.status)).map((it) => it.o.id);
     const canReorderQueue = LIVE && queuedOrderIds.length >= 2;
     const simqWaitingByHost = new Map();
     for (const it of taskItems) {
@@ -7612,7 +7662,7 @@ function renderWorkers() {
           : '');
       const noteDetailCls = effStatus === 'blocked' ? 'blocked' : (oWaiting ? 'waiting' : '');
       const detailReason = oWaiting ? (oWaitReason || o.note || '') : (o.note || '');
-      const oAge = oWaiting ? 'waiting' : (isStarted && oRef ? fmtElapsed(oRef, nowMs) : (effStatus === 'blocked' ? 'blocked' : 'queued'));
+      const oAge = oWaiting ? 'waiting' : (isStarted && oRef ? fmtElapsed(oRef, nowMs) : (['blocked', 'delivered', 'cancelled'].includes(effStatus) ? effStatus : 'queued'));
       const oAgeCls = oWaiting ? 'waiting' : (isStarted && !oParked ? 'running' : (effStatus === 'blocked' ? 'blocked' : ''));
       const oAgeTip = oWaiting ? ` title="${esc(oWaitReason || 'Waiting')}"` : '';
       const oSinceAttr = isStarted && !oParked && !oWaiting && oRef ? ` data-elapsed-since="${esc(oRef)}"` : '';
@@ -7729,7 +7779,7 @@ function renderWorkers() {
     sections.push(`<section class="act-sec" id="active-tasks" aria-label="Tasks">
       ${errHtml}${noticeHtml}
       <div class="simq-col-head" role="row">
-        ${tSortBtn('title', `Tasks <span class="act-sec-count">${taskItems.length}</span>`, false)}
+        ${tSortBtn('title', `Tasks <span class="act-sec-count">${taskItems.length - (linkedOutside ? 1 : 0)}</span>`, false)}
         ${tSortBtn('elapsed', 'Running', true)}
         ${tSortBtn('eta', 'ETA', true)}
       </div>
@@ -7887,15 +7937,7 @@ function renderWorkers() {
     host.innerHTML = nextHtml;
   }
   renderActiveUsage();
-  if (state.focusOrder) {
-    const row = host.querySelector(`.order-row[data-order="${CSS.escape(String(state.focusOrder))}"]`);
-    if (row) {
-      state.focusOrder = '';
-      row.scrollIntoView({ block: 'center' });
-      row.classList.add('is-linked');
-      setTimeout(() => row.classList.remove('is-linked'), 2400);
-    }
-  }
+  focusLinkedOrder();
   if (state.worker) renderWorkerMeta(nowMs);
   else if (state.job) renderJobMeta(nowMs);
 }
@@ -8085,7 +8127,7 @@ function renderWorkerMeta(nowMs = Date.now()) {
   const factsHtml = `<div class="worker-meta-facts"><span class="dot ${metaDotCls}"></span>${factItems.length ? factItems.join(sepHtml) : '<span>Live session</span>'}</div>`;
   const ordClean = ord ? shortTitle(ord.title, 40) : '';
   const ordHtml = ord
-    ? `<span class="worker-meta-order-sep" aria-hidden="true">·</span><div class="worker-meta-order" title="${esc(`#${ord.id} ${ord.title}`)}"><span class="worker-meta-ord-num">#${esc(ord.id)}</span>${esc(ordClean)}</div>`
+    ? `<span class="worker-meta-order-sep" aria-hidden="true">·</span><div class="worker-meta-order" title="${esc(`#${ord.id} ${ord.title}`)}"><span class="worker-meta-ord-num">${orderLinkHtml(ord.id)}</span>${esc(ordClean)}</div>`
     : '';
   const html = factsHtml + ordHtml;
   if (el._rendered !== html) {
@@ -8319,7 +8361,7 @@ async function refreshActive({ force = false } = {}) {
 }
 
 function openActive({ push = true, order = '' } = {}) {
-  if (order) { simqUi.expandedOrders.add(String(order)); state.focusOrder = String(order); }
+  linkOrder(order);
   state.view = 'active';
   state.side = 'active';
   state.worker = '';
@@ -8964,6 +9006,7 @@ function render(scrollToBottom = false) {
   $('worker-view').hidden = !showActivePane || !viewingOutput;
   ciPane.hidden = !showCiPane;
   $('ci-view').hidden = !showCiPane;
+  focusLinkedOrder();
 
   if (state.worker) {
     const w = (DATA.workers || []).find((x) => x.name === state.worker && (!state.workerHost || x.host === state.workerHost))
@@ -9673,8 +9716,7 @@ document.addEventListener('click', async (e) => {
   const ciOpenOrd = e.target.closest('[data-ci-open-order]');
   if (ciOpenOrd) {
     const oid = String(ciOpenOrd.dataset.ciOpenOrder || '');
-    if (oid) simqUi.expandedOrders.add(oid);
-    openActive();
+    openActive({ order: oid });
     return;
   }
   if (e.target.closest('#ci-tick-btn')) {
@@ -10888,7 +10930,7 @@ function onHistoryNav(e) {
   if (!applyHash(h)) return;
   if (state.worker) openWorker(state.worker, state.workerHost || '', { push: false });
   else if (state.job) openJob(state.job.kind, state.job.id, state.job.host || '', { push: false });
-  else if (state.view === 'active') openActive({ push: false, order: state.focusOrder });
+  else if (state.view === 'active') openActive({ push: false, order: simqUi.linked });
   else if (state.view === 'ci') openCi({ push: false });
   else openRoom(state.room, { type: false, push: false });
 }

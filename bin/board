@@ -4676,11 +4676,13 @@ def _norm_order_priority(raw: str | None, *, strict: bool = True) -> str:
     return "normal"
 
 
-def list_orders(conn: sqlite3.Connection, *, include_all: bool = False, reconcile: bool = True) -> list[dict]:
+def list_orders(conn: sqlite3.Connection, *, include_all: bool = False, reconcile: bool = True, order_id: int = 0) -> list[dict]:
     if reconcile:
         with contextlib.suppress(sqlite3.OperationalError):
             reconcile_orders(conn)
     where = "" if include_all else "WHERE status IN ('open', 'running', 'waiting', 'blocked')"
+    if order_id:
+        where = f"WHERE id = {int(order_id)}"
     return [
         row_to_dict(r)
         for r in conn.execute(
@@ -15724,10 +15726,12 @@ def cmd_serve(args) -> int:
                 self.send_bytes(200, "application/json", json.dumps(payload).encode())
                 return
             if path_only == "/api/orders":
+                # ?id=N is that one Order, whatever its status
+                one = re.search(r"(?:^|&)id=([0-9]{1,15})(?:&|$)", u.query)
                 with contextlib.closing(connect()) as c:
                     local_w = list_tmux_workers(c)
                     workers = merged_workers(c, local_workers=local_w)
-                    self.send_bytes(200, "application/json", json.dumps({"orders": enrich_orders_with_est_eta(c, list_orders(c, include_all="all=1" in u.query, reconcile=True), workers=workers)}).encode())
+                    self.send_bytes(200, "application/json", json.dumps({"orders": enrich_orders_with_est_eta(c, list_orders(c, include_all="all=1" in u.query, reconcile=True, order_id=int(one[1]) if one else 0), workers=workers)}).encode())
                 return
             if path_only == "/api/attention":
                 from urllib.parse import parse_qs

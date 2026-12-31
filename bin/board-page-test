@@ -291,4 +291,22 @@ c.commit(); c.close()
 PY
 page ci
 webkit_check ci 390x844 webkit-ci.js
+if want order-link; then
+"$root/bin/board" post -b team --from cy --to "" "Orders of every kind" >/dev/null
+# A list long enough to scroll, with one Order of each status in it; the demo worker's is the running one.
+python3 - "$ord_id" <<'PY'
+import os, sqlite3, sys
+c = sqlite3.connect(os.environ["BOARD_DB"]); cols = [r[1] for r in c.execute("PRAGMA table_info(orders)")]
+row = dict(zip(cols, c.execute("SELECT * FROM orders WHERE id = ?", (int(sys.argv[1]),)).fetchone()))
+def add(oid, status, title):
+    row.update(id=oid, uid=f"link-{oid}", title=title, status=status, worker="", priority="normal", sort_order=0, note="for the hall" if status == "waiting" else "")
+    c.execute(f"INSERT INTO orders({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", [row[k] for k in cols])
+for i in range(30):
+    add(700 + i, "open", f"Filler {i}")
+for oid, status in ((601, "waiting"), (602, "open"), (603, "delivered"), (604, "cancelled")):
+    add(oid, status, f"The {status} one")
+c.commit()
+PY
+page order-link "$ord_id"
+fi
 [ "${#failed[@]}" -eq 0 ] || { echo "FAILED: ${failed[*]}"; exit 1; }
