@@ -5515,9 +5515,9 @@ def test_overflow(atmp):
                 fake_ar.write_text("#!/bin/sh\n")
                 fake_ar.chmod(0o755)
                 seen_ops_cmd: list[str] = []
-                orig_subproc_run = mci.subprocess.run
+                orig_cloud_job = mci.run_cloud_job
                 orig_shutil_which = mci.shutil.which
-                def _fake_ops_subproc(cmd, *a, **kw):
+                def _fake_ops_job(cmd, **kw):
                     if isinstance(cmd, list) and len(cmd) >= 2 and cmd[1] == "run":
                         seen_ops_cmd[:] = cmd
                         dl_idx = cmd.index("--download") + 1
@@ -5525,8 +5525,8 @@ def test_overflow(atmp):
                         dl_out.parent.mkdir(parents=True, exist_ok=True)
                         dl_out.write_bytes(b"RIFF")
                         return subprocess.CompletedProcess(cmd, 0, wrapped_cloud_log, "")
-                    return orig_subproc_run(cmd, *a, **kw)
-                mci.subprocess.run = _fake_ops_subproc
+                    raise AssertionError(cmd)
+                mci.run_cloud_job = _fake_ops_job
                 mci.shutil.which = lambda name, *a, **kw: str(fake_ar) if name == "audio-route" else orig_shutil_which(name, *a, **kw)
                 try:
                     ops_res = mci._run_project_on_ops(
@@ -5536,7 +5536,7 @@ def test_overflow(atmp):
                         cache_root=ops_mock_dir,
                     )
                 finally:
-                    mci.subprocess.run = orig_subproc_run
+                    mci.run_cloud_job = orig_cloud_job
                     mci.shutil.which = orig_shutil_which
                 script_arg = seen_ops_cmd[seen_ops_cmd.index("--script") + 1] if "--script" in seen_ops_cmd else ""
                 output_arg = seen_ops_cmd[seen_ops_cmd.index("--output") + 1] if "--output" in seen_ops_cmd else ""
@@ -5564,7 +5564,7 @@ def test_overflow(atmp):
                 sha_v1 = subprocess.run(["git", "-C", str(seed_work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
                 ops_git_proj = {"slug": "demo-ops-git", "repo": str(bare_remote), "local_dir": "", "project_file": "demo.cno", "sequence": "Main", "stage_a_region": "T1", "stage_a_from_s": 10.0, "stage_a_to_s": 40.0}
                 seen_git_cmds: list[list[str]] = []
-                def _fake_ops_git_subproc(cmd, *a, **kw):
+                def _fake_ops_git_job(cmd, **kw):
                     if isinstance(cmd, list) and len(cmd) >= 2 and cmd[1] == "run":
                         seen_git_cmds.append(list(cmd))
                         dl_idx = cmd.index("--download") + 1
@@ -5572,8 +5572,8 @@ def test_overflow(atmp):
                         dl_out.parent.mkdir(parents=True, exist_ok=True)
                         dl_out.write_bytes(b"RIFF")
                         return subprocess.CompletedProcess(cmd, 0, wrapped_cloud_log, "")
-                    return orig_subproc_run(cmd, *a, **kw)
-                mci.subprocess.run = _fake_ops_git_subproc
+                    raise AssertionError(cmd)
+                mci.run_cloud_job = _fake_ops_git_job
                 mci.shutil.which = lambda name, *a, **kw: str(fake_ar) if name == "audio-route" else orig_shutil_which(name, *a, **kw)
                 try:
                     res_v1 = mci._run_project_on_ops(ops_git_proj, "a", cno_info={"installed_sha": "abc1234", "installed_build": "cno 4190 (abc1234)"}, cache_root=ops_mock_dir)
@@ -5584,7 +5584,7 @@ def test_overflow(atmp):
                     sha_v2 = subprocess.run(["git", "-C", str(seed_work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
                     res_v2 = mci._run_project_on_ops(ops_git_proj, "a", cno_info={"installed_sha": "abc1234", "installed_build": "cno 4190 (abc1234)"}, cache_root=ops_mock_dir)
                 finally:
-                    mci.subprocess.run = orig_subproc_run
+                    mci.run_cloud_job = orig_cloud_job
                     mci.shutil.which = orig_shutil_which
                 cmd_v1_sha = seen_git_cmds[0][seen_git_cmds[0].index("--commit") + 1] if len(seen_git_cmds) >= 1 and "--commit" in seen_git_cmds[0] else ""
                 cmd_v2_sha = seen_git_cmds[1][seen_git_cmds[1].index("--commit") + 1] if len(seen_git_cmds) >= 2 and "--commit" in seen_git_cmds[1] else ""
@@ -5953,7 +5953,7 @@ def test_overflow(atmp):
                 subprocess.run(["git", "-C", str(src_repo), "push", "origin", "main"], check=True, capture_output=True)
                 v2_sha = subprocess.check_output(["git", "-C", str(src_repo), "rev-parse", "HEAD"], text=True).strip()
                 seen_ops_ref: list[str] = []
-                def _fake_ops_ref_subproc(cmd, *a, **kw):
+                def _fake_ops_ref_job(cmd, **kw):
                     if isinstance(cmd, list) and len(cmd) >= 2 and cmd[1] == "run":
                         seen_ops_ref[:] = cmd
                         dl_idx = cmd.index("--download") + 1
@@ -5961,8 +5961,8 @@ def test_overflow(atmp):
                         dl_out.parent.mkdir(parents=True, exist_ok=True)
                         dl_out.write_bytes(b"RIFF")
                         return subprocess.CompletedProcess(cmd, 0, wrapped_cloud_log, "")
-                    return orig_subproc_run(cmd, *a, **kw)
-                mci.subprocess.run = _fake_ops_ref_subproc
+                    raise AssertionError(cmd)
+                mci.run_cloud_job = _fake_ops_ref_job
                 mci.shutil.which = lambda name, *a, **kw: str(fake_ar) if name == "audio-route" else orig_shutil_which(name, *a, **kw)
                 try:
                     mci._run_project_on_ops(
@@ -5972,7 +5972,7 @@ def test_overflow(atmp):
                         cache_root=ops_cache,
                     )
                 finally:
-                    mci.subprocess.run = orig_subproc_run
+                    mci.run_cloud_job = orig_cloud_job
                     mci.shutil.which = orig_shutil_which
                 commit_arg = seen_ops_ref[seen_ops_ref.index("--commit") + 1] if "--commit" in seen_ops_ref else ""
                 check("_run_project_on_ops refreshes stale isolated clone to origin/main before passing --commit",
@@ -7612,6 +7612,7 @@ def test_watchdog(_wd_tmp_s):
                VALUES ('ci-stagec-run', 'laurens-cd', 'c', 'running', 'tick', 'abcdef1', 'homebase',
                        '2026-12-28T20:00:00Z', '', '2026-12-28T20:00:00Z')"""
         )
+        _ac.execute("UPDATE ci_runs SET driver = ?, updated_at = '2026-12-28T23:28:00Z' WHERE uid = 'ci-stagec-run'", (f"homebase:{os.getpid()}",))
         _ac.commit()
         _res_stagec_ok = _wd29.run_watchdog(
             _ac, local_host="homebase", now_dt=_t0,

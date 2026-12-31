@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import wave
@@ -26,6 +27,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 os.environ.setdefault("BOARD_NO_CONTINUO", "1")
+import board_db  # noqa: E402
 import mix_ci  # noqa: E402
 import sentinel_audio  # noqa: E402
 
@@ -597,7 +599,7 @@ class StageCOnOps(unittest.TestCase):
         with contextlib.closing(self.connect()) as c:
             proj = mix_ci.get_project(c, "x")
         with mock.patch.object(mix_ci.shutil, "which", return_value="/bin/sh"), \
-                mock.patch.object(mix_ci.subprocess, "run", fake_run):
+                mock.patch.object(mix_ci, "run_cloud_job", fake_run):
             mix_ci._run_project_on_ops(proj, "c", cno_info={}, cache_root=self.tmp)
         cmd, kw = calls[-1]
         script = cmd[cmd.index("--script") + 1]
@@ -605,6 +607,171 @@ class StageCOnOps(unittest.TestCase):
         self.assertNotIn("Song 1", script)
         self.assertEqual(cmd[cmd.index("--output") + 1], "x.cno")
         self.assertGreaterEqual(kw["timeout"], 180 * 60)
+
+
+class CloudJobEndsWithItsRun(unittest.TestCase):
+    """A cloud job never outlives the Mix CI run that started it (#393)."""
+    OPS = {"id": "ops-cno-worker", "kind": "ops", "ready": True, "slots": 1, "sha_matches": True}
+    FAKE_CLOUD_RUN = """#!/bin/sh
+echo "$@" >> "$0.calls"
+[ "$1" = status ] && { echo "{\\"state\\": \\"$(cat "$0.state" 2>/dev/null || echo running)\\"}"; exit 0; }
+[ -e "$0.down" ] && { echo "POST /jobs/$2/cancel: HTTP 503 busy" >&2; exit 1; }
+[ -e "$0.over" ] && { echo "POST /jobs/$2/cancel: HTTP 409 ended" >&2; exit 1; }
+exit 0
+"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cli = self.tmp / "cloud-run"
+        self.cli.write_text(self.FAKE_CLOUD_RUN)
+        self.cli.chmod(0o755)
+        env = mock.patch.dict(os.environ, {"BOARD_CLOUD_RUN_BIN": str(self.cli)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.conn = fresh_db(self.tmp)
+        self.conn.executescript(board_db.SCHEMA_SQL)
+        board_db.migrate_schema(self.conn, lambda: "homebase")
+        self.addCleanup(self.conn.close)
+        add_project(self.conn, "x")
+
+    def flag(self, name, text=""):
+        Path(f"{self.cli}.{name}").write_text(text)
+
+    def cancels(self):
+        log = Path(f"{self.cli}.calls")
+        return [ln.split()[1] for ln in log.read_text().splitlines() if ln.startswith("cancel ")] if log.exists() else []
+
+    def row(self, uid, driver, job, status="running", updated_at=None):
+        ts = updated_at or mix_ci.now_utc()
+        self.conn.execute(
+            """INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, runner_host, driver, cloud_job_id, started_at, updated_at)
+               VALUES (?, 'x', 'a', ?, 'manual', 'ops-cno-worker', ?, ?, ?, ?)""", (uid, status, driver, job, ts, ts))
+        self.conn.commit()
+
+    def get(self, uid):
+        return dict(self.conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (uid,)).fetchone())
+
+    def reap(self):
+        return mix_ci.reap_orphan_running_runs(
+            self.conn, local_host="homebase", active_slugs_fn=lambda: (set(), {"x"}), ps_fn=lambda: [])
+
+    def dead_pid(self):
+        p = subprocess.Popen(["true"])
+        p.wait()
+        return p.pid
+
+    def test_a_wait_that_times_out_cancels_the_job(self):
+        told = []
+        with self.assertRaises(subprocess.TimeoutExpired):
+            mix_ci.run_cloud_job(["sh", "-c", "echo 'Queued job_1 on project x'; exec sleep 60"], timeout=2, on_job=told.append)
+        self.assertEqual((told, self.cancels()), (["job_1"], ["job_1"]))
+
+    def test_a_waiter_that_dies_cancels_the_job(self):
+        r = mix_ci.run_cloud_job(["sh", "-c", "echo 'Queued job_1 on project x'; echo lost >&2; exit 1"], timeout=30)
+        self.assertEqual((r.returncode, r.stderr, self.cancels()), (1, "lost\n", ["job_1"]))
+
+    def test_a_job_that_ended_is_not_cancelled(self):
+        for end in ("succeeded", "failed", "cancelled"):
+            mix_ci.run_cloud_job(["sh", "-c", f"echo 'Queued job_1 on project x'; echo 'Job job_1: {end} (exit 0)'"], timeout=30)
+        self.assertEqual(self.cancels(), [])
+
+    def test_a_dead_drivers_run_ends_at_once_and_its_job_is_cancelled_once(self):
+        self.row("r1", f"homebase:{self.dead_pid()}", "job_1")
+        first, second = self.reap(), self.reap()
+        self.assertEqual((first["reaped"], first["cancelled_jobs"], second["cancelled_jobs"]), (["r1"], ["job_1"], []))
+        self.assertEqual(self.cancels(), ["job_1"])
+        r = self.get("r1")
+        self.assertEqual((r["status"], r["cloud_job_id"]), ("aborted", ""))
+        self.assertIn("job_1 was cancelled", r["summary"])
+
+    def test_a_failed_cancel_is_tried_again_and_an_ended_job_counts_as_ended(self):
+        self.row("r1", f"homebase:{self.dead_pid()}", "job_1")
+        self.flag("down")
+        self.assertEqual(self.reap()["cancelled_jobs"], [])
+        self.assertEqual(self.get("r1")["cloud_job_id"], "job_1")
+        Path(f"{self.cli}.down").unlink()
+        self.flag("over")
+        self.assertEqual(self.reap()["cancelled_jobs"], ["job_1"])
+
+    def test_live_and_other_computers_runs_are_left_alone(self):
+        self.row("mine", mix_ci.run_driver("homebase"), "job_1")
+        self.row("theirs", f"laptop:{self.dead_pid()}", "job_2")
+        self.row("theirs-ended", f"laptop:{self.dead_pid()}", "job_3", status="aborted")
+        self.assertEqual((self.reap()["reaped"], self.cancels()), ([], []))
+
+    def connect(self):
+        c = sqlite3.connect(self.tmp / "board.db", timeout=30)
+        c.row_factory = sqlite3.Row
+        return c
+
+    def run_on_ops(self, fake_ops, schedulers=1):
+        with mock.patch.object(mix_ci, "select_ci_runners", return_value={"local_busy": True, "runners": [self.OPS]}), \
+                mock.patch.object(mix_ci, "_run_project_on_ops", fake_ops):
+            ts = [threading.Thread(target=mix_ci.run_ci_parallel, args=(self.connect, ["x"]), kwargs={
+                "stage": "a", "use_simq": False, "cache_root": self.tmp, "ops_cloud_slugs": {"x"}, "local_host": "homebase",
+            }) for _ in range(schedulers)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+
+    def test_the_live_row_holds_the_job_while_it_runs(self):
+        seen = []
+
+        def fake_ops(*a, on_job, **kw):
+            on_job("job_1")
+            with contextlib.closing(self.connect()) as c:
+                seen.append(dict(c.execute("SELECT driver, cloud_job_id FROM ci_runs WHERE status = 'running'").fetchone()))
+            return {"chk_data": {"passed": 1, "failed": 0, "assertions": []}}
+        self.run_on_ops(fake_ops)
+        self.assertEqual(seen, [{"driver": f"homebase:{os.getpid()}", "cloud_job_id": "job_1"}])
+
+    def test_two_schedulers_in_the_same_second_send_a_clip_once(self):
+        sent, look = [], mix_ci.active_run_for_project
+
+        def slow_look(*a, **kw):
+            found = look(*a, **kw)
+            time.sleep(0.3)  # each scheduler looks before the other has written its row
+            return found
+
+        def fake_ops(*a, **kw):
+            sent.append(1)
+            time.sleep(1.5)
+            return {"chk_data": {"passed": 1, "failed": 0, "assertions": []}}
+        with mock.patch.object(mix_ci, "active_run_for_project", slow_look):
+            self.run_on_ops(fake_ops, schedulers=2)
+        self.assertEqual(len(sent), 1)
+
+    def hourly(self, jobs, ps=()):
+        import watchdog
+        posts, spawned = [], []
+        with mock.patch.object(mix_ci, "_list_local_processes", lambda: [(1, 1, a) for a in ps]), \
+                mock.patch.dict(os.environ, {"BOARD_NO_OS_SCAN": "0"}):
+            res = watchdog.run_watchdog(
+                self.conn, active_work={"ops_worker": {"jobs": {"running": jobs, "queued": []}}}, cno_info={},
+                continuo_dir=self.tmp / "none", disk_free_gb_override=500.0, ci_procs=[], code_paths=[], act=True,
+                auto_resume_fn=lambda: {}, spawn_fix_worker_fn=lambda sp: spawned.append(sp) or {"spawned": True},
+                post_alert_fn=lambda t, b: posts.append(b) or 1, state_dir=self.tmp)
+        self.assertEqual(spawned, [])
+        return [j["id"] for f in res["findings"] if f["code"] == "unowned_cloud_job" for j in f["details"]["jobs"]], posts[0]
+
+    def test_the_hourly_check_names_a_job_nobody_owns(self):
+        self.row("mine", mix_ci.run_driver("homebase"), "job_1")
+        jobs = [{"id": f"job_{n}", "project": p, "started_at": "2026-12-31T22:00:00Z"}
+                for n, p in ((1, "x"), (2, "laf"), (3, "hand-made"))]
+        ps = ["node /u/bin/cloud-run run hand-made --script go", "node /u/bin/cloud-run run laf --download /c/ops-runs/laf-0badcafe"]
+        named, post = self.hourly(jobs, ps)
+        self.assertEqual(named, ["job_2"])
+        self.assertIn("job_2 (laf, since 2026-12-31T22:00:00Z)", post)
+        self.flag("state", "succeeded")
+        self.assertEqual(self.hourly(jobs, ps)[0], [])
+
+    def test_the_hourly_check_ends_dead_runs(self):
+        self.row("r1", f"homebase:{self.dead_pid()}", "job_1")
+        named, post = self.hourly([])
+        self.assertEqual((self.get("r1")["status"], self.cancels()), ("aborted", ["job_1"]))
+        self.assertIn("end_dead_mix_runs", post)
 
 
 class DeliveryGates(unittest.TestCase):

@@ -2638,6 +2638,12 @@ def run_watchdog(
         findings.extend(overlord_health["findings"])
         actions.extend(overlord_health["actions"])
 
+    scan_os = os.environ.get("BOARD_NO_OS_SCAN") != "1"
+    if act and scan_os:
+        reaped = mix_ci.reap_orphan_running_runs(conn, local_host=local_host, now_ts=now.timestamp())
+        if reaped["reaped"] or reaped["cancelled_jobs"]:
+            actions.append({"action": "end_dead_mix_runs", **reaped})
+
     # 1. Throughput & Performance: Mix CI + Orders
     ci_metrics, ci_findings = analyze_ci_performance(conn, now_dt=now, budget_s=ci_budget_s)
     findings.extend(ci_findings)
@@ -2718,6 +2724,17 @@ def run_watchdog(
     ops_reach = bool(ops_raw.get("reachable"))
     ops_cpu = ops_raw.get("cpu_pct")
     ops_running = len(ops_jobs.get("running") or []) if isinstance(ops_jobs, dict) else 0
+    unowned = mix_ci.unowned_cloud_jobs(
+        conn, ops_jobs.get("running") or [], ps_fn=None if scan_os else (lambda: []),
+    )
+    if unowned:
+        findings.append({
+            "code": "unowned_cloud_job",
+            "severity": "warn",
+            "summary": f"{len(unowned)} cloud job(s) running that no live run owns (end one with `cloud-run cancel ID`): "
+            + "; ".join(f"{j['id']} ({j['project']}, since {j.get('started_at') or j.get('created_at') or '?'})" for j in unowned),
+            "details": {"jobs": unowned},
+        })
     ops_active_proc = str(ops_raw.get("active_proc") or "").strip()
     ops_sha = str(ops_raw.get("cno_sha") or "").strip()
 

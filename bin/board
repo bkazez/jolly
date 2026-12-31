@@ -273,7 +273,8 @@ TABLE ci_runs (Mix CI execution history, synced across hosts by uid):
   uid, project_slug, stage, status, trigger, cno_sha, cno_build, project_sha,
   changed_subsystems_json, skipped_reason, runner_host, cache_hit, cache_key,
   passed_count, failed_count, metrics_json, delta_json, diff_notable,
-  ab_share_post_id, fix_order_id, summary, started_at, finished_at, updated_at
+  ab_share_post_id, fix_order_id, driver (host:pid that runs it), cloud_job_id, summary,
+  started_at, finished_at, updated_at
 
 TABLE ci_stage_results (Per-assertion pass/fail rows from `cno check --mix`, synced by uid):
   uid, run_uid, project_slug, stage, assertion_id, ok, measured, threshold, unit,
@@ -7987,17 +7988,6 @@ def _simq_empty_note(job: dict | None, jid: int, *, host: str = "") -> tuple[str
     return st, "Started before log capture was enabled"
 
 
-def _cloud_run_bin() -> str | None:
-    override = os.environ.get("BOARD_CLOUD_RUN_BIN", "").strip()
-    if override and Path(override).is_file():
-        return override
-    repo_bin = Path.home() / "Projects/continuo-web/bin/cloud-run"
-    if repo_bin.is_file():
-        return str(repo_bin)
-    found = shutil.which("cloud-run")
-    return found if found and Path(found).is_file() else None
-
-
 def _ops_continuo_api_config() -> tuple[str, str]:
     cfg = continuo_review.load_config()
     url = str(cfg.get("url") or "").strip().rstrip("/")
@@ -8084,7 +8074,7 @@ def _fetch_ops_job_log(conn: sqlite3.Connection, job_id: str, *, lines: int = 12
         except Exception as exc:
             return {"ok": True, "kind": "ops", "id": clean_id, "host": "ops", "state": job_state, "tail": "", "status_note": f"Could not reach cloud log API ({exc})", "remote": True}
 
-    cr_bin = _cloud_run_bin()
+    cr_bin = mix_ci.cloud_run_bin()
     if cr_bin and not continuo_review._is_isolated_test_db() and os.environ.get("BOARD_NO_OS_SCAN") != "1":
         try:
             res = subprocess.run([cr_bin, "logs", clean_id], capture_output=True, text=True, timeout=5.0)
@@ -13945,8 +13935,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             passed_count, failed_count, metrics_json, delta_json, diff_notable,
                             ab_share_post_id, fix_order_id, delivered, delivery_status, delivery_url,
                             delivery_detail, profile_json, queue_wait_s, run_s,
-                            summary, started_at, finished_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            driver, cloud_job_id, summary, started_at, finished_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(uid) DO UPDATE SET
                             status=excluded.status, project_sha=excluded.project_sha, cache_hit=excluded.cache_hit,
                             cache_key=excluded.cache_key, passed_count=excluded.passed_count,
@@ -13956,7 +13946,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             delivered=excluded.delivered, delivery_status=excluded.delivery_status,
                             delivery_url=excluded.delivery_url, delivery_detail=excluded.delivery_detail,
                             profile_json=excluded.profile_json, queue_wait_s=excluded.queue_wait_s,
-                            run_s=excluded.run_s,
+                            run_s=excluded.run_s, driver=excluded.driver, cloud_job_id=excluded.cloud_job_id,
                             summary=excluded.summary, finished_at=excluded.finished_at, updated_at=excluded.updated_at
                         WHERE excluded.updated_at >= ci_runs.updated_at""",
                         (
@@ -13973,6 +13963,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             str(cr.get("delivery_url") or ""), str(cr.get("delivery_detail") or ""),
                             str(cr.get("profile_json") or "{}"), float(cr.get("queue_wait_s") or 0.0),
                             float(cr.get("run_s") or 0.0),
+                            str(cr.get("driver") or ""), str(cr.get("cloud_job_id") or ""),
                             str(cr.get("summary") or ""), str(cr.get("started_at") or inc_upd),
                             str(cr.get("finished_at") or ""), inc_upd,
                         ),

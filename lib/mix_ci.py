@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS ci_runs (
     queue_wait_s            REAL NOT NULL DEFAULT 0.0,
     run_s                   REAL NOT NULL DEFAULT 0.0,
     summary                 TEXT NOT NULL DEFAULT '',
+    driver                  TEXT NOT NULL DEFAULT '',
+    cloud_job_id            TEXT NOT NULL DEFAULT '',
     started_at              TEXT NOT NULL,
     finished_at             TEXT NOT NULL DEFAULT '',
     updated_at              TEXT NOT NULL
@@ -369,6 +371,8 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
         ("queue_wait_s", "REAL NOT NULL DEFAULT 0.0"),
         ("run_s", "REAL NOT NULL DEFAULT 0.0"),
         ("stem_key", "TEXT NOT NULL DEFAULT ''"),
+        ("driver", "TEXT NOT NULL DEFAULT ''"),
+        ("cloud_job_id", "TEXT NOT NULL DEFAULT ''"),
     ):
         if col not in run_cols:
             conn.execute(f"ALTER TABLE ci_runs ADD COLUMN {col} {ddl}")
@@ -695,6 +699,132 @@ def _parse_iso_utc(ts: str) -> float | None:
         return None
 
 
+def start_run(conn: sqlite3.Connection, row: dict[str, Any], *, host: str = "") -> dict[str, Any] | None:
+    """Insert a `running` row, or return the project's live run (on HOST when given) and insert nothing.
+
+    One write lock covers the look and the insert: two schedulers waking in the same second sent every clip twice.
+    """
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        live = active_run_for_project(conn, row["project_slug"], host=host)
+        if live is None:
+            row = {"status": "running", "summary": "running...", "updated_at": row["started_at"], **row}
+            conn.execute(f"INSERT INTO ci_runs ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+        return live
+    finally:
+        conn.commit()
+
+
+def run_driver(host: str) -> str:
+    """The process that drives a run, as `host:pid`: its row is live only while that process is."""
+    return f"{host}:{os.getpid()}"
+
+
+def _driver_alive(driver: str) -> bool:
+    try:
+        os.kill(int(driver.rpartition(":")[2]), 0)
+    except PermissionError:
+        return True
+    except (ValueError, OSError):
+        return False
+    return True
+
+
+def cloud_run_bin() -> str | None:
+    override = os.environ.get("BOARD_CLOUD_RUN_BIN", "").strip()
+    if override and Path(override).is_file():
+        return override
+    repo_bin = Path.home() / "Projects/continuo-web/bin/cloud-run"
+    if repo_bin.is_file():
+        return str(repo_bin)
+    return shutil.which("cloud-run")
+
+
+def cancel_cloud_job(job_id: str) -> bool:
+    """Cancel one cloud job; True once it no longer runs, so a caller that gets False tries again later."""
+    cli = cloud_run_bin()
+    if not cli:
+        return False
+    try:
+        r = subprocess.run([cli, "cancel", job_id], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 or bool(re.search(r"HTTP (404|409)\b", r.stderr or ""))  # gone, or already ended
+
+
+_CLOUD_JOB_QUEUED_RE = re.compile(r"^Queued (\S+) on project ")
+_CLOUD_JOB_ENDED_RE = re.compile(r"^Job (\S+): (?:succeeded|failed|cancelled) \(", re.M)
+
+
+def run_cloud_job(cmd: list[str], *, timeout: float, on_job: Callable[[str], None] | None = None) -> subprocess.CompletedProcess:
+    """Run a command that queues a cloud job and waits for it, telling `on_job` the job's id as soon as it is known.
+
+    The cloud keeps mixing when the waiter stops, so a wait that ends before its job does cancels the job.
+    """
+    out: list[str] = []
+    err: list[str] = []
+    job = ""
+
+    def read_out() -> None:
+        nonlocal job
+        for line in proc.stdout:
+            out.append(line)
+            m = None if job else _CLOUD_JOB_QUEUED_RE.match(line)
+            if m:
+                job = m.group(1)
+                if on_job:
+                    on_job(job)
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    readers = [threading.Thread(target=read_out, daemon=True),
+               threading.Thread(target=lambda: err.extend(proc.stderr), daemon=True)]
+    try:
+        for t in readers:
+            t.start()
+        proc.wait(timeout=timeout)
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        for t in readers:
+            t.join(timeout=10)
+        if job and not _CLOUD_JOB_ENDED_RE.search("".join(out)):
+            cancel_cloud_job(job)
+    return subprocess.CompletedProcess(cmd, proc.returncode, "".join(out), "".join(err))
+
+
+def cloud_job_ended(job_id: str) -> bool:
+    """True only when the cloud itself says so: the cached list of running jobs lags behind it."""
+    cli = cloud_run_bin()
+    if not cli:
+        return False
+    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        r = subprocess.run([cli, "status", job_id], capture_output=True, text=True, timeout=60)
+        return r.returncode == 0 and json.loads(r.stdout).get("state") not in ("queued", "running")
+    return False
+
+
+def unowned_cloud_jobs(
+    conn: sqlite3.Connection,
+    jobs: list[dict[str, Any]],
+    *,
+    ps_fn: Callable[[], list[tuple[int, int, str]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Cloud jobs that no live Mix CI run owns and no other command on this computer waits for."""
+    jobs = [j for j in jobs if j.get("id") and j.get("project")]
+    if not jobs:
+        return []
+    owned = {r[0] for r in conn.execute("SELECT cloud_job_id FROM ci_runs WHERE status = 'running' AND cloud_job_id != ''")}
+    # A Mix CI waiter (it downloads to ops-runs) proves nothing: it outlives the run that started it.
+    waiters = [a.split() for _pid, _ppid, a in (ps_fn or _list_local_processes)()
+               if _process_program(a) in ("audio-route", "cloud-run") and "/ops-runs/" not in a]
+    return [j for j in jobs if j["id"] not in owned
+            and not any(j["id"] in w or j["project"] in w for w in waiters)
+            and not cloud_job_ended(j["id"])]
+
+
 def reap_orphan_running_runs(
     conn: sqlite3.Connection,
     *,
@@ -705,11 +835,12 @@ def reap_orphan_running_runs(
     kill_fn: Callable[[int, int], None] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Mark orphaned `ci_runs` rows this host started (local or on ops) stuck in `status='running'` as `aborted`, kill orphan OS procs, and refresh project status."""
+    """Mark orphaned `ci_runs` rows this host started (local or on ops) stuck in `status='running'` as `aborted`,
+    end what aborted runs left behind (OS processes here, jobs in the cloud), and refresh project status."""
     ensure_ci_schema(conn)
     loc = (local_host or "").strip().lower()
     rows = conn.execute(
-        "SELECT uid, project_slug, runner_host, started_at, updated_at FROM ci_runs WHERE status = 'running'"
+        "SELECT uid, project_slug, runner_host, driver, started_at, updated_at FROM ci_runs WHERE status = 'running'"
     ).fetchall()
     reaped: list[str] = []
     affected_slugs: set[str] = set()
@@ -724,13 +855,20 @@ def reap_orphan_running_runs(
             uid = str(r["uid"])
             slug = str(r["project_slug"])
             r_host = str(r["runner_host"] or "").strip().lower()
+            driver = str(r["driver"] or "")
+            driver_host = driver.rpartition(":")[0].strip().lower()
             on_ops = r_host == "ops-cno-worker"
             if loc and r_host and r_host != loc and not on_ops:
                 continue
             ref_iso = str(r["updated_at"] or r["started_at"] or "")
             ref_t = _parse_iso_utc(ref_iso)
             age_s = (cur_ts - ref_t) if ref_t is not None else (max_age_sec + 1.0)
-            if on_ops:
+            if driver and loc and driver_host and driver_host != loc:
+                # Rows sync between computers: another one's process cannot be seen from here, only its long silence.
+                is_dead = age_s > 6 * 3600
+            elif driver:
+                is_dead = not _driver_alive(driver) or age_s > max_age_sec
+            elif on_ops:
                 # _run_heartbeat refreshes updated_at every 300s; once >360s stale with no local waiter, the owner died.
                 ops_stale_s = min(max_age_sec, 360.0)
                 is_dead = slug not in live_any and age_s > ops_stale_s
@@ -787,6 +925,21 @@ def reap_orphan_running_runs(
     if reaped:
         conn.commit()
 
+    cancelled_jobs: list[str] = []
+    for ar in conn.execute(
+        "SELECT uid, driver, cloud_job_id FROM ci_runs WHERE status = 'aborted' AND cloud_job_id != ''"
+    ).fetchall():
+        driver_host = str(ar["driver"]).rpartition(":")[0].strip().lower()
+        if loc and driver_host and driver_host != loc:
+            continue
+        if cancel_cloud_job(ar["cloud_job_id"]):
+            conn.execute(
+                "UPDATE ci_runs SET cloud_job_id = '', summary = summary || ?, updated_at = ? WHERE uid = ?",
+                (f"; its cloud job {ar['cloud_job_id']} was cancelled", now_utc(), ar["uid"]),
+            )
+            conn.commit()
+            cancelled_jobs.append(ar["cloud_job_id"])
+
     aborted_uids: set[str] = set(reaped)
     for ar in conn.execute(
         """SELECT uid, runner_host FROM ci_runs
@@ -799,7 +952,7 @@ def reap_orphan_running_runs(
         aborted_uids.add(str(ar["uid"]))
 
     killed_pids = _kill_orphan_ci_processes(aborted_uids, ps_fn=ps_fn, kill_fn=kill_fn)
-    return {"reaped": reaped, "refreshed_projects": refreshed, "killed_pids": killed_pids}
+    return {"reaped": reaped, "refreshed_projects": refreshed, "killed_pids": killed_pids, "cancelled_jobs": cancelled_jobs}
 
 
 def summarize_run_profile(run: dict[str, Any]) -> dict[str, Any]:
@@ -2285,14 +2438,15 @@ def run_project_ci(
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
 
+    def deduped(live: dict[str, Any]) -> dict[str, Any]:
+        return {**live, "deduped": True, "dedupe_reason": f"run {live['uid']} ({live['stage']}) already running for '{slug}'"}
+
     # One live run per project and machine: check before changed_since skip so a
     # concurrent tick never inserts a skipped row or clobbers a running project.
     if not dry_run:
         live = active_run_for_project(conn, slug, host=host)
         if live is not None:
-            live["deduped"] = True
-            live["dedupe_reason"] = f"run {live['uid']} ({live['stage']}) already running for '{slug}'"
-            return live
+            return deduped(live)
 
     # Subsystem-filtered incremental skip check
     changed_subs: list[str] = []
@@ -2354,13 +2508,12 @@ def run_project_ci(
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
 
     # Insert running row so UI immediately sees live run
-    conn.execute(
-        """INSERT INTO ci_runs (
-            uid, project_slug, stage, status, trigger, cno_sha, cno_build,
-            changed_subsystems_json, runner_host, summary, started_at, updated_at
-        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 'running...', ?, ?)""",
-        (run_uid, slug, eff_stage, trigger, cno_sha, cno_build, json.dumps(changed_subs), host, ts_start, ts_start),
-    )
+    live = start_run(conn, {
+        "uid": run_uid, "project_slug": slug, "stage": eff_stage, "trigger": trigger, "cno_sha": cno_sha, "cno_build": cno_build,
+        "changed_subsystems_json": json.dumps(changed_subs), "runner_host": host, "driver": run_driver(host), "started_at": ts_start,
+    }, host=host)
+    if live is not None:
+        return deduped(live)
     conn.execute(
         "UPDATE ci_projects SET last_status = 'running', last_run_uid = ?, updated_at = ? WHERE slug = ?",
         (run_uid, ts_start, slug),
@@ -6466,6 +6619,7 @@ def _run_project_on_ops(
     runner_caps: dict[str, Any] | None = None,
     skip_cno_check: bool = True,
     timeout: int | None = None,
+    on_job: Callable[[str], None] | None = None,
 ) -> dict[str, Any] | None:
     """Dispatch one project CI run to ops-cno-worker via audio-route; return parsed result or None.
 
@@ -6576,7 +6730,7 @@ def _run_project_on_ops(
         cmd += ["--file", fpat]
     started_at = now_utc()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=eff_timeout)
+        r = run_cloud_job(cmd, timeout=eff_timeout, on_job=on_job)
         is_miss, miss_plugin = node_caps.parse_missing_plugin_error((r.stdout or "") + "\n" + (r.stderr or ""))
         if is_miss:
             with contextlib.suppress(OSError):
@@ -6943,16 +7097,18 @@ def run_ci_parallel(
                 c_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=eff_ops_slugs, ops_cloud_repos=detected_repos) or slug
                 # A visible running row keeps the tick from starting the same project again while ops works.
                 live_uid = f"ci-{slug}-{eff_stage}-ops-{uuid.uuid4().hex[:10]}"
-                ts_live = now_utc()
                 with contextlib.closing(conn_factory()) as cl:
-                    cl.execute(
-                        """INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, cno_build,
-                               runner_host, summary, started_at, updated_at)
-                           VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 'running...', ?, ?)""",
-                        (live_uid, slug, eff_stage, trigger, str(runner.get("cno_sha") or ""),
-                         str(runner.get("cno_build") or ""), rid, ts_live, ts_live),
-                    )
-                    cl.commit()
+                    if start_run(cl, {
+                        "uid": live_uid, "project_slug": slug, "stage": eff_stage, "trigger": trigger,
+                        "cno_sha": str(runner.get("cno_sha") or ""), "cno_build": str(runner.get("cno_build") or ""),
+                        "runner_host": rid, "driver": run_driver(local_host), "started_at": now_utc(),
+                    }) is not None:
+                        return None
+
+                def own_job(job_id: str, uid: str = live_uid) -> None:
+                    with contextlib.closing(conn_factory()) as cj:
+                        cj.execute("UPDATE ci_runs SET cloud_job_id = ? WHERE uid = ?", (job_id, uid))
+                        cj.commit()
                 try:
                     with contextlib.closing(conn_factory()) as ch, _run_heartbeat(ch, live_uid):
                         ext = (
@@ -6964,6 +7120,7 @@ def run_ci_parallel(
                                 ops_cno_build=str(runner.get("cno_build") or ""),
                                 runner_id=rid,
                                 runner_caps=runner.get("capabilities"),
+                                on_job=own_job,
                             )
                         )
                 finally:
