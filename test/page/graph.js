@@ -57,6 +57,15 @@ const measure = () => {
     // Child simq jobs that belong to a running Order are inline status on it, not extra rows
     assert(!d.ids.includes('104') && !d.ids.includes('105') && d.ids.includes('106'), `owned simq jobs must not be top-level rows: ${d.ids}`);
     assert(d.orderSimq.length === 1 && /simq 2 queued/.test(d.orderSimq[0]) && !d.orderSimqClipped, `order row carries its simq status: ${JSON.stringify(d.orderSimq)}`);
+    // Blocked work is the one line that needs somebody: on top, thickest, and the only one in color.
+    const ink = await page.$$eval('.ag-line', (ls) => ls.map((l) => {
+      const c = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+      const st = getComputedStyle(l);
+      c.fillStyle = st.stroke; c.fillRect(0, 0, 1, 1);
+      const [r, g, b] = c.getImageData(0, 0, 1, 1).data;
+      return { k: l.dataset.s, w: parseFloat(st.strokeWidth), color: Math.max(r, g, b) - Math.min(r, g, b) > 30 };
+    }));
+    assert(ink[ink.length - 1].k === 'blocked' && ink.every((l) => l.color === (l.k === 'blocked')) && ink.slice(0, -1).every((l) => l.w < ink[ink.length - 1].w), `blocked stands out, the rest is quiet: ${JSON.stringify(ink)}`);
     const noBlocked = await page.evaluate(() => /\b(share|banner|promo|sponsor|popup)\b|(^|[\s-_])ad([\s-_]|$)/i.test([...document.querySelectorAll('#active-graph *')].map((e) => `${e.className?.baseVal ?? e.className} ${e.id}`).join(' ')));
     assert(!noBlocked, 'graph class/id names must avoid ad-blocker words');
     if (shots) await page.screenshot({ path: `${shots}/desktop-active.png` });

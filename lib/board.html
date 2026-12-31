@@ -3987,9 +3987,8 @@ button.act-row:hover { background: var(--hover); }
 .ag-stats { grid-area: stats; display: flex; gap: 24px; min-width: 0; }
 .ag-stat { appearance: none; border: 0; background: none; padding: 4px 0; margin: 0; font: inherit; color: var(--dim); text-align: left; cursor: pointer; display: flex; flex-direction: column; min-width: 0; line-height: 1.35; }
 .ag-stat b { font-weight: 600; color: var(--fg); }
-.ag-stat[data-k="queued"] b { color: var(--dim); }
+.ag-stat:is([data-k="queued"], [data-k="simq_waiting"]) b { color: var(--dim); }
 .ag-stat[data-k="blocked"].is-hot b { color: var(--warn); }
-.ag-stat[data-k="simq_waiting"].is-hot b { color: var(--acc); }
 .ag-stat[aria-pressed="true"] { color: var(--fg); }
 .ag-stat:focus-visible, .ag-range button:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; border-radius: 6px; }
 .ag-range { grid-area: range; display: flex; padding: 2px; border-radius: 8px; background: var(--hover); }
@@ -4001,8 +4000,8 @@ button.act-row:hover { background: var(--hover); }
 .ag-line { fill: none; stroke-width: 1.5; stroke-linejoin: round; vector-effect: non-scaling-stroke; transition: opacity .15s; }
 .ag-line[data-s="running"] { stroke: var(--fg); }
 .ag-line[data-s="queued"] { stroke: var(--dim); }
-.ag-line[data-s="blocked"] { stroke: var(--warn); }
-.ag-line[data-s="simq_waiting"] { stroke: var(--acc); }
+.ag-line[data-s="blocked"] { stroke: var(--warn); stroke-width: 2.5; }
+.ag-line[data-s="simq_waiting"] { stroke: color-mix(in srgb, var(--dim) 45%, var(--bg)); }
 .ag-line.is-dim { opacity: .16; }
 .ag-hair { stroke: var(--dim); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .ag-ytick { position: absolute; right: 0; color: var(--dim); line-height: 1; pointer-events: none; transform: translateY(-50%); }
@@ -7176,9 +7175,9 @@ function tickActiveTimes(nowMs = Date.now()) {
 
 const agUi = { range: 3600 * 24, focus: '', sig: '', scrubbing: false };
 const AG_SERIES = [
+  { k: 'blocked', i: 3, label: 'Blocked' },
   { k: 'running', i: 1, label: 'Running' },
   { k: 'queued', i: 2, label: 'Queued' },
-  { k: 'blocked', i: 3, label: 'Blocked' },
   { k: 'simq_waiting', i: 5, label: 'simq waiting' },
 ];
 const AG_RANGES = [[3600, '1h'], [6 * 3600, '6h'], [24 * 3600, '24h']];
