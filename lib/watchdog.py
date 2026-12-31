@@ -2576,6 +2576,7 @@ def run_watchdog(
     overlord_relaunch_fn: Callable[[str, str, list[dict[str, Any]]], dict[str, Any]] | None = None,
     overlord_nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
     overlord_eta_nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+    state_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run all deterministic fleet & performance checks, persist snapshot, optionally remediate & alert."""
     ensure_watchdog_schema(conn)
@@ -2637,6 +2638,14 @@ def run_watchdog(
         or ""
     ).strip()
     target_sha = str(cno.get("installed_sha") or origin_sha or "").strip()
+    if state_dir is not None:
+        ci_state_dir = Path(state_dir)
+    elif os.environ.get("BOARD_DB"):
+        ci_state_dir = Path(os.environ["BOARD_DB"]).expanduser().parent
+    else:
+        ci_state_dir = Path.home() / ".local/state/board"
+    ci_pause_chk = mix_ci.check_ci_pause(ci_state_dir, current_cno_sha=target_sha, auto_clear=act)
+    ci_paused = bool(ci_pause_chk.get("paused"))
 
     stale_ci_projects = [
         p for p in active_projects
@@ -2982,7 +2991,7 @@ def run_watchdog(
                         reap_res = mix_ci.reap_orphan_running_runs(conn, local_host=local_host)
                         reaped_uids = list(reap_res.get("reaped") or [])
                 spawned = False
-                if killed:
+                if killed and not ci_paused:
                     board_bin = shutil.which("board") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board")
                     with contextlib.suppress(OSError):
                         subprocess.Popen(
@@ -2991,12 +3000,15 @@ def run_watchdog(
                             start_new_session=True,
                         )
                         spawned = True
-                actions.append({
+                act_rec: dict[str, Any] = {
                     "action": "restart_stale_ci_daemon",
                     "killed_pids": killed,
                     "reaped_runs": reaped_uids,
                     "respawned": spawned,
-                })
+                }
+                if killed and ci_paused:
+                    act_rec["skipped_reason"] = "ci_paused"
+                actions.append(act_rec)
                 if killed or spawned:
                     inline_resolved_codes.add("stale_ci_daemon")
 
@@ -3026,7 +3038,7 @@ def run_watchdog(
                         if r.returncode == 0:
                             inline_resolved_codes.add("cno_drift")
 
-        if ops_idle_flagged and ops_runner.get("ready") and stale_ci_projects and not live_ci_procs and not stale_daemons:
+        if ops_idle_flagged and ops_runner.get("ready") and stale_ci_projects and not live_ci_procs and not stale_daemons and not ci_paused:
             if trigger_ci_run_fn is not None:
                 cres = trigger_ci_run_fn()
                 actions.append({"action": "trigger_ci_run", **cres})

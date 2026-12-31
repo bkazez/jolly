@@ -4835,7 +4835,7 @@ def _build_ci_state(
     aw = active_work if active_work is not None else merged_active_work(
         conn, local_workers=local_w, workers=w_list, include_live=include_live,
     )
-    return mix_ci.build_ci_state(
+    st = mix_ci.build_ci_state(
         conn,
         has_remote_peer=bool(default_peer() or os.environ.get("BOARD_CI_AUDIO_PEER_URL")),
         orders=o_list,
@@ -4845,6 +4845,8 @@ def _build_ci_state(
         local_host=local_host(),
         reconcile_remotes=include_live,
     )
+    st["pause"] = mix_ci.get_ci_pause_state(state_dir())
+    return st
 
 
 def _ci_host_has_fixer_capacity(conn: sqlite3.Connection) -> bool:
@@ -5049,6 +5051,7 @@ def cmd_watchdog(args) -> int:
             auto_resume_fn=(lambda: run_network_auto_resume(conn, trigger_sync=False)) if getattr(args, "act", False) else None,
             overlord_nudge_fn=_nudge_overlord,
             overlord_eta_nudge_fn=_nudge_overlord_eta,
+            state_dir=state_dir(),
         )
         if res.get("alert_post_id"):
             refresh_html_snapshot(conn)
@@ -5120,6 +5123,11 @@ def cmd_ci(args) -> int:
             print(f"Mix CI  cno={cno.get('installed_build') or '?'}  origin={cno.get('origin_short') or '?'}  "
                   f"active={c['active']} pass={c['pass']} fail={c['fail']} (unowned={c.get('unowned_fail', 0)}) "
                   f"running={c['running']} pending-remote={c['pending_remote']}")
+            p_st = state.get("pause") or {}
+            if p_st.get("paused"):
+                until_bit = f" (auto-resumes after cno {(p_st.get('pinned_cno_sha') or '?')[:7]})" if p_st.get("until_new_cno") else ""
+                why_bit = f" — {p_st['reason']}" if p_st.get("reason") else ""
+                print(f"  PAUSED{until_bit}{why_bit}")
             runners = state.get("runners") or []
             if runners:
                 r_bits = [f"{r['id']}={'READY' if r.get('ready') else 'wait'}({r.get('reason', '')})" for r in runners]
@@ -5451,6 +5459,31 @@ def cmd_ci(args) -> int:
                     print(f"  deferred [{df['key']}] ({df['reason']}) -> {', '.join(df['projects'])}")
             return 0
 
+        if action == "pause":
+            res = mix_ci.pause_ci(
+                state_dir(),
+                reason=str(getattr(args, "reason", "") or ""),
+                until_new_cno=bool(getattr(args, "until_new_cno", False)),
+                pinned_cno_sha=str(getattr(args, "cno_sha", "") or ""),
+            )
+            refresh_html_snapshot(conn)
+            if args.json:
+                print(json.dumps({"ok": True, **res}))
+            else:
+                until_bit = f" until new cno (pinned {(res.get('pinned_cno_sha') or '?')[:7]})" if res.get("until_new_cno") else ""
+                why_bit = f": {res['reason']}" if res.get("reason") else ""
+                print(f"Mix CI paused{until_bit}{why_bit}")
+            return 0
+
+        if action == "resume":
+            res = mix_ci.resume_ci(state_dir())
+            refresh_html_snapshot(conn)
+            if args.json:
+                print(json.dumps({"ok": True, **res}))
+            else:
+                print("Mix CI resumed" if res.get("was_paused") else "Mix CI was not paused")
+            return 0
+
         if action == "tick":
             initial_fp = mix_ci.snapshot_code_fingerprint([Path(__file__).resolve()])
             reload_sig: list[bool] = []
@@ -5467,6 +5500,8 @@ def cmd_ci(args) -> int:
                 parallel=not bool(getattr(args, "serial", False)),
                 code_fingerprint=initial_fp,
                 reload_signal=reload_sig,
+                state_dir=state_dir(),
+                ignore_pause=bool(getattr(args, "force", False)),
             )
             if reload_sig and _maybe_reexec_ci(conn):
                 return 0
@@ -5606,6 +5641,8 @@ def cmd_ci(args) -> int:
                     parallel=use_parallel,
                     code_fingerprint=initial_fp,
                     reload_signal=reload_sig,
+                    state_dir=state_dir(),
+                    ignore_pause=bool(getattr(args, "force", False)),
                 )
             else:
                 targets: list[str] = []
@@ -6705,12 +6742,30 @@ def _clean_oneline(text: str, limit_n: int = 160) -> str:
     return s if len(s) <= limit_n else s[: limit_n - 1].rstrip() + "…"
 
 
+_BARE_UTC_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$")
+_SPACE_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} ")
+
+
+def _normalize_utc_iso(raw: object) -> str:
+    """Normalize SQLite/API bare UTC timestamps ('YYYY-MM-DD HH:MM:SS') to strict ISO-8601 UTC ('...Z')."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if _BARE_UTC_TS_RE.match(s):
+        return s.replace(" ", "T", 1) + "Z"
+    if _SPACE_TS_RE.match(s):
+        s = s.replace(" ", "T", 1)
+    if s.endswith("z"):
+        s = s[:-1] + "Z"
+    return s
+
+
 def _parse_iso_ts(raw: str) -> float:
-    s = (raw or "").strip()
+    s = _normalize_utc_iso(raw)
     if not s:
         return 0.0
     try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00").replace(" ", "T"))
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
@@ -7506,12 +7561,46 @@ def simq_action(action: str, data: dict) -> dict:
                 if not any(j.get("id") == jid for j in list_simq_jobs()):
                     break
                 time.sleep(0.05)
+            # If the cancelled job was driving an ops cloud run, refresh ops cache promptly.
+            if _ops_status_cache_path().is_file():
+                _trigger_ops_probe_async(force=True)
         return {"ok": True, "action": "rm", "id": jid, "host": effective_host, "output": out}
     raise ValueError(f"unknown simq action: {action}")
 
 
+def _is_local_pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _reap_dead_simq_job_file(jid: object, dead_pid: int) -> bool:
+    """Remove a stale local simq job file whose recorded pid is verifiably dead."""
+    if jid is None or not str(jid).strip():
+        return False
+    base = Path(os.environ.get("SIMQ_DIR") or str(Path.home() / ".cache/simq")).expanduser()
+    p = base / "jobs" / f"{jid}.json"
+    if not p.is_file():
+        return False
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return False
+    if isinstance(data, dict) and data.get("pid") == dead_pid and not _is_local_pid_alive(dead_pid):
+        with contextlib.suppress(OSError):
+            p.unlink()
+            return True
+    return False
+
+
 def _read_simq_jobs_from_disk() -> list[dict]:
-    """Read live running/waiting simq jobs directly from disk if `simq ls --json` fails or times out."""
+    """Read live running/waiting simq jobs directly from disk if `simq ls --json` fails or times out, reaping dead PIDs."""
     base = Path(os.environ.get("SIMQ_DIR") or str(Path.home() / ".cache/simq")).expanduser()
     jobs_dir = base / "jobs"
     if not jobs_dir.is_dir():
@@ -7527,13 +7616,10 @@ def _read_simq_jobs_from_disk() -> list[dict]:
         if str(j.get("state") or "").lower() not in ("running", "waiting"):
             continue
         pid = j.get("pid")
-        if isinstance(pid, int) and pid > 0:
-            try:
-                os.kill(pid, 0)
-            except PermissionError:
-                pass
-            except OSError:
-                continue
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not _is_local_pid_alive(pid):
+            with contextlib.suppress(OSError):
+                p.unlink()
+            continue
         raw.append(j)
     return _normalize_simq_jobs(raw)
 
@@ -7607,7 +7693,7 @@ def list_simq_jobs() -> list[dict]:
     return collect_simq_snapshot()["jobs"]
 
 
-def _normalize_simq_jobs(raw_jobs: list[dict], *, now: float | None = None) -> list[dict]:
+def _normalize_simq_jobs(raw_jobs: list[dict], *, now: float | None = None, check_local_pids: bool = True) -> list[dict]:
     host = local_host()
     now_ts = time.time() if now is None else float(now)
     out: list[tuple[tuple, dict]] = []
@@ -7617,14 +7703,20 @@ def _normalize_simq_jobs(raw_jobs: list[dict], *, now: float | None = None) -> l
         st = str(j.get("state") or "").lower()
         if st not in ("running", "waiting"):
             continue
+        j_host = str(j.get("host") or host)
+        pid = j.get("pid")
+        if check_local_pids and j_host.lower() == host.lower() and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            if not _is_local_pid_alive(pid):
+                _reap_dead_simq_job_file(j.get("id"), pid)
+                continue
         cwd = str(j.get("cwd") or "")
         prio = str(j.get("priority") or "normal").lower()
         if prio not in SIMQ_PRIORITY_RANK:
             prio = "normal"
         started_raw = j.get("started")
         enqueued_raw = j.get("enqueued")
-        started_at = str(j.get("started_at") or "") or (_iso_from_ts(float(started_raw)) if isinstance(started_raw, (int, float)) else "")
-        enqueued_at = str(j.get("enqueued_at") or "") or (_iso_from_ts(float(enqueued_raw)) if isinstance(enqueued_raw, (int, float)) else "")
+        started_at = _normalize_utc_iso(j.get("started_at")) or (_iso_from_ts(float(started_raw)) if isinstance(started_raw, (int, float)) else "")
+        enqueued_at = _normalize_utc_iso(j.get("enqueued_at")) or (_iso_from_ts(float(enqueued_raw)) if isinstance(enqueued_raw, (int, float)) else "")
         due_at = str(j.get("due_at") or "").strip()
         est_raw = j.get("est_sec")
         est_sec = round(float(est_raw), 1) if isinstance(est_raw, (int, float)) and not isinstance(est_raw, bool) and float(est_raw) > 0 else None
@@ -8042,7 +8134,11 @@ def get_job_log(
 _OPS_PROBE_LOCK = threading.Lock()
 _OPS_PROBE_LAST_ATTEMPT = 0.0
 OPS_STATUS_CACHE_TTL_SEC = 60.0
+OPS_STATUS_ACTIVE_CACHE_TTL_SEC = 15.0
 OPS_STATUS_PROBE_COOLDOWN_SEC = 30.0
+OPS_STATUS_ACTIVE_PROBE_COOLDOWN_SEC = 10.0
+OPS_STALE_HEARTBEAT_SEC = 360.0
+OPS_HARD_STALE_HEARTBEAT_SEC = 900.0
 
 
 def _audio_route_bin() -> str | None:
@@ -8061,7 +8157,85 @@ def _ops_status_cache_path() -> Path:
     return Path(base).expanduser() / "ops-status.json"
 
 
-def _trigger_ops_probe_async() -> bool:
+def _sanitize_ops_worker(ops_worker: dict | None, *, now_ts: float | None = None) -> dict | None:
+    """Normalize ops job UTC timestamps to ISO-8601 Z and drop stale/dead (>6m heartbeat, no active proc) running jobs."""
+    if not isinstance(ops_worker, dict):
+        return None
+    jobs = ops_worker.get("jobs")
+    if not isinstance(jobs, dict):
+        return ops_worker
+    cur_ts = float(now_ts) if now_ts is not None else time.time()
+    ops_meta = ops_worker.get("ops") if isinstance(ops_worker.get("ops"), dict) else {}
+    live_meta = ops_worker.get("live") if isinstance(ops_worker.get("live"), dict) else {}
+    active_proc = str(ops_meta.get("active_proc") or "").strip()
+    probed_idle = bool(ops_meta.get("reachable") and not live_meta.get("inferred") and not active_proc)
+    upd_ts = _parse_iso_ts(str(ops_worker.get("updated_at") or ""))
+    cache_very_stale = bool(upd_ts > 0 and (cur_ts - upd_ts) > 600.0)
+
+    def _norm_job(j: dict) -> dict:
+        return {
+            **j,
+            "created_at": _normalize_utc_iso(j.get("created_at")),
+            "started_at": _normalize_utc_iso(j.get("started_at")),
+            "heartbeat_at": _normalize_utc_iso(j.get("heartbeat_at")),
+        }
+
+    def _is_stale_running(item: dict) -> bool:
+        if str(item.get("state") or "").lower() != "running":
+            return False
+        hb_ts = _parse_iso_ts(item.get("heartbeat_at") or "")
+        if hb_ts > 0:
+            age_s = cur_ts - hb_ts
+            if age_s > OPS_HARD_STALE_HEARTBEAT_SEC:
+                return True
+            if not active_proc and age_s > OPS_STALE_HEARTBEAT_SEC:
+                return True
+            return False
+        if not active_proc and (probed_idle or cache_very_stale):
+            ref_ts = _parse_iso_ts(item.get("started_at") or "") or _parse_iso_ts(item.get("created_at") or "")
+            if ref_ts > 0 and (cur_ts - ref_ts) > OPS_STALE_HEARTBEAT_SEC:
+                return True
+            if cache_very_stale and ref_ts == 0:
+                return True
+        return False
+
+    raw_active = jobs.get("active") if isinstance(jobs.get("active"), list) else None
+    raw_running = jobs.get("running") if isinstance(jobs.get("running"), list) else []
+    raw_queued = jobs.get("queued") if isinstance(jobs.get("queued"), list) else []
+    source_items = raw_active if raw_active is not None else (list(raw_running) + list(raw_queued))
+    kept_running: list[dict] = []
+    kept_queued: list[dict] = []
+    seen_ids: set[str] = set()
+    for raw_j in source_items:
+        if not isinstance(raw_j, dict):
+            continue
+        st = str(raw_j.get("state") or "").lower()
+        if st not in ("running", "queued"):
+            continue
+        item = _norm_job(raw_j)
+        jid = str(item.get("id") or "")
+        if jid:
+            if jid in seen_ids:
+                continue
+            seen_ids.add(jid)
+        if _is_stale_running(item):
+            continue
+        if st == "running":
+            kept_running.append(item)
+        else:
+            kept_queued.append(item)
+    return {
+        **ops_worker,
+        "jobs": {
+            **jobs,
+            "active": kept_running + kept_queued,
+            "running": kept_running,
+            "queued": kept_queued,
+        },
+    }
+
+
+def _trigger_ops_probe_async(*, force: bool = False, cooldown_sec: float | None = None) -> bool:
     global _OPS_PROBE_LAST_ATTEMPT
     if (
         os.environ.get("BOARD_NO_OPS_PROBE") == "1"
@@ -8075,7 +8249,8 @@ def _trigger_ops_probe_async() -> bool:
     if not _OPS_PROBE_LOCK.acquire(blocking=False):
         return False
     now_m = time.monotonic()
-    if _OPS_PROBE_LAST_ATTEMPT and (now_m - _OPS_PROBE_LAST_ATTEMPT) < OPS_STATUS_PROBE_COOLDOWN_SEC:
+    eff_cd = OPS_STATUS_PROBE_COOLDOWN_SEC if cooldown_sec is None else float(cooldown_sec)
+    if not force and _OPS_PROBE_LAST_ATTEMPT and (now_m - _OPS_PROBE_LAST_ATTEMPT) < eff_cd:
         _OPS_PROBE_LOCK.release()
         return False
     _OPS_PROBE_LAST_ATTEMPT = now_m
@@ -8107,7 +8282,7 @@ def collect_ops_worker_status(*, include_live: bool = True) -> dict | None:
             return None
         try:
             parsed = json.loads(raw) if raw.startswith("{") else json.loads(Path(raw).expanduser().read_text())
-            return parsed if isinstance(parsed, dict) else None
+            return _sanitize_ops_worker(parsed) if isinstance(parsed, dict) else None
         except (OSError, ValueError):
             return None
     if os.environ.get("BOARD_NO_OPS_PROBE") == "1" or os.environ.get("BOARD_NO_OS_SCAN") == "1":
@@ -8125,9 +8300,12 @@ def collect_ops_worker_status(*, include_live: bool = True) -> dict | None:
                     age_sec = max(0.0, time.time() - upd_ts)
                 else:
                     age_sec = max(0.0, time.time() - cache_path.stat().st_mtime)
-    if include_live and (cached is None or age_sec > OPS_STATUS_CACHE_TTL_SEC):
-        _trigger_ops_probe_async()
-    return cached
+    has_active = bool(isinstance((cached or {}).get("jobs"), dict) and ((cached or {}).get("jobs") or {}).get("active"))
+    eff_ttl = OPS_STATUS_ACTIVE_CACHE_TTL_SEC if has_active else OPS_STATUS_CACHE_TTL_SEC
+    eff_cd = OPS_STATUS_ACTIVE_PROBE_COOLDOWN_SEC if has_active else OPS_STATUS_PROBE_COOLDOWN_SEC
+    if include_live and (cached is None or age_sec > eff_ttl):
+        _trigger_ops_probe_async(cooldown_sec=eff_cd)
+    return _sanitize_ops_worker(cached)
 
 
 def _pick_freshest_ops_worker(local_ops: dict | None, remote_states: list[dict]) -> dict | None:
@@ -8158,7 +8336,7 @@ def _pick_freshest_ops_worker(local_ops: dict | None, remote_states: list[dict])
         ),
         reverse=True,
     )
-    return pool[0][3]
+    return _sanitize_ops_worker(pool[0][3])
 
 
 def collect_active_work(tmux_workers: list[dict] | None = None, *, include_live: bool = True) -> dict:
@@ -16339,6 +16517,7 @@ def cmd_serve(args) -> int:
                         self.send_bytes(202, "application/json", json.dumps({"ok": True, "started": True, "slug": slug, "ci": _build_ci_state(conn)}).encode())
                 elif path_only == "/api/ci/tick":
                     dry_run = bool(data.get("dry_run"))
+                    force_tick = bool(data.get("force"))
                     aw = merged_active_work(conn, include_live=True)
                     if dry_run or bool(data.get("sync")):
                         runs = mix_ci.run_ci_tick(
@@ -16349,6 +16528,8 @@ def cmd_serve(args) -> int:
                             conn_factory=connect,
                             ops_worker=aw.get("ops_worker"),
                             hosts=aw.get("hosts"),
+                            state_dir=state_dir(),
+                            ignore_pause=force_tick,
                         )
                         if bool(data.get("auto_fix")) and not dry_run:
                             _ci_sweep_now(conn, stage="a")
@@ -16356,7 +16537,7 @@ def cmd_serve(args) -> int:
                         trigger_bg_sync()
                         self.send_bytes(200, "application/json", json.dumps({"ok": True, "runs": runs, "ci": _build_ci_state(conn)}).encode())
                     else:
-                        def _bg_ci_tick():
+                        def _bg_ci_tick(ft=force_tick):
                             with contextlib.closing(connect()) as c2:
                                 aw2 = merged_active_work(c2, include_live=True)
                                 mix_ci.run_ci_tick(
@@ -16366,6 +16547,8 @@ def cmd_serve(args) -> int:
                                     conn_factory=connect,
                                     ops_worker=aw2.get("ops_worker"),
                                     hosts=aw2.get("hosts"),
+                                    state_dir=state_dir(),
+                                    ignore_pause=ft,
                                 )
                                 if bool(data.get("auto_fix")):
                                     _ci_sweep_now(c2, stage="a")
@@ -17087,6 +17270,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci_rn.add_argument("--no-simq", action="store_true")
     ci_rn.add_argument("--serial", action="store_true", help="disable multi-host parallel execution")
     ci_rn.add_argument("--auto-fix", action="store_true")
+    ci_rn.add_argument("--force", action="store_true", help="bypass Mix CI pause guard")
     ci_rn.add_argument("--json", action="store_true")
     ci_dl = cisub.add_parser("deliver", help="deliver green Stage c build to continuo.fm")
     ci_dl.add_argument("slug")
@@ -17144,9 +17328,17 @@ def build_parser() -> argparse.ArgumentParser:
     ci_rs.add_argument("--project", default="")
     ci_rs.add_argument("--limit", type=int, default=20)
     ci_rs.add_argument("--json", action="store_true")
+    ci_ps = cisub.add_parser("pause", help="pause Mix CI auto-reruns and ticks until resumed (or until a new cno SHA lands)")
+    ci_ps.add_argument("--reason", default="", help="short explanation for pausing Mix CI")
+    ci_ps.add_argument("--until-new-cno", dest="until_new_cno", action="store_true", help="auto-resume once a newer cno SHA is installed")
+    ci_ps.add_argument("--cno-sha", dest="cno_sha", default="", help="explicit cno SHA to pin for --until-new-cno (default: current installed/origin SHA)")
+    ci_ps.add_argument("--json", action="store_true")
+    ci_rm = cisub.add_parser("resume", help="resume Mix CI auto-reruns and ticks")
+    ci_rm.add_argument("--json", action="store_true")
     ci_tk = cisub.add_parser("tick", help="incremental tick against continuo origin/main")
     ci_tk.add_argument("--dry-run", action="store_true")
     ci_tk.add_argument("--auto-fix", action="store_true")
+    ci_tk.add_argument("--force", action="store_true", help="bypass Mix CI pause guard")
     ci_ss = cisub.add_parser("sync-sentinels", aliases=["discover-sentinels"], help="discover & backfill per-mix sentinels and computed stems across Mix CI projects")
     ci_ss.add_argument("--project", default="", help="limit to a single Mix CI project slug")
     ci_ss.add_argument("--no-render", action="store_true", help="discover metadata only without rendering missing sentinel WAVs")

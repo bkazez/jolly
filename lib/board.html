@@ -4145,9 +4145,24 @@ const state = {
 };
 applyServerReadState(DATA.ben_read, { pushHigherLocal: true });
 
+function parseUtcMs(iso) {
+  if (!iso) return NaN;
+  if (typeof iso === 'number') return Number.isFinite(iso) ? iso : NaN;
+  let s = String(iso).trim();
+  if (!s) return NaN;
+  // Bare UTC timestamps ("YYYY-MM-DD HH:MM:SS(.sss)") without timezone are parsed as local time by JS Date.parse,
+  // shifting UTC times by the browser TZ offset (e.g. +8h in PST -> clamped to 0s).
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(s)) {
+    s = `${s.replace(' ', 'T')}Z`;
+  } else if (/^\d{4}-\d{2}-\d{2} /.test(s)) {
+    s = s.replace(' ', 'T');
+  }
+  return Date.parse(s);
+}
+
 function fmtAgo(iso) {
   if (!iso) return '';
-  const ts = Date.parse(iso);
+  const ts = parseUtcMs(iso);
   if (Number.isNaN(ts)) return '';
   const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (sec < 60) return `${sec}s`;
@@ -4170,7 +4185,7 @@ function fmtDuration(sec) {
 
 function fmtElapsed(iso, nowMs = Date.now()) {
   if (!iso) return '';
-  const ts = Date.parse(iso);
+  const ts = parseUtcMs(iso);
   if (Number.isNaN(ts)) return '';
   return fmtDuration((nowMs - ts) / 1000);
 }
@@ -4656,8 +4671,9 @@ function renderAttachments(atts, asked, postId, opts = {}) {
 
 function fmtTime(iso) {
   if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
+  const ms = parseUtcMs(iso);
+  if (Number.isNaN(ms)) return iso;
+  const d = new Date(ms);
   const now = new Date();
   const sameDay = d.toDateString() === now.toDateString();
   const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -4666,8 +4682,9 @@ function fmtTime(iso) {
 
 function fmtTimeTz(iso) {
   if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
+  const ms = parseUtcMs(iso);
+  if (Number.isNaN(ms)) return iso;
+  const d = new Date(ms);
   return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short' });
 }
 
@@ -5634,8 +5651,7 @@ function fmtAttentionDue(it) {
   const due = String(it?.due_at || '').trim();
   const urgent = it?.priority === 'urgent';
   if (!due) return urgent ? { text: 'Urgent', cls: 'is-urgent' } : null;
-  const iso = /[Zz]|[+-]\d\d:?\d\d$/.test(due) ? due : `${due.replace(' ', 'T')}Z`;
-  const ms = Date.parse(iso);
+  const ms = parseUtcMs(due);
   if (Number.isNaN(ms)) return { text: `Due ${due.slice(0, 10)}`, cls: urgent ? 'is-urgent' : '' };
   const diffH = (ms - Date.now()) / 3600000;
   if (diffH < 0) return { text: `Overdue · ${due.slice(0, 10)}`, cls: 'is-urgent' };
@@ -6290,8 +6306,20 @@ function partitionActiveWork(
     else unownedSubs.push(a);
   }
 
+  const opsActiveProc = String(opsWorker?.ops?.active_proc || '').trim();
+  const opsNowMs = Date.now();
   const opsActiveJobs = Array.isArray(opsWorker?.jobs?.active)
-    ? opsWorker.jobs.active.filter((j) => j && (j.state === 'running' || j.state === 'queued'))
+    ? opsWorker.jobs.active.filter((j) => {
+        if (!j || (j.state !== 'running' && j.state !== 'queued')) return false;
+        if (j.state === 'running' && j.heartbeat_at) {
+          const hbMs = parseUtcMs(j.heartbeat_at);
+          if (Number.isFinite(hbMs)) {
+            const hbAgeSec = (opsNowMs - hbMs) / 1000;
+            if (hbAgeSec > 900 || (hbAgeSec > 360 && !opsActiveProc)) return false;
+          }
+        }
+        return true;
+      })
     : [];
 
   return {
@@ -6614,13 +6642,13 @@ function orderWaitingReason(o, workers = null) {
 
 function simqJobEtaMs(j, nowMs = Date.now()) {
   if (!j) return { ms: NaN, estimated: false, overdue: false };
-  let ts = j.eta_at ? Date.parse(j.eta_at) : NaN;
+  let ts = j.eta_at ? parseUtcMs(j.eta_at) : NaN;
   let overdue = !!j.eta_overdue;
   if (!Number.isFinite(ts) || ts <= nowMs) {
     if (Number.isFinite(ts) && ts <= nowMs) overdue = true;
-    const dueMs = j.due_at ? Date.parse(j.due_at) : NaN;
+    const dueMs = j.due_at ? parseUtcMs(j.due_at) : NaN;
     if (j.state === 'running' && typeof j.est_sec === 'number' && j.est_sec > 0 && j.started_at) {
-      const sMs = Date.parse(j.started_at);
+      const sMs = parseUtcMs(j.started_at);
       if (Number.isFinite(sMs)) {
         if (sMs + j.est_sec * 1000 > nowMs) {
           ts = sMs + j.est_sec * 1000;
@@ -6637,7 +6665,7 @@ function simqJobEtaMs(j, nowMs = Date.now()) {
     }
   }
   if (Number.isFinite(ts) && ts > nowMs) return { ms: ts, estimated: false, overdue: false };
-  const estTs = j.est_eta_at ? Date.parse(j.est_eta_at) : NaN;
+  const estTs = j.est_eta_at ? parseUtcMs(j.est_eta_at) : NaN;
   if (Number.isFinite(estTs)) {
     if (estTs > nowMs) return { ms: estTs, estimated: true, overdue: false };
     return { ms: NaN, estimated: true, overdue: true };
@@ -6648,13 +6676,13 @@ function simqJobEtaMs(j, nowMs = Date.now()) {
 function orderEtaMs(o, nowMs = Date.now(), workers = null) {
   if (!o || (o.status !== 'running' && o.status !== 'waiting')) return { ms: NaN, estimated: false, overdue: false, parked: false };
   if (isOrderParked(o, workers)) return { ms: NaN, estimated: false, overdue: false, parked: true };
-  const ts = o.eta_at ? Date.parse(o.eta_at) : NaN;
+  const ts = o.eta_at ? parseUtcMs(o.eta_at) : NaN;
   if (Number.isFinite(ts)) {
     if (ts > nowMs) return { ms: ts, estimated: false, overdue: false, parked: false };
     return { ms: NaN, estimated: false, overdue: true, parked: false };
   }
   if (isOrderWaiting(o, workers)) return { ms: NaN, estimated: false, overdue: false, parked: false };
-  const estTs = o.est_eta_at ? Date.parse(o.est_eta_at) : NaN;
+  const estTs = o.est_eta_at ? parseUtcMs(o.est_eta_at) : NaN;
   if (Number.isFinite(estTs)) {
     if (estTs > nowMs) return { ms: estTs, estimated: true, overdue: false, parked: false };
     return { ms: NaN, estimated: true, overdue: true, parked: false };
@@ -6662,7 +6690,7 @@ function orderEtaMs(o, nowMs = Date.now(), workers = null) {
   if (o.est_eta_at === '' || o.eta_overdue) {
     return { ms: NaN, estimated: !!o.eta_estimated, overdue: !!o.eta_overdue, parked: false };
   }
-  const refMs = Date.parse(o.started_at || o.updated_at || o.created_at || '');
+  const refMs = parseUtcMs(o.started_at || o.updated_at || o.created_at || '');
   if (Number.isFinite(refMs)) {
     const anchorMs = refMs + 1500 * 1000;
     if (anchorMs > nowMs) return { ms: anchorMs, estimated: true, overdue: false, parked: false };
@@ -6718,7 +6746,7 @@ function computeNextEta(nowMs = Date.now()) {
   }
   for (const w of workers) {
     if (!w || w.parked || w.state === 'parked' || !w.eta_at) continue;
-    const wMs = Date.parse(w.eta_at);
+    const wMs = parseUtcMs(w.eta_at);
     if (Number.isFinite(wMs) && wMs > nowMs) {
       const ord = w.order;
       consider(wMs, {
@@ -6733,7 +6761,7 @@ function computeNextEta(nowMs = Date.now()) {
   if (!best && aw.next_eta && aw.next_eta.eta_at) {
     const nextOrd = aw.next_eta.kind === 'order' ? orders.find((o) => o && o.id === aw.next_eta.id) : null;
     if (!nextOrd || !isOrderParked(nextOrd, workers)) {
-      const ts = Date.parse(aw.next_eta.eta_at);
+      const ts = parseUtcMs(aw.next_eta.eta_at);
       if (Number.isFinite(ts) && ts > nowMs) {
         consider(ts, {
           eta_at: aw.next_eta.eta_at,
@@ -6800,7 +6828,7 @@ function workerTiming(w, linkedOrd, workers, nowMs = Date.now()) {
   const isWaiting = !isParked && isWorkerWaiting(w);
   let wEta = { ms: NaN, estimated: false, overdue: false, parked: isParked };
   if (!isParked && w?.eta_at) {
-    const wMs = Date.parse(w.eta_at);
+    const wMs = parseUtcMs(w.eta_at);
     if (Number.isFinite(wMs)) {
       wEta = wMs > nowMs
         ? { ms: wMs, estimated: false, overdue: false, parked: false }
@@ -6810,7 +6838,7 @@ function workerTiming(w, linkedOrd, workers, nowMs = Date.now()) {
     wEta = orderEtaMs(linkedOrd, nowMs, workers);
   }
   const startIso = (linkedOrd && (linkedOrd.status === 'running' || linkedOrd.status === 'waiting') ? (linkedOrd.started_at || '') : '') || w?.created_at || '';
-  const startMs = startIso ? Date.parse(startIso) : NaN;
+  const startMs = startIso ? parseUtcMs(startIso) : NaN;
   const elapsedSec = Number.isFinite(startMs) ? Math.max(0, (nowMs - startMs) / 1000) : -1;
   const age = startIso ? fmtElapsed(startIso, nowMs) : '—';
   let wEtaCell = '—';
@@ -7105,7 +7133,7 @@ function renderWorkers() {
         return { kind: 'worker', sortName: String(w.session || w.name || ''), w, ord: linkedOrd, owned, ...timing };
       }),
       ...subs.map((a) => {
-        const ts = a.updated_at ? Date.parse(a.updated_at) : NaN;
+        const ts = a.updated_at ? parseUtcMs(a.updated_at) : NaN;
         const elapsedSec = Number.isFinite(ts) ? Math.max(0, (nowMs - ts) / 1000) : -1;
         return { kind: 'subagent', sortName: String(a.role || a.short_id || 'Agent'), a, elapsedSec, etaRank: Number.POSITIVE_INFINITY };
       }),
@@ -7227,9 +7255,9 @@ function renderWorkers() {
   let natIdx = 0;
   for (const j of opsActiveJobs) {
     const isRun = j.state === 'running';
-    const refIso = isRun ? (j.started_at || j.created_at) : j.created_at;
-    const refMs = refIso ? Date.parse(refIso) : NaN;
-    const elapsedSec = isRun && Number.isFinite(refMs) ? Math.max(0, (nowMs - refMs) / 1000) : -1;
+    const refIso = isRun ? (j.started_at || j.created_at) : (j.created_at || j.enqueued_at || '');
+    const refMs = refIso ? parseUtcMs(refIso) : NaN;
+    const elapsedSec = Number.isFinite(refMs) ? Math.max(0, (nowMs - refMs) / 1000) : -1;
     taskItems.push({
       kind: 'ops',
       groupRank: isRun ? 0 : 2,
@@ -7240,12 +7268,13 @@ function renderWorkers() {
       j,
       isRun,
       refIso,
+      refMs,
     });
   }
   for (const j of simq) {
     const running = j.state === 'running';
     const sinceIso = running ? (j.started_at || j.enqueued_at) : j.enqueued_at;
-    const sinceMs = sinceIso ? Date.parse(sinceIso) : NaN;
+    const sinceMs = sinceIso ? parseUtcMs(sinceIso) : NaN;
     const elapsedSec = Number.isFinite(sinceMs) ? Math.max(0, (nowMs - sinceMs) / 1000) : -1;
     const { ms: etaMs, estimated: etaEst } = simqJobEtaMs(j, nowMs);
     taskItems.push({
@@ -7259,6 +7288,7 @@ function renderWorkers() {
       j,
       running,
       sinceIso,
+      sinceMs,
     });
   }
   const workerByName = new Map(workers.map((w) => [w.name, w]));
@@ -7269,7 +7299,7 @@ function renderWorkers() {
     const oWaitReason = oWaiting ? orderWaitingReason(o, workers) : '';
     const isStarted = o.status === 'running' || o.status === 'waiting';
     const oRef = isStarted ? (o.started_at || o.updated_at || o.created_at) : '';
-    const oRefMs = oRef ? Date.parse(oRef) : NaN;
+    const oRefMs = oRef ? parseUtcMs(oRef) : NaN;
     const elapsedSec = isStarted && !oWaiting && Number.isFinite(oRefMs) ? Math.max(0, (nowMs - oRefMs) / 1000) : -1;
     const oEta = isStarted ? orderEtaMs(o, nowMs, workers) : { ms: NaN, estimated: false, overdue: false, parked: oParked };
     const etaMs = isStarted && !oParked && Number.isFinite(oEta.ms) && oEta.ms > nowMs ? oEta.ms : Number.POSITIVE_INFINITY;
@@ -7325,10 +7355,12 @@ function renderWorkers() {
     const canReorderQueue = LIVE && openOrderIds.length >= 2;
     const rows = taskItems.map((item) => {
       if (item.kind === 'ops') {
-        const { j, isRun, refIso } = item;
+        const { j, isRun, refIso, refMs } = item;
         const title = shortTitle(j.label || j.project || 'cno job', 8);
-        const ageTxt = isRun ? (refIso ? fmtElapsed(refIso, nowMs) : 'running') : 'queued';
-        const opsSinceAttr = isRun && refIso ? ` data-elapsed-since="${esc(refIso)}"` : '';
+        const ageTxt = Number.isFinite(refMs)
+          ? fmtElapsed(refIso, nowMs)
+          : (isRun ? 'running' : 'queued');
+        const opsSinceAttr = Number.isFinite(refMs) ? ` data-elapsed-since="${esc(refIso)}"` : '';
         return `<li class="act-item"><button type="button" class="act-row simq-summary" data-open-job="ops" data-job-id="${esc(j.id || '')}" data-host="ops" data-ops-job="${esc(j.id || '')}" data-state="${esc(j.state)}" title="${esc([j.project, j.label].filter(Boolean).join(' · '))}">
           <span class="simq-col-job">
             <span class="dot ${isRun ? 'working' : 'waiting'}"></span>
@@ -7340,9 +7372,11 @@ function renderWorkers() {
         </button></li>`;
       }
       if (item.kind === 'simq') {
-        const { j, running, sinceIso, etaMs, etaEst } = item;
+        const { j, running, sinceIso, sinceMs, etaMs, etaEst } = item;
         const dotCls = running ? 'working' : '';
-        const elapsed = sinceIso ? fmtElapsed(sinceIso) : '—';
+        const elapsed = Number.isFinite(sinceMs)
+          ? fmtElapsed(sinceIso, nowMs)
+          : (running ? 'running' : 'queued');
         const jobHost = j.host || '';
         const etaCell = Number.isFinite(etaMs) && etaMs > nowMs
           ? `${etaEst ? '~' : ''}${fmtCountdown(Math.ceil((etaMs - nowMs) / 1000))}`
@@ -7352,7 +7386,7 @@ function renderWorkers() {
           : '';
         const canDragSimq = LIVE && !running;
         const titleBrief = shortTitle(j.label || 'simq job', 8);
-        const simqSinceAttr = sinceIso ? ` data-elapsed-since="${esc(sinceIso)}"` : '';
+        const simqSinceAttr = Number.isFinite(sinceMs) ? ` data-elapsed-since="${esc(sinceIso)}"` : '';
         const simqEtaAttr = Number.isFinite(etaMs) && etaMs > nowMs ? ` data-eta-ms="${etaMs}" data-eta-est="${etaEst ? '1' : '0'}"` : '';
         const jHostBadge = hostBadge(jobHost);
         const simqSummaryHtml = canDragSimq
@@ -8457,7 +8491,7 @@ function renderCi() {
     } else if (st === 'fail') {
       if (owner && owner.worker_short) {
         const prefix = owner.parked ? 'Parked' : (owner.waiting ? 'Waiting' : (owner.kind === 'shared_fix' ? 'Shared fix' : 'Fixing'));
-        const etaMs = owner.eta_at ? Date.parse(owner.eta_at) : NaN;
+        const etaMs = owner.eta_at ? parseUtcMs(owner.eta_at) : NaN;
         const etaRemSec = Number.isFinite(etaMs) ? Math.round((etaMs - Date.now()) / 1000) : -1;
         const etaBit = etaRemSec > 0 ? `<span class="ci-owner-eta"> · ETA ${esc(fmtCountdown(etaRemSec))}</span>` : '';
         const baseTxt = `${prefix}: ${owner.worker} (#${owner.order_id})`;

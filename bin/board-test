@@ -13443,6 +13443,285 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
             srv.kill()
 
 
+def test_zero_sec_dead_jobs_363(tmp):
+    """Order #363: bare UTC timestamps never clamp to 0s in PST, dead simq PIDs are reaped, stale ops jobs filtered, and Mix CI pause guard works."""
+    import shutil
+    import textwrap
+    html = (BOARD.parent.parent / "lib" / "board.html").read_text()
+
+    # 1. JS bidirectional tests under PST (TZ=America/Los_Angeles)
+    node_bin = shutil.which("node")
+    check("node is available for JS UTC timestamp verification", bool(node_bin))
+    if node_bin:
+        def _extract_fn(src: str, name: str) -> str:
+            marker = f"function {name}("
+            idx = src.index(marker)
+            p_depth = 0
+            body_search_start = idx
+            for i in range(idx + len(marker) - 1, len(src)):
+                if src[i] == "(":
+                    p_depth += 1
+                elif src[i] == ")":
+                    p_depth -= 1
+                    if p_depth == 0:
+                        body_search_start = i + 1
+                        break
+            brace = src.index("{", body_search_start)
+            depth = 0
+            for i in range(brace, len(src)):
+                ch = src[i]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[idx:i + 1]
+            raise ValueError(f"unterminated function {name}")
+
+        js_fns = "\n".join(
+            _extract_fn(html, fn)
+            for fn in ("parseUtcMs", "fmtDuration", "fmtElapsed", "tickActiveTimes", "partitionActiveWork")
+        )
+        js_harness = textwrap.dedent(f"""
+            const DATA = {{ workers: [], active_work: {{ local_host: 'homebase' }}, orders: [] }};
+            function dedupWorkers(w) {{ return Array.isArray(w) ? w : []; }}
+            {js_fns}
+            const bare = '2026-12-31 15:02:38';
+            const isoZ = '2026-12-31T15:02:38Z';
+            const nowMs = Date.parse('2026-12-31T15:07:38Z');
+            const rawLocal = Date.parse(bare);
+            const parsedUtc = parseUtcMs(bare);
+            const expectedUtc = Date.parse(isoZ);
+            // Verify raw Date.parse really shifts in PST (proves test environment exercises the real bug!)
+            const pstBugActive = rawLocal !== expectedUtc;
+            const elapsedRunning = fmtElapsed(bare, nowMs);
+            const elapsedQueued = fmtElapsed('2026-12-31 15:04:38', nowMs);
+            const elapsedEmpty = fmtElapsed('', nowMs);
+
+            // tickActiveTimes with bare UTC data-elapsed-since
+            const fakeEl = {{ dataset: {{ elapsedSince: bare }}, textContent: '0s' }};
+            const fakeRoot = {{
+              querySelectorAll(sel) {{
+                if (sel === '[data-elapsed-since]') return [fakeEl];
+                return [];
+              }},
+            }};
+            function $(id) {{
+              if (id === 'active-view') return {{ hidden: false }};
+              if (id === 'active-body') return fakeRoot;
+              return null;
+            }}
+            tickActiveTimes(nowMs);
+            const ticked5m = fakeEl.textContent;
+            tickActiveTimes(Date.parse('2026-12-31T15:08:38Z'));
+            const ticked6m = fakeEl.textContent;
+
+            // partitionActiveWork stale ops heartbeat filtering (>6m old with no active_proc dropped; fresh kept)
+            const nowReal = Date.now();
+            const fmtBareUtc = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+            const part = partitionActiveWork([], [], [], [], {{
+              ops: {{ active_proc: '' }},
+              jobs: {{
+                active: [
+                  {{ id: 'ops-fresh', state: 'running', started_at: fmtBareUtc(nowReal - 300000), heartbeat_at: fmtBareUtc(nowReal - 30000) }},
+                  {{ id: 'ops-stale', state: 'running', started_at: fmtBareUtc(nowReal - 900000), heartbeat_at: fmtBareUtc(nowReal - 480000) }},
+                  {{ id: 'ops-queued', state: 'queued', created_at: fmtBareUtc(nowReal - 180000), started_at: '' }},
+                ],
+              }},
+            }});
+            const keptOpsIds = part.opsActiveJobs.map((j) => j.id);
+            console.log(JSON.stringify({{
+              pstBugActive,
+              parsedEqExpected: parsedUtc === expectedUtc,
+              parsedMs: parsedUtc,
+              expectedMs: expectedUtc,
+              elapsedRunning,
+              elapsedQueued,
+              elapsedEmpty,
+              ticked5m,
+              ticked6m,
+              keptOpsIds,
+            }}));
+        """)
+        node_env = {**os.environ, "TZ": "America/Los_Angeles"}
+        nr = subprocess.run([node_bin, "-e", js_harness], env=node_env, capture_output=True, text=True, check=True)
+        nd = json.loads(nr.stdout)
+        check("JS #363: raw Date.parse shifts bare UTC in PST, while parseUtcMs matches exact UTC Z",
+              nd["pstBugActive"] is True and nd["parsedEqExpected"] is True,
+              json.dumps(nd))
+        check("JS #363: running ops job started 5m ago (bare UTC) displays 5m (not 0s), queued shows wait dur, empty returns ''",
+              nd["elapsedRunning"] == "5m" and nd["elapsedQueued"] == "3m" and nd["elapsedEmpty"] == "",
+              json.dumps(nd))
+        check("JS #363: tickActiveTimes updates bare UTC data-elapsed-since to 5m -> 6m in PST",
+              nd["ticked5m"] == "5m" and nd["ticked6m"] == "6m",
+              json.dumps(nd))
+        check("JS #363: partitionActiveWork drops stale (>6m heartbeat, no active_proc) ops jobs while keeping fresh + queued",
+              nd["keptOpsIds"] == ["ops-fresh", "ops-queued"],
+              json.dumps(nd))
+
+    # 2. Backend ops sanitization + dead simq PID reaping
+    bmod = load_board_module()
+    mci = bmod.mix_ci
+    now_ts = bmod._parse_iso_ts("2026-12-31T15:10:00Z")
+    ops_raw = {
+        "updated_at": "2026-12-31T15:09:50Z",
+        "ops": {"reachable": True, "active_proc": ""},
+        "live": {"reachable": True, "inferred": False},
+        "jobs": {
+            "ok": True,
+            "active": [
+                {"id": "j-live", "state": "running", "created_at": "2026-12-31 15:02:34", "started_at": "2026-12-31 15:02:38", "heartbeat_at": "2026-12-31 15:09:30"},
+                {"id": "j-dead", "state": "running", "created_at": "2026-12-31 14:40:00", "started_at": "2026-12-31 14:40:05", "heartbeat_at": "2026-12-31 15:01:00"},
+                {"id": "j-q", "state": "queued", "created_at": "2026-12-31 15:05:00", "started_at": "", "heartbeat_at": ""},
+            ],
+        },
+    }
+    ops_clean = bmod._sanitize_ops_worker(ops_raw, now_ts=now_ts)
+    clean_by_id = {j["id"]: j for j in ops_clean["jobs"]["active"]}
+    check("board #363: _sanitize_ops_worker normalizes bare UTC to Z and filters >6m stale heartbeat when idle",
+          list(clean_by_id.keys()) == ["j-live", "j-q"]
+          and clean_by_id["j-live"]["started_at"] == "2026-12-31T15:02:38Z"
+          and clean_by_id["j-live"]["created_at"] == "2026-12-31T15:02:34Z"
+          and clean_by_id["j-q"]["created_at"] == "2026-12-31T15:05:00Z",
+          json.dumps(clean_by_id))
+    ops_busy = {**ops_raw, "ops": {"reachable": True, "active_proc": "cno mix Leuven.cno"}}
+    ops_busy_clean = bmod._sanitize_ops_worker(ops_busy, now_ts=now_ts)
+    busy_ids = [j["id"] for j in ops_busy_clean["jobs"]["active"]]
+    check("board #363: _sanitize_ops_worker keeps 9m heartbeat job when active_proc is live (bidirectional control)",
+          "j-dead" in busy_ids and "j-live" in busy_ids,
+          json.dumps(busy_ids))
+
+    # Dead simq PID reaping vs live PID preservation
+    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_proc.wait(timeout=5)
+    dead_pid = dead_proc.pid
+    live_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        sq_tmp = Path(tmp) / "simq-reap-363"
+        sq_jobs = sq_tmp / "jobs"
+        sq_jobs.mkdir(parents=True)
+        now_s = time.time()
+        (sq_jobs / "9001.json").write_text(json.dumps({
+            "id": 9001, "pid": dead_pid, "state": "running", "kind": "heavy",
+            "label": "dead job", "cwd": tmp, "started": now_s - 120, "enqueued": now_s - 130,
+        }))
+        (sq_jobs / "9002.json").write_text(json.dumps({
+            "id": 9002, "pid": live_proc.pid, "state": "running", "kind": "heavy",
+            "label": "live job", "cwd": tmp, "started": now_s - 60, "enqueued": now_s - 70,
+        }))
+        old_simq_dir = os.environ.get("SIMQ_DIR")
+        os.environ["SIMQ_DIR"] = str(sq_tmp)
+        try:
+            disk_jobs = bmod._read_simq_jobs_from_disk()
+            check("board #363: _read_simq_jobs_from_disk excludes dead PID, unlinks dead job file, and keeps live PID",
+                  [j["id"] for j in disk_jobs] == [9002]
+                  and not (sq_jobs / "9001.json").exists()
+                  and (sq_jobs / "9002.json").exists(),
+                  json.dumps({"ids": [j["id"] for j in disk_jobs], "dead_exists": (sq_jobs / "9001.json").exists()}))
+
+            norm_jobs = bmod._normalize_simq_jobs([
+                {"id": 9003, "pid": dead_pid, "state": "waiting", "label": "dead local", "enqueued": now_s - 90, "host": bmod.local_host()},
+                {"id": 9004, "pid": live_proc.pid, "state": "running", "label": "live local", "started": now_s - 45, "enqueued": now_s - 50, "host": bmod.local_host()},
+                {"id": 9005, "pid": dead_pid, "state": "running", "label": "remote host job", "started": now_s - 30, "enqueued": now_s - 40, "host": "other-peer-host"},
+            ])
+            check("board #363: _normalize_simq_jobs filters dead local PID while keeping live local + remote host jobs",
+                  [j["id"] for j in norm_jobs] == [9004, 9005],
+                  json.dumps([j["id"] for j in norm_jobs]))
+        finally:
+            if old_simq_dir is None:
+                os.environ.pop("SIMQ_DIR", None)
+            else:
+                os.environ["SIMQ_DIR"] = old_simq_dir
+    finally:
+        live_proc.terminate()
+        live_proc.wait(timeout=5)
+
+    # 3. Mix CI pause guard (pause / resume / --until-new-cno + CLI + run_ci_tick)
+    env_ci = board_env(tmp)
+    db_ci = Path(env_ci["BOARD_DB"])
+    st_dir = db_ci.parent
+    c_ci = sqlite3.connect(str(db_ci))
+    c_ci.row_factory = sqlite3.Row
+    try:
+        mci.ensure_ci_schema(c_ci)
+        mci.register_project(c_ci, {"slug": "demo-pause", "name": "Demo", "status": "active", "stage": "a", "project_file": "Demo.cno"})
+        spawned: list[list[str]] = []
+        sha_a = "aaaa111122223333444455556666777788889999"
+        sha_b = "bbbb111122223333444455556666777788889999"
+        sha_c = "cccc111122223333444455556666777788889999"
+        info_a = {"origin_sha": sha_a, "installed_sha": sha_a, "up_to_date": True}
+        info_b = {"origin_sha": sha_b, "installed_sha": sha_b, "up_to_date": True}
+        info_c = {"origin_sha": sha_c, "installed_sha": sha_c, "up_to_date": True}
+
+        # Unconditional pause via CLI
+        p_out = json.loads(run(env_ci, "ci", "pause", "--reason", "waiting for #240", "--json").stdout)
+        check("CLI board ci pause writes pause state", p_out.get("paused") is True and p_out.get("reason") == "waiting for #240", json.dumps(p_out))
+        st_paused = json.loads(run(env_ci, "ci", "status", "--json").stdout)
+        check("board ci status --json surfaces pause state", (st_paused.get("pause") or {}).get("paused") is True, json.dumps(st_paused.get("pause")))
+
+        r_paused = mci.maybe_trigger_ci_rerun(c_ci, state_dir=st_dir, cno_info=info_a, min_interval_sec=0, spawn_fn=spawned.append)
+        check("maybe_trigger_ci_rerun skips while unconditionally paused",
+              r_paused["triggered"] is False and r_paused["reason"] == "ci_paused" and not spawned,
+              json.dumps(r_paused))
+        t_paused = mci.run_ci_tick(c_ci, dry_run=True, state_dir=st_dir, continuo_dir=Path(tmp) / "no-cno")
+        check("run_ci_tick skips while paused", t_paused == [], json.dumps(t_paused))
+
+        # Resume via CLI -> triggers cleanly
+        res_out = json.loads(run(env_ci, "ci", "resume", "--json").stdout)
+        check("CLI board ci resume clears pause", res_out.get("paused") is False and res_out.get("was_paused") is True, json.dumps(res_out))
+        r_resumed = mci.maybe_trigger_ci_rerun(c_ci, state_dir=st_dir, cno_info=info_a, min_interval_sec=0, spawn_fn=spawned.append)
+        check("maybe_trigger_ci_rerun fires after resume", r_resumed["triggered"] is True and len(spawned) == 1, json.dumps(r_resumed))
+
+        # Pause with --until-new-cno pinned to sha_b: skips on sha_b, auto-resumes & fires on sha_c!
+        p_until = json.loads(run(env_ci, "ci", "pause", "--until-new-cno", "--cno-sha", sha_b, "--reason", "wait #240", "--json").stdout)
+        check("CLI board ci pause --until-new-cno pins cno SHA",
+              p_until.get("paused") is True and p_until.get("until_new_cno") is True and p_until.get("pinned_cno_sha") == sha_b,
+              json.dumps(p_until))
+        r_same_pin = mci.maybe_trigger_ci_rerun(c_ci, state_dir=st_dir, cno_info=info_b, min_interval_sec=0, spawn_fn=spawned.append)
+        check("maybe_trigger_ci_rerun stays paused while cno SHA matches pinned SHA",
+              r_same_pin["triggered"] is False and r_same_pin["reason"] == "ci_paused" and len(spawned) == 1
+              and mci.get_ci_pause_state(st_dir)["paused"] is True,
+              json.dumps(r_same_pin))
+        r_new_sha = mci.maybe_trigger_ci_rerun(c_ci, state_dir=st_dir, cno_info=info_c, min_interval_sec=0, spawn_fn=spawned.append)
+        check("maybe_trigger_ci_rerun auto-resumes and clears pause file when new cno SHA arrives",
+              r_new_sha["triggered"] is True and r_new_sha.get("auto_resumed") is True and len(spawned) == 2
+              and mci.get_ci_pause_state(st_dir)["paused"] is False,
+              json.dumps(r_new_sha))
+
+        # Watchdog respects Mix CI pause guard (both trigger_ci_run and restart_stale_ci_daemon respawn)
+        wd_aw = {
+            "ops_worker": {
+                "ops": {"reachable": True, "ready": True, "current": True, "cpu_pct": 0, "cno_sha": sha_c[:7], "cno_build": 4328, "active_proc": ""},
+                "jobs": {"ok": True, "running": [], "queued": [], "active": []},
+            },
+            "hosts": [{"host": "homebase", "local": True, "load_1m": 1.0, "cpus": 10, "disk_free_gb": 200.0}],
+            "simq": [],
+        }
+        wd_triggers: list[int] = []
+        mci.pause_ci(st_dir, reason="hold for #240", until_new_cno=True, pinned_cno_sha=sha_c)
+        wd_paused = bmod.watchdog.run_watchdog(
+            c_ci, local_host="homebase", active_work=wd_aw, cno_info=info_c,
+            ci_procs=[], code_paths=[], disk_free_gb_override=200.0,
+            act=True, record=False, state_dir=st_dir,
+            trigger_ci_run_fn=lambda: (wd_triggers.append(1) or {"spawned": True}),
+        )
+        check("watchdog --act skips trigger_ci_run while Mix CI is paused",
+              not wd_triggers and not any(a.get("action") == "trigger_ci_run" for a in wd_paused["actions"]),
+              json.dumps(wd_paused["actions"]))
+        mci.resume_ci(st_dir)
+        wd_resumed = bmod.watchdog.run_watchdog(
+            c_ci, local_host="homebase", active_work=wd_aw, cno_info=info_c,
+            ci_procs=[], code_paths=[], disk_free_gb_override=200.0,
+            act=True, record=False, state_dir=st_dir,
+            trigger_ci_run_fn=lambda: (wd_triggers.append(1) or {"spawned": True}),
+        )
+        check("watchdog --act fires trigger_ci_run once Mix CI is resumed (bidirectional control)",
+              len(wd_triggers) == 1 and any(a.get("action") == "trigger_ci_run" for a in wd_resumed["actions"]),
+              json.dumps(wd_resumed["actions"]))
+    finally:
+        c_ci.close()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -13490,6 +13769,7 @@ GROUPS = {
     "waiting_status_359": test_waiting_status_359,
     "bare_cmd_output_362": test_bare_cmd_output_362,
     "jobs_usage_364": test_jobs_usage_364,
+    "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,
 }
 
 

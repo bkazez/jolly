@@ -2831,6 +2831,103 @@ def _same_sha(a: str, b: str) -> bool:
     return n >= 7 and a[:n] == b[:n]
 
 
+CI_PAUSE_FILENAME = ".ci-paused.json"
+
+
+def ci_pause_path(state_dir: Path) -> Path:
+    return Path(state_dir) / CI_PAUSE_FILENAME
+
+
+def get_ci_pause_state(state_dir: Path) -> dict[str, Any]:
+    """Read Mix CI pause guard state from state_dir/.ci-paused.json."""
+    empty = {"paused": False, "reason": "", "paused_at": "", "until_new_cno": False, "pinned_cno_sha": ""}
+    p = ci_pause_path(state_dir)
+    if not p.is_file():
+        return empty
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict) or not data.get("paused"):
+        return empty
+    return {
+        "paused": True,
+        "reason": str(data.get("reason") or ""),
+        "paused_at": str(data.get("paused_at") or ""),
+        "until_new_cno": bool(data.get("until_new_cno")),
+        "pinned_cno_sha": str(data.get("pinned_cno_sha") or "").strip(),
+    }
+
+
+def pause_ci(
+    state_dir: Path,
+    *,
+    reason: str = "",
+    until_new_cno: bool = False,
+    pinned_cno_sha: str = "",
+    continuo_dir: Path | None = None,
+    cno_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pause automatic Mix CI reruns/ticks until resumed (or until a new cno SHA lands when until_new_cno=True)."""
+    pinned = str(pinned_cno_sha or "").strip()
+    if until_new_cno and not pinned:
+        info = cno_info if cno_info is not None else get_continuo_head_info(continuo_dir, fetch=False)
+        origin_sha = str(info.get("origin_sha") or "").strip()
+        installed_sha = str(info.get("installed_sha") or "").strip()
+        pinned = origin_sha if (origin_sha and info.get("up_to_date") is not False) else (installed_sha or origin_sha)
+    payload = {
+        "paused": True,
+        "reason": str(reason or "").strip(),
+        "paused_at": now_utc(),
+        "until_new_cno": bool(until_new_cno),
+        "pinned_cno_sha": pinned,
+    }
+    sdir = Path(state_dir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    target = ci_pause_path(sdir)
+    tmp = sdir / f".{CI_PAUSE_FILENAME}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return payload
+
+
+def resume_ci(state_dir: Path) -> dict[str, Any]:
+    """Clear the Mix CI pause guard so automatic reruns/ticks resume."""
+    prev = get_ci_pause_state(state_dir)
+    with contextlib.suppress(OSError):
+        ci_pause_path(state_dir).unlink()
+    return {"paused": False, "was_paused": bool(prev.get("paused")), "previous": prev}
+
+
+def check_ci_pause(
+    state_dir: Path,
+    *,
+    current_cno_sha: str = "",
+    auto_clear: bool = True,
+) -> dict[str, Any]:
+    """Return pause state; if paused with --until-new-cno and current_cno_sha differs from pinned_cno_sha, auto-resume."""
+    st = get_ci_pause_state(state_dir)
+    if not st["paused"]:
+        return {**st, "auto_resumed": False}
+    cur = str(current_cno_sha or "").strip()
+    pinned = str(st.get("pinned_cno_sha") or "").strip()
+    if st.get("until_new_cno") and pinned and cur and not _same_sha(cur, pinned):
+        if auto_clear:
+            with contextlib.suppress(OSError):
+                ci_pause_path(state_dir).unlink()
+        return {
+            "paused": False,
+            "reason": "",
+            "paused_at": "",
+            "until_new_cno": False,
+            "pinned_cno_sha": "",
+            "auto_resumed": True,
+            "previous_pinned_sha": pinned,
+            "current_cno_sha": cur,
+        }
+    return {**st, "auto_resumed": False}
+
+
 def maybe_trigger_ci_rerun(
     conn: sqlite3.Connection,
     *,
@@ -2852,6 +2949,9 @@ def maybe_trigger_ci_rerun(
     if origin_sha and installed_sha and info.get("up_to_date") is False:
         return {"triggered": False, "cno_sha": installed_sha, "reason": "cno_install_pending"}
     cur_sha = origin_sha if (origin_sha and info.get("up_to_date") is not False) else (installed_sha or origin_sha)
+    pause_chk = check_ci_pause(state_dir, current_cno_sha=cur_sha, auto_clear=True)
+    if pause_chk["paused"]:
+        return {"triggered": False, "cno_sha": cur_sha, "reason": "ci_paused", "pause": pause_chk}
     if not cur_sha:
         return {"triggered": False, "cno_sha": "", "reason": "no_cno_sha"}
 
@@ -2895,7 +2995,10 @@ def maybe_trigger_ci_rerun(
                 subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
             stamp_path.write_text(f"{cur_sha}\n{now_utc()}\n")
-            return {"triggered": True, "cno_sha": cur_sha, "cmd": cmd, "reason": "cno_advanced"}
+            res: dict[str, Any] = {"triggered": True, "cno_sha": cur_sha, "cmd": cmd, "reason": "cno_advanced"}
+            if pause_chk.get("auto_resumed"):
+                res["auto_resumed"] = True
+            return res
         finally:
             with contextlib.suppress(OSError):
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
@@ -2925,6 +3028,8 @@ def run_ci_tick(
     remote_probe_interval_sec: float = 0.0,
     code_fingerprint: tuple[tuple[str, int, int], ...] | None = None,
     reload_signal: list[bool] | None = None,
+    state_dir: Path | None = None,
+    ignore_pause: bool = False,
 ) -> list[dict[str, Any]]:
     """Incremental trigger: auto-promote pushed pending-remote repos, check continuo HEAD, and run lagging active projects."""
     if not dry_run:
@@ -2944,6 +3049,10 @@ def run_ci_tick(
     origin_sha = str(cno_info.get("origin_sha") or "").strip()
     installed_sha = str(cno_info.get("installed_sha") or "").strip()
     head_sha = origin_sha if (origin_sha and cno_info.get("up_to_date") is not False) else (installed_sha or origin_sha)
+    if state_dir is not None and not ignore_pause:
+        pause_chk = check_ci_pause(state_dir, current_cno_sha=head_sha, auto_clear=not dry_run)
+        if pause_chk["paused"]:
+            return []
     targets: list[dict[str, Any]] = []
     for proj in list_projects(conn):
         if proj["status"] != "active":
