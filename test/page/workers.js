@@ -52,7 +52,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       ordersIds: [...document.querySelectorAll('#active-tasks [data-order]')].map((el) => el.dataset.order),
       subagents: [...document.querySelectorAll('#active-workers [data-subagent] .act-title')].map((el) => el.textContent.trim()),
       hasTalkGraph: !!document.querySelector('#talk, .talk-map, .talk-dot'),
-      sectionIds: [...document.querySelectorAll('#active-view section.act-sec')].map((s) => s.id),
+      sectionIds: [...document.querySelectorAll('#active-view section.act-sec:not([hidden])')].map((s) => s.id),
     }));
     assert(!dash.activeHidden && !dash.streamHidden, JSON.stringify(dash));
     assert(!dash.hasTalkGraph, `communication graph must be removed: ${JSON.stringify(dash)}`);
@@ -371,7 +371,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         renderWorkers();
         const stateA = {
           attachedJob,
-          sectionIds: [...document.querySelectorAll('#active-view section.act-sec')].map((s) => s.id),
+          sectionIds: [...document.querySelectorAll('#active-view section.act-sec:not([hidden])')].map((s) => s.id),
           hasSummaryClutter: !!document.querySelector('#active-view .act-summary'),
           hasWorkersHeading: !!document.querySelector('#active-workers .act-sec-head'),
           hasTasksHeading: !!document.querySelector('#active-tasks .act-sec-head'),
@@ -409,7 +409,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         };
         renderWorkers();
         const stateB = {
-          sectionIds: [...document.querySelectorAll('#active-view section.act-sec')].map((s) => s.id),
+          sectionIds: [...document.querySelectorAll('#active-view section.act-sec:not([hidden])')].map((s) => s.id),
           hasTasksSec: !!document.getElementById('active-tasks'),
           opsCnoState: document.querySelector('#active-hosts [data-host-row="ops-cno-worker"] [data-cno-state]')?.dataset.cnoState || '',
           opsCnoWarn: !!document.querySelector('#active-hosts [data-host-row="ops-cno-worker"] .host-cno.warn'),

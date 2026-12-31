@@ -249,7 +249,7 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
     check('mobile 390px: short message hides bottom Reply; expanded long message and share card show >=44px single-font-size bottom Reply with >=16px clearance and zero overflow (#6246)',
       mobReply.short.hidden && mobReply.short.h === 0
       && !mobReply.long.hidden && mobReply.long.w >= 44 && mobReply.long.h >= 44
-      && mobReply.long.fontSize === '16px' && mobReply.long.borderLeft === '0px'
+      && mobReply.long.fontSize === '14px' && mobReply.long.borderLeft === '0px'
       && mobReply.long.gapAbove >= 16 && !mobReply.long.rightOverflow && mobReply.long.iconLabelAligned
       && (!mobReply.share || (!mobReply.share.hidden && mobReply.share.h >= 44 && mobReply.share.gapAbove >= 16))
       && !mobReply.docOverflow,

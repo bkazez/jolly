@@ -476,7 +476,7 @@ const check = (what, ok, detail) => {
       mobileEmbed);
 
     // 5. Two-font-size audit across entire page (chat, CI, Active, Rooms) + grey ETA check on desktop 1440x900 and mobile 390x844 (#6208, #6266)
-    const auditFontSizes = async (label, viewport, primaryPx, compactPx) => {
+    const auditFontSizes = async (label, viewport, primaryPx, allowedPx) => {
       await page.setViewport(viewport);
       await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
       const sample = () => page.evaluate(() => {
@@ -547,19 +547,18 @@ const check = (what, ok, detail) => {
       const allTextInputs = [...ciRes.textInputSizes, ...actRes.textInputSizes, ...roomsRes.textInputSizes, ...chatRes.textInputSizes];
       const inputsSafe = viewport.width <= 780 ? allTextInputs.every((px) => px >= 16) : true;
       const allClipped = [...ciRes.clipped];
-      const expectedSet = new Set([primaryPx, compactPx]);
-      check(`${label}: strictly 2 font sizes total (${primaryPx} primary, ${compactPx} compact for CI), CI strictly smaller than chat, mobile inputs >=16px, zero CI clipping (#6266)`,
-        allSizes.length === 2
-        && allSizes.every((s) => expectedSet.has(s))
-        && ciRes.ciSizes.length === 1 && ciRes.ciSizes[0] === compactPx
+      const allowedSet = new Set(allowedPx);
+      check(`${label}: consistent font tokens (${allowedPx.join('/')} allowed, ${primaryPx} for CI & chat, mobile inputs >=16px, zero CI clipping) (#6266, #8846, #8876, #8886)`,
+        allSizes.length >= 1
+        && allSizes.every((s) => allowedSet.has(s))
+        && ciRes.ciSizes.length === 1 && ciRes.ciSizes[0] === primaryPx
         && chatSizes.length === 1 && chatSizes[0] === primaryPx
-        && parseFloat(compactPx) < parseFloat(primaryPx)
         && inputsSafe
         && allClipped.length === 0,
         { allSizes, ciSizes: ciRes.ciSizes, chatSizes, allTextInputs, allClipped });
     };
-    await auditFontSizes('desktop 1440x900', { width: 1440, height: 900, hasTouch: false, isMobile: false }, '14px', '12px');
-    await auditFontSizes('mobile 390x844', { width: 390, height: 844, hasTouch: true, isMobile: true }, '16px', '13px');
+    await auditFontSizes('desktop 1440x900', { width: 1440, height: 900, hasTouch: false, isMobile: false }, '14px', ['14px', '17px', '11px']);
+    await auditFontSizes('mobile 390x844', { width: 390, height: 844, hasTouch: true, isMobile: true }, '14px', ['14px', '16px', '17px', '11px']);
 
     // 6. Bidirectional ETA grey color audit (header #next-eta, Workers/Tasks .simq-col-eta, CI owner ETA .ci-owner-eta) (#6266)
     await page.setViewport({ width: 1280, height: 800, hasTouch: false, isMobile: false });

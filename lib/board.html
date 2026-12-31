@@ -16,6 +16,7 @@
   --font-size-sm: 14px;
   --font-size-nav: 17px;
   --font-size-axis: 11px;
+  --queue-line-height: 20px;
   --font-sans: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   --bg: #fff;
@@ -551,7 +552,7 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
 .worker-del.confirming { color: #fff; background: #d70015; }
 .worker-del.confirming:hover { background: #b80012; color: #fff; }
 .subbar .worker-del { margin-left: auto; }
-.act-item.has-del { display: flex; align-items: center; }
+.act-item.has-del { display: flex; align-items: flex-start; }
 .act-item.has-del > .act-row { flex: 1 1 auto; min-width: 0; }
 .act-item.has-del > .worker-del { min-width: 44px; padding: 0; opacity: .5; }
 .act-item.has-del:hover > .worker-del, .act-item.has-del > .worker-del:focus-visible, .act-item.has-del > .worker-del.confirming { opacity: 1; }
@@ -2766,23 +2767,31 @@ button.act-row:hover { background: var(--hover); }
   min-width: 0;
 }
 .order-prio-badge {
-  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   white-space: nowrap;
   font-size: var(--font-size-sm);
-  font-weight: 500;
-  line-height: 1.4;
-  padding: 0 7px;
-  border-radius: 10px;
+  font-weight: 600;
+  line-height: calc(var(--queue-line-height) - 2px);
+  padding: 0 7px 0 6px;
+  border-radius: 999px;
   background: var(--hover);
   color: var(--dim);
+  border: 1px solid var(--line);
+  vertical-align: top;
 }
+.order-prio-badge svg { display: block; flex: none; }
+.simq-summary-title .order-prio-badge { margin-left: 6px; }
 .order-prio-badge.is-urgent {
-  background: color-mix(in srgb, var(--bad) 12%, transparent);
   color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 11%, transparent);
+  border-color: color-mix(in srgb, var(--bad) 26%, transparent);
 }
 .order-prio-badge.is-multiplier {
-  background: color-mix(in srgb, var(--acc) 12%, transparent);
   color: var(--acc);
+  background: color-mix(in srgb, var(--acc) 11%, transparent);
+  border-color: color-mix(in srgb, var(--acc) 26%, transparent);
 }
 @media (hover: hover) {
   .simq-summary:hover,
@@ -3503,32 +3512,36 @@ button.act-row:hover { background: var(--hover); }
     font-size: var(--font-size-sm);
   }
   #active-tasks .order-summary,
-  #active-tasks .simq-summary,
-  #active-tasks .order-summary-row {
+  #active-tasks .simq-summary {
     grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-rows: auto auto;
+    grid-template-rows: auto 1fr;
+    align-items: start;
     column-gap: 12px;
     row-gap: 0;
   }
   #active-tasks .order-summary > .simq-col-job,
-  #active-tasks .simq-summary > .simq-col-job { grid-row: 1 / 3; grid-column: 1; }
+  #active-tasks .simq-summary > .simq-col-job { grid-row: 1 / 3; grid-column: 1; align-self: start; }
   #active-tasks .order-summary > .simq-col-elapsed,
-  #active-tasks .simq-summary > .simq-col-elapsed { grid-row: 1; grid-column: 2; }
+  #active-tasks .simq-summary > .simq-col-elapsed { grid-row: 1; grid-column: 2; align-self: start; }
   #active-tasks .order-summary > .simq-col-eta,
-  #active-tasks .simq-summary > .simq-col-eta { grid-row: 2; grid-column: 2; }
-  #active-tasks .order-summary-row { column-gap: 16px; }
+  #active-tasks .simq-summary > .simq-col-eta { grid-row: 2; grid-column: 2; align-self: start; }
   #active-tasks .order-note-inline { display: none; }
   #active-tasks .simq-col-head { grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; }
   .order-reply-input { min-height: 44px; }
   .order-reply-form .att-icon-btn { min-width: 44px; min-height: 44px; }
   .att-icon-btn { min-width: 44px; min-height: 44px; }
+  #active-tasks .order-summary-row,
   .order-summary-row {
     grid-template-columns: minmax(0, 1fr) 104px;
-    gap: 16px;
+    grid-template-rows: auto;
+    align-items: start;
+    column-gap: 16px;
+    row-gap: 0;
     padding-inline: 2px;
   }
   .order-summary-row .order-status-col { display: none; }
-  .order-reorder { gap: 16px; }
+  #active-tasks .order-reorder,
+  .order-reorder { gap: 16px; margin-block: -12px; }
   .order-move-btn {
     width: 44px;
     height: 44px;
@@ -3860,8 +3873,43 @@ button.act-row:hover { background: var(--hover); }
 
 .active-view { gap: 36px; }
 .active-body { gap: 36px; }
+#active-tasks .order-summary,
+#active-tasks .simq-summary,
+#active-tasks .order-summary-row,
+.worker-summary {
+  align-items: start;
+  padding-block: 12px;
+  min-height: 44px;
+}
+#active-tasks .simq-summary-wrap,
+#active-tasks .order-summary-lead,
+#active-tasks .order-summary-main,
+#active-tasks .order-reorder,
+#active-tasks .simq-col-job {
+  align-items: flex-start;
+}
 #active-tasks .order-summary-lead, #active-tasks .order-summary-main, #active-tasks .order-reorder { height: auto; min-height: 0; }
-.simq-grip { width: 20px; margin-left: 0; height: 32px; opacity: .62; }
+#active-tasks .order-reorder { margin-block: -3px; }
+.simq-grip { width: 20px; margin-left: 0; height: var(--queue-line-height); min-height: var(--queue-line-height); opacity: .62; }
+.simq-summary-wrap > .simq-grip { margin-top: 12px; }
+#active-tasks .simq-col-job > .dot,
+.worker-col-top > .dot { margin-top: 6.5px; }
+.simq-summary-title,
+.worker-summary .act-title,
+.simq-col-elapsed,
+.simq-col-eta,
+.simq-sort-btn,
+.order-note-inline,
+.order-simq-inline,
+.worker-col-sub,
+.worker-col-sep,
+.worker-col-simq,
+.worker-wait-reason,
+.worker-col-sub-row .host-badge,
+.worker-sub-count,
+#active-tasks .host-badge {
+  line-height: var(--queue-line-height);
+}
 .act-sec { gap: 0; }
 .act-sec-head, .simq-col-head {
   padding: 0 6px 6px;
@@ -3872,8 +3920,9 @@ button.act-row:hover { background: var(--hover); }
 .act-sec-head:has(+ .simq-col-head) { padding: 0; border-bottom: 0; }
 .simq-col-head { padding-top: 0; }
 .act-item:last-child { border-bottom: 0; }
+.worker-col-main { gap: 2px; }
 .worker-col-main, .worker-col-top, .worker-col-sub-row, .worker-col-simq { overflow: visible; }
-.worker-col-top { align-items: baseline; flex-wrap: wrap; }
+.worker-col-top { align-items: flex-start; flex-wrap: wrap; }
 .worker-col-sub-row { align-items: baseline; flex-wrap: nowrap; }
 .worker-col-sep { margin-inline: 3px; }
 .worker-col-sub, .worker-simq-lbl, .worker-col-sub-row .worker-col-sub {
@@ -3889,8 +3938,6 @@ button.act-row:hover { background: var(--hover); }
   text-overflow: clip;
   overflow-wrap: anywhere;
 }
-.worker-summary { align-items: start; padding-block: 8px; }
-.worker-summary .simq-col-elapsed, .worker-summary .simq-col-eta { line-height: 1.4; }
 .simq-col-elapsed, .simq-col-eta, .worker-col-sub-row .host-badge { overflow: visible; text-overflow: clip; }
 .host-item { padding: 8px 6px; }
 .host-name { white-space: normal; overflow-wrap: anywhere; }
@@ -3906,13 +3953,16 @@ button.act-row:hover { background: var(--hover); }
   .ci-audio-head { height: auto; line-height: 1.4; }
   .ci-audio .mix-takes { height: auto; min-height: 44px; max-height: none; gap: 12px; }
   .ci-detail, .ci-sentinels { padding-left: 17px; padding-right: 2px; }
-  .simq-grip { display: inline-flex; width: 28px; min-width: 28px; height: 44px; min-height: 44px; margin-left: -4px; opacity: .72; }
+  .simq-grip { display: inline-flex; width: 28px; min-width: 28px; height: 44px; min-height: 44px; margin-left: -4px; align-items: flex-start; padding-top: 15px; opacity: .72; }
   .simq-summary-wrap { height: auto; min-height: 44px; max-height: none; }
-  .simq-summary-wrap > .simq-grip { margin-left: 0; }
+  .simq-summary-wrap > .simq-grip { margin-left: 0; margin-top: 0; }
+  #active-tasks .order-summary-lead > .simq-grip { margin-block: -12px; }
+  #active-tasks .order-reorder { margin-block: -12px; }
   .simq-sort-btn.num { min-width: 44px; }
-  #active-tasks .order-summary-main, #active-tasks .order-summary-lead { min-height: 44px; }
+  #active-tasks .order-summary-main { min-height: 44px; margin-block: -12px; padding-block: 12px; }
+  #active-tasks .order-summary-lead { min-height: 0; }
   .act-sec-head, .simq-col-head { padding-inline: 2px; }
-  .worker-summary { padding-block: 10px; min-height: 48px; }
+  .worker-summary { padding-block: 12px; min-height: 44px; }
   #active-workers .simq-col-head, .worker-summary, button.act-row.worker-summary { grid-template-columns: minmax(0, 1fr) 62px 64px; gap: 16px; }
   #active-workers .simq-col-head { padding-right: 46px; }
   .worker-col-sub-row { display: block; }
@@ -7671,8 +7721,13 @@ function renderWorkers() {
       const oMigBadge = oMig ? `<span class="migrate-badge" data-migrate-badge="order:${esc(o.id)}">→ ${esc(oMig)}</span>` : '';
       const oSimq = ownedSimqByOrder.get(o.id) || [];
       const oPrio = ORDER_PRIOS.includes(o.priority) ? o.priority : 'normal';
+      const prioIcon = oPrio === 'multiplier'
+        ? '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="M9.2 1.8 3.6 9.1h4l-.8 5.1 5.6-7.3h-4l.8-5.1Z" fill="currentColor" fill-opacity=".18" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>'
+        : (oPrio === 'urgent'
+          ? '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="currentColor" fill-opacity=".16" stroke="currentColor" stroke-width="1.35"/><path d="M8 4.8v3.8M8 11.1v.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>'
+          : '');
       const oPrioBadge = (oPrio === 'urgent' || oPrio === 'multiplier')
-        ? `<span class="order-prio-badge is-${oPrio}" data-order-priority-badge="${oPrio}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${esc(ORDER_PRIO_LABEL[oPrio])}</span>`
+        ? `<span class="order-prio-badge is-${oPrio}" data-order-priority-badge="${oPrio}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${prioIcon}<span>${esc(ORDER_PRIO_LABEL[oPrio])}</span></span>`
         : '';
       const oPrioSelect = LIVE && o.status !== 'delivered' && o.status !== 'cancelled'
         ? `<select class="simq-prio order-prio-select" data-order-priority="${esc(o.id)}" data-prio="${esc(oPrio)}" aria-label="Priority for order #${esc(o.id)}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${ORDER_PRIOS.map((lvl) => `<option value="${lvl}"${lvl === oPrio ? ' selected' : ''}>${esc(ORDER_PRIO_LABEL[lvl])}</option>`).join('')}</select>`
@@ -7767,8 +7822,7 @@ function renderWorkers() {
               <span class="simq-grip" data-drag-handle="order" title="Drag to reorder queue" aria-hidden="true">${gripSvg}</span>
               <button type="button" class="order-summary-main" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
                 <span class="simq-col-job">
-                  <span class="simq-summary-title">${esc(oTitleShort)}</span>
-                  ${oPrioBadge}
+                  <span class="simq-summary-title">${esc(oTitleShort)}${oPrioBadge}</span>
                   ${oSimqInline}
                   ${oNoteInline}
                   ${oMigBadge}
@@ -7784,8 +7838,7 @@ function renderWorkers() {
         : `<button type="button" class="order-summary" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
             <span class="simq-col-job">
               <span class="dot ${dotCls}"></span>
-              <span class="simq-summary-title">${esc(oTitleShort)}</span>
-              ${oPrioBadge}
+              <span class="simq-summary-title">${esc(oTitleShort)}${oPrioBadge}</span>
               ${oSimqInline}
               ${oNoteInline}
               ${oMigBadge}

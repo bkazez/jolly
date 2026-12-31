@@ -13949,8 +13949,15 @@ const assert = require('assert');
       const simqRows = [...document.querySelectorAll('#active-tasks .simq-row[data-queue-reorderable="1"]')];
       const urgentBadge = document.querySelector('#active-tasks [data-order-priority-badge="urgent"]');
       const multBadge = document.querySelector('#active-tasks [data-order-priority-badge="multiplier"]');
-      const leftBorders = [...document.querySelectorAll('#active-tasks .order-row, #active-tasks .order-prio-badge')]
+      const leftBorders = [...document.querySelectorAll('#active-tasks .order-row')]
         .map((el) => getComputedStyle(el).borderLeftWidth);
+      const badgeStyles = [...document.querySelectorAll('#active-tasks .order-prio-badge')].map((el) => {
+        const st = getComputedStyle(el);
+        return {
+          inlineInTitle: !!el.closest('.simq-summary-title'),
+          pill: st.borderRadius === '999px' && st.borderLeftWidth === '1px' && st.borderTopWidth === '1px' && st.borderRightWidth === '1px' && st.borderBottomWidth === '1px',
+        };
+      });
       return {
         ordIds: ordRows.map((r) => Number(r.dataset.order)),
         hasBlockedReorderable: ordRows.some((r) => r.dataset.status === 'blocked'),
@@ -13958,11 +13965,12 @@ const assert = require('assert');
         urgentText: urgentBadge?.textContent.trim() || '',
         multText: multBadge?.textContent.trim() || '',
         zeroLeftBorders: leftBorders.every((b) => b === '0px'),
+        badgePillInlineOk: badgeStyles.length >= 2 && badgeStyles.every((b) => b.inlineInTitle && b.pill),
       };
     });
     assert(init.ordIds.length >= 4 && init.hasBlockedReorderable, `expected blocked+open orders reorderable: ${JSON.stringify(init)}`);
     assert.deepStrictEqual(init.simqIds, [503, 501, 502], `expected simq order 503,501,502: ${JSON.stringify(init)}`);
-    assert(init.urgentText === 'Urgent' && init.multText === 'Multiplier' && init.zeroLeftBorders, `badges/no-left-border failed: ${JSON.stringify(init)}`);
+    assert(init.urgentText === 'Urgent' && init.multText === 'Multiplier' && init.zeroLeftBorders && init.badgePillInlineOk, `badges/inline-pill/no-left-border failed: ${JSON.stringify(init)}`);
 
     // Desktop mouse pointer drag on simq grip: drag #502 above #503 -> persists via /api/simq/reorder
     const sPts = await page.evaluate(() => {
@@ -14053,6 +14061,96 @@ const assert = require('assert');
     }));
     assert(afterReload.firstOrd === lastOrd && afterReload.simqIds.join(',') === '501,502,503',
       `expected persisted order + simq order after reload: ${JSON.stringify(afterReload)}`);
+
+    // Top alignment, uniform 20px line-height, and inline pill priority tokens on desktop + phone (#8898, #8902)
+    for (const [label, vp, isPhone] of [
+      ['desktop', { width: 1280, height: 800, isMobile: false, hasTouch: false }, false],
+      ['phone', { width: 390, height: 844, isMobile: true, hasTouch: true }, true],
+    ]) {
+      await page.setViewport(vp);
+      const cellAudit = await page.evaluate((phoneMode) => {
+        const savedOrders = structuredClone(DATA.orders);
+        DATA.orders = [
+          {
+            id: 951,
+            title: 'Long multi-line running order title for checking top alignment across every queue cell',
+            status: 'running',
+            priority: 'multiplier',
+            started_at: new Date(Date.now() - 240_000).toISOString(),
+            eta_at: new Date(Date.now() + 600_000).toISOString(),
+            host: 'homebase',
+          },
+          {
+            id: 952,
+            title: 'Long multi-line queued order title for verifying grip and move button top alignment',
+            status: 'open',
+            priority: 'urgent',
+            sort_order: 1,
+            host: 'homebase',
+          },
+          {
+            id: 953,
+            title: 'Second queued order so drag and move controls appear cleanly',
+            status: 'open',
+            sort_order: 2,
+            host: 'homebase',
+          },
+        ];
+        renderWorkers();
+        const lh = (el) => (el ? Math.round(parseFloat(getComputedStyle(el).lineHeight) * 10) / 10 : null);
+        const runRow = document.querySelector('#active-tasks [data-order="951"] .order-summary');
+        const runTitle = runRow?.querySelector('.simq-summary-title');
+        const runDot = runRow?.querySelector('.dot');
+        const runElapsed = runRow?.querySelector('.simq-col-elapsed');
+        const runEta = runRow?.querySelector('.simq-col-eta');
+        const runBadge = runRow?.querySelector('.order-prio-badge');
+        const qRow = document.querySelector('#active-tasks [data-order="952"] .order-summary-row');
+        const qTitle = qRow?.querySelector('.simq-summary-title');
+        const qGripSvg = qRow?.querySelector('.simq-grip svg');
+        const qMoveBtn = qRow?.querySelector('.order-move-btn');
+        const qMoveSvg = qMoveBtn?.querySelector('svg');
+        const qElapsed = qRow?.querySelector('.simq-col-elapsed');
+        const qBadge = qRow?.querySelector('.order-prio-badge');
+        const rT = runTitle?.getBoundingClientRect();
+        const rD = runDot?.getBoundingClientRect();
+        const rE = runElapsed?.getBoundingClientRect();
+        const rA = runEta?.getBoundingClientRect();
+        const qT = qTitle?.getBoundingClientRect();
+        const qG = qGripSvg?.getBoundingClientRect();
+        const qM = qMoveBtn?.getBoundingClientRect();
+        const qMs = qMoveSvg?.getBoundingClientRect();
+        const qE = qElapsed?.getBoundingClientRect();
+        const out = {
+          phoneMode,
+          runLh: { title: lh(runTitle), elapsed: lh(runElapsed), eta: lh(runEta) },
+          qLh: { title: lh(qTitle), elapsed: lh(qElapsed) },
+          runBadgeInline: !!runBadge && runBadge.closest('.simq-summary-title') === runTitle,
+          qBadgeInline: !!qBadge && qBadge.closest('.simq-summary-title') === qTitle,
+          runBadgeH: runBadge ? Math.round(runBadge.getBoundingClientRect().height) : 0,
+          qBadgeH: qBadge ? Math.round(qBadge.getBoundingClientRect().height) : 0,
+          runTopDiff: (rT && rE) ? Math.abs(rT.top - rE.top) : 99,
+          runEtaDiff: (rT && rA && rE)
+            ? (phoneMode ? Math.abs(rA.top - (rE.top + 20)) : Math.abs(rT.top - rA.top))
+            : 99,
+          runDotCenterDiff: (rT && rD) ? Math.abs((rD.top + rD.height / 2) - (rT.top + 10)) : 99,
+          qGripCenterDiff: (qT && qG) ? Math.abs((qG.top + qG.height / 2) - (qT.top + 10)) : 99,
+          qMoveCenterDiff: (qT && qMs) ? Math.abs((qMs.top + qMs.height / 2) - (qT.top + 10)) : 99,
+          qElapsedTopDiff: (!phoneMode && qT && qE) ? Math.abs(qT.top - qE.top) : 0,
+          qMoveTouchOk: !phoneMode || (qM && Math.round(qM.height) >= 44 && Math.round(qM.width) >= 44),
+        };
+        DATA.orders = savedOrders;
+        renderWorkers();
+        return out;
+      }, isPhone);
+      const lhs = [cellAudit.runLh.title, cellAudit.runLh.elapsed, cellAudit.runLh.eta, cellAudit.qLh.title];
+      if (!isPhone) lhs.push(cellAudit.qLh.elapsed);
+      assert(lhs.every((v) => v === 20) && cellAudit.runBadgeH === 20 && cellAudit.qBadgeH === 20 && cellAudit.runBadgeInline && cellAudit.qBadgeInline,
+        `${label}: inconsistent Jobs queue line-height or inline priority pill token (expected 20px): ${JSON.stringify(cellAudit)}`);
+      assert(cellAudit.runTopDiff <= 1.5 && cellAudit.runEtaDiff <= 1.5 && cellAudit.runDotCenterDiff <= 2,
+        `${label}: running queue row cells not top-aligned to line 1: ${JSON.stringify(cellAudit)}`);
+      assert(cellAudit.qGripCenterDiff <= 2.5 && cellAudit.qMoveCenterDiff <= 2.5 && cellAudit.qElapsedTopDiff <= 1.5 && cellAudit.qMoveTouchOk,
+        `${label}: queued reorderable row controls not top-aligned to line 1: ${JSON.stringify(cellAudit)}`);
+    }
   } finally {
     await browser.close();
   }
