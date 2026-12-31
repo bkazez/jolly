@@ -5636,7 +5636,7 @@ def test_overflow(atmp):
                 })
                 sb_run = mci.run_project_ci(
                     sb_conn, "sb-demo", stage="b", use_simq=False,
-                    cache_root=sb_tmp / "cache", cno_bin=str(sb_cno),
+                    continuo_dir=fake_cno_repo, cache_root=sb_tmp / "cache", cno_bin=str(sb_cno),
                 )
                 sb_invocations = json.loads(sb_seen.read_text())
                 sb_mix_inv = [x for x in sb_invocations if x["argv"] and x["argv"][0] == "mix"]
@@ -5843,7 +5843,7 @@ def test_overflow(atmp):
                 old_cno.chmod(0o755)
                 old_run = mci.run_project_ci(
                     sb_conn, "sb-demo", stage="a", use_simq=False,
-                    cache_root=sb_tmp / "cache", cno_bin=str(old_cno),
+                    continuo_dir=fake_cno_repo, cache_root=sb_tmp / "cache", cno_bin=str(old_cno),
                 )
                 old_inv = json.loads(old_seen.read_text())
                 check("Older cno without --profile-json omits flag on mix/render/check and passes CI cleanly",
@@ -14632,7 +14632,9 @@ def main():
             usage_iso = Path(tmp) / "usage-cache"
             usage_iso.mkdir(exist_ok=True)
             prev_usage_dir = os.environ.get("BOARD_USAGE_CACHE_DIR")
+            prev_continuo_dir = os.environ.get("BOARD_CI_CONTINUO_DIR")
             os.environ["BOARD_USAGE_CACHE_DIR"] = str(usage_iso)
+            os.environ["BOARD_CI_CONTINUO_DIR"] = str(Path(tmp) / "no-continuo")
             try:
                 GROUPS[name](tmp)
             finally:
@@ -14640,6 +14642,10 @@ def main():
                     os.environ.pop("BOARD_USAGE_CACHE_DIR", None)
                 else:
                     os.environ["BOARD_USAGE_CACHE_DIR"] = prev_usage_dir
+                if prev_continuo_dir is None:
+                    os.environ.pop("BOARD_CI_CONTINUO_DIR", None)
+                else:
+                    os.environ["BOARD_CI_CONTINUO_DIR"] = prev_continuo_dir
     return 1 if failures else 0
 
 
