@@ -14212,13 +14212,17 @@ const assert = require('assert');
     const mobVis = await page.evaluate(() => {
       const og = document.querySelector('#active-tasks .order-row[data-queue-reorderable="1"] .simq-grip');
       const sg = document.querySelector('#active-tasks .simq-row[data-queue-reorderable="1"] .simq-grip');
-      const ogr = og.getBoundingClientRect();
-      const sgr = sg.getBoundingClientRect();
+      // What a finger can grab, which reaches past the drawn handle (#397)
+      const reach = (g, dx, dy) => {
+        g.scrollIntoView({ block: 'center' });
+        const r = g.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+        return Array.from({ length: 81 }, (_, i) => i - 40).filter((d) => g.contains(document.elementFromPoint(x + d * dx, y + d * dy))).length;
+      };
       return {
         ogDisplay: getComputedStyle(og).display,
         sgDisplay: getComputedStyle(sg).display,
-        ogW: Math.round(ogr.width), ogH: Math.round(ogr.height),
-        sgW: Math.round(sgr.width), sgH: Math.round(sgr.height),
+        ogW: reach(og, 1, 0), ogH: reach(og, 0, 1),
+        sgW: reach(sg, 1, 0), sgH: reach(sg, 0, 1),
         overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
       };
     });
