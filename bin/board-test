@@ -10538,7 +10538,7 @@ def test_ui_audio_331(tmp):
 
     # 2. One font size on Active and CI: every descendant inherits the body size
     check("Active and CI views force one font size on every descendant",
-          ".active-view, .ci-view { font-size: var(--font-size); }" in html
+          ".active-view, .ci-view { font-size: var(--font-size-sm); }" in html
           and ".active-view *, .ci-view * { font-size: inherit !important; }" in html)
 
     # 3. continuo.fm embed: run the real ciEmbedSrc from board.html under node
