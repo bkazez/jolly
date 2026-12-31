@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One queue for the simulators on this Mac, shared by every session on it.
 
-  simq run [--label TEXT] [--timeout MIN] [--priority low|normal|high|urgent] [--due SPEC] [--heavy] [--cores N] [--ram GB] [--class heavy|mix|build|light] [--calm | --calm-minutes MIN] -- CMD ARGS...
+  simq run [--label TEXT] [--timeout MIN] [--priority low|normal|high|urgent] [--due SPEC] [--heavy] [--cores N] [--ram GB] [--max-ram GB] [--class heavy|mix|build|light] [--calm | --calm-minutes MIN] -- CMD ARGS...
                                            wait for a slot, run CMD, free the slot;
                                            CMD is stopped after MIN minutes (30);
                                            --due sets a hard deadline (e.g. "22:00 CET", "+90m",
@@ -158,6 +158,7 @@ CPU_TICKS_CACHE_MAX_AGE = 60.0
 CPU_SAMPLE_FALLBACK_SEC = 0.2
 IDLE_MINUTES = 10
 POLL = 2.0
+SAMPLE_SEC = float(os.environ.get("SIMQ_SAMPLE_SEC", "1.0"))
 REMOVED = 75
 TIMEOUT_MINUTES = 30
 TIMED_OUT = 124
@@ -1454,7 +1455,8 @@ def describe(job, now=None):
     aged_tag = f" [{aged}]" if aged else ""
     due = f" [{deadlines.format_due(job.get('due_at'), now=now)}]" if job.get("due_at") else ""
     kind = " [heavy]" if job.get("kind") == "heavy" else ""
-    return f"#{job['id']} {who}: {job['label']}{prio}{aged_tag}{due}{kind}"
+    thr = f" [cpu-throttled x{job['throttle_events']}]" if job.get("throttle_events") else ""
+    return f"#{job['id']} {who}: {job['label']}{prio}{aged_tag}{due}{kind}{thr}"
 
 
 CALM_AGES = 30            # minutes a calm job waits before it goes ahead of later high-priority ones
@@ -1646,7 +1648,11 @@ def thread_cap_env(job, env):
 
 
 def hard_ram_ceiling_gb(job):
-    return max(3.0 * job_req(job)[1], 16.0)
+    """Per-job RSS wall, enforced whatever the system memory pressure: explicit --max-ram, else
+    min(max(2.5x reservation, 8 GB), 90% of allocatable RAM)."""
+    if job.get("max_ram_gb"):
+        return float(job["max_ram_gb"])
+    return min(max(2.5 * job_req(job)[1], 8.0), allocatable()[1] * 0.90)
 
 
 _CGROUP_OK = None
@@ -1667,12 +1673,45 @@ def cgroup_available():
     return _CGROUP_OK
 
 
+def cgroup_limits(job):
+    """Kernel limits for JOB: (cpu_quota_pct, memory_high_gb, memory_max_gb, tasks_max)."""
+    cores, ram = job_req(job)
+    hard = max(2.0 * ram, 8.0)
+    if job.get("max_ram_gb"):
+        hard = float(job["max_ram_gb"])
+    high = min(1.5 * ram, hard)
+    return int(cores * 100), high, hard, max(64, int(cores * 32))
+
+
 def cgroup_wrap(job, argv):
     if not cgroup_available():
         return argv
-    ceiling = min(hard_ram_ceiling_gb(job), total_ram_gb() * 0.9)
-    return ["systemd-run", "--user", "--scope", "--quiet", "-p", f"CPUQuota={int(job_req(job)[0] * 100)}%",
-            "-p", f"MemoryMax={max(1, int(ceiling))}G", "--", *argv]
+    pct, high, hard, tasks = cgroup_limits(job)
+    return ["systemd-run", "--user", "--scope", "--quiet", "-p", f"CPUQuota={pct}%",
+            "-p", f"MemoryHigh={high:.2f}G".replace(".00G", "G"), "-p", f"MemoryMax={hard:.2f}G".replace(".00G", "G"),
+            "-p", f"TasksMax={tasks}", "--", *argv]
+
+
+def taskpolicy_available():
+    return (sys.platform == "darwin" and os.environ.get("SIMQ_NO_TASKPOLICY") != "1"
+            and os.path.exists("/usr/sbin/taskpolicy"))
+
+
+def contain_wrap(job, argv):
+    """Kernel containment where there is one (cgroups v2), else macOS background QoS (`taskpolicy -b`)."""
+    if cgroup_available():
+        return cgroup_wrap(job, argv)
+    if taskpolicy_available() or os.environ.get("SIMQ_TEST_FORCE_TASKPOLICY") == "1":
+        return ["/usr/sbin/taskpolicy", "-b", *argv]
+    return argv
+
+
+def containment_text():
+    if cgroup_available():
+        return "containment: linux cgroups v2 ACTIVE (CPUQuota/MemoryHigh/MemoryMax/TasksMax per job)"
+    if taskpolicy_available():
+        return "containment: macOS taskpolicy -b + userspace SIGSTOP/SIGCONT CPU quota + RSS ceiling"
+    return "containment: userspace SIGSTOP/SIGCONT CPU quota + RSS ceiling (no kernel cgroups)"
 
 
 def _cpu_seconds(text):
@@ -1688,22 +1727,48 @@ def _cpu_seconds(text):
         return 0.0
 
 
-def sample_group(pgid):
-    """(rss_gb, cpu_seconds) summed over every process in process group PGID."""
+_CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+
+def _proc_cpu(pid, fallback):
+    """CPU seconds of PID: /proc ticks on Linux (ps TIME only has whole seconds there), else ps's value."""
     try:
-        out = subprocess.run(["ps", "-axo", "pgid=,rss=,time="], capture_output=True, text=True, timeout=5).stdout
+        f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return (int(f[11]) + int(f[12])) / _CLK_TCK
+    except (OSError, ValueError, IndexError):
+        return fallback
+
+
+def group_procs(root):
+    """[(pid, rss_gb, cpu_seconds)] for process group ROOT plus every descendant of ROOT (even setsid escapees)."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,rss=,time="], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
-        return 0.0, 0.0
-    rss_kb = cpu = 0.0
+        return []
+    rows, kids = {}, {}
     for line in out.splitlines():
         f = line.split()
-        if len(f) == 3 and f[0] == str(pgid):
-            try:
-                rss_kb += float(f[1])
-            except ValueError:
-                continue
-            cpu += _cpu_seconds(f[2])
-    return rss_kb / (1024 ** 2), cpu
+        if len(f) != 5:
+            continue
+        try:
+            pid, ppid, pgid, rss = int(f[0]), int(f[1]), int(f[2]), float(f[3])
+        except ValueError:
+            continue
+        rows[pid] = (pgid, rss / (1024 ** 2), _cpu_seconds(f[4]))
+        kids.setdefault(ppid, []).append(pid)
+    keep, todo = {p for p, r in rows.items() if r[0] == root}, [root]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            if k not in keep:
+                keep.add(k)
+                todo.append(k)
+    return [(p, rows[p][1], _proc_cpu(p, rows[p][2])) for p in keep if p in rows]
+
+
+def sample_group(pgid):
+    """(rss_gb, cpu_seconds) summed over the job's process group and its descendants."""
+    procs = group_procs(pgid)
+    return sum(r for _, r, _ in procs), sum(c for _, _, c in procs)
 
 
 def memory_pressure_level():
@@ -1734,8 +1799,85 @@ class PeakSampler:
         return rss
 
     def runaway(self, rss_gb, pressure=None):
-        pressure = memory_pressure_level() if pressure is None else pressure
-        return rss_gb > hard_ram_ceiling_gb(self.job) and pressure >= 4
+        """Hard per-job RSS wall: over the ceiling is fatal at ANY system memory pressure."""
+        return rss_gb > hard_ram_ceiling_gb(self.job)
+
+
+def eviction_victim(rows):
+    """Borg-style eviction. ROWS = [(job, rss_gb)] of running jobs. Only jobs over their RAM reservation are
+    candidates; lowest priority goes first, then the biggest overrun, so an urgent job is never chosen
+    while a lower-priority job is also over budget. Returns the job or None."""
+    over = [(j, rss) for j, rss in rows if rss > job_req(j)[1] * 1.05]
+    if not over:
+        return None
+    over.sort(key=lambda r: (PRIORITIES.get(r[0].get("priority", "normal"), 0), -(r[1] - job_req(r[0])[1])))
+    return over[0][0]
+
+
+class QuotaEnforcer:
+    """Userspace CPU quota where the kernel has none (macOS, or Linux without cgroups): when the job's process
+    tree burns more than 1.15x its reserved cores, freeze the whole tree (SIGSTOP) for a duty-cycle slice, then
+    thaw it (SIGCONT). release() always thaws, so a job is never left frozen."""
+    SLACK = 1.15
+
+    def __init__(self, job, pgid):
+        self.job, self.pgid = job, pgid
+        self.budget_pct = job_req(job)[0] * 100.0
+        self.last = None
+        self.events, self.throttled_sec, self.peak_pct = 0, 0.0, 0.0
+        self.stopped = False
+        self.last_throttle = 0.0
+
+    def _signal(self, sig):
+        pids = {p for p, _, _ in group_procs(self.pgid)} | {self.pgid}
+        try:
+            os.killpg(self.pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        for p in pids:
+            try:
+                os.kill(p, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def hot(self):
+        """Throttled in the last few seconds: sample faster so the duty cycle converges on the quota."""
+        return time.time() - self.last_throttle < 5.0
+
+    def release(self):
+        if self.stopped:
+            self._signal(signal.SIGCONT)
+            self.stopped = False
+
+    def step(self, now=None, cpu=None, sleep=time.sleep):
+        """One measurement; returns the pause applied (seconds)."""
+        now = time.time() if now is None else now
+        if cpu is None:
+            cpu = sample_group(self.pgid)[1]
+        prev = self.last
+        if prev is None or cpu < prev[1]:
+            self.last = (now, cpu)
+            return 0.0
+        if now - prev[0] < 0.15:
+            return 0.0
+        self.last = (now, cpu)
+        period = now - prev[0]
+        actual_pct = (cpu - prev[1]) / period * 100.0
+        self.peak_pct = max(self.peak_pct, actual_pct)
+        if actual_pct <= self.budget_pct * self.SLACK:
+            return 0.0
+        # stop long enough that burst + pause averages back to the budget: pause = period * (actual/budget - 1)
+        pause = min(0.8, max(0.1, period * (actual_pct / self.budget_pct - 1.0)))
+        self.events += 1
+        self.last_throttle = time.time()
+        self._signal(signal.SIGSTOP)
+        self.stopped = True
+        try:
+            sleep(pause)
+        finally:
+            self.release()
+        self.throttled_sec += pause
+        return pause
 
 
 def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_gb=None, cpus=None, cap=None, hw=None, job=None):
@@ -2090,8 +2232,8 @@ def run(argv):
     calm_minutes = CALM_MINUTES
     ops_slug = ""
     no_auto_offload = False
-    req_cores_opt = req_ram_opt = job_class = None
-    while argv[:1] in (["--label"], ["--timeout"], ["--priority"], ["--due"], ["--heavy"], ["--kind"], ["--calm"], ["--calm-minutes"], ["--ops-slug"], ["--no-auto-offload"], ["--cores"], ["--ram"], ["--class"]):
+    req_cores_opt = req_ram_opt = job_class = max_ram_opt = None
+    while argv[:1] in (["--label"], ["--timeout"], ["--priority"], ["--due"], ["--heavy"], ["--kind"], ["--calm"], ["--calm-minutes"], ["--ops-slug"], ["--no-auto-offload"], ["--cores"], ["--ram"], ["--max-ram"], ["--class"]):
         if argv[0] == "--calm":
             calm = True
             argv = argv[1:]
@@ -2126,6 +2268,12 @@ def run(argv):
                 assert req_ram_opt > 0
             except (ValueError, AssertionError, IndexError):
                 sys.exit("simq run: --ram is a positive number of GB")
+        elif argv[0] == "--max-ram":
+            try:
+                max_ram_opt = float(argv[1])
+                assert max_ram_opt > 0
+            except (ValueError, AssertionError, IndexError):
+                sys.exit("simq run: --max-ram is a positive number of GB")
         elif argv[0] == "--class":
             job_class = argv[1] if len(argv) > 1 else ""
             if job_class not in CLASSES:
@@ -2204,6 +2352,8 @@ def run(argv):
                    "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("LC_CLAUDE_SESSION_ID"),
                    "caller": (os.environ.get("SSH_CLIENT") or "").split(" ")[0] or None}
             job.update(compute_req(argv, kind=kind, cls=job_class, cores=req_cores_opt, ram_gb=req_ram_opt))
+            if max_ram_opt:
+                job["max_ram_gb"] = max_ram_opt
             if due_at:
                 job["due_at"] = due_at
             write(job)
@@ -2343,19 +2493,51 @@ def hold(argv):
     print(f"simq: #{job['id']} holds a slot until process {pid} exits", file=sys.stderr)
 
 
+_ENFORCERS = []
+
+
 def run_in_slot(job, path, argv, timeout, run_limit):
     """Runs CMD in the slot JOB holds; its exit code, or None when it stepped aside
-    for a higher-priority job and has gone back in line."""
+    for a higher-priority job and has gone back in line. However it ends, the job's tree is thawed."""
+    try:
+        return _run_in_slot(job, path, argv, timeout, run_limit)
+    finally:
+        while _ENFORCERS:
+            _ENFORCERS.pop().release()
+
+
+def evict_check(job, enforcer_state):
+    """True when memory pressure is >= warn, several jobs run, and JOB is the Borg eviction victim."""
+    if memory_pressure_level() < 2:
+        return False
+    with locked():
+        running = [j for j in jobs() if j.get("state") == "running"]
+    if len(running) < 2:
+        return False
+    rows = [(j, sample_group(j["pgid"])[0]) for j in running if j.get("pgid")]
+    victim = eviction_victim(rows)
+    return bool(victim and victim["id"] == job["id"])
+
+
+def _run_in_slot(job, path, argv, timeout, run_limit):
     print(f"simq: #{job['id']} running" + (f", {job['quiet']}" if job.get("quiet") else ""), file=sys.stderr)
     cores, ram = job_req(job)
     print(f"simq: #{job['id']} reserves {cores:g} cores, {ram:.1f} GB for its whole run", file=sys.stderr)
-    child = subprocess.Popen(cgroup_wrap(job, argv), start_new_session=True,
+    child = subprocess.Popen(contain_wrap(job, argv), start_new_session=True,
                              env=thread_cap_env(job, {**os.environ, "SIMQ_JOB": str(job["id"])}))
     sampler = PeakSampler(job, child.pid)
+    enforcer = QuotaEnforcer(job, child.pid) if not cgroup_available() else None
+    ram_ceiling = hard_ram_ceiling_gb(job)
+    if enforcer:
+        _ENFORCERS.append(enforcer)
+    next_slow = 0.0
+    print(f"simq: #{job['id']} {containment_text()}; hard RSS ceiling {ram_ceiling:.1f} GB", file=sys.stderr)
 
     def forward(sig, _):
         try:
             os.killpg(child.pid, sig)
+            if sig != signal.SIGCONT:
+                os.killpg(child.pid, signal.SIGCONT)  # a frozen group cannot act on SIGTERM
         except ProcessLookupError:
             pass
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -2369,13 +2551,20 @@ def run_in_slot(job, path, argv, timeout, run_limit):
     while True:
         ran = time.time() - job["started"]
         try:
-            code = child.wait(timeout=max(1, min(POLL * 5, timeout * 60 - ran)))
+            code = child.wait(timeout=max(0.2, min(0.25 if enforcer and enforcer.hot() else SAMPLE_SEC, timeout * 60 - ran)))
             break
         except subprocess.TimeoutExpired:
             pass
-        if sampler.runaway(sampler.sample()):
-            print(f"simq: #{job['id']} stopped: {sampler.peak_rss_gb:.1f} GB RSS exceeds its hard ceiling "
-                  f"{hard_ram_ceiling_gb(job):.1f} GB while memory is critical", file=sys.stderr)
+        rss_now = sampler.sample()
+        evicted = False
+        if time.time() >= next_slow:
+            next_slow = time.time() + 5.0
+            evicted = evict_check(job, None) if not sampler.runaway(rss_now) else False
+        if sampler.runaway(rss_now) or evicted:
+            why = (f"{rss_now:.1f} GB RSS exceeds its hard ceiling {ram_ceiling:.1f} GB" if not evicted else
+                   f"evicted (lowest priority / biggest RAM overrun) under memory pressure at {rss_now:.1f} GB")
+            print(f"simq: #{job['id']} stopped: {why}", file=sys.stderr)
+            job["evicted"] = "ceiling" if not evicted else "pressure"
             forward(signal.SIGTERM, None)
             try:
                 child.wait(timeout=30)
@@ -2384,6 +2573,13 @@ def run_in_slot(job, path, argv, timeout, run_limit):
                 child.wait()
             code = 137
             break
+        if enforcer:
+            before = enforcer.events
+            enforcer.step()
+            if before == 0 and enforcer.events:
+                print(f"simq: #{job['id']} uses {enforcer.peak_pct:.0f}% CPU but reserved {job_req(job)[0]:g} cores; "
+                      f"throttling its process tree (SIGSTOP/SIGCONT duty cycle)", file=sys.stderr)
+            job["throttle_events"], job["throttle_sec"] = enforcer.events, round(enforcer.throttled_sec, 2)
         with locked():
             asked = json.loads(path.read_text()).get("yield") if path.exists() else None
         if asked:
@@ -2423,6 +2619,9 @@ def run_in_slot(job, path, argv, timeout, run_limit):
             print(f"simq: #{job['id']} warning: has run {seconds(ran)}, past its limit of "
                   f"{seconds(run_limit)} from earlier runs of `{job['label'][:80]}`", file=sys.stderr)
             warned = True
+    if enforcer:
+        job["throttle_events"], job["throttle_sec"] = enforcer.events, round(enforcer.throttled_sec, 2)
+        job["peak_cpu_pct"] = round(enforcer.peak_pct, 1)
     if sampler.peak_rss_gb or sampler.peak_cpu_cores:
         job["peak_rss_gb"] = round(sampler.peak_rss_gb, 3)
         job["peak_cpu_cores"] = round(sampler.peak_cpu_cores, 3)
@@ -2498,10 +2697,12 @@ def status_cmd(args):
     with locked():
         running = [j for j in jobs() if j.get("state") == "running"]
     if "--json" in args:
-        print(json.dumps({**policy, **_budget_json(running, policy)}))
+        print(json.dumps({**policy, **_budget_json(running, policy), "containment": containment_text(),
+                          "cgroups": cgroup_available()}))
         return
     print(_format_cli_policy(policy))
     print(f"budget: {budget_line(running, policy.get('cpus'))}")
+    print(containment_text())
 
 
 def rm(ids):

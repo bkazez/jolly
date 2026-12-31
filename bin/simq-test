@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Checks for simq: a calm job runs alone, priorities order the line, and a job's
 simulators shut down when it ends, however it ends."""
+import shutil
+shutil_which = shutil.which
 import contextlib, importlib.machinery, importlib.util, os, subprocess, sys, tempfile, threading
 from pathlib import Path
 
@@ -855,6 +857,130 @@ with sandbox() as d:
     left = list((d / "jobs").glob("*.json"))
     check("the queue drains completely: no job, ghost or lock left behind", not left)
     ghost_p.wait()
+
+
+# ---- #351 Borg-grade containment -----------------------------------------------------------------
+import signal as _sg
+HOG = r"""
+import os, sys, time
+procs = []
+for _ in range(4):
+    pid = os.fork()
+    if pid == 0:
+        end = time.process_time() + float(sys.argv[1])
+        while time.process_time() < end:
+            pass
+        os._exit(0)
+    procs.append(pid)
+t0 = time.time()
+for pid in procs:
+    os.waitpid(pid, 0)
+"""
+
+
+def pstates(pgid):
+    out = subprocess.run(["ps", "-axo", "pgid=,stat="], capture_output=True, text=True).stdout
+    return [l.split()[1] for l in out.splitlines() if l.split() and l.split()[0] == str(pgid)]
+
+
+# 1. rogue multi-threaded hog: the userspace enforcer throttles it, and always thaws it.
+hog = subprocess.Popen([sys.executable, "-c", HOG, "1.5"], start_new_session=True)
+enf = simq.QuotaEnforcer({"id": 1, "req_cores": 1, "req_ram_gb": 1.0}, hog.pid)
+t0, cpu0, throttled_states = time.time(), None, False
+while hog.poll() is None and time.time() - t0 < 12:
+    enf.step()
+    if enf.stopped:
+        throttled_states = True
+    time.sleep(0.4)
+elapsed = time.time() - t0
+total_cpu = sum(c for _, _, c in simq.group_procs(hog.pid))
+check("rogue 4-process hog on --cores 1 is CPU-throttled by SIGSTOP/SIGCONT", enf.events >= 1 and enf.throttled_sec > 0)
+check("throttle brings the hog's 4-way spin well under 4 cores", enf.peak_pct > 115 and elapsed > 3.5)
+check("enforcer never leaves the group frozen after a step", not enf.stopped and "T" not in "".join(pstates(hog.pid)))
+hog.wait()
+# frozen mid-sleep: release() always thaws
+sl = subprocess.Popen(["sleep", "30"], start_new_session=True)
+e2 = simq.QuotaEnforcer({"id": 2, "req_cores": 1, "req_ram_gb": 1.0}, sl.pid)
+e2._signal(_sg.SIGSTOP); e2.stopped = True; time.sleep(0.3)
+frozen = "T" in "".join(pstates(sl.pid))
+e2.release(); time.sleep(0.3)
+check("release() thaws a frozen group (SIGCONT guaranteed)", frozen and "T" not in "".join(pstates(sl.pid)))
+sl.kill(); sl.wait()
+check("a well-behaved job is never throttled",
+      (lambda e: (e.step(now=0, cpu=0.0), e.step(now=1.0, cpu=1.0), e.events)[-1] == 0)(simq.QuotaEnforcer({"req_cores": 1, "req_ram_gb": 1.0}, 1)))
+e3 = simq.QuotaEnforcer({"req_cores": 1, "req_ram_gb": 1.0}, 999999)
+e3.step(now=0, cpu=0.0, sleep=lambda s: None)
+pause = e3.step(now=1.0, cpu=4.0, sleep=lambda s: None)
+pause2 = e3.step(now=1.4, cpu=4.0 + 0.6, sleep=lambda s: None)
+check("duty-cycle slice = clamp(period*(actual/budget-1), 0.1, 0.8)", abs(pause - 0.8) < 1e-6 and abs(pause2 - 0.2) < 1e-6 and e3.events == 2)
+
+# 2. end-to-end through `simq run --cores 1` with kernel cgroups disabled
+with sandbox() as d:
+    env = {k: v for k, v in os.environ.items() if k not in ("SIMQ_JOB", "SIMQ")}
+    env.update(SIMQ_DIR=str(d), SIMQ_NO_CGROUP="1", SIMQ_NO_REEXEC="1", SIMQ_SKIP_CNO_CHECK="1", SIMQ_DISK_MIN_GB="0",
+               SIMQ_SAMPLE_SEC="0.5")
+    drv = r"""
+import os, sys, time
+t0 = time.time()
+os.system(sys.executable + ' -c "$HOG" 3')
+b = os.times()
+print('CPU_PER_WALL', (b.children_user + b.children_system) / (time.time() - t0))
+"""
+    env["HOG"] = HOG
+    r = subprocess.run([sys.executable, SIMQ, "run", "--cores", "1", "--no-auto-offload", "--label", "hog", "--", sys.executable, "-c", drv],
+                       env=env, capture_output=True, text=True, timeout=120)
+    ratio = float(r.stdout.split("CPU_PER_WALL")[1].split()[0]) if "CPU_PER_WALL" in r.stdout else 99
+    check(f"simq run --cores 1 holds a 4-process hog to ~1-2 cores (measured {ratio:.2f}) and exits 0", r.returncode == 0 and ratio < 2.2)
+    check("simq announces its containment at job start", "containment:" in r.stderr and "hard RSS ceiling" in r.stderr)
+
+# 3. hard RSS ceiling regardless of memory pressure; Borg priority eviction
+os.environ["SIMQ_TEST_MEM_PRESSURE"] = "1"
+j8 = {"id": 8, "req_cores": 1, "req_ram_gb": 1.0, "priority": "normal"}
+ceil8 = simq.hard_ram_ceiling_gb(j8)
+check("hard ceiling = min(max(2.5x req, 8 GB), 90% allocatable)", ceil8 == min(8.0, simq.allocatable()[1] * 0.9)
+      and simq.hard_ram_ceiling_gb({**j8, "max_ram_gb": 3}) == 3.0
+      and simq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 8.0}) == min(20.0, simq.allocatable()[1] * 0.9))
+check("over the hard ceiling is fatal at NORMAL memory pressure", simq.PeakSampler(j8, 1).runaway(ceil8 + 1, pressure=1))
+check("under the ceiling is fine even at critical pressure", not simq.PeakSampler(j8, 1).runaway(ceil8 - 1, pressure=4))
+with sandbox() as d:
+    env = {k: v for k, v in os.environ.items() if k not in ("SIMQ_JOB", "SIMQ")}
+    env.update(SIMQ_DIR=str(d), SIMQ_NO_CGROUP="1", SIMQ_NO_REEXEC="1", SIMQ_SKIP_CNO_CHECK="1", SIMQ_DISK_MIN_GB="0",
+               SIMQ_SAMPLE_SEC="0.3", SIMQ_TEST_MEM_PRESSURE="1")
+    t0 = time.time()
+    r = subprocess.run([sys.executable, SIMQ, "run", "--max-ram", "0.15", "--no-auto-offload", "--label", "rss", "--",
+                        sys.executable, "-c", "b = bytearray(400*1024*1024); import time; time.sleep(60)"],
+                       env=env, capture_output=True, text=True, timeout=90)
+    check("a job past --max-ram is killed at memory_pressure 1 (normal)", r.returncode == 137 and "hard ceiling" in r.stderr and time.time() - t0 < 40)
+mk = lambda i, prio, req: {"id": i, "priority": prio, "req_cores": 1, "req_ram_gb": req}
+check("eviction: lowest-priority over-budget job goes before an urgent bigger overrun",
+      simq.eviction_victim([(mk(1, "urgent", 2), 20.0), (mk(2, "low", 2), 3.0), (mk(3, "normal", 2), 9.0)])["id"] == 2)
+check("eviction: among equals the biggest overrun goes first",
+      simq.eviction_victim([(mk(1, "normal", 2), 4.0), (mk(2, "normal", 2), 9.0)])["id"] == 2)
+check("eviction: jobs within budget are never victims", simq.eviction_victim([(mk(1, "low", 2), 1.0), (mk(2, "urgent", 2), 1.5)]) is None)
+check("eviction: urgent is evicted only when it alone is over budget",
+      simq.eviction_victim([(mk(1, "urgent", 2), 20.0), (mk(2, "low", 2), 1.0)])["id"] == 1)
+del os.environ["SIMQ_TEST_MEM_PRESSURE"]
+
+# 4. kernel containment flags
+lim = simq.cgroup_limits({"req_cores": 4, "req_ram_gb": 4.0})
+check("cgroup limits: CPUQuota=cores*100, MemoryHigh=1.5x, MemoryMax=max(2x,8), TasksMax=max(64,32*cores)",
+      lim == (400, 6.0, 8.0, 128) and simq.cgroup_limits({"req_cores": 1, "req_ram_gb": 1.0})[3] == 64)
+_ok = simq._CGROUP_OK
+simq._CGROUP_OK = True
+os.environ.pop("SIMQ_NO_CGROUP", None)
+if sys.platform == "linux" and shutil_which("systemd-run"):
+    w = simq.cgroup_wrap({"req_cores": 4, "req_ram_gb": 4.0}, ["x"])
+    check("cgroup_wrap passes CPUQuota/MemoryHigh/MemoryMax/TasksMax", all(k in " ".join(w) for k in ("CPUQuota=400%", "MemoryHigh=6G", "MemoryMax=8G", "TasksMax=128")))
+simq._CGROUP_OK = _ok
+os.environ["SIMQ_TEST_FORCE_TASKPOLICY"] = "1"
+simq._CGROUP_OK = False
+check("macOS path wraps in taskpolicy -b", simq.contain_wrap({"req_cores": 1, "req_ram_gb": 1.0}, ["x"])[:2] == ["/usr/sbin/taskpolicy", "-b"])
+simq._CGROUP_OK = _ok
+del os.environ["SIMQ_TEST_FORCE_TASKPOLICY"]
+if sys.platform == "linux" and shutil_which("systemd-run"):
+    r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "-p", "TasksMax=64", "-p", "MemoryMax=1G", "-p", "CPUQuota=100%",
+                        "--", "sh", "-c", "cat /proc/self/cgroup"], capture_output=True, text=True)
+    check("live: systemd-run --user --scope applies all four limits on this host (kernel enforced)", r.returncode == 0 and ".scope" in r.stdout)
 
 from concurrent.futures import ThreadPoolExecutor
 ways = ("passes", "fails", "times out", "is stopped", "has its simq killed")

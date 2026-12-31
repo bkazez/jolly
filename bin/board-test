@@ -1527,17 +1527,28 @@ def test_simq_budgets(tmp):
         check("simq #346: history is bounded to 50 samples and clamped to allocatable",
               len(json.loads((sq_dir / "resource_history.json").read_text())["pytest"]) == 50
               and sq.compute_req(["cno", "mix"], history={"cno:mix": [[99.0, 99.0]]}, cpus=10, ram_total=32.0)["req_cores"] == 8.0)
-        check("simq #346: runaway kill needs RSS above max(3x req, 16 GB) AND critical memory pressure",
-              sq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 4.0}) == 16.0
-              and sq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 8.0}) == 24.0
-              and not sq.PeakSampler({"req_ram_gb": 4.0, "req_cores": 4}, 1).runaway(20.0, pressure=1)
-              and sq.PeakSampler({"req_ram_gb": 4.0, "req_cores": 4}, 1).runaway(20.0, pressure=4))
+        check("simq #351: hard RSS ceiling is min(max(2.5x req, 8 GB), 90% allocatable), fatal at ANY memory pressure",
+              sq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 2.0}) == 8.0
+              and sq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 8.0}) == 20.0
+              and sq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 8.0, "max_ram_gb": 5}) == 5.0
+              and sq.PeakSampler({"req_ram_gb": 4.0, "req_cores": 4}, 1).runaway(20.0, pressure=1)
+              and not sq.PeakSampler({"req_ram_gb": 4.0, "req_cores": 4}, 1).runaway(9.0, pressure=4))
+        mkj = lambda i, pr, req: {"id": i, "priority": pr, "req_cores": 1, "req_ram_gb": req}
+        check("simq #351: Borg eviction picks lowest-priority overrun, never urgent while a lower job is over budget",
+              sq.eviction_victim([(mkj(1, "urgent", 2), 30.0), (mkj(2, "low", 2), 3.0), (mkj(3, "normal", 2), 9.0)])["id"] == 2
+              and sq.eviction_victim([(mkj(1, "low", 2), 1.0), (mkj(2, "urgent", 2), 1.0)]) is None)
+        qe = sq.QuotaEnforcer({"req_cores": 1, "req_ram_gb": 1.0}, 999999)
+        qe.step(now=0, cpu=0.0, sleep=lambda x: None)
+        check("simq #351: userspace CPU quota throttles 4x overuse and never leaves the group frozen",
+              qe.step(now=1.0, cpu=4.0, sleep=lambda x: None) > 0 and qe.events == 1 and not qe.stopped)
     finally:
         os.environ.pop("SIMQ_TEST_RAM_GB", None)
 
 
 def test_simq(tmp):
     test_simq_budgets(tmp)
+    (Path(tmp) / "p351").mkdir()
+    test_worker_pause_351(str(Path(tmp) / "p351"))
     ord_env = board_env(tmp)
     ord_env["BOARD_NO_TMUX"] = "0"
     try:
@@ -1692,6 +1703,81 @@ def test_simq(tmp):
 
     finally:
         subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
+
+
+def test_worker_pause_351(tmp):
+    """#351: atomic `board worker pause|resume` and the PreToolUse simq-bypass guard."""
+    ord_env, ben_req = order_fixture(tmp)
+    git_repo = Path(tmp) / "pause-repo"
+    git_repo.mkdir()
+    subprocess.run(["git", "-C", str(git_repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(git_repo), "config", "user.name", "Test"], check=True)
+    (git_repo / "README.md").write_text("hi\n")
+    subprocess.run(["git", "-C", str(git_repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(git_repo), "commit", "-m", "init"], check=True, capture_output=True)
+    w_env = {**ord_env, "BOARD_WORKER_CMD": "sh -c 'echo READY; while IFS= read -r line; do echo ECHO:$line; done'"}
+    o = json.loads(run(ord_env, "order", "add", "Pausable", "--deliverable", "x", "--from-post", str(ben_req["id"]), "--json").stdout)
+    try:
+        run(w_env, "worker", "spawn", "pz", "--dir", str(git_repo), "--order", str(o["id"]), "--json")
+        for _ in range(40):
+            if "READY" in run(ord_env, "worker", "tail", "pz", "-n", "20").stdout:
+                break
+            time.sleep(0.1)
+        help_txt = run(ord_env, "worker", "--help").stdout
+        check("board worker --help lists pause and resume", "pause" in help_txt and "resume" in help_txt)
+        bad = run(ord_env, "worker", "pause", "pz", "  ", expect_ok=False)
+        still = json.loads(run(ord_env, "order", "ls", "--json").stdout)[0]
+        check("worker pause refuses an empty reason and changes nothing", bad.returncode != 0 and still["status"] == "running")
+        res = json.loads(run(ord_env, "worker", "pause", "pz", "waiting on Ben's ears", "--json").stdout)
+        got = json.loads(run(ord_env, "order", "ls", "--json").stdout)[0]
+        tail = ""
+        for _ in range(30):
+            tail = run(ord_env, "worker", "tail", "pz", "-n", "20").stdout
+            if "PAUSE from the board" in tail:
+                break
+            time.sleep(0.1)
+        wl = json.loads(run(ord_env, "worker", "ls", "--json").stdout)
+        check("worker pause atomically flips running -> blocked 'Paused: <reason>' and parks the worker",
+              res["paused_orders"] == [o["id"]] and got["status"] == "blocked" and got["note"] == "Paused: waiting on Ben's ears"
+              and wl[0]["parked"] is True and "PAUSE from the board" in tail, json.dumps([res, got, wl]))
+        again = run(ord_env, "worker", "pause", "pz", "again", "--json")
+        check("a second pause is a harmless no-op (nothing running to flip)", json.loads(again.stdout)["paused_orders"] == [])
+        rs = json.loads(run(ord_env, "worker", "resume", "pz", "carry on", "--json").stdout)
+        got2 = json.loads(run(ord_env, "order", "ls", "--json").stdout)[0]
+        tail2 = ""
+        for _ in range(30):
+            tail2 = run(ord_env, "worker", "tail", "pz", "-n", "30").stdout
+            if "RESUME from the board" in tail2:
+                break
+            time.sleep(0.1)
+        check("worker resume restores blocked -> running and sends RESUME",
+              rs["resumed_orders"] == [o["id"]] and got2["status"] == "running" and got2["note"] in ("", None) and "RESUME from the board" in tail2 and "carry on" in tail2)
+        nope = run(ord_env, "worker", "resume", "pz", expect_ok=False)
+        check("resume with nothing paused fails loudly", nope.returncode != 0 and "no paused order" in nope.stderr)
+        run(ord_env, "order", "block", str(o["id"]), "waiting on Ben")
+        manual = run(ord_env, "worker", "resume", "pz", expect_ok=False)
+        check("resume never un-blocks an order that was blocked for another reason", manual.returncode != 0
+              and json.loads(run(ord_env, "order", "ls", "--json").stdout)[0]["status"] == "blocked")
+        ghost = run(ord_env, "worker", "pause", "nobody", "x", expect_ok=False)
+        check("pause of an unknown worker with no orders fails", ghost.returncode != 0)
+    finally:
+        run(ord_env, "worker", "kill", "pz", expect_ok=False)
+        subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
+
+    # PreToolUse simq-bypass guard (#351): positive + negative controls through the real hook
+    hk_env = {k: v for k, v in ord_env.items() if k != "SIMQ_JOB"}
+    hook = lambda cmd, env=hk_env: run(env, "hook", "--event", "PreToolUse", stdin=json.dumps(
+        {"session_id": "guard-sid", "cwd": "/tmp/guard", "tool_name": "Bash", "tool_input": {"command": cmd}})).stdout
+    denied = lambda cmd, env=hk_env: '"permissionDecision": "deny"' in hook(cmd, env) and "simq run --heavy" in hook(cmd, env)
+    check("hook denies bare heavy commands outside simq (cno mix/hall/render, bin/build, cmake --build, ninja, pytest, htdemucs, test_mix, test_hall_match)",
+          all(denied(c) for c in ("cno mix a.yaml", "cno hall match x y", "cno render z", "./bin/build", "cd b && cmake --build .", "ninja -C out",
+                                   "pytest -q", "python3 -m pytest t", "htdemucs in.wav", "./test_mix", "./test_hall_match", "FOO=1 nice -n 5 cno mix a",
+                                   "bash -c 'cno mix a'", "echo hi\ncno mix a")))
+    check("hook allows simq-wrapped heavy commands and read-only commands",
+          not any(denied(c) for c in ("simq run --heavy -- cno mix a.yaml", "cd r && simq run --heavy -- bin/build", "cno brief", "cno version", "cno help mix",
+                                       "cno hall --help", "git commit -m 'cno mix'", "board post 'ran pytest'", "simq ls", "grep -r pytest .", "cat bin/build")))
+    check("hook lets heavy commands through when already inside a simq job (SIMQ_JOB set)", not denied("cno mix a.yaml", {**hk_env, "SIMQ_JOB": "7"}))
 
 
 def test_multihost(tmp):
@@ -11721,6 +11807,7 @@ GROUPS = {
     "workers": test_workers,
     "simq": test_simq,
     "simq_budgets": test_simq_budgets,
+    "worker_pause": test_worker_pause_351,
     "multihost": test_multihost,
     "compat": test_compat,
     "dictation": test_dictation,

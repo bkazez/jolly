@@ -22,7 +22,7 @@
   board remove-room ROOM        take a room off the board (messages kept)
   board tidy-rooms [--days N]   archive inactive rooms (protects pinned, active orders, unanswered operator requests)
   board order add|ls|assign|block|done|cancel   deliverable ledger with dead-worker reconciliation & verify gate
-  board worker spawn|run|ls|send|tail|attach|kill  dumb detached tmux worker runner (`w-<name>`)
+  board worker spawn|run|ls|send|tail|attach|pause|resume|kill  dumb detached tmux worker runner (`w-<name>`)
   board web                     render static local HTML snapshot and open in Firefox
   board serve [--port 7780]     live local web server (interactive chat, audio A/B, live worker chat)
   board scripts [ls|run|context] discover and run optional local user scripts (~/.config/agent-ops/scripts/)
@@ -9666,6 +9666,104 @@ def run_worker(
     }
 
 
+PAUSE_NOTE_PREFIX = "Paused:"
+
+
+def _deliver_worker_directive(conn: sqlite3.Connection, name: str, text: str) -> str:
+    """Send TEXT into w-<name>'s tmux pane, or queue a worker_send remote_action when it lives on another host.
+    Returns 'local' | 'queued:<host>' | '' (worker not running anywhere). Raises RuntimeError when delivery fails."""
+    short = _worker_short_name(name)
+    try:
+        send_to_tmux_worker(short, text)
+        return "local"
+    except KeyError:
+        remote = find_remote_worker(conn, short)
+        if remote:
+            _, rhost, _ = remote
+            enqueue_remote_action(conn, rhost, "worker_send", {"name": short, "text": text.rstrip("\r\n")})
+            trigger_bg_sync()
+            return f"queued:{rhost}"
+        return ""
+    except ValueError as exc:
+        raise RuntimeError(str(exc))
+
+
+def _yield_simq_jobs_for_worker(sess: str) -> list[int]:
+    """Ask every running simq job owned by worker SESS to step aside (low priority, back in line)."""
+    jobs_dir = Path(os.environ.get("SIMQ_DIR", str(Path.home() / ".cache/simq"))).expanduser() / "jobs"
+    yielded: list[int] = []
+    for jf in sorted(jobs_dir.glob("*.json")) if jobs_dir.is_dir() else []:
+        with contextlib.suppress(OSError, ValueError):
+            j = json.loads(jf.read_text())
+            if j.get("state") == "running" and str(j.get("worker") or "") in (sess, sess[2:]):
+                j["yield"] = f"paused:{sess}"
+                j["priority"] = "low"
+                tmp = jf.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(j))
+                os.replace(tmp, jf)
+                yielded.append(int(j["id"]))
+    return yielded
+
+
+def worker_pause(conn: sqlite3.Connection, name: str, reason: str, *, yield_simq: bool = False) -> dict:
+    """Atomically flip a worker's running orders to blocked ("Paused: <reason>") and send it a PAUSE directive.
+    All-or-nothing: if the directive cannot be delivered to a live local worker the order flip is rolled back."""
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("a non-empty reason is required")
+    sess = _worker_session(name)
+    note = f"{PAUSE_NOTE_PREFIX} {reason}"
+    with conn:
+        conn.execute("BEGIN IMMEDIATE") if not conn.in_transaction else None
+        rows = conn.execute("SELECT id, note FROM orders WHERE worker IN (?, ?) AND status = 'running' ORDER BY id", (sess, sess[2:])).fetchall()
+        for r in rows:
+            conn.execute("UPDATE orders SET status = 'blocked', note = ?, updated_at = ? WHERE id = ?", (note, now_utc(), r["id"]))
+    ids = [int(r["id"]) for r in rows]
+    ord_s = ", ".join(f"#{i}" for i in ids) or "no running order"
+    directive = (f"PAUSE from the board: {reason}. Order(s) {ord_s} now marked blocked. Stop issuing tool calls, "
+                 f"save durable state, start no new work, and wait here until a RESUME message arrives.")
+    try:
+        delivered = _deliver_worker_directive(conn, sess, directive)
+    except RuntimeError:
+        with conn:
+            for r in rows:
+                conn.execute("UPDATE orders SET status = 'running', note = ?, updated_at = ? WHERE id = ? AND status = 'blocked'", (r["note"] or "", now_utc(), r["id"]))
+        raise
+    if not ids and not delivered:
+        raise KeyError(f"worker {sess} not running and owns no running order")
+    yielded = _yield_simq_jobs_for_worker(sess) if yield_simq else []
+    refresh_html_snapshot(conn)
+    trigger_bg_sync()
+    return {"session": sess, "paused_orders": ids, "note": note, "directive": delivered or "worker not running", "yielded_simq": yielded}
+
+
+def worker_resume(conn: sqlite3.Connection, name: str, note: str = "") -> dict:
+    """Atomically flip a worker's paused (blocked, "Paused: ...") orders back to running and send a RESUME directive."""
+    sess = _worker_session(name)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE") if not conn.in_transaction else None
+        rows = conn.execute("SELECT id, note FROM orders WHERE worker IN (?, ?) AND status = 'blocked' AND note LIKE ? ORDER BY id",
+                            (sess, sess[2:], PAUSE_NOTE_PREFIX + "%")).fetchall()
+        if not rows:
+            raise KeyError(f"worker {sess} has no paused order")
+        for r in rows:
+            conn.execute("UPDATE orders SET status = 'running', note = '', updated_at = ? WHERE id = ?", (now_utc(), r["id"]))
+    ids = [int(r["id"]) for r in rows]
+    ord_s = ", ".join(f"#{i}" for i in ids)
+    extra = f" Note: {note.strip()}." if note and note.strip() else ""
+    directive = f"RESUME from the board: order(s) {ord_s} are running again.{extra} Continue where you left off."
+    try:
+        delivered = _deliver_worker_directive(conn, sess, directive)
+    except RuntimeError:
+        with conn:
+            for r in rows:
+                conn.execute("UPDATE orders SET status = 'blocked', note = ?, updated_at = ? WHERE id = ?", (r["note"] or "", now_utc(), r["id"]))
+        raise
+    refresh_html_snapshot(conn)
+    trigger_bg_sync()
+    return {"session": sess, "resumed_orders": ids, "directive": delivered or "worker not running"}
+
+
 def cmd_worker(args) -> int:
     action = args.worker_action
     if action == "ls":
@@ -9935,6 +10033,22 @@ def cmd_worker(args) -> int:
                     for it in items:
                         ord_s = f" (order #{it['order_id']})" if it.get("order_id") else ""
                         print(f"{prefix}remind-eta: {it['session']}{ord_s} [{it['reason']}] -> {it['method']}")
+            return 0
+        if action in ("pause", "resume"):
+            try:
+                if action == "pause":
+                    res = worker_pause(conn, args.name, " ".join(args.reason), yield_simq=bool(getattr(args, "yield_simq", False)))
+                else:
+                    res = worker_resume(conn, args.name, " ".join(args.note))
+            except (KeyError, ValueError, RuntimeError) as exc:
+                sys.exit(f"board worker {action}: {exc.args[0] if isinstance(exc, KeyError) else exc}")
+            if args.json:
+                print(json.dumps(res))
+            elif action == "pause":
+                ys = f"; yielded simq {', '.join('#' + str(i) for i in res['yielded_simq'])}" if res["yielded_simq"] else ""
+                print(f"paused {res['session']}: {', '.join('#' + str(i) for i in res['paused_orders']) or 'no running order'} -> blocked [{res['directive']}]{ys}")
+            else:
+                print(f"resumed {res['session']}: {', '.join('#' + str(i) for i in res['resumed_orders'])} -> running [{res['directive']}]")
             return 0
         if action == "kill":
             try:
@@ -12107,6 +12221,104 @@ def who_left(conn: sqlite3.Connection, post: sqlite3.Row) -> set[str]:
     return set()
 
 
+HEAVY_CNO_SUBCMDS = {"mix", "hall", "render"}
+HEAVY_EXECUTABLES = {"htdemucs", "pytest", "py.test", "ninja", "test_mix", "test_hall_match"}
+READONLY_FLAGS = {"help", "--help", "-h", "--version", "version", "brief"}
+SIMQ_BYPASS_MSG = "Heavy command must run via simq run --heavy -- <cmd> so resource budgets and CPU/RAM containment are enforced."
+_CMD_PREFIXES = {"sudo", "time", "nice", "nohup", "exec", "command", "builtin", "env", "stdbuf", "ionice", "caffeinate", "timeout", "xargs", "then", "do", "else", "!", "{", "(", "if", "while"}
+
+
+def _split_shell_segments(cmd: str) -> list[list[str]]:
+    """Tokenise CMD into per-command word lists; unquoted newlines/;/&&/||/|/& separate commands."""
+    out, buf, quote, i = [], [], None, 0
+    chars = []
+    for ch in cmd:
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\n":
+            ch = ";"
+        chars.append(ch)
+    text = "".join(chars)
+    try:
+        lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        toks = list(lex)
+    except ValueError:
+        toks = text.split()
+    seg: list[str] = []
+    for t in toks:
+        if t and set(t) <= set(";&|()"):
+            if seg:
+                out.append(seg)
+            seg = []
+        else:
+            seg.append(t)
+    if seg:
+        out.append(seg)
+    return out
+
+
+def _heavy_segment(words: list[str], depth: int = 0) -> bool:
+    """Whether one simple command runs heavy work outside simq."""
+    i, after_prefix = 0, False
+    while i < len(words):
+        w = words[i]
+        if w in _CMD_PREFIXES:
+            after_prefix = True
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w) or (after_prefix and (w.startswith("-") or w.isdigit())):
+            pass
+        else:
+            break
+        i += 1
+    words = words[i:]
+    if not words:
+        return False
+    exe = os.path.basename(words[0])
+    args = words[1:]
+    if exe == "simq":
+        return False  # simq run wraps; simq ls/status/etc. are control commands
+    if exe in ("bash", "sh", "zsh") and "-c" in args and depth < 3:
+        k = args.index("-c")
+        if k + 1 < len(args):
+            return any(_heavy_segment(seg, depth + 1) for seg in _split_shell_segments(args[k + 1]))
+        return False
+    if exe.startswith("python") and "-m" in args and args[args.index("-m") + 1:args.index("-m") + 2] == ["pytest"]:
+        return not (set(args) & {"--help", "-h", "--version"})
+    if exe == "cno":
+        if set(args) & READONLY_FLAGS:
+            return False
+        return bool(set(args) & HEAVY_CNO_SUBCMDS)
+    if exe == "build" and words[0].endswith("bin/build"):
+        return True
+    if exe == "cmake":
+        return "--build" in args
+    if exe in HEAVY_EXECUTABLES:
+        return not (set(args) & {"--help", "-h", "--version"})
+    return False
+
+
+def simq_bypass_reason(payload: dict, env: dict | None = None) -> str:
+    """Deterministic PreToolUse guard (#351): heavy cno/build/test commands must be wrapped in `simq run`."""
+    env = os.environ if env is None else env
+    if str(env.get("SIMQ_JOB") or "").strip():
+        return ""
+    ti = payload.get("tool_input") or payload.get("toolInput") or {}
+    if not isinstance(ti, dict):
+        return ""
+    cmd = ti.get("command") or ti.get("CommandLine") or ti.get("cmd") or ""
+    if not isinstance(cmd, str) or not cmd.strip():
+        return ""
+    if str(payload.get("tool_name") or "Bash").lower() not in ("bash", "run_command", "shell", "execute_bash"):
+        return ""
+    if any(_heavy_segment(seg) for seg in _split_shell_segments(cmd)):
+        return SIMQ_BYPASS_MSG
+    return ""
+
+
 def cmd_hook(args) -> int:
     if os.environ.get("BOARD_HOOK") == "off":
         return 0
@@ -12119,7 +12331,7 @@ def cmd_hook(args) -> int:
     hook_tool, session_id = detect_current_session(payload)
 
     if event == "PreToolUse":
-        for reason in (check_subagent_bloat_gate(payload, db_path(), caller_id=session_id), check_verbatim_handoff_gate(payload, dbp=db_path(), caller_id=session_id)):
+        for reason in (simq_bypass_reason(payload), check_subagent_bloat_gate(payload, db_path(), caller_id=session_id), check_verbatim_handoff_gate(payload, dbp=db_path(), caller_id=session_id)):
             if reason:
                 print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}))
                 return 0
@@ -15862,6 +16074,15 @@ def build_parser() -> argparse.ArgumentParser:
     w_rem.add_argument("--deliver-idle", action="store_true", help="also send a safe one-line prompt nudge ONLY to workers verified idle at an empty prompt")
     w_rem.add_argument("--dry-run", action="store_true", help="report which workers would be reminded without arming/sending")
     w_rem.add_argument("--json", action="store_true")
+    w_pa = wsub.add_parser("pause", help="atomically park w-<name>: flip its running order(s) to blocked 'Paused: <reason>' and send a PAUSE directive (queued cross-host)")
+    w_pa.add_argument("name")
+    w_pa.add_argument("reason", nargs="+", help="required non-empty reason")
+    w_pa.add_argument("--yield-simq", action="store_true", help="also make the worker's running simq job(s) step aside at low priority")
+    w_pa.add_argument("--json", action="store_true")
+    w_rs = wsub.add_parser("resume", help="atomically flip w-<name>'s paused order(s) back to running and send a RESUME directive")
+    w_rs.add_argument("name")
+    w_rs.add_argument("note", nargs="*", help="optional note appended to the RESUME directive")
+    w_rs.add_argument("--json", action="store_true")
     w_kl = wsub.add_parser("kill", help="kill w-<name> and reopen any running order (works cross-host)")
     w_kl.add_argument("name")
     w_kl.add_argument("--host", default="", help="target host if worker runs on another Mac")
