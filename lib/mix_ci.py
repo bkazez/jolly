@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS ci_runs (
     summary                 TEXT NOT NULL DEFAULT '',
     driver                  TEXT NOT NULL DEFAULT '',
     cloud_job_id            TEXT NOT NULL DEFAULT '',
+    overrides_pause         TEXT NOT NULL DEFAULT '',
     started_at              TEXT NOT NULL,
     finished_at             TEXT NOT NULL DEFAULT '',
     updated_at              TEXT NOT NULL
@@ -373,6 +374,7 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
         ("stem_key", "TEXT NOT NULL DEFAULT ''"),
         ("driver", "TEXT NOT NULL DEFAULT ''"),
         ("cloud_job_id", "TEXT NOT NULL DEFAULT ''"),
+        ("overrides_pause", "TEXT NOT NULL DEFAULT ''"),
     ):
         if col not in run_cols:
             conn.execute(f"ALTER TABLE ci_runs ADD COLUMN {col} {ddl}")
@@ -835,12 +837,12 @@ def reap_orphan_running_runs(
     kill_fn: Callable[[int, int], None] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Mark orphaned `ci_runs` rows this host started (local or on ops) stuck in `status='running'` as `aborted`,
+    """Mark `ci_runs` rows this host started (local or on ops) as `aborted` when orphaned or paused,
     end what aborted runs left behind (OS processes here, jobs in the cloud), and refresh project status."""
     ensure_ci_schema(conn)
     loc = (local_host or "").strip().lower()
     rows = conn.execute(
-        "SELECT uid, project_slug, runner_host, driver, started_at, updated_at FROM ci_runs WHERE status = 'running'"
+        "SELECT uid, project_slug, runner_host, driver, overrides_pause, started_at, updated_at FROM ci_runs WHERE status = 'running'"
     ).fetchall()
     reaped: list[str] = []
     affected_slugs: set[str] = set()
@@ -874,16 +876,18 @@ def reap_orphan_running_runs(
                 is_dead = slug not in live_any and age_s > ops_stale_s
             else:
                 is_dead = (slug not in live_any) or (age_s > max_age_sec and slug not in simq_slugs)
-            if not is_dead:
+            elsewhere = bool(driver and loc and driver_host and driver_host != loc)
+            stop = "" if elsewhere else stop_reason(conn, slug, overrides_pause=str(r["overrides_pause"]))
+            if not is_dead and not stop:
                 continue
             conn.execute(
                 """UPDATE ci_runs
                    SET status = 'aborted',
-                       summary = 'reaped orphaned running row after daemon restart',
+                       summary = ?,
                        finished_at = ?,
                        updated_at = ?
                    WHERE uid = ? AND status = 'running'""",
-                (ts_str, ts_str, uid),
+                (f"stopped, {stop}" if stop else "reaped orphaned running row after daemon restart", ts_str, ts_str, uid),
             )
             reaped.append(uid)
             affected_slugs.add(slug)
@@ -1901,8 +1905,8 @@ SIMQ_REQUEUES = 3
 def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 600,
              use_simq: bool = False, heavy: bool = True,
              timing_out: dict[str, float] | None = None, cwd: Path | None = None,
-             ram_gb: float | None = None) -> subprocess.CompletedProcess:
-    """Run CMD, through simq when asked, reserving RAM_GB. CWD is the checkout it works in: simq runs one job per checkout,
+             ram_gb: float | None = None, stopped: Callable[[], bool] = lambda: False) -> subprocess.CompletedProcess:
+    """Run CMD, through simq when asked, reserving RAM_GB; it is not queued again once STOPPED. CWD is the checkout it works in: simq runs one job per checkout,
     so jobs for different projects started from one folder would wait for each other."""
     full_cmd = list(cmd)
     eff_env = env if env is not None else os.environ
@@ -1940,7 +1944,7 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
     try:
         for _ in range(SIMQ_REQUEUES + 1):
             res = subprocess.run(full_cmd, capture_output=True, text=True, env=eff_env, timeout=wall_timeout, cwd=cwd)
-            if res.returncode >= 0 or stamp_path is None or stamp_path.stat().st_size:
+            if res.returncode >= 0 or stamp_path is None or stamp_path.stat().st_size or stopped():
                 break
             res.stderr = f"simq was killed (signal {-res.returncode}) before this job started\n{res.stderr}"
     except subprocess.TimeoutExpired as exc:
@@ -2297,19 +2301,39 @@ def deliver_project_ci(
 
 
 RUN_STALE_S = {"a": 2 * 3600, "b": 3 * 3600, "c": 8 * 3600}
+RUN_STOP_POLL_S = 5.0
+
+
+class RunStopped(Exception):
+    """The run was ended (a pause, or the reaper) while its commands ran; its row already says why."""
+
+
+def run_aborted(conn: sqlite3.Connection, run_uid: str) -> bool:
+    row = conn.execute("SELECT status FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone()
+    return row is not None and row["status"] == "aborted"
 
 
 @contextlib.contextmanager
 def _run_heartbeat(conn: sqlite3.Connection, run_uid: str, every_s: float = 300.0):
-    """Keep a running row's `updated_at` fresh, so a run longer than RUN_STALE_S is not taken for dead."""
+    """Keep a running row's `updated_at` fresh, so a run longer than RUN_STALE_S is not taken for dead, and end it
+    within seconds of a pause, along with whatever it starts afterwards."""
     db = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
     done = threading.Event()
 
     def beat() -> None:
-        while not done.wait(every_s):
+        fresh_at = time.monotonic()
+        while not done.wait(min(every_s, RUN_STOP_POLL_S)):
             with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(db, timeout=30)) as c:
-                c.execute("UPDATE ci_runs SET updated_at = ? WHERE uid = ? AND status = 'running'", (now_utc(), run_uid))
-                c.commit()
+                c.row_factory = sqlite3.Row
+                run = c.execute("SELECT project_slug, status, driver, overrides_pause FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone()
+                if run is None:
+                    continue
+                if run["status"] == "aborted" or stop_reason(c, run["project_slug"], overrides_pause=run["overrides_pause"]):
+                    reap_orphan_running_runs(c, local_host=run["driver"].rpartition(":")[0])
+                elif time.monotonic() - fresh_at >= every_s:
+                    c.execute("UPDATE ci_runs SET updated_at = ? WHERE uid = ? AND status = 'running'", (now_utc(), run_uid))
+                    c.commit()
+                    fresh_at = time.monotonic()
     t = threading.Thread(target=beat, daemon=True)
     if db:
         t.start()
@@ -2359,6 +2383,7 @@ def run_project_ci(
     share_fn: Callable[..., int | None] | None = None,
     order_fn: Callable[..., dict[str, Any]] | None = None,
     for_order: int | None = None,
+    ignore_pause: bool = False,
 ) -> dict[str, Any]:
     """Execute one deterministic staged Mix CI run for a project and record all SQLite rows."""
     ensure_ci_schema(conn)
@@ -2379,66 +2404,45 @@ def run_project_ci(
     run_uid = f"ci-{slug}-{eff_stage}-{uuid.uuid4().hex[:10]}"
     ts_start = now_utc()
 
-    # A project not active skips cleanly, however the run was started: a paused one stays stopped when a fixer or a
-    # runner that listed its projects before the pause asks for it by name.
-    if proj["status"] in ("pending-remote", "paused"):
-        reason = ("pending-remote: no GitHub repo yet (auto-activates on push)" if proj["status"] == "pending-remote"
-                  else f"paused: `board ci register {slug} --status active` lets it run again")
-        conn.execute(
-            """INSERT INTO ci_runs (
-                uid, project_slug, stage, status, trigger, cno_sha, cno_build,
-                skipped_reason, runner_host, summary, started_at, finished_at, updated_at
-            ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (run_uid, slug, eff_stage, trigger, cno_sha, cno_build, reason, host, reason, ts_start, ts_start, ts_start),
-        )
-        conn.commit()
-        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
-
-    # If installed cno lags origin/main (e.g. waiting on CI gate / install ship), skip cleanly
-    # instead of letting simq refuse every project and turning green CI builds falsely red.
-    if use_simq and cno_info.get("up_to_date") is False and cno_info.get("installed_sha") and cno_info.get("origin_sha"):
-        inst_s = str(cno_info["installed_sha"])[:7]
-        orig_s = str(cno_info["origin_sha"])[:7]
-        reason = f"installed cno {inst_s} behind origin/main {orig_s}; waiting for install ship"
-        conn.execute(
-            """INSERT INTO ci_runs (
-                uid, project_slug, stage, status, trigger, cno_sha, cno_build,
-                skipped_reason, runner_host, summary, started_at, finished_at, updated_at
-            ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (run_uid, slug, eff_stage, trigger, str(cno_info["installed_sha"]), cno_build,
-             reason, host, reason, ts_start, ts_start, ts_start),
-        )
-        conn.commit()
-        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
-
-    red = "" if dry_run else continuo_gate.red_main(cdir)
-    if red:
-        reason = f"continuo tests red: {red}"
-        conn.execute(
-            """INSERT INTO ci_runs (
-                uid, project_slug, stage, status, trigger, cno_sha, cno_build,
-                skipped_reason, runner_host, summary, started_at, finished_at, updated_at
-            ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (run_uid, slug, eff_stage, trigger, cno_sha, cno_build, reason, host, reason, ts_start, ts_start, ts_start),
-        )
-        conn.commit()
-        return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
-
-    # last_status and last_cno_sha stay as they are, so the album starts once those tasks close.
-    hold = album_hold(conn, slug, eff_stage, for_order=for_order)
-    if hold:
+    def skipped(reason: str, sha: str = cno_sha) -> dict[str, Any]:
+        """Record why nothing ran; the same reason twice in a row is one row."""
         last = conn.execute("SELECT * FROM ci_runs WHERE project_slug = ? ORDER BY started_at DESC, rowid DESC LIMIT 1", (slug,)).fetchone()
-        if last is not None and last["skipped_reason"] == hold:
+        if last is not None and last["skipped_reason"] == reason:
             return _decode_run_row(last)
         conn.execute(
             """INSERT INTO ci_runs (
                 uid, project_slug, stage, status, trigger, cno_sha, cno_build,
                 skipped_reason, runner_host, summary, started_at, finished_at, updated_at
             ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (run_uid, slug, eff_stage, trigger, cno_sha, cno_build, hold, host, hold, ts_start, ts_start, ts_start),
+            (run_uid, slug, eff_stage, trigger, sha, cno_build, reason, host, reason, ts_start, ts_start, ts_start),
         )
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+    # Pending-remote laptop projects skip cleanly without failing the pipeline (#5826)
+    if proj["status"] == "pending-remote":
+        return skipped("pending-remote: no GitHub repo yet (auto-activates on push)")
+
+    overrides_pause = get_ci_pause_state(conn)["paused_at"] if ignore_pause else ""
+    stop = "" if dry_run else stop_reason(conn, slug, overrides_pause=overrides_pause, cno_sha=usable_cno_sha(cno_info))
+    if stop:
+        return skipped(stop)
+
+    # If installed cno lags origin/main (e.g. waiting on CI gate / install ship), skip cleanly
+    # instead of letting simq refuse every project and turning green CI builds falsely red.
+    if use_simq and cno_info.get("up_to_date") is False and cno_info.get("installed_sha") and cno_info.get("origin_sha"):
+        inst_s = str(cno_info["installed_sha"])[:7]
+        orig_s = str(cno_info["origin_sha"])[:7]
+        return skipped(f"installed cno {inst_s} behind origin/main {orig_s}; waiting for install ship", str(cno_info["installed_sha"]))
+
+    red = "" if dry_run else continuo_gate.red_main(cdir)
+    if red:
+        return skipped(f"continuo tests red: {red}")
+
+    # last_status and last_cno_sha stay as they are, so the album starts once those tasks close.
+    hold = album_hold(conn, slug, eff_stage, for_order=for_order)
+    if hold:
+        return skipped(hold)
 
     def deduped(live: dict[str, Any]) -> dict[str, Any]:
         return {**live, "deduped": True, "dedupe_reason": f"run {live['uid']} ({live['stage']}) already running for '{slug}'"}
@@ -2513,6 +2517,7 @@ def run_project_ci(
     live = start_run(conn, {
         "uid": run_uid, "project_slug": slug, "stage": eff_stage, "trigger": trigger, "cno_sha": cno_sha, "cno_build": cno_build,
         "changed_subsystems_json": json.dumps(changed_subs), "runner_host": host, "driver": run_driver(host), "started_at": ts_start,
+        "overrides_pause": overrides_pause,
     }, host=host)
     if live is not None:
         return deduped(live)
@@ -2537,6 +2542,8 @@ def run_project_ci(
                 prune_stem_cache(croot, keep=live_stem_keys(conn))
         return ended
     except Exception as exc:
+        if run_aborted(conn, run_uid):   # ended on purpose: no error, no fixer, no delivery
+            return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
         ts_err = now_utc()
         err_detail = f"{type(exc).__name__}: {exc}"[-600:]
         a_uid = f"res-{uuid.uuid4().hex[:12]}"
@@ -2589,6 +2596,8 @@ def _execute_project_ci_body(
     proj_path, proj_sha, media_sig, prep_err = prepare_isolated_project(proj, croot, run_uid)
     with contextlib.suppress(Exception):
         prune_run_checkouts(conn, slug, croot)
+    if run_aborted(conn, run_uid):
+        raise RunStopped(run_uid)
     if not proj_path:
         ts_end = now_utc()
         conn.execute(
@@ -2601,6 +2610,12 @@ def _execute_project_ci_body(
         )
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
+
+    def run_step(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess:
+        res = _run_cmd(cmd, env=run_env, cwd=proj_path.parent, stopped=lambda: run_aborted(conn, run_uid), **kw)
+        if run_aborted(conn, run_uid):
+            raise RunStopped(run_uid)
+        return res
 
     seq_list = parse_csv_names(seq) if eff_stage == "c" else ([seq.strip()] if seq.strip() else [])
     multi_seq_stage_c = eff_stage == "c" and len(seq_list) > 1
@@ -2689,7 +2704,7 @@ def _execute_project_ci_body(
                     mix_cmd += ["--profile-json", str(mix_prof_path)]
                 t_mix = time.monotonic()
                 mix_timing: dict[str, float] = {}
-                r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing, cwd=proj_path.parent)
+                r_mix = run_step(mix_cmd, timeout=_stage_phase_timeout(eff_stage, "mix"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing)
                 mw = round(time.monotonic() - t_mix, 3)
                 mwait = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
                 mrun = round(float(mix_timing.get("run_s", mw)), 3)
@@ -2729,7 +2744,7 @@ def _execute_project_ci_body(
                 check_cmd += ["--no-render"]
             t_chk = time.monotonic()
             chk_timing: dict[str, float] = {}
-            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "check"), use_simq=use_simq and has_media, heavy=False, timing_out=chk_timing, cwd=proj_path.parent)
+            r_chk = run_step(check_cmd, timeout=_stage_phase_timeout(eff_stage, "check"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "check"), use_simq=use_simq and has_media, heavy=False, timing_out=chk_timing)
             cw = round(time.monotonic() - t_chk, 3)
             cwait = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
             crun = round(float(chk_timing.get("run_s", cw)), 3)
@@ -2797,7 +2812,7 @@ def _execute_project_ci_body(
                 mix_cmd += ["--dump-stems", str(stems_tmp_dir)]
             t_mix = time.monotonic()
             mix_timing: dict[str, float] = {}
-            r_mix = _run_cmd(mix_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "mix"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing, cwd=proj_path.parent)
+            r_mix = run_step(mix_cmd, timeout=_stage_phase_timeout(eff_stage, "mix"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=mix_timing)
             mix_wall_s = round(time.monotonic() - t_mix, 3)
             mix_wait_s = round(float(mix_timing.get("queue_wait_s", 0.0)), 3)
             mix_run_s = round(float(mix_timing.get("run_s", mix_wall_s)), 3)
@@ -2826,7 +2841,7 @@ def _execute_project_ci_body(
             rend_cmd += ["--out", str(render_wav_path)]
             t_rend = time.monotonic()
             rend_timing: dict[str, float] = {}
-            r_rend = _run_cmd(rend_cmd, env=run_env, timeout=300, use_simq=use_simq, heavy=False, timing_out=rend_timing, cwd=proj_path.parent)
+            r_rend = run_step(rend_cmd, timeout=300, use_simq=use_simq, heavy=False, timing_out=rend_timing)
             rend_wall_s = round(time.monotonic() - t_rend, 3)
             rend_wait_s = round(float(rend_timing.get("queue_wait_s", 0.0)), 3)
             rend_run_s = round(float(rend_timing.get("run_s", rend_wall_s)), 3)
@@ -2876,7 +2891,7 @@ def _execute_project_ci_body(
             # When --wav is already rendered, cno check reads the WAV directly (~1s) — no extra simq queue trip needed.
             t_chk = time.monotonic()
             chk_timing: dict[str, float] = {}
-            r_chk = _run_cmd(check_cmd, env=run_env, timeout=_stage_phase_timeout(eff_stage, "check"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "check"), use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing, cwd=proj_path.parent)
+            r_chk = run_step(check_cmd, timeout=_stage_phase_timeout(eff_stage, "check"), ram_gb=measured_ram_gb(conn, slug, eff_stage, "check"), use_simq=use_simq and has_media and not rendered_ok, heavy=False, timing_out=chk_timing)
             chk_wall_s = round(time.monotonic() - t_chk, 3)
             chk_wait_s = round(float(chk_timing.get("queue_wait_s", 0.0)), 3)
             chk_run_s = round(float(chk_timing.get("run_s", chk_wall_s)), 3)
@@ -3055,27 +3070,25 @@ def _same_sha(a: str, b: str) -> bool:
     return n >= 7 and a[:n] == b[:n]
 
 
-CI_PAUSE_FILENAME = ".ci-paused.json"
+def usable_cno_sha(info: dict[str, Any]) -> str:
+    """The cno commit a run would use now: origin's, or the installed one while its install is still on the way."""
+    origin, installed = (str(info.get(k) or "").strip() for k in ("origin_sha", "installed_sha"))
+    return origin if (origin and info.get("up_to_date") is not False) else (installed or origin)
 
 
-def ci_pause_path(state_dir: Path) -> Path:
-    return Path(state_dir) / CI_PAUSE_FILENAME
+CI_PAUSE_KEY = "ci_pause"   # a row of `settings`, which every computer syncs; '' = not paused
 
 
-def get_ci_pause_state(state_dir: Path) -> dict[str, Any]:
-    """Read Mix CI pause guard state from state_dir/.ci-paused.json."""
-    empty = {"paused": False, "reason": "", "paused_at": "", "until_new_cno": False, "pinned_cno_sha": ""}
-    p = ci_pause_path(state_dir)
-    if not p.is_file():
-        return empty
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return empty
+def get_ci_pause_state(conn: sqlite3.Connection) -> dict[str, Any]:
+    """The Mix CI pause that holds on every computer."""
+    data: Any = None
+    with contextlib.suppress(sqlite3.OperationalError, ValueError):   # a database without settings has no pause
+        r = conn.execute("SELECT value FROM settings WHERE key = ?", (CI_PAUSE_KEY,)).fetchone()
+        data = json.loads(r[0]) if r and r[0] else None
     if not isinstance(data, dict) or not data.get("paused"):
-        return empty
+        data = {}
     return {
-        "paused": True,
+        "paused": bool(data),
         "reason": str(data.get("reason") or ""),
         "paused_at": str(data.get("paused_at") or ""),
         "until_new_cno": bool(data.get("until_new_cno")),
@@ -3083,8 +3096,14 @@ def get_ci_pause_state(state_dir: Path) -> dict[str, Any]:
     }
 
 
+def _save_ci_pause(conn: sqlite3.Connection, value: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO settings(key, value, at) VALUES (?, ?, ?)",
+                 (CI_PAUSE_KEY, value, datetime.now(timezone.utc).isoformat(timespec="microseconds")))
+    conn.commit()
+
+
 def pause_ci(
-    state_dir: Path,
+    conn: sqlite3.Connection,
     *,
     reason: str = "",
     until_new_cno: bool = False,
@@ -3092,13 +3111,11 @@ def pause_ci(
     continuo_dir: Path | None = None,
     cno_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Pause automatic Mix CI reruns/ticks until resumed (or until a new cno SHA lands when until_new_cno=True)."""
+    """Pause Mix CI on every computer until resumed (or until a new cno SHA lands when until_new_cno=True)."""
     pinned = str(pinned_cno_sha or "").strip()
     if until_new_cno and not pinned:
         info = cno_info if cno_info is not None else get_continuo_head_info(continuo_dir, fetch=False)
-        origin_sha = str(info.get("origin_sha") or "").strip()
-        installed_sha = str(info.get("installed_sha") or "").strip()
-        pinned = origin_sha if (origin_sha and info.get("up_to_date") is not False) else (installed_sha or origin_sha)
+        pinned = usable_cno_sha(info)
     payload = {
         "paused": True,
         "reason": str(reason or "").strip(),
@@ -3106,39 +3123,33 @@ def pause_ci(
         "until_new_cno": bool(until_new_cno),
         "pinned_cno_sha": pinned,
     }
-    sdir = Path(state_dir)
-    sdir.mkdir(parents=True, exist_ok=True)
-    target = ci_pause_path(sdir)
-    tmp = sdir / f".{CI_PAUSE_FILENAME}.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
+    _save_ci_pause(conn, json.dumps(payload))
     return payload
 
 
-def resume_ci(state_dir: Path) -> dict[str, Any]:
-    """Clear the Mix CI pause guard so automatic reruns/ticks resume."""
-    prev = get_ci_pause_state(state_dir)
-    with contextlib.suppress(OSError):
-        ci_pause_path(state_dir).unlink()
-    return {"paused": False, "was_paused": bool(prev.get("paused")), "previous": prev}
+def resume_ci(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Clear the Mix CI pause, on every computer."""
+    prev = get_ci_pause_state(conn)
+    if prev["paused"]:
+        _save_ci_pause(conn, "")
+    return {"paused": False, "was_paused": prev["paused"], "previous": prev}
 
 
 def check_ci_pause(
-    state_dir: Path,
+    conn: sqlite3.Connection,
     *,
     current_cno_sha: str = "",
     auto_clear: bool = True,
 ) -> dict[str, Any]:
     """Return pause state; if paused with --until-new-cno and current_cno_sha differs from pinned_cno_sha, auto-resume."""
-    st = get_ci_pause_state(state_dir)
+    st = get_ci_pause_state(conn)
     if not st["paused"]:
         return {**st, "auto_resumed": False}
     cur = str(current_cno_sha or "").strip()
     pinned = str(st.get("pinned_cno_sha") or "").strip()
     if st.get("until_new_cno") and pinned and cur and not _same_sha(cur, pinned):
         if auto_clear:
-            with contextlib.suppress(OSError):
-                ci_pause_path(state_dir).unlink()
+            _save_ci_pause(conn, "")
         return {
             "paused": False,
             "reason": "",
@@ -3150,6 +3161,21 @@ def check_ci_pause(
             "current_cno_sha": cur,
         }
     return {**st, "auto_resumed": False}
+
+
+def stop_reason(conn: sqlite3.Connection, slug: str, *, overrides_pause: str = "", cno_sha: str = "") -> str:
+    """Why no mix of this project may start or go on, or "". The one check for every way a mix starts.
+
+    OVERRIDES_PAUSE is the `paused_at` of the pause a person chose to ignore for this run; a later pause stops it too.
+    A time comparison cannot replace it: a pause made on another computer arrives after runs that started since.
+    """
+    proj = get_project(conn, slug)
+    if proj and proj["status"] == "paused":
+        return f"paused: `board ci register {slug} --status active` lets it run again"
+    st = check_ci_pause(conn, current_cno_sha=cno_sha)
+    if not st["paused"] or st["paused_at"] == overrides_pause:
+        return ""
+    return "Mix CI is paused" + (f": {st['reason']}" if st["reason"] else "")
 
 
 def maybe_trigger_ci_rerun(
@@ -3172,8 +3198,8 @@ def maybe_trigger_ci_rerun(
     installed_sha = str(info.get("installed_sha") or "").strip()
     if origin_sha and installed_sha and info.get("up_to_date") is False:
         return {"triggered": False, "cno_sha": installed_sha, "reason": "cno_install_pending"}
-    cur_sha = origin_sha if (origin_sha and info.get("up_to_date") is not False) else (installed_sha or origin_sha)
-    pause_chk = check_ci_pause(state_dir, current_cno_sha=cur_sha, auto_clear=True)
+    cur_sha = usable_cno_sha(info)
+    pause_chk = check_ci_pause(conn, current_cno_sha=cur_sha, auto_clear=True)
     if pause_chk["paused"]:
         return {"triggered": False, "cno_sha": cur_sha, "reason": "ci_paused", "pause": pause_chk}
     if not cur_sha:
@@ -3262,7 +3288,6 @@ def run_ci_tick(
     remote_probe_interval_sec: float = 0.0,
     code_fingerprint: tuple[tuple[str, int, int], ...] | None = None,
     reload_signal: list[bool] | None = None,
-    state_dir: Path | None = None,
     ignore_pause: bool = False,
 ) -> list[dict[str, Any]]:
     """Incremental trigger: auto-promote pushed pending-remote repos, check continuo HEAD, and run lagging active projects."""
@@ -3280,11 +3305,9 @@ def run_ci_tick(
         )
     cdir = continuo_dir or default_continuo_dir()
     cno_info = get_continuo_head_info(cdir, fetch=False)
-    origin_sha = str(cno_info.get("origin_sha") or "").strip()
-    installed_sha = str(cno_info.get("installed_sha") or "").strip()
-    head_sha = origin_sha if (origin_sha and cno_info.get("up_to_date") is not False) else (installed_sha or origin_sha)
-    if state_dir is not None and not ignore_pause:
-        pause_chk = check_ci_pause(state_dir, current_cno_sha=head_sha, auto_clear=not dry_run)
+    head_sha = usable_cno_sha(cno_info)
+    if not ignore_pause:
+        pause_chk = check_ci_pause(conn, current_cno_sha=head_sha, auto_clear=not dry_run)
         if pause_chk["paused"]:
             return []
     targets: list[dict[str, Any]] = []
@@ -3321,6 +3344,7 @@ def run_ci_tick(
             peer_exec_fn=peer_exec_fn,
             code_fingerprint=code_fingerprint,
             reload_signal=reload_signal,
+            ignore_pause=ignore_pause,
         )
     results: list[dict[str, Any]] = []
     for proj in targets:
@@ -3334,6 +3358,7 @@ def run_ci_tick(
             stage=proj["stage"],
             trigger="tick",
             changed_since=proj["last_cno_sha"] or "",
+            ignore_pause=ignore_pause,
             dry_run=dry_run,
             auto_fix=auto_fix,
             skip_mix=skip_mix,
@@ -5565,6 +5590,9 @@ def sweep_ci_fixes(
     Stage 2: Reusable warm build worktree slots (continuo-ci-slot-1..K) + fresh 0-token session per cluster.
     """
     ensure_ci_schema(conn)
+    if get_ci_pause_state(conn)["paused"]:   # nothing may be mixed, so no fixer could check its fix
+        return {"ok": True, "dry_run": dry_run, "paused": True, "active_fixers": 0, "max_concurrent": 0, **{k: [] for k in (
+            "dispatched", "deferred", "skipped_owned", "skipped_stale", "skipped_already_attempted")}}
     eff_slots_ov = slots if slots is not None else max_concurrent
     cfg = get_ci_fixer_config(
         conn,
@@ -6462,12 +6490,15 @@ def _run_project_on_peer(
     stage: str,
     *,
     skip_mix: bool = False,
+    ignore_pause: bool = False,
     timeout: int = 1800,
 ) -> dict[str, Any] | None:
     """Dispatch a single project CI run to an idle AC peer Mac over SSH; return run dict or None to fallback."""
     remote_cmd = f"~/bin/board ci run --project {shlex.quote(slug)} --stage {shlex.quote(stage)} --json"
     if skip_mix:
         remote_cmd += " --skip-mix"
+    if ignore_pause:
+        remote_cmd += " --force"
     try:
         r = subprocess.run(
             ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", peer_host, remote_cmd],
@@ -7039,6 +7070,7 @@ def run_ci_parallel(
     code_fingerprint: tuple[tuple[str, int, int], ...] | None = None,
     reload_signal: list[bool] | None = None,
     for_order: int | None = None,
+    ignore_pause: bool = False,
 ) -> list[dict[str, Any]]:
     """Run independent Mix CI projects concurrently across homebase, ops-cno-worker, and idle AC peers."""
     if not slugs:
@@ -7093,10 +7125,10 @@ def run_ci_parallel(
                 with contextlib.closing(conn_factory()) as cg:
                     if active_run_for_project(cg, slug) is not None:
                         return None  # one live run per project
-                    if (get_project(cg, slug) or proj)["status"] == "paused":
-                        return None  # paused since this runner made its list
-                    if album_hold(cg, slug, eff_stage, for_order=for_order):
-                        rkind = "local"  # run_project_ci records what it waits for
+                    overrides_pause = get_ci_pause_state(cg)["paused_at"] if ignore_pause else ""
+                    if stop_reason(cg, slug, overrides_pause=overrides_pause, cno_sha=usable_cno_sha(cno_info)) \
+                            or album_hold(cg, slug, eff_stage, for_order=for_order):
+                        rkind = "local"  # run_project_ci records why nothing runs
             if rkind == "ops" and not dry_run:
                 c_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=eff_ops_slugs, ops_cloud_repos=detected_repos) or slug
                 # A visible running row keeps the tick from starting the same project again while ops works.
@@ -7106,6 +7138,7 @@ def run_ci_parallel(
                         "uid": live_uid, "project_slug": slug, "stage": eff_stage, "trigger": trigger,
                         "cno_sha": str(runner.get("cno_sha") or ""), "cno_build": str(runner.get("cno_build") or ""),
                         "runner_host": rid, "driver": run_driver(local_host), "started_at": now_utc(),
+                        "overrides_pause": overrides_pause,
                     }) is not None:
                         return None
 
@@ -7128,9 +7161,13 @@ def run_ci_parallel(
                             )
                         )
                 finally:
+                    # A run that was stopped keeps its row: it holds the cloud job until the cancel succeeds.
                     with contextlib.closing(conn_factory()) as cl:
-                        cl.execute("DELETE FROM ci_runs WHERE uid = ?", (live_uid,))
+                        cl.execute("DELETE FROM ci_runs WHERE uid = ? AND status != 'aborted'", (live_uid,))
                         cl.commit()
+                        ended = cl.execute("SELECT * FROM ci_runs WHERE uid = ?", (live_uid,)).fetchone()
+                if ended is not None:
+                    return _decode_run_row(ended)
                 if ext:
                     with contextlib.closing(conn_factory()) as cw:
                         rec = _record_external_ci_result(
@@ -7145,7 +7182,7 @@ def run_ci_parallel(
                 ext = (
                     peer_exec_fn(rid, slug, eff_stage, skip_mix=skip_mix)
                     if peer_exec_fn is not None
-                    else _run_project_on_peer(rid, slug, eff_stage, skip_mix=skip_mix)
+                    else _run_project_on_peer(rid, slug, eff_stage, skip_mix=skip_mix, ignore_pause=ignore_pause)
                 )
                 if ext:
                     with contextlib.closing(conn_factory()) as cw:
@@ -7173,6 +7210,7 @@ def run_ci_parallel(
                     share_fn=share_fn,
                     order_fn=order_fn,
                     for_order=for_order,
+                    ignore_pause=ignore_pause,
                 )
 
     if max_workers <= 1 or len(assignments) <= 1:

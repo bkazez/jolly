@@ -6979,7 +6979,7 @@ def test_same_recording(tmp):
                 db, now_dt=datetime.now(timezone.utc), active_work={}, cno_info={}, continuo_dir=Path(tmp) / "none",
                 disk_free_gb_override=500.0, ci_procs=[], code_paths=[], act=act, auto_resume_fn=lambda: {},
                 spawn_fix_worker_fn=lambda spec: posts.append(("SPAWNED", str(spec))) or {"spawned": True},
-                post_alert_fn=lambda t, b: posts.append((t, b)) or len(posts), state_dir=Path(tmp),
+                post_alert_fn=lambda t, b: posts.append((t, b)) or len(posts),
             )
             return [f for f in res["findings"] if f["code"] == "same_recording"]
 
@@ -13853,7 +13853,7 @@ def test_zero_sec_dead_jobs_363(tmp):
         check("maybe_trigger_ci_rerun skips while unconditionally paused",
               r_paused["triggered"] is False and r_paused["reason"] == "ci_paused" and not spawned,
               json.dumps(r_paused))
-        t_paused = mci.run_ci_tick(c_ci, dry_run=True, state_dir=st_dir, continuo_dir=Path(tmp) / "no-cno")
+        t_paused = mci.run_ci_tick(c_ci, dry_run=True, continuo_dir=Path(tmp) / "no-cno")
         check("run_ci_tick skips while paused", t_paused == [], json.dumps(t_paused))
 
         # Resume via CLI -> triggers cleanly
@@ -13870,12 +13870,12 @@ def test_zero_sec_dead_jobs_363(tmp):
         r_same_pin = mci.maybe_trigger_ci_rerun(c_ci, state_dir=st_dir, cno_info=info_b, min_interval_sec=0, spawn_fn=spawned.append)
         check("maybe_trigger_ci_rerun stays paused while cno SHA matches pinned SHA",
               r_same_pin["triggered"] is False and r_same_pin["reason"] == "ci_paused" and len(spawned) == 1
-              and mci.get_ci_pause_state(st_dir)["paused"] is True,
+              and mci.get_ci_pause_state(c_ci)["paused"] is True,
               json.dumps(r_same_pin))
         r_new_sha = mci.maybe_trigger_ci_rerun(c_ci, state_dir=st_dir, cno_info=info_c, min_interval_sec=0, spawn_fn=spawned.append)
-        check("maybe_trigger_ci_rerun auto-resumes and clears pause file when new cno SHA arrives",
+        check("maybe_trigger_ci_rerun auto-resumes and clears the pause when new cno SHA arrives",
               r_new_sha["triggered"] is True and r_new_sha.get("auto_resumed") is True and len(spawned) == 2
-              and mci.get_ci_pause_state(st_dir)["paused"] is False,
+              and mci.get_ci_pause_state(c_ci)["paused"] is False,
               json.dumps(r_new_sha))
 
         # Watchdog respects Mix CI pause guard (trigger_ci_run)
@@ -13889,11 +13889,11 @@ def test_zero_sec_dead_jobs_363(tmp):
         }
         wd_triggers: list[int] = []
         wd_spawns: list[dict] = []
-        mci.pause_ci(st_dir, reason="hold for #240", until_new_cno=True, pinned_cno_sha=sha_c)
+        mci.pause_ci(c_ci, reason="hold for #240", until_new_cno=True, pinned_cno_sha=sha_c)
         wd_paused = bmod.watchdog.run_watchdog(
             c_ci, local_host="homebase", active_work=wd_aw, cno_info=info_c,
             ci_procs=[], code_paths=[], disk_free_gb_override=200.0,
-            act=True, record=False, state_dir=st_dir,
+            act=True, record=False,
             post_alert_fn=lambda t, b: 901,
             trigger_ci_run_fn=lambda: (wd_triggers.append(1) or {"spawned": True}),
             spawn_fix_worker_fn=lambda sp: (wd_spawns.append(sp), {"spawned": True, "host": "homebase", "error": ""})[1],
@@ -13913,7 +13913,7 @@ def test_zero_sec_dead_jobs_363(tmp):
         wd_paused_simq = bmod.watchdog.run_watchdog(
             c_ci, local_host="homebase", active_work=wd_aw_simq, cno_info=info_c,
             ci_procs=[], code_paths=[], disk_free_gb_override=200.0,
-            act=True, record=False, state_dir=st_dir,
+            act=True, record=False,
             post_alert_fn=lambda t, b: 902,
             trigger_ci_run_fn=lambda: (wd_triggers.append(1) or {"spawned": True}),
             spawn_fix_worker_fn=lambda sp: {"spawned": True, "host": "homebase", "error": ""},
@@ -13928,11 +13928,11 @@ def test_zero_sec_dead_jobs_363(tmp):
               and not wd_triggers,
               json.dumps({"findings": _idle_simq_f, "triggers": wd_triggers}))
 
-        mci.resume_ci(st_dir)
+        mci.resume_ci(c_ci)
         wd_resumed = bmod.watchdog.run_watchdog(
             c_ci, local_host="homebase", active_work=wd_aw, cno_info=info_c,
             ci_procs=[], code_paths=[], disk_free_gb_override=200.0,
-            act=True, record=False, state_dir=st_dir,
+            act=True, record=False,
             post_alert_fn=lambda t, b: 903,
             trigger_ci_run_fn=lambda: (wd_triggers.append(1) or {"spawned": True}),
             spawn_fix_worker_fn=lambda sp: (wd_spawns.append(sp), {"spawned": True, "host": "homebase", "error": ""})[1],

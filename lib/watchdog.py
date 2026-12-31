@@ -223,6 +223,9 @@ def _extract_profile_info(raw: Any) -> tuple[float | None, dict[str, float]]:
     return wall_s, phases
 
 
+CI_PERF_CODES = ("ci_runtime_regression", "ci_budget_exceeded")
+
+
 def analyze_ci_performance(
     conn: sqlite3.Connection,
     *,
@@ -2101,10 +2104,10 @@ def plan_remediation_spawns(
     # 1. Combined Mix CI performance regression / budget exceeded -> single wd-fix-ci-perf
     ci_perf_findings = [
         f for f in findings
-        if f.get("code") in ("ci_runtime_regression", "ci_budget_exceeded")
+        if f.get("code") in CI_PERF_CODES
     ]
     if ci_perf_findings:
-        handled_codes.update({"ci_runtime_regression", "ci_budget_exceeded"})
+        handled_codes.update(CI_PERF_CODES)
         if any(f.get("severity") == "degraded" for f in ci_perf_findings):
             lines = [
                 "Watchdog auto-spawned fix worker for Mix CI Stage A performance degradation.",
@@ -2597,7 +2600,6 @@ def run_watchdog(
     overlord_relaunch_fn: Callable[[str, str, list[dict[str, Any]]], dict[str, Any]] | None = None,
     overlord_nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
     overlord_eta_nudge_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
-    state_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run all deterministic fleet & performance checks, persist snapshot, optionally remediate & alert."""
     ensure_watchdog_schema(conn)
@@ -2675,16 +2677,7 @@ def run_watchdog(
         or ""
     ).strip()
     target_sha = str(cno.get("installed_sha") or origin_sha or "").strip()
-    conn_db = _conn_db_path(conn)
-    if state_dir is not None:
-        ci_state_dir = Path(state_dir)
-    elif conn_db:
-        ci_state_dir = Path(conn_db).parent
-    elif os.environ.get("BOARD_DB"):
-        ci_state_dir = Path(os.environ["BOARD_DB"]).expanduser().parent
-    else:
-        ci_state_dir = Path.home() / ".local/state/board"
-    ci_pause_chk = mix_ci.check_ci_pause(ci_state_dir, current_cno_sha=target_sha, auto_clear=act)
+    ci_pause_chk = mix_ci.check_ci_pause(conn, current_cno_sha=target_sha, auto_clear=act)
     ci_paused = bool(ci_pause_chk.get("paused"))
 
     stale_ci_projects = [
@@ -3094,7 +3087,7 @@ def run_watchdog(
         # 4b. Deterministic fix-worker auto-spawning for unresolved degraded findings (#358)
         if findings:
             planned_spawns, skipped_spawns = plan_remediation_spawns(
-                findings,
+                [f for f in findings if not (ci_paused and f.get("code") in CI_PERF_CODES)],
                 conn=conn,
                 active_work=aw,
                 local_host=local_host,

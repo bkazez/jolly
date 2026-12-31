@@ -642,8 +642,8 @@ class StageCOnOps(unittest.TestCase):
         self.assertGreaterEqual(kw["timeout"], 180 * 60)
 
 
-class CloudJobEndsWithItsRun(unittest.TestCase):
-    """A cloud job never outlives the Mix CI run that started it (#393)."""
+class MixRunCase(unittest.TestCase):
+    """A board with one project and a fake cloud."""
     OPS = {"id": "ops-cno-worker", "kind": "ops", "ready": True, "slots": 1, "sha_matches": True}
     FAKE_CLOUD_RUN = """#!/bin/sh
 echo "$@" >> "$0.calls"
@@ -694,6 +694,38 @@ exit 0
         p.wait()
         return p.pid
 
+    def connect(self):
+        c = sqlite3.connect(self.tmp / "board.db", timeout=30)
+        c.row_factory = sqlite3.Row
+        return c
+
+    def run_on_ops(self, fake_ops, schedulers=1, **kw):
+        with mock.patch.object(mix_ci, "select_ci_runners", return_value={"local_busy": True, "runners": [self.OPS]}), \
+                mock.patch.object(mix_ci, "_run_project_on_ops", fake_ops):
+            ts = [threading.Thread(target=mix_ci.run_ci_parallel, args=(self.connect, ["x"]), kwargs={
+                "stage": "a", "use_simq": False, "cache_root": self.tmp, "ops_cloud_slugs": {"x"}, "local_host": "homebase", **kw,
+            }) for _ in range(schedulers)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+
+    def hourly(self, jobs, ps=()):
+        import watchdog
+        posts, spawned = [], []
+        with mock.patch.object(mix_ci, "_list_local_processes", lambda: [(1, 1, a) for a in ps]), \
+                mock.patch.dict(os.environ, {"BOARD_NO_OS_SCAN": "0"}):
+            res = watchdog.run_watchdog(
+                self.conn, active_work={"ops_worker": {"jobs": {"running": jobs, "queued": []}}}, cno_info={},
+                continuo_dir=self.tmp / "none", disk_free_gb_override=500.0, ci_procs=[], code_paths=[], act=True,
+                auto_resume_fn=lambda: {}, spawn_fix_worker_fn=lambda sp: spawned.append(sp) or {"spawned": True},
+                post_alert_fn=lambda t, b: posts.append(b) or 1)
+        self.assertEqual(spawned, [])
+        return [j["id"] for f in res["findings"] if f["code"] == "unowned_cloud_job" for j in f["details"]["jobs"]], posts[0]
+
+
+class CloudJobEndsWithItsRun(MixRunCase):
+    """A cloud job never outlives the Mix CI run that started it (#393)."""
     def test_a_wait_that_times_out_cancels_the_job(self):
         told = []
         with self.assertRaises(subprocess.TimeoutExpired):
@@ -733,22 +765,6 @@ exit 0
         self.row("theirs-ended", f"laptop:{self.dead_pid()}", "job_3", status="aborted")
         self.assertEqual((self.reap()["reaped"], self.cancels()), ([], []))
 
-    def connect(self):
-        c = sqlite3.connect(self.tmp / "board.db", timeout=30)
-        c.row_factory = sqlite3.Row
-        return c
-
-    def run_on_ops(self, fake_ops, schedulers=1):
-        with mock.patch.object(mix_ci, "select_ci_runners", return_value={"local_busy": True, "runners": [self.OPS]}), \
-                mock.patch.object(mix_ci, "_run_project_on_ops", fake_ops):
-            ts = [threading.Thread(target=mix_ci.run_ci_parallel, args=(self.connect, ["x"]), kwargs={
-                "stage": "a", "use_simq": False, "cache_root": self.tmp, "ops_cloud_slugs": {"x"}, "local_host": "homebase",
-            }) for _ in range(schedulers)]
-            for t in ts:
-                t.start()
-            for t in ts:
-                t.join()
-
     def test_the_live_row_holds_the_job_while_it_runs(self):
         seen = []
 
@@ -776,19 +792,6 @@ exit 0
             self.run_on_ops(fake_ops, schedulers=2)
         self.assertEqual(len(sent), 1)
 
-    def hourly(self, jobs, ps=()):
-        import watchdog
-        posts, spawned = [], []
-        with mock.patch.object(mix_ci, "_list_local_processes", lambda: [(1, 1, a) for a in ps]), \
-                mock.patch.dict(os.environ, {"BOARD_NO_OS_SCAN": "0"}):
-            res = watchdog.run_watchdog(
-                self.conn, active_work={"ops_worker": {"jobs": {"running": jobs, "queued": []}}}, cno_info={},
-                continuo_dir=self.tmp / "none", disk_free_gb_override=500.0, ci_procs=[], code_paths=[], act=True,
-                auto_resume_fn=lambda: {}, spawn_fix_worker_fn=lambda sp: spawned.append(sp) or {"spawned": True},
-                post_alert_fn=lambda t, b: posts.append(b) or 1, state_dir=self.tmp)
-        self.assertEqual(spawned, [])
-        return [j["id"] for f in res["findings"] if f["code"] == "unowned_cloud_job" for j in f["details"]["jobs"]], posts[0]
-
     def test_the_hourly_check_names_a_job_nobody_owns(self):
         self.row("mine", mix_ci.run_driver("homebase"), "job_1")
         jobs = [{"id": f"job_{n}", "project": p, "started_at": "2026-12-31T22:00:00Z"}
@@ -805,6 +808,156 @@ exit 0
         named, post = self.hourly([])
         self.assertEqual((self.get("r1")["status"], self.cancels()), ("aborted", ["job_1"]))
         self.assertIn("end_dead_mix_runs", post)
+
+
+class PauseHoldsEverywhere(MixRunCase):
+    """A Mix CI pause is one setting every computer shares; it refuses new mixes and ends the ones that run (#394)."""
+    FAKE_CNO = """#!/bin/sh
+[ "$1" = version ] || echo "$1" >> "$0.calls"
+[ "$1" = mix ] && exec "$0-long" "$@"
+echo '{"assertions": [], "passed": 1, "failed": 0}'
+"""
+
+    LONG = "for i in $(seq 300); do sleep 0.1; done"   # a shell killed during one long sleep leaves it holding the pipe
+
+    def setUp(self):
+        super().setUp()
+        poll = mock.patch.object(mix_ci, "RUN_STOP_POLL_S", 0.1)
+        poll.start()
+        self.addCleanup(poll.stop)
+
+    def pause(self, reason="Ben said stop"):
+        with contextlib.closing(self.connect()) as c:
+            return mix_ci.pause_ci(c, reason=reason)
+
+    def rows(self):
+        return [dict(r) for r in self.conn.execute("SELECT * FROM ci_runs ORDER BY rowid")]
+
+    def run_here(self, on_prepare=lambda: None, mix="exit 0", **kw):
+        """One local run with a fake cno; returns what cno was asked to do, and the run."""
+        cno = self.tmp / "cno"
+        cno.write_text(self.FAKE_CNO.replace('exec "$0-long" "$@"', f"{{ {mix}; }}"))
+        cno.chmod(0o755)
+
+        def prepare(proj, croot, uid):
+            on_prepare()
+            d = self.tmp / f"x@{uid}"
+            d.mkdir()
+            (d / "x.cno").touch()
+            return d / "x.cno", "sha", "media", ""
+        with mock.patch.object(mix_ci, "prepare_isolated_project", prepare), \
+                mock.patch.object(mix_ci.continuo_gate, "red_main", return_value=""):
+            res = mix_ci.run_project_ci(self.conn, "x", stage="b", use_simq=False, continuo_dir=self.tmp, host="homebase",
+                                        cache_root=self.tmp / "cache", cno_bin=str(cno), **kw)
+        calls = Path(f"{cno}.calls")
+        return calls.read_text().split() if calls.exists() else [], res
+
+    def test_a_run_by_name_is_refused_and_says_why_once(self):
+        self.pause()
+        for _ in range(2):
+            calls, res = self.run_here()
+            self.assertEqual((calls, res["status"], res["summary"]), ([], "skipped", "Mix CI is paused: Ben said stop"))
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_a_person_may_override_the_pause(self):
+        self.pause()
+        calls, res = self.run_here(ignore_pause=True, mix="sleep 0.5")
+        self.assertEqual((calls, res["status"]), (["mix", "check"], "pass"))
+
+    def test_a_pause_ends_a_mix_running_here_without_a_fixer(self):
+        fixers = []
+        t0 = time.monotonic()
+        threading.Timer(1.0, self.pause).start()
+        calls, res = self.run_here(mix=self.LONG, auto_fix=True, order_fn=lambda **kw: fixers.append(kw) or {"id": 1})
+        self.assertEqual((calls, res["status"], res["summary"], fixers), (["mix"], "aborted", "stopped, Mix CI is paused: Ben said stop", []))
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertNotEqual(mix_ci.get_project(self.conn, "x")["last_status"], "running")
+
+    def test_a_later_pause_ends_an_overriding_run(self):
+        with mock.patch.object(mix_ci, "now_utc", return_value="2026-01-01T00:00:00Z"):
+            self.pause("first")
+        threading.Timer(1.0, self.pause, ("second",)).start()
+        _, res = self.run_here(mix=self.LONG, ignore_pause=True)
+        self.assertEqual(res["summary"], "stopped, Mix CI is paused: second")
+
+    def test_a_pause_that_lands_before_the_mix_starts_nothing(self):
+        def pause_and_wait():
+            self.pause()
+            time.sleep(1)
+        calls, res = self.run_here(on_prepare=pause_and_wait)
+        self.assertEqual((calls, res["status"]), ([], "aborted"))
+
+    def test_nothing_is_sent_to_the_cloud_while_paused(self):
+        self.pause()
+        sent = []
+        self.run_on_ops(lambda *a, **kw: sent.append(1))
+        self.assertEqual((sent, [r["status"] for r in self.rows()]), ([], ["skipped"]))
+        with mock.patch.object(mix_ci, "run_project_ci") as here:
+            self.run_on_ops(lambda *a, **kw: sent.append(1) or {"chk_data": {"passed": 1, "failed": 0, "assertions": []}}, ignore_pause=True)
+        self.assertEqual((sent, here.called), ([1], False))
+
+    def test_a_cloud_mix_is_cancelled_and_not_started_again_here(self):
+        def fake_ops(*a, on_job, **kw):
+            self.pause()
+            time.sleep(1)
+            on_job("job_1")   # the pause came while its files were still being sent
+            deadline = time.monotonic() + 10
+            while not self.cancels() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.5)
+            return None
+        with mock.patch.object(mix_ci, "run_project_ci") as here:
+            self.run_on_ops(fake_ops)
+        self.assertEqual((self.cancels(), here.called), (["job_1"], False))
+        self.assertEqual([(r["status"], r["cloud_job_id"]) for r in self.rows()], [("aborted", "")])
+
+    def test_the_reaper_ends_runs_whose_driver_has_older_code_but_not_another_computers(self):
+        self.row("mine", mix_ci.run_driver("homebase"), "job_1")
+        self.row("theirs", f"laptop:{os.getpid()}", "job_2")
+        self.pause()
+        self.assertEqual((self.reap()["reaped"], self.cancels()), (["mine"], ["job_1"]))
+
+    def test_no_fixer_is_sent_while_paused(self):
+        with mock.patch.object(mix_ci, "build_ci_clusters", side_effect=AssertionError("looked for work")):
+            with self.assertRaises(AssertionError):   # control: not paused, it looks
+                mix_ci.sweep_ci_fixes(self.conn)
+            self.pause()
+            self.assertEqual(mix_ci.sweep_ci_fixes(self.conn)["dispatched"], [])
+
+    def test_the_hourly_check_sends_no_speed_fixer_while_paused(self):
+        import watchdog
+        slow = [{"code": "ci_budget_exceeded", "severity": "degraded", "summary": "slow", "details": {}}]
+        planned, measured = [], watchdog.analyze_ci_performance(self.conn, now_dt=watchdog.datetime.now(watchdog.timezone.utc))[0]
+        for _ in range(2):
+            with mock.patch.object(watchdog, "analyze_ci_performance", return_value=(measured, list(slow))), \
+                    mock.patch.object(watchdog, "plan_remediation_spawns", side_effect=lambda f, **kw: planned.append([x["code"] for x in f]) or ([], [])):
+                self.hourly([])
+            self.pause()
+        self.assertEqual([("ci_budget_exceeded" in p) for p in planned], [True, False])
+
+    def test_a_pause_and_a_resume_reach_the_other_computer(self):
+        loader = importlib.machinery.SourceFileLoader("board_pause", str(ROOT / "bin/board"))
+        board = importlib.util.module_from_spec(importlib.util.spec_from_loader("board_pause", loader))
+        loader.exec_module(board)
+
+        def computer(name):
+            c = sqlite3.connect(self.tmp / f"{name}.db")
+            c.row_factory = sqlite3.Row
+            c.executescript(board_db.SCHEMA_SQL)
+            board_db.migrate_schema(c, lambda: name)
+            self.addCleanup(c.close)
+            return c
+
+        def sync(src, dst, db):
+            with mock.patch.object(board, "db_path", return_value=self.tmp / f"{db}.db"):
+                board.import_jsonl(dst, board.export_jsonl(src))
+        ops, home = computer("ops"), computer("home")
+        mix_ci.pause_ci(home, reason="stop")
+        sync(home, ops, "ops")
+        self.assertEqual(mix_ci.stop_reason(ops, "x"), "Mix CI is paused: stop")
+        mix_ci.resume_ci(ops)
+        sync(ops, home, "home")
+        self.assertEqual(mix_ci.stop_reason(home, "x"), "")
 
 
 class DeliveryGates(unittest.TestCase):

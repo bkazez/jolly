@@ -4885,7 +4885,7 @@ def _build_ci_state(
         local_host=local_host(),
         reconcile_remotes=include_live,
     )
-    st["pause"] = mix_ci.get_ci_pause_state(state_dir())
+    st["pause"] = mix_ci.get_ci_pause_state(conn)
     return st
 
 
@@ -5092,7 +5092,6 @@ def cmd_watchdog(args) -> int:
             auto_resume_fn=(lambda: run_network_auto_resume(conn, trigger_sync=False)) if getattr(args, "act", False) else None,
             overlord_nudge_fn=_nudge_overlord,
             overlord_eta_nudge_fn=_nudge_overlord_eta,
-            state_dir=state_dir(),
         )
         if res.get("alert_post_id"):
             refresh_html_snapshot(conn)
@@ -5502,23 +5501,28 @@ def cmd_ci(args) -> int:
 
         if action == "pause":
             res = mix_ci.pause_ci(
-                state_dir(),
+                conn,
                 reason=str(getattr(args, "reason", "") or ""),
                 until_new_cno=bool(getattr(args, "until_new_cno", False)),
                 pinned_cno_sha=str(getattr(args, "cno_sha", "") or ""),
             )
+            res["stopped"] = mix_ci.reap_orphan_running_runs(conn, local_host=local_host())["reaped"]
             refresh_html_snapshot(conn)
+            trigger_bg_sync()
             if args.json:
                 print(json.dumps({"ok": True, **res}))
             else:
                 until_bit = f" until new cno (pinned {(res.get('pinned_cno_sha') or '?')[:7]})" if res.get("until_new_cno") else ""
                 why_bit = f": {res['reason']}" if res.get("reason") else ""
-                print(f"Mix CI paused{until_bit}{why_bit}")
+                print(f"Mix CI paused on every computer{until_bit}{why_bit}")
+                for uid in res["stopped"]:
+                    print(f"  stopped {uid}")
             return 0
 
         if action == "resume":
-            res = mix_ci.resume_ci(state_dir())
+            res = mix_ci.resume_ci(conn)
             refresh_html_snapshot(conn)
+            trigger_bg_sync()
             if args.json:
                 print(json.dumps({"ok": True, **res}))
             else:
@@ -5541,7 +5545,6 @@ def cmd_ci(args) -> int:
                 parallel=not bool(getattr(args, "serial", False)),
                 code_fingerprint=initial_fp,
                 reload_signal=reload_sig,
-                state_dir=state_dir(),
                 ignore_pause=bool(getattr(args, "force", False)),
             )
             if reload_sig and _maybe_reexec_ci(conn):
@@ -5682,7 +5685,6 @@ def cmd_ci(args) -> int:
                     parallel=use_parallel,
                     code_fingerprint=initial_fp,
                     reload_signal=reload_sig,
-                    state_dir=state_dir(),
                     ignore_pause=bool(getattr(args, "force", False)),
                 )
             else:
@@ -5715,6 +5717,7 @@ def cmd_ci(args) -> int:
                         order_fn=lambda **kw: _ci_create_order(conn, **kw),
                         code_fingerprint=initial_fp,
                         for_order=args.for_order,
+                        ignore_pause=bool(args.force),
                         reload_signal=reload_sig,
                     )
                 else:
@@ -5732,6 +5735,7 @@ def cmd_ci(args) -> int:
                             share_fn=lambda folder, **kw: _ci_share_ab(conn, folder, **kw),
                             order_fn=lambda **kw: _ci_create_order(conn, **kw),
                             for_order=args.for_order,
+                            ignore_pause=bool(args.force),
                         )
                         runs.append(r)
             if reload_sig and _maybe_reexec_ci(conn):
@@ -16500,7 +16504,7 @@ def cmd_serve(args) -> int:
                         raise ValueError("slug required")
                     if sync_exec:
                         run_obj = mix_ci.run_project_ci(
-                            conn, slug, stage=stage, trigger="web", dry_run=dry_run,
+                            conn, slug, stage=stage, trigger="web", dry_run=dry_run, ignore_pause=True,
                             skip_mix=skip_mix, use_simq=not dry_run, host=local_host(),
                             share_fn=lambda folder, **kw: _ci_share_ab(conn, folder, **kw),
                             order_fn=lambda **kw: _ci_create_order(conn, **kw),
@@ -16514,7 +16518,7 @@ def cmd_serve(args) -> int:
                         def _bg_ci_run(s=slug, st=stage, sm=skip_mix):
                             with contextlib.closing(connect()) as c2:
                                 mix_ci.run_project_ci(
-                                    c2, s, stage=st, trigger="web", skip_mix=sm, use_simq=True, host=local_host(),
+                                    c2, s, stage=st, trigger="web", ignore_pause=True, skip_mix=sm, use_simq=True, host=local_host(),
                                     share_fn=lambda folder, **kw: _ci_share_ab(c2, folder, **kw),
                                     order_fn=lambda **kw: _ci_create_order(c2, **kw),
                                 )
@@ -16535,7 +16539,6 @@ def cmd_serve(args) -> int:
                             conn_factory=connect,
                             ops_worker=aw.get("ops_worker"),
                             hosts=aw.get("hosts"),
-                            state_dir=state_dir(),
                             ignore_pause=force_tick,
                         )
                         if bool(data.get("auto_fix")) and not dry_run:
@@ -16554,7 +16557,6 @@ def cmd_serve(args) -> int:
                                     conn_factory=connect,
                                     ops_worker=aw2.get("ops_worker"),
                                     hosts=aw2.get("hosts"),
-                                    state_dir=state_dir(),
                                     ignore_pause=ft,
                                 )
                                 if bool(data.get("auto_fix")):
@@ -17284,7 +17286,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci_rn.add_argument("--no-simq", action="store_true")
     ci_rn.add_argument("--serial", action="store_true", help="disable multi-host parallel execution")
     ci_rn.add_argument("--auto-fix", action="store_true")
-    ci_rn.add_argument("--force", action="store_true", help="bypass Mix CI pause guard")
+    ci_rn.add_argument("--force", action="store_true", help="run although Mix CI is paused; a later pause stops this run too")
     ci_rn.add_argument("--json", action="store_true")
     ci_dl = cisub.add_parser("deliver", help="deliver green Stage c build to continuo.fm")
     ci_dl.add_argument("slug")
@@ -17352,7 +17354,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci_tk = cisub.add_parser("tick", help="incremental tick against continuo origin/main")
     ci_tk.add_argument("--dry-run", action="store_true")
     ci_tk.add_argument("--auto-fix", action="store_true")
-    ci_tk.add_argument("--force", action="store_true", help="bypass Mix CI pause guard")
+    ci_tk.add_argument("--force", action="store_true", help="run although Mix CI is paused; a later pause stops this run too")
     ci_ss = cisub.add_parser("sync-sentinels", aliases=["discover-sentinels"], help="discover & backfill per-mix sentinels and computed stems across Mix CI projects")
     ci_ss.add_argument("--project", default="", help="limit to a single Mix CI project slug")
     ci_ss.add_argument("--no-render", action="store_true", help="discover metadata only without rendering missing sentinel WAVs")
