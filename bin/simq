@@ -13,8 +13,9 @@
       --calm              a recording: runs alone, once half the CPU is idle over a minute; exit 76 if it
                           never is within --calm-minutes MIN (60)
       --ops-slug SLUG --no-auto-offload   where a cno job may run instead
-  simq hold PID [--label TEXT]        wait for room and keep it until process PID exits (a CI job's runner);
-                                      a `simq run` under PID runs inside it
+  simq hold PID [OPTIONS]             wait for room and keep it until process PID exits (a CI job's runner), with the
+                                      --label, --priority, --heavy, --class, --cores and --ram of `run`; a `simq run`
+                                      under PID runs inside it at once, its thread counts within the room held
   simq ls [--json]                    what runs, what waits and why
   simq status [--json]                how much of the machine is in use
   simq log ID [--tail N | --all]      a job's output
@@ -76,7 +77,7 @@ CLASSES = {"heavy": HEAVY, "mix": HEAVY, "build": HEAVY, "light": LIGHT}
 SIGNATURES = {"cno:mix": HEAVY, "cno:render": RENDER, "cno:check": LIGHT, "bin/build": HEAVY, "cmake": HEAVY, "pytest": HEAVY}
 WRAPPERS = ("bash", "sh", "zsh", "env", "nice", "python", "python3", "time", "sleep")   # say nothing of what they run
 THREAD_ENV = ("CNO_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
-              "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS", "CMAKE_BUILD_PARALLEL_LEVEL", "NINJA_JOBS")
+              "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS", "CMAKE_BUILD_PARALLEL_LEVEL", "NINJA_JOBS", "CARGO_BUILD_JOBS")
 # Holds the command back until its process group is on disk: a simq killed in between would leave a command nobody knows.
 SHIM = """
 import os, signal, sys
@@ -365,8 +366,8 @@ OPTIONS = {   # flag: (name, how to read its value, what it is) or (name, the va
     "--heavy": ("kind", "heavy"), "--calm": ("calm", CALM_MINUTES), "--no-auto-offload": ("no_auto_offload", True)}
 
 
-def parse(argv):
-    """(options, command)"""
+def parse(argv, verb="run"):
+    """(options, what follows them)"""
     opts = {"label": None, "timeout": 30.0, "priority": "normal", "due": "", "cores": None, "ram": None, "max_ram": None,
             "class": None, "kind": "sim", "calm": None, "ops_slug": "", "no_auto_offload": False}
     argv = list(argv)
@@ -378,7 +379,7 @@ def parse(argv):
             print(__doc__)
             sys.exit(0)
         if flag not in OPTIONS:
-            sys.exit(f"simq run: no option {flag}; see simq --help")
+            sys.exit(f"simq {verb}: no option {flag}; see simq --help")
         name, *how = OPTIONS[flag]
         if len(how) == 1:
             opts[name] = opts[name] or how[0] if name == "calm" else how[0]
@@ -386,14 +387,14 @@ def parse(argv):
         try:
             opts[name] = how[0](argv.pop(0))
         except (ValueError, IndexError):
-            sys.exit(f"simq run: {flag} is {how[1]}")
-    if not argv:
-        sys.exit("simq run: no command; usage: simq run [--label TEXT] [--heavy] -- CMD ARGS...")
+            sys.exit(f"simq {verb}: {flag} is {how[1]}")
     return opts, argv
 
 
 def run(args):
     opts, argv = parse(args)
+    if not argv:
+        sys.exit("simq run: no command; usage: simq run [--label TEXT] [--heavy] -- CMD ARGS...")
     if not shutil.which(argv[0]):
         say(f"{argv[0]}: no such command")
         sys.exit(127)
@@ -402,9 +403,11 @@ def run(args):
         sys.exit(refused)
     table = machine.processes() or {}
     above = set(machine.ancestors(os.getpid(), table))
-    if os.environ.get("SIMQ") == "off" or os.environ.get("SIMQ_JOB") \
-            or any(j.get("held") and j["state"] == "running" and j["pid"] in above for j in store.read_jobs()):
+    if os.environ.get("SIMQ") == "off" or os.environ.get("SIMQ_JOB"):
         os.execvp(argv[0], argv)
+    if inside := next((j for j in store.read_jobs() if j.get("held") and j["state"] == "running" and j["pid"] in above), None):
+        # Never queued for more than the slot holds: two slots each waiting for more would wait for each other for ever.
+        os.execvpe(argv[0], argv, job_env(inside))
     if opts["kind"] == "sim" and machine.read()["on_battery"]:
         sys.exit("simq: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\n"
                  "Push your branch and run it on homebase: ssh homebase '~/bin/simq run -- bash -c \"cd DIR && CMD\"'")
@@ -440,7 +443,10 @@ def run(args):
 def hold(args):
     """The caller goes on once there is room; a process of its own keeps it until PID exits."""
     if not args or not args[0].isdigit():
-        sys.exit("simq hold: which process? usage: simq hold PID [--label TEXT]")
+        sys.exit("simq hold: which process? usage: simq hold PID [--label TEXT] [--heavy]")
+    opts, extra = parse(args[1:], "hold")
+    if extra:
+        sys.exit(f"simq hold: what is {extra[0]}? see simq --help")
     pid = int(args[0])
     start = machine.started(pid)
     if not start:
@@ -451,8 +457,8 @@ def hold(args):
         sys.exit(0 if os.read(told, 1) else REMOVED)
     os.close(told)
     os.setsid()
-    job = {"pid": pid, "holder": os.getpid(), "held": True, "priority": "normal", "session": "", "cwd": None,
-           "label": args[2] if args[1:2] == ["--label"] and args[2:] else f"pid {pid}", "req_cores": LIGHT[0], "req_ram_gb": LIGHT[1]}
+    job = {"pid": pid, "holder": os.getpid(), "held": True, "priority": opts["priority"], "kind": opts["kind"], "session": "", "cwd": None,
+           "label": opts["label"] or f"pid {pid}", **reservation(["hold"], opts)}
     lock = publish(job)
     if not wait_for_room(job, still_wanted=lambda: not machine.gone(pid, start)):
         os._exit(0)

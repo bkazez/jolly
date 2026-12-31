@@ -223,7 +223,7 @@ def preflight_cno_and_offload(argv, *, kind, cwd, ops_slug="", no_auto_offload=F
 
     # 2. Always verify homebase runs the latest cno before starting a local audio job (#5758)
     try:
-        res = subprocess.run([sys.executable, ar_bin, "ensure-cno", "--target", "homebase", "--json"], capture_output=True, text=True, timeout=920)
+        res = subprocess.run([sys.executable, ar_bin, "ensure-cno", "--target", "homebase", "--json"], capture_output=True, text=True)   # an install waits in line; simq limits it once it runs
         if res.returncode != 0:
             detail = ""
             try:

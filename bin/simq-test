@@ -525,6 +525,39 @@ def case_hold(q):
     check("a run under it uses that room", "nested" in q.end(ci)[1])
     check("the room is free once its process ends", q.end(after)[0] == 0)
 
+    # Two heavy slots do not fit: the second waits, and what runs under the first gets its 4 cores and no more.
+    q.tool("caps", "echo jobs=$CMAKE_BUILD_PARALLEL_LEVEL cargo=$CARGO_BUILD_JOBS in=$SIMQ_JOB")
+    q.tool("nested", f"exec {simq} run --heavy -- caps")
+    slot = lambda name, go: q.spawn(["bash", "-c", f"{simq} hold $$ --heavy --label {name} && touch {q.root}/{name} && "
+                                     f"{simq} run --cores 6 -- nested; {go}"])
+    one = slot("one", f"until [ -e {q.root}/go2 ]; do sleep 0.2; done")
+    check("a heavy slot is held", until((q.root / "one").exists))
+    held = [j for i in q.ids() if (j := q.read(f"jobs/{i}.json")).get("held")]
+    check("it holds a heavy job's cores and memory", [(j["req_cores"], j["req_ram_gb"]) for j in held] == [(4, 4)], held)
+    two = slot("two", "true")
+    check("a second waits for room", until(lambda: any("cores" in w for w in q.read("line.json").get("why", {}).values()))
+          and not (q.root / "two").exists())
+    (q.root / "go2").touch()
+    for name, p in (("first", one), ("second", two)):
+        code, out = q.end(p)
+        check(f"runs nested under the {name} end, within its cores", code == 0 and "jobs=4 cargo=4 in=" in out
+              and not out.rstrip().endswith("in="), out)
+
+
+def case_urgent(q):
+    """Urgent is a place in line, never room."""
+    first = q.run("--cores", "2", "--ram", "4", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
+    q.is_running(first)
+    normal = q.run("--heavy", sh="exit 0")
+    urgent = q.run("--heavy", "--priority", "urgent", sh="exit 0")
+    check("an urgent job waits for cores like any other", "cores" in q.why(urgent), q.why(urgent))
+    check("at the front of the line", until(lambda: q.read("line.json").get("order") == [urgent.id, normal.id]))
+    memory = q.run("--cores", "1", "--ram", "12", "--priority", "urgent", sh="exit 0")
+    check("and for memory", "memory" in q.why(memory), q.why(memory))
+    check("while what runs goes on", first.poll() is None)
+    (q.root / "go").touch()
+    check("they run once there is room", [q.end(p)[0] for p in (first, urgent, normal, memory)] == [0] * 4)
+
 
 def case_replaced(q):
     copy = q.root / "copy"
