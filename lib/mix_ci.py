@@ -3836,8 +3836,14 @@ def _build_owner_dict(
     raw_worker = str(order.get("worker") or "").strip()
     wshort = raw_worker[2:] if raw_worker.startswith("w-") else raw_worker
     live_w = workers_by_name.get(wshort) or workers_by_name.get(raw_worker)
-    status = str(order.get("status") or "open")
+    status = str(order.get("effective_status") or order.get("status") or "open")
     parked = bool(live_w.get("parked") or live_w.get("state") == "parked") if live_w else bool(order.get("worker_parked"))
+    waiting = bool(
+        status == "waiting"
+        or order.get("waiting")
+        or (live_w and (live_w.get("waiting") or live_w.get("state") == "waiting"))
+    )
+    waiting_reason = str(order.get("waiting_reason") or (live_w or {}).get("waiting_reason") or "").strip()
     step = ""
     if live_w:
         step = str(live_w.get("last_line") or "").strip()[:120]
@@ -3853,6 +3859,8 @@ def _build_owner_dict(
         "host": str((live_w or {}).get("host") or order.get("host") or ""),
         "status": status,
         "parked": parked,
+        "waiting": waiting,
+        "waiting_reason": waiting_reason,
         "kind": kind,
         "summary": str(order.get("title") or "")[:120],
         "step": step,
@@ -3865,8 +3873,8 @@ def _load_open_orders_from_conn(conn: sqlite3.Connection) -> list[dict[str, Any]
     try:
         rows = conn.execute(
             """SELECT * FROM orders
-               WHERE status IN ('open', 'running', 'blocked')
-               ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, id DESC"""
+               WHERE status IN ('open', 'running', 'waiting', 'blocked')
+               ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'waiting' THEN 1 WHEN 'open' THEN 2 ELSE 3 END, id DESC"""
         ).fetchall()
         return [dict(r) for r in rows]
     except sqlite3.OperationalError:
@@ -3883,7 +3891,7 @@ def attach_ci_owners(
 ) -> None:
     """Attach live fix `owner` and `failure_group` onto each CI project dict in place."""
     open_orders = list(orders) if orders is not None else _load_open_orders_from_conn(conn)
-    active_orders = [o for o in open_orders if str(o.get("status") or "") in ("open", "running", "blocked")]
+    active_orders = [o for o in open_orders if str(o.get("status") or "") in ("open", "running", "waiting", "blocked")]
     orders_by_id = {int(o["id"]): o for o in active_orders if o.get("id") is not None}
 
     workers_by_name: dict[str, dict[str, Any]] = {}
@@ -3900,14 +3908,14 @@ def attach_ci_owners(
                 workers_by_name[sess[2:]] = w
 
     def _order_rank(o: dict[str, Any]) -> tuple[int, int, int]:
-        st = str(o.get("status") or "open")
+        st = str(o.get("effective_status") or o.get("status") or "open")
         raw_w = str(o.get("worker") or "").strip()
         wshort = raw_w[2:] if raw_w.startswith("w-") else raw_w
         lw = workers_by_name.get(wshort) or workers_by_name.get(raw_w)
-        is_active_w = bool(lw and not (lw.get("parked") or lw.get("state") == "parked"))
+        is_active_w = bool(lw and not (lw.get("parked") or lw.get("state") == "parked" or lw.get("waiting") or lw.get("state") == "waiting"))
         is_running = st == "running"
         return (
-            0 if is_active_w else (1 if is_running else (2 if st == "open" else 3)),
+            0 if is_active_w else (1 if is_running else (2 if st == "waiting" else (3 if st == "open" else 4))),
             0 if _is_ci_fixer_order(o) else 1,
             -int(o.get("id") or 0),
         )
@@ -4235,7 +4243,7 @@ def build_ci_clusters(
         conn, continuo_dir=continuo_dir, orders=orders, workers=workers, local_host=host,
     )
     open_orders = list(orders) if orders is not None else _load_open_orders_from_conn(conn)
-    active_orders = [o for o in open_orders if str(o.get("status") or "") in ("open", "running", "blocked")]
+    active_orders = [o for o in open_orders if str(o.get("status") or "") in ("open", "running", "waiting", "blocked")]
     active_fixers = [o for o in active_orders if _is_ci_fixer_order(o)]
     active_order_ids = {int(o["id"]) for o in active_orders if o.get("id") is not None}
 
@@ -5057,7 +5065,7 @@ def sweep_ci_fixes(
     active_order_ids = {
         int(o["id"])
         for o in open_orders
-        if str(o.get("status") or "") in ("open", "running", "blocked") and o.get("id") is not None
+        if str(o.get("status") or "") in ("open", "running", "waiting", "blocked") and o.get("id") is not None
     }
 
     # If a recently delivered upstream fix predates stale red runs, trigger wave re-run BEFORE dispatching more fixers.

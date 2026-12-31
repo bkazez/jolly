@@ -12005,6 +12005,196 @@ def test_mix_feedback_route(tmp):
         conn.close()
 
 
+def test_waiting_status_359(tmp):
+    """Order #359: first-class 'waiting' status across orders, workers (simq/queue/order), host summaries, watchdog, and UI."""
+    import importlib.machinery
+    import importlib.util
+    from datetime import datetime, timedelta, timezone
+    sys.path.insert(0, str(BOARD.parent.parent / "lib"))
+    import watchdog as wd
+
+    loader = importlib.machinery.SourceFileLoader("board_mod_359", str(BOARD))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    bmod = importlib.util.module_from_spec(spec)
+    loader.exec_module(bmod)
+
+    # 1. Pure classify_worker_state checks (bidirectional: waiting <-> active, plus parked/blocked/exited controls)
+    active_pane = [
+        "simq #5185 queued behind #5221",
+        "● [22:40:11] simq run --heavy -- cno mix ... running",
+        "? for shortcuts  auto · Gemini Neon · high · 1 task(s) · /tasks",
+    ]
+    plain_active_pane = [
+        "● [22:40:11] cno mix recital.cno running",
+        "? for shortcuts  auto · Gemini Neon · high · 1 task(s) · /tasks",
+    ]
+    parked_pane = [
+        "Finished check.",
+        "────────────────────",
+        ">",
+        "────────────────────",
+        "? for shortcuts",
+    ]
+    simq_wait = [{"id": 5185, "state": "waiting", "worker": "w-emma", "host": "homebase", "queue_pos": 1}]
+    simq_run = [{"id": 5185, "state": "running", "worker": "w-emma", "host": "homebase"}]
+    cls_sq_wait = bmod.classify_worker_state(plain_active_pane, order={"id": 150, "status": "running"}, simq_jobs=simq_wait, worker_session="w-emma", worker_host="homebase")
+    cls_sq_run = bmod.classify_worker_state(active_pane, order={"id": 150, "status": "running"}, simq_jobs=simq_run, worker_session="w-emma", worker_host="homebase")
+    cls_ord_wait = bmod.classify_worker_state(plain_active_pane, order={"id": 292, "status": "waiting", "note": "waiting on #251"})
+    cls_pane_bw = bmod.classify_worker_state(["● [06:00:00] board wait --orders running", "? for shortcuts · 1 task(s)"])
+    cls_pane_cloud = bmod.classify_worker_state(["audio-route: job #99 queued on ops-cno-worker", "● [06:00:00] audio-route mix running"])
+    cls_parked_ctrl = bmod.classify_worker_state(["simq #5185 waiting for slot", *parked_pane])
+    cls_blocked_ctrl = bmod.classify_worker_state(["Waiting on upstream build"], order={"status": "blocked"})
+    cls_exited_ctrl = bmod.classify_worker_state(plain_active_pane, exited=True)
+    check("classify_worker_state classifies simq/order/pane waits as 'waiting' and transitions cleanly back to 'active' without regressing parked/blocked/exited (#359)",
+          cls_sq_wait == ("waiting", "simq #5185 (waiting for slot)")
+          and cls_sq_run == ("active", "")
+          and cls_ord_wait == ("waiting", "waiting on #251")
+          and cls_pane_bw == ("waiting", "board wait")
+          and cls_pane_cloud == ("waiting", "cloud queue (waiting)")
+          and cls_parked_ctrl[0] == "parked"
+          and cls_blocked_ctrl == ("parked", "order blocked")
+          and cls_exited_ctrl[0] == "exited",
+          json.dumps({
+              "sq_wait": cls_sq_wait, "sq_run": cls_sq_run, "ord_wait": cls_ord_wait,
+              "pane_bw": cls_pane_bw, "pane_cloud": cls_pane_cloud,
+              "parked_ctrl": cls_parked_ctrl, "blocked_ctrl": cls_blocked_ctrl, "exited_ctrl": cls_exited_ctrl,
+          }))
+
+    # 2. CLI `board order wait`, sorting (running -> waiting -> open -> blocked), `board wait` transitions, and `assign` back to running
+    env = board_env(tmp)
+    simq_dir = Path(tmp) / "simq"
+    (simq_dir / "jobs").mkdir(parents=True, exist_ok=True)
+    env["SIMQ_DIR"] = str(simq_dir)
+    tmux_dir = Path(tmp) / "tmux"
+    tmux_dir.mkdir(parents=True, exist_ok=True)
+    env["TMUX_TMPDIR"] = str(tmux_dir)
+    env.pop("BOARD_NO_TMUX", None)
+
+    o_run = json.loads(run(env, "order", "add", "Active task", "--deliverable", "A", "--json").stdout)
+    o_wt = json.loads(run(env, "order", "add", "Waiting task", "--deliverable", "B", "--json").stdout)
+    o_open = json.loads(run(env, "order", "add", "Queued task", "--deliverable", "C", "--json").stdout)
+    o_blk = json.loads(run(env, "order", "add", "Blocked task", "--deliverable", "D", "--json").stdout)
+
+    wt_out = json.loads(run(env, "order", "wait", str(o_wt["id"]), "waiting on #251 hall", "--json").stdout)
+    run(env, "order", "block", str(o_blk["id"]), "needs decision")
+    run(env, "order", "assign", str(o_run["id"]), "alpha")
+    ls_json = json.loads(run(env, "order", "ls", "--json").stdout)
+    ls_txt = run(env, "order", "ls").stdout
+    # Note: reconcile_orders may reopen o_run since w-alpha tmux doesn't exist; test explicit DB status sort order via list_orders directly too
+    conn = sqlite3.connect(env["BOARD_DB"])
+    conn.row_factory = sqlite3.Row
+    conn.execute("UPDATE orders SET status='running', worker='w-alpha' WHERE id=?", (o_run["id"],))
+    conn.commit()
+    ordered_statuses = [o["status"] for o in bmod.list_orders(conn, reconcile=False)]
+    check("board order wait sets status=waiting + note, appears in board order ls, and sorts running -> waiting -> open -> blocked (#359)",
+          wt_out["status"] == "waiting" and wt_out["note"] == "waiting on #251 hall"
+          and any(o["id"] == o_wt["id"] and o["status"] == "waiting" and o["effective_status"] == "waiting" and o["waiting_reason"] == "waiting on #251 hall" for o in ls_json)
+          and f"#{o_wt['id']} [waiting: waiting on #251 hall]" in ls_txt
+          and ordered_statuses == ["running", "waiting", "open", "blocked"],
+          json.dumps({"wt_out": wt_out, "ordered_statuses": ordered_statuses, "ls_txt": ls_txt}))
+
+    # `board wait` emits clean running->waiting and waiting->running transitions
+    snap_before = bmod._orders_wait_snapshot(conn)
+    run(env, "order", "wait", str(o_run["id"]), "simq #999")
+    evs_to_wait, _ = bmod.poll_wait_events(conn, watch_orders=True, orders_snap=snap_before)
+    snap_mid = bmod._orders_wait_snapshot(conn)
+    run(env, "order", "assign", str(o_run["id"]), "alpha")
+    evs_to_run, _ = bmod.poll_wait_events(conn, watch_orders=True, orders_snap=snap_mid)
+    check("board wait emits clean running->waiting and waiting->running order events (#359)",
+          any(e["kind"] == "order" and e["id"] == o_run["id"] and e["prev_status"] == "running" and e["status"] == "waiting" for e in evs_to_wait)
+          and any(e["kind"] == "order" and e["id"] == o_run["id"] and e["prev_status"] == "waiting" and e["status"] == "running" for e in evs_to_run),
+          json.dumps({"to_wait": evs_to_wait, "to_run": evs_to_run}))
+
+    # 3. Watchdog stall exclusion (bidirectional: waiting excluded, stalled running/open flagged; waiting live worker also excluded)
+    old_iso = (datetime.now(timezone.utc) - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn.execute("UPDATE orders SET created_at=?, started_at=?, updated_at=?, eta_at='' WHERE id IN (?, ?, ?)",
+                 (old_iso, old_iso, old_iso, o_wt["id"], o_run["id"], o_open["id"]))
+    conn.commit()
+    now_dt = datetime.now(timezone.utc)
+    wd_m1, wd_f1 = wd.analyze_orders(conn, now_dt=now_dt, stall_hours=2.0)
+    stalled_ids_1 = {s["id"] for s in wd_m1["stalled"]}
+    # Now pass o_run's worker as live waiting -> o_run is also excluded from stalled!
+    wd_m2, _ = wd.analyze_orders(
+        conn, now_dt=now_dt, stall_hours=2.0,
+        workers=[{"name": "alpha", "session": "w-alpha", "state": "waiting", "waiting": True, "waiting_reason": "simq #5185 (waiting for slot)"}],
+    )
+    stalled_ids_2 = {s["id"] for s in wd_m2["stalled"]}
+    check("watchdog excludes DB 'waiting' orders and waiting-worker running orders from orders_stalled while flagging genuinely stalled orders (#359)",
+          o_wt["id"] not in stalled_ids_1
+          and o_run["id"] in stalled_ids_1 and o_open["id"] in stalled_ids_1
+          and o_run["id"] not in stalled_ids_2 and o_open["id"] in stalled_ids_2
+          and wd_m1["waiting_count"] == 1 and wd_m2["waiting_count"] == 2
+          and any(f["code"] == "orders_stalled" for f in wd_f1),
+          json.dumps({"m1": wd_m1, "m2": wd_m2}))
+    conn.close()
+
+    # 4. Live tmux worker + SIMQ_DIR end-to-end bidirectional waiting <-> active propagation to worker, order, and host summary
+    wdir = Path(tmp) / "emma-work"
+    wdir.mkdir(parents=True, exist_ok=True)
+    o_emma = json.loads(run(env, "order", "add", "Emma recital fixes", "--deliverable", "Clean recital", "--json").stdout)
+    spawn_env = {**env, "BOARD_WORKER_CMD": "sh -c 'echo READY; sleep 120'"}
+    try:
+        run(spawn_env, "worker", "spawn", "emma-wait", "--dir", str(wdir), "--order", str(o_emma["id"]))
+        time.sleep(0.3)
+        now_t = time.time()
+        job_file = simq_dir / "jobs" / "5185.json"
+        job_file.write_text(json.dumps({
+            "id": 5185, "pid": os.getpid(), "state": "waiting", "kind": "heavy", "priority": "high",
+            "worker": "w-emma-wait", "label": "laurens-emma-restamp", "cwd": str(wdir),
+            "enqueued": now_t - 60, "queue_pos": 1,
+        }))
+        w_ls_wait = json.loads(run(env, "worker", "ls", "--json").stdout)
+        w_ls_txt = run(env, "worker", "ls").stdout
+        w_ls_only_wait = json.loads(run(env, "worker", "ls", "--waiting", "--json").stdout)
+        w_ls_only_act = json.loads(run(env, "worker", "ls", "--active", "--json").stdout)
+        o_ls_wait = json.loads(run(env, "order", "ls", "--json").stdout)
+        o_ls_txt = run(env, "order", "ls").stdout
+        st_wait = json.loads(run(env, "status", "--json").stdout)
+
+        w_rec_wait = next((w for w in w_ls_wait if w["name"] == "emma-wait"), None)
+        o_rec_wait = next((o for o in o_ls_wait if o["id"] == o_emma["id"]), None)
+
+        # Flip simq job #5185 from waiting -> running: worker returns to active, order returns to running!
+        job_file.write_text(json.dumps({
+            "id": 5185, "pid": os.getpid(), "state": "running", "kind": "heavy", "priority": "high",
+            "worker": "w-emma-wait", "label": "laurens-emma-restamp", "cwd": str(wdir),
+            "enqueued": now_t - 60, "started": now_t,
+        }))
+        w_ls_run = json.loads(run(env, "worker", "ls", "--json").stdout)
+        o_ls_run = json.loads(run(env, "order", "ls", "--json").stdout)
+        st_run = json.loads(run(env, "status", "--json").stdout)
+
+        w_rec_run = next((w for w in w_ls_run if w["name"] == "emma-wait"), None)
+        o_rec_run = next((o for o in o_ls_run if o["id"] == o_emma["id"]), None)
+
+        check("live tmux worker + simq waiting auto-classifies worker & linked running order as waiting and returns both to active/running once simq starts (#359)",
+              w_rec_wait is not None and w_rec_wait["state"] == "waiting" and w_rec_wait["waiting"] is True
+              and w_rec_wait["waiting_reason"] == "simq #5185 (waiting for slot)"
+              and "[waiting: simq #5185 (waiting for slot)]" in w_ls_txt
+              and len(w_ls_only_wait) == 1 and len(w_ls_only_act) == 0
+              and o_rec_wait is not None and o_rec_wait["effective_status"] == "waiting"
+              and o_rec_wait["waiting"] is True and o_rec_wait["waiting_reason"] == "simq #5185 (waiting for slot)"
+              and f"#{o_emma['id']} [waiting: simq #5185 (waiting for slot) @w-emma-wait]" in o_ls_txt
+              and st_wait["waiting_workers"] == 1 and st_wait["active_workers"] == 0
+              and w_rec_run is not None and w_rec_run["state"] == "active" and w_rec_run["waiting"] is False and w_rec_run["waiting_reason"] == ""
+              and o_rec_run is not None and o_rec_run["effective_status"] == "running" and o_rec_run["waiting"] is False and o_rec_run["waiting_reason"] == ""
+              and st_run["active_workers"] == 1 and st_run["waiting_workers"] == 0,
+              json.dumps({"w_wait": w_rec_wait, "o_wait": o_rec_wait, "w_run": w_rec_run, "o_run": o_rec_run, "st_wait": st_wait, "st_run": st_run}))
+    finally:
+        subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+
+    # 5. board.html UI styling/hooks check (distinct waiting vs parked vs blocked, no border-left on waiting badges)
+    html = (BOARD.parent.parent / "lib" / "board.html").read_text()
+    check("board.html defines distinct waiting & parked dots/badges, orderEffectiveStatus, and data-effective-status without left-border accent bars (#359)",
+          ".dot.parked" in html
+          and ".simq-col-elapsed.waiting" in html
+          and ".order-note-inline.is-waiting" in html
+          and "function orderEffectiveStatus(" in html
+          and 'data-effective-status="${esc(effStatus)}"' in html
+          and "border-left" not in html.split(".order-note-inline.is-waiting", 1)[1].split("}", 1)[0],
+          "missing waiting UI rules in lib/board.html")
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -12049,6 +12239,7 @@ GROUPS = {
     "active_metrics_345": test_active_metrics_345,
     "continuo_two_way_sync": test_continuo_two_way_sync,
     "mix_feedback_route": test_mix_feedback_route,
+    "waiting_status_359": test_waiting_status_359,
 }
 
 

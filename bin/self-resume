@@ -740,7 +740,7 @@ def read_migration_marker(
             cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)")}
             if "migrate_to" in cols:
                 row = conn.execute(
-                    "SELECT id, migrate_to FROM orders WHERE worker = ? AND status IN ('open', 'running', 'blocked') ORDER BY id DESC LIMIT 1",
+                    "SELECT id, migrate_to FROM orders WHERE worker = ? AND status IN ('open', 'running', 'waiting', 'blocked') ORDER BY id DESC LIMIT 1",
                     (worker_sess,),
                 ).fetchone()
                 if row is not None:

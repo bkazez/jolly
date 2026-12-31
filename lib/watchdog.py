@@ -363,8 +363,13 @@ def analyze_orders(
     *,
     now_dt: datetime,
     stall_hours: float = DEFAULT_ORDER_STALL_HOURS,
+    workers: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Measure 24h order delivery velocity and flag open/running orders stalled >2h."""
+    """Measure 24h order delivery velocity and flag open/running orders stalled >2h.
+
+    Waiting orders (DB status='waiting' or running orders whose live worker is currently
+    waiting on a queue/resource/dependency) are explicitly excluded from `orders_stalled`.
+    """
     cutoff_24h = (now_dt - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
     done_24h = int(
         conn.execute(
@@ -375,17 +380,36 @@ def analyze_orders(
 
     active_rows = conn.execute(
         """SELECT id, title, status, worker, host, room, post_id, eta_at, started_at, created_at, updated_at
-           FROM orders WHERE status IN ('open', 'running') ORDER BY id ASC"""
+           FROM orders WHERE status IN ('open', 'running', 'waiting') ORDER BY id ASC"""
     ).fetchall()
+
+    waiting_worker_sessions: set[str] = set()
+    for w in workers or ():
+        if not isinstance(w, dict):
+            continue
+        if w.get("waiting") or str(w.get("state") or "").strip().lower() == "waiting":
+            sess = str(w.get("session") or "").strip().lower()
+            name = str(w.get("name") or "").strip().lower()
+            if sess:
+                waiting_worker_sessions.add(sess)
+                if sess.startswith("w-"):
+                    waiting_worker_sessions.add(sess[2:])
+            if name:
+                waiting_worker_sessions.add(name)
+                waiting_worker_sessions.add(f"w-{name}" if not name.startswith("w-") else name)
 
     stalled: list[dict[str, Any]] = []
     open_unassigned_ready: list[dict[str, Any]] = []
+    waiting_count = 0
     stall_sec = stall_hours * 3600.0
 
     for row in active_rows:
         o = dict(row)
         oid = int(o["id"])
         worker = str(o.get("worker") or "").strip()
+        if o["status"] == "waiting" or (o["status"] == "running" and worker and worker.lower() in waiting_worker_sessions):
+            waiting_count += 1
+            continue
         eta_dt = _parse_iso(o.get("eta_at"))
         # An active future ETA means the worker recently gave an honest estimate still in range
         if eta_dt and eta_dt > now_dt:
@@ -445,6 +469,7 @@ def analyze_orders(
         "active_count": len(active_rows),
         "open_count": sum(1 for r in active_rows if r["status"] == "open"),
         "running_count": sum(1 for r in active_rows if r["status"] == "running"),
+        "waiting_count": waiting_count,
         "stalled_count": len(stalled),
         "stalled": stalled,
         "open_unassigned_ready": open_unassigned_ready,
@@ -1200,7 +1225,7 @@ def build_fleet_table(
         h = by_name.get(key)
         if h is None:
             rows.append({"host": name, "reachable": False, "cpu_pct": None, "ram_used_gb": None, "ram_total_gb": None,
-                         "load_1m": None, "active_workers": None, "parked_workers": None,
+                         "load_1m": None, "active_workers": None, "waiting_workers": None, "parked_workers": None,
                          "simq_running": None, "simq_waiting": None, "ci_runs": ci_by_host.get(key, 0)})
             continue
         hl = h.get("host_load") if isinstance(h.get("host_load"), dict) else {}
@@ -1210,7 +1235,9 @@ def build_fleet_table(
             "cpu_pct": _num(hl.get("cpu_busy_pct") if hl.get("cpu_busy_pct") is not None else h.get("cpu_busy_pct")),
             "ram_used_gb": _num(h.get("ram_used_gb")), "ram_total_gb": _num(h.get("ram_total_gb")),
             "load_1m": _num(h.get("load_1m") if h.get("load_1m") is not None else hl.get("load_1m")),
-            "active_workers": int(h.get("active_workers") or 0), "parked_workers": int(h.get("parked_workers") or 0),
+            "active_workers": int(h.get("active_workers") or 0),
+            "waiting_workers": int(h.get("waiting_workers") or 0),
+            "parked_workers": int(h.get("parked_workers") or 0),
             "simq_running": sc["running"], "simq_waiting": sc["waiting"], "ci_runs": ci_by_host.get(key, 0),
         })
     q = ops_jobs.get("queued") if isinstance(ops_jobs, dict) else None
@@ -1219,7 +1246,7 @@ def build_fleet_table(
         "cpu_pct": _num(ops_raw.get("cpu_pct")),
         "ram_used_gb": _num(ops_raw.get("ram_used_gb")), "ram_total_gb": _num(ops_raw.get("ram_total_gb")),
         "load_1m": _num(ops_raw.get("load_1m")),
-        "active_workers": None, "parked_workers": None,
+        "active_workers": None, "waiting_workers": None, "parked_workers": None,
         "simq_running": len(ops_jobs.get("running") or []) if ops_reach and isinstance(ops_jobs, dict) else None,
         "simq_waiting": len(q or []) if ops_reach and isinstance(q, list) else (0 if ops_reach else None),
         "ci_runs": ci_by_host.get(OPS_CNO_WORKER, 0),
@@ -1319,7 +1346,11 @@ def run_watchdog(
     ci_metrics, ci_findings = analyze_ci_performance(conn, now_dt=now, budget_s=ci_budget_s)
     findings.extend(ci_findings)
 
-    order_metrics, order_findings = analyze_orders(conn, now_dt=now)
+    order_metrics, order_findings = analyze_orders(
+        conn,
+        now_dt=now,
+        workers=aw.get("workers") if isinstance(aw.get("workers"), list) else None,
+    )
     findings.extend(order_findings)
 
     # 2. Runner utilization: ops-cno-worker + stale CI daemon + AC laptop

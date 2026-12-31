@@ -1946,7 +1946,7 @@ def tidy_inactive_rooms(
     active_order_rooms = {
         norm_board(str(r["room"]))
         for r in conn.execute(
-            "SELECT DISTINCT room FROM orders WHERE status IN ('open', 'running', 'blocked') AND room != ''"
+            "SELECT DISTINCT room FROM orders WHERE status IN ('open', 'running', 'waiting', 'blocked') AND room != ''"
         )
         if str(r["room"] or "").strip()
     }
@@ -2403,7 +2403,7 @@ def route_mix_feedback(
     # (b) most recent resumable prior order for this project; queue a linked open Order
     prior = None
     for o in conn.execute(
-        "SELECT * FROM orders WHERE worker_session_id != '' AND status IN ('delivered','running','open','blocked','closed') ORDER BY id DESC LIMIT 400"
+        "SELECT * FROM orders WHERE worker_session_id != '' AND status IN ('delivered','running','waiting','open','blocked','closed') ORDER BY id DESC LIMIT 400"
     ):
         if names_project(str(o["title"] or ""), str(o["note"] or ""), str(o["worktree"] or ""), str(o["room"] or "")):
             prior = o
@@ -3821,7 +3821,7 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                             write_worker_migrate_marker(sess, target)
                             with conn:
                                 conn.execute(
-                                    "UPDATE orders SET migrate_to = ?, updated_at = ? WHERE worker = ? AND status IN ('open', 'running', 'blocked') AND migrate_to != ?",
+                                    "UPDATE orders SET migrate_to = ?, updated_at = ? WHERE worker = ? AND status IN ('open', 'running', 'waiting', 'blocked') AND migrate_to != ?",
                                     (target, now_utc(), sess, target),
                                 )
                             result = {"ok": True, "session": sess, "migrate_to": target, "host": local_host()}
@@ -4271,8 +4271,12 @@ def remind_worker_eta(
         short = str(w.get("name") or sess.removeprefix("w-"))
         host = str(w.get("host") or local_host())
         ord_rec = w.get("order") or {}
-        if str(ord_rec.get("status") or "").lower() == "blocked":
-            skipped.append({"session": sess, "host": host, "reason": "order blocked"})
+        ord_status_l = str(ord_rec.get("status") or "").lower()
+        if ord_status_l in ("blocked", "waiting"):
+            skipped.append({"session": sess, "host": host, "reason": f"order {ord_status_l}"})
+            continue
+        if w.get("waiting") or str(w.get("state") or "").lower() == "waiting":
+            skipped.append({"session": sess, "host": host, "reason": str(w.get("waiting_reason") or "worker waiting")})
             continue
         eff_eta = str(w.get("eta_at") or ord_rec.get("eta_at") or "").strip()
         eta_ts = _parse_iso_ts(eff_eta) if eff_eta else 0.0
@@ -4355,7 +4359,7 @@ def set_worker_eta(conn: sqlite3.Connection, name: str, spec: str, *, clear: boo
         write_worker_eta_remind_marker(sess, None)
     ts = now_utc()
     ord_rows = conn.execute(
-        "SELECT id FROM orders WHERE worker = ? AND status IN ('open', 'running') ORDER BY id DESC",
+        "SELECT id FROM orders WHERE worker = ? AND status IN ('open', 'running', 'waiting') ORDER BY id DESC",
         (sess,),
     ).fetchall()
     updated_ids = [int(r["id"]) for r in ord_rows]
@@ -4444,7 +4448,7 @@ def set_worker_migrate(conn: sqlite3.Connection, name: str, target: str, *, host
     sess = f"w-{short}"
     req_host = (host or "").strip()
     ord_rows = conn.execute(
-        "SELECT id, host, worker FROM orders WHERE worker = ? AND status IN ('open', 'running', 'blocked') ORDER BY id DESC",
+        "SELECT id, host, worker FROM orders WHERE worker = ? AND status IN ('open', 'running', 'waiting', 'blocked') ORDER BY id DESC",
         (sess,),
     ).fetchall()
     linked_order = None
@@ -4554,7 +4558,7 @@ def _record_order_worker_identity(
             targets.append(row)
     elif worker_sess:
         sess = worker_sess if worker_sess.startswith("w-") else _worker_session(worker_sess)
-        statuses = ("open", "running", "blocked", "delivered") if include_delivered_empty else ("open", "running", "blocked")
+        statuses = ("open", "running", "waiting", "blocked", "delivered") if include_delivered_empty else ("open", "running", "waiting", "blocked")
         ph = ",".join("?" * len(statuses))
         for r in conn.execute(
             f"SELECT id, host, status, worker_tool, worker_session_id FROM orders WHERE worker = ? AND status IN ({ph}) ORDER BY id DESC",
@@ -4588,7 +4592,7 @@ def _record_order_worker_identity(
 def backfill_order_sessions(conn: sqlite3.Connection, *, dry_run: bool = False) -> list[dict]:
     """Deterministically backfill missing worker_tool & worker_session_id on orders from linked posts and transcripts."""
     rows = conn.execute(
-        "SELECT * FROM orders WHERE (worker_session_id = '' OR worker_tool = '') AND status IN ('delivered', 'running', 'open', 'blocked') ORDER BY id DESC"
+        "SELECT * FROM orders WHERE (worker_session_id = '' OR worker_tool = '') AND status IN ('delivered', 'running', 'waiting', 'open', 'blocked') ORDER BY id DESC"
     ).fetchall()
     updated: list[dict] = []
     ts = now_utc()
@@ -4691,13 +4695,13 @@ def list_orders(conn: sqlite3.Connection, *, include_all: bool = False, reconcil
     if reconcile:
         with contextlib.suppress(sqlite3.OperationalError):
             reconcile_orders(conn)
-    where = "" if include_all else "WHERE status IN ('open', 'running', 'blocked')"
+    where = "" if include_all else "WHERE status IN ('open', 'running', 'waiting', 'blocked')"
     return [
         row_to_dict(r)
         for r in conn.execute(
             f"""SELECT * FROM orders {where}
                 ORDER BY
-                  CASE WHEN status = 'running' THEN 0 WHEN status = 'open' THEN 1 WHEN status = 'blocked' THEN 2 ELSE 3 END ASC,
+                  CASE WHEN status = 'running' THEN 0 WHEN status = 'waiting' THEN 1 WHEN status = 'open' THEN 2 WHEN status = 'blocked' THEN 3 ELSE 4 END ASC,
                   CASE WHEN sort_order > 0 THEN 0 ELSE 1 END ASC,
                   CASE WHEN sort_order > 0 THEN sort_order ELSE 0 END ASC,
                   id DESC"""
@@ -5755,7 +5759,19 @@ def cmd_order(args) -> int:
     if action == "ls":
         conn = connect()
         try:
-            rows = list_orders(conn, include_all=args.all, reconcile=True)
+            raw_rows = list_orders(conn, include_all=args.all, reconcile=True)
+            workers = merged_workers(conn)
+            rows = enrich_orders_with_est_eta(conn, raw_rows, workers=workers)
+            if not args.all:
+                _ord_rank = {"running": 0, "waiting": 1, "open": 2, "blocked": 3}
+                rows.sort(
+                    key=lambda o: (
+                        _ord_rank.get(str(o.get("effective_status") or o.get("status") or ""), 4),
+                        0 if int(o.get("sort_order") or 0) > 0 else 1,
+                        int(o.get("sort_order") or 0) if int(o.get("sort_order") or 0) > 0 else 0,
+                        -int(o.get("id") or 0),
+                    )
+                )
         finally:
             conn.close()
         if args.json:
@@ -5765,13 +5781,15 @@ def cmd_order(args) -> int:
             print("(no orders)")
             return 0
         for o in rows:
+            disp_status = str(o.get("effective_status") or o["status"])
+            wait_s = f": {o['waiting_reason']}" if disp_status == "waiting" and o.get("waiting_reason") else ""
             w = f" @{o['worker']}" if o["worker"] else ""
             ht = f" @{o['host']}" if o.get("host") and not _is_local_host(o["host"]) else ""
             mig = f" [-> {o['migrate_to']}]" if o.get("migrate_to") else ""
             rm = f" [#{o['room']}]" if o["room"] else ""
             pid = f" (post #{o['post_id']})" if o["post_id"] else ""
             deliv = f" -> {o['deliverable']}" if o["deliverable"] else ""
-            print(f"#{o['id']} [{o['status']}{w}]{ht}{mig}{rm}{pid} {o['title']}{deliv}")
+            print(f"#{o['id']} [{disp_status}{wait_s}{w}]{ht}{mig}{rm}{pid} {o['title']}{deliv}")
         return 0
 
     conn = connect()
@@ -5946,6 +5964,17 @@ def cmd_order(args) -> int:
             refresh_html_snapshot(conn)
             trigger_bg_sync()
             print(json.dumps(row_to_dict(updated)) if args.json else (f"order #{oid} -> note: {note}" if note else f"order #{oid} -> note cleared"))
+            return 0
+
+        if action == "wait":
+            note = " ".join(args.reason).strip()
+            ts = _next_order_updated_at(str(row["updated_at"] or ""), now_utc())
+            with conn:
+                conn.execute("UPDATE orders SET status = 'waiting', note = ?, updated_at = ? WHERE id = ?", (note, ts, oid))
+            updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> waiting" + (f": {note}" if note else ""))
             return 0
 
         if action == "block":
@@ -6183,6 +6212,104 @@ WORKER_IDLE_PROMPT_RE = re.compile(
     r"^[>❯›](?:\s*(?:Auto mode:.*|Try\s+\".*\"))?$",
 )
 WORKER_IDLE_HINT_RE = re.compile(r"\?\s*for shortcuts\b", re.I)
+WORKER_SIMQ_WAIT_ID_RE = re.compile(r"\bsimq\s+#(\d+)\b[^\n]*\b(?:waiting|queued)\b", re.I)
+WORKER_SIMQ_WAIT_SLOT_RE = re.compile(r"\b(?:waiting\s+for\s+(?:simq\s+)?slot|queued\s+behind)\b", re.I)
+WORKER_CLOUD_WAIT_RE = re.compile(r"\b(?:audio-route|ops-cno-worker)\b[^\n]*\b(?:queued|waiting)\b", re.I)
+WORKER_BOARD_WAIT_CMD_RE = re.compile(r"●\s*\[\d{2}:\d{2}:\d{2}\][^\n]*\bboard\s+wait\b[^\n]*\brunning\b", re.I)
+WORKER_SLEEP_WAIT_CMD_RE = re.compile(r"●\s*\[\d{2}:\d{2}:\d{2}\][^\n]*\bsleep\s+\d+[^\n]*\brunning\b", re.I)
+_GENERIC_WORKER_CWDS = frozenset({
+    "", "/", "/tmp", "/private/tmp",
+    str(Path.home()).rstrip("/"),
+    str(Path.home() / "Projects").rstrip("/"),
+})
+
+
+def _norm_worker_cwd(raw: str) -> str:
+    s = str(raw or "").strip().rstrip("/")
+    return s
+
+
+def _match_worker_simq_jobs(
+    simq_jobs: list[dict] | None,
+    *,
+    worker_session: str = "",
+    worker_cwd: str = "",
+    worker_host: str = "",
+    order: dict | None = None,
+    unique_cwd: bool = True,
+) -> list[dict]:
+    """Return simq jobs belonging to a specific worker (or all passed jobs when no worker identity is specified)."""
+    jobs = [j for j in (simq_jobs or ()) if isinstance(j, dict)]
+    if not jobs:
+        return []
+    w_sess = str(worker_session or "").strip().lower()
+    w_short = w_sess[2:] if w_sess.startswith("w-") else w_sess
+    w_cwd = _norm_worker_cwd(worker_cwd)
+    w_host = str(worker_host or "").strip().lower()
+    ord_id = order.get("id") if isinstance(order, dict) else None
+    ord_sid = str(order.get("worker_session_id") or "").strip() if isinstance(order, dict) else ""
+    ord_wt = _norm_worker_cwd(str(order.get("worktree") or "")) if isinstance(order, dict) else ""
+    if not (w_sess or w_cwd or ord_id is not None or ord_sid or ord_wt):
+        return jobs
+    ord_id_re = re.compile(rf"(?:#|\border[-_ ]?){int(ord_id)}(?!\w)", re.I) if (ord_id is not None and str(ord_id).isdigit()) else None
+    matched: list[dict] = []
+    for j in jobs:
+        jh = str(j.get("host") or "").strip().lower()
+        if w_host and jh and jh != w_host:
+            continue
+        jw = str(j.get("worker") or "").strip().lower()
+        jw_short = jw[2:] if jw.startswith("w-") else jw
+        if w_short and jw_short and jw_short == w_short:
+            matched.append(j)
+            continue
+        jsid = str(j.get("session_id") or "").strip()
+        if ord_sid and jsid and jsid == ord_sid:
+            matched.append(j)
+            continue
+        jcwd = _norm_worker_cwd(str(j.get("cwd") or ""))
+        if ord_wt and ord_wt not in _GENERIC_WORKER_CWDS and jcwd and (jcwd == ord_wt or jcwd.startswith(ord_wt + "/")):
+            matched.append(j)
+            continue
+        if unique_cwd and w_cwd and w_cwd not in _GENERIC_WORKER_CWDS and jcwd and (jcwd == w_cwd or jcwd.startswith(w_cwd + "/")):
+            matched.append(j)
+            continue
+        if ord_id_re and ord_id_re.search(str(j.get("label") or "")):
+            matched.append(j)
+            continue
+    return matched
+
+
+def _detect_pane_waiting_reason(tail: list[str]) -> str:
+    """Detect deterministic queue/dependency wait signals in recent worker pane lines."""
+    for ln in reversed(tail):
+        if (m := WORKER_SIMQ_WAIT_ID_RE.search(ln)):
+            return f"simq #{m.group(1)} (waiting for slot)"
+        if WORKER_SIMQ_WAIT_SLOT_RE.search(ln):
+            return "simq (waiting for slot)"
+        if WORKER_CLOUD_WAIT_RE.search(ln):
+            return "cloud queue (waiting)"
+        if WORKER_BOARD_WAIT_CMD_RE.search(ln):
+            return "board wait"
+        if WORKER_SLEEP_WAIT_CMD_RE.search(ln):
+            return "waiting on job/timer"
+    return ""
+
+
+def _simq_waiting_reason(waiting_jobs: list[dict]) -> str:
+    if not waiting_jobs:
+        return ""
+    ordered = sorted(
+        waiting_jobs,
+        key=lambda j: (
+            int(j["queue_pos"]) if isinstance(j.get("queue_pos"), int) else 999999,
+            int(j["id"]) if str(j.get("id") or "").isdigit() else 999999,
+        ),
+    )
+    j0 = ordered[0]
+    jid = j0.get("id")
+    if jid is not None and str(jid).strip():
+        return f"simq #{jid} (waiting for slot)"
+    return "simq (waiting for slot)"
 
 
 def classify_worker_state(
@@ -6192,16 +6319,50 @@ def classify_worker_state(
     order: dict | None = None,
     created_at: str = "",
     now: float | None = None,
+    simq_jobs: list[dict] | None = None,
+    worker_session: str = "",
+    worker_cwd: str = "",
+    worker_host: str = "",
+    unique_cwd: bool = True,
 ) -> tuple[str, str]:
-    """Deterministically classify a tmux worker as ('active'|'parked'|'exited', reason).
+    """Deterministically classify a tmux worker as ('active'|'waiting'|'parked'|'exited', reason).
 
-    Parked workers sit idle at the agent input prompt with no running tool/spinner/task
-    (or have a blocked order and no active work) and never count against compute slots.
+    - 'exited': process exited.
+    - 'parked': idle at input prompt with no running tool/spinner/task, auth/network prompt,
+      or blocked order with no active work. Never counts against compute slots.
+    - 'waiting': linked order has status='waiting', or worker is queued in simq/cloud queue
+      or blocked on a wait command (without an actively running simq job).
+    - 'active': actively executing work.
     """
     if exited:
         return "exited", "process exited"
     nonempty = [ln.strip() for ln in (pane_lines or ()) if ln and ln.strip()]
-    ord_blocked = bool(isinstance(order, dict) and str(order.get("status") or "").lower() == "blocked")
+    ord_status = str(order.get("status") or "").strip().lower() if isinstance(order, dict) else ""
+    ord_blocked = ord_status == "blocked"
+    ord_waiting = ord_status == "waiting"
+    ord_note = str(order.get("note") or "").strip() if isinstance(order, dict) else ""
+
+    if nonempty and net_resume.is_auth_prompt(nonempty):
+        return "parked", "auth required"
+
+    matched_simq = _match_worker_simq_jobs(
+        simq_jobs,
+        worker_session=worker_session,
+        worker_cwd=worker_cwd,
+        worker_host=worker_host,
+        order=order,
+        unique_cwd=unique_cwd,
+    )
+    simq_running = [j for j in matched_simq if str(j.get("state") or "").lower() == "running"]
+    simq_waiting = [j for j in matched_simq if str(j.get("state") or "").lower() == "waiting"]
+
+    if simq_running and not ord_blocked:
+        return "active", ""
+    if not simq_running and simq_waiting and not ord_blocked:
+        return "waiting", _simq_waiting_reason(simq_waiting)
+    if ord_waiting:
+        return "waiting", ord_note or "order waiting"
+
     if not nonempty:
         now_ts = time.time() if now is None else float(now)
         created_ts = _parse_iso_ts(created_at)
@@ -6210,9 +6371,11 @@ def classify_worker_state(
         return ("parked", "order blocked") if ord_blocked else ("active", "")
     tail = nonempty[-12:]
     if any(WORKER_ACTIVE_SIGNAL_RE.search(ln) for ln in tail):
+        if not ord_blocked:
+            pane_wait = _detect_pane_waiting_reason(tail)
+            if pane_wait:
+                return "waiting", pane_wait
         return "active", ""
-    if net_resume.is_auth_prompt(nonempty):
-        return "parked", "auth required"
     # Strip pure box-drawing rules so the bottom input prompt and shortcut hint are adjacent.
     content_tail = [ln for ln in tail if not re.fullmatch(r"[─━═\-–—│┌┐└┘├┤┬┴┼\s]+", ln)]
     bottom = content_tail[-5:]
@@ -6226,6 +6389,9 @@ def classify_worker_state(
         return "parked", "waiting at prompt"
     if ord_blocked:
         return "parked", "order blocked"
+    pane_wait = _detect_pane_waiting_reason(tail)
+    if pane_wait:
+        return "waiting", pane_wait
     return "active", ""
 
 
@@ -6264,7 +6430,13 @@ def _worker_rank(item: dict, active_order: dict | None) -> tuple:
     return (matches_order_host, not_migrating, is_homebase, is_local, -act_ts, h)
 
 
-def list_tmux_workers(conn: sqlite3.Connection | None = None, *, tail_lines: int = 0, include_finished: bool = False) -> list[dict]:
+def list_tmux_workers(
+    conn: sqlite3.Connection | None = None,
+    *,
+    tail_lines: int = 0,
+    include_finished: bool = False,
+    simq_jobs: list[dict] | None = None,
+) -> list[dict]:
     if os.environ.get("BOARD_NO_TMUX") == "1":
         return []
     try:
@@ -6285,15 +6457,21 @@ def list_tmux_workers(conn: sqlite3.Connection | None = None, *, tail_lines: int
     finished_by_worker: dict[str, dict] = {}
     if conn is not None:
         with contextlib.suppress(sqlite3.Error):
-            for r in conn.execute("SELECT id, title, deliverable, room, status, worker, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"):
+            for r in conn.execute("SELECT id, title, deliverable, room, status, note, worker, worktree, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"):
                 d = row_to_dict(r)
                 wkey = d["worker"]
-                if d["status"] in ("running", "blocked"):
+                if d["status"] in ("running", "waiting", "blocked"):
                     if wkey not in orders_by_worker or _is_local_host(d.get("host")):
                         orders_by_worker[wkey] = d
                 elif d["status"] in ("delivered", "cancelled"):
                     finished_by_worker.setdefault(wkey, d)
     me = local_host()
+    local_simq = list_simq_jobs() if simq_jobs is None else list(simq_jobs)
+    cwd_counts: dict[str, int] = {}
+    for p in raw_rows:
+        nc = _norm_worker_cwd(p[1])
+        if nc:
+            cwd_counts[nc] = cwd_counts.get(nc, 0) + 1
     workers = []
     for parts in raw_rows:
         sess, cwd, created, activity, attached = parts[0], parts[1], int(parts[2] or 0), int(parts[3] or 0), parts[4] != "0"
@@ -6323,7 +6501,18 @@ def list_tmux_workers(conn: sqlite3.Connection | None = None, *, tail_lines: int
             continue
         w_migrate = str((ord_rec or {}).get("migrate_to") or "") if ord_rec is not None else read_worker_migrate_marker(sess)
         w_eta = str((ord_rec or {}).get("eta_at") or "").strip() or read_worker_eta_marker(sess)
-        w_state, w_parked_reason = classify_worker_state(pane_lines, exited=exited, order=ord_rec, created_at=created_iso)
+        norm_c = _norm_worker_cwd(cwd)
+        w_state, w_reason = classify_worker_state(
+            pane_lines,
+            exited=exited,
+            order=ord_rec,
+            created_at=created_iso,
+            simq_jobs=local_simq,
+            worker_session=sess,
+            worker_cwd=cwd,
+            worker_host=me,
+            unique_cwd=(cwd_counts.get(norm_c, 0) == 1),
+        )
         wdict = {
             "name": short,
             "session": sess,
@@ -6339,7 +6528,9 @@ def list_tmux_workers(conn: sqlite3.Connection | None = None, *, tail_lines: int
             "eta_at": w_eta,
             "state": w_state,
             "parked": w_state == "parked",
-            "parked_reason": w_parked_reason,
+            "parked_reason": w_reason if w_state in ("parked", "exited") else "",
+            "waiting": w_state == "waiting",
+            "waiting_reason": w_reason if w_state == "waiting" else "",
         }
         if include_finished:
             wdict["exited"] = exited
@@ -6361,9 +6552,9 @@ def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None
     pending_wm: dict[tuple[str, str], str] = {}
     killed_workers: dict[tuple[str, str], str] = {}
     with contextlib.suppress(sqlite3.Error):
-        for r in conn.execute("SELECT id, title, deliverable, room, status, worker, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"):
+        for r in conn.execute("SELECT id, title, deliverable, room, status, note, worker, worktree, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"):
             d = row_to_dict(r)
-            if d["status"] in ("running", "blocked"):
+            if d["status"] in ("running", "waiting", "blocked"):
                 orders_by_worker.setdefault(d["worker"], d)
                 if d.get("host"):
                     orders_by_host_worker.setdefault((str(d["host"]).lower(), d["worker"]), d)
@@ -6384,7 +6575,7 @@ def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None
 
     by_name: dict[str, tuple[tuple, dict]] = {}
 
-    def consider(raw_w: dict, host_name: str, hs_updated_at: str = "") -> None:
+    def consider(raw_w: dict, host_name: str, hs_updated_at: str = "", host_simq: list[dict] | None = None) -> None:
         if not isinstance(raw_w, dict) or not raw_w.get("name"):
             return
         if raw_w.get("exited") or raw_w.get("order_finished"):
@@ -6423,17 +6614,46 @@ def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None
                 item["eta_at"] = read_worker_eta_marker(sess)
             else:
                 item["eta_at"] = str(item.get("eta_at") or "").strip()
-        if str(item.get("state") or "") not in ("active", "parked", "exited"):
+        if str(item.get("state") or "") not in ("active", "waiting", "parked", "exited"):
             src_lines = tail_src.splitlines() if tail_src else []
             st_cls, st_reason = classify_worker_state(
-                src_lines, exited=False, order=ord_fresh, created_at=str(item.get("created_at") or ""),
+                src_lines,
+                exited=False,
+                order=ord_fresh,
+                created_at=str(item.get("created_at") or ""),
+                simq_jobs=host_simq,
+                worker_session=sess,
+                worker_cwd=str(item.get("cwd") or ""),
+                worker_host=host_name,
             )
             item["state"] = st_cls
             item["parked"] = st_cls == "parked"
-            item["parked_reason"] = st_reason
+            item["parked_reason"] = st_reason if st_cls in ("parked", "exited") else ""
+            item["waiting"] = st_cls == "waiting"
+            item["waiting_reason"] = st_reason if st_cls == "waiting" else ""
         else:
+            if item["state"] == "active" and ord_fresh and str(ord_fresh.get("status") or "").lower() == "waiting":
+                item["state"] = "waiting"
+                item["waiting"] = True
+                item["waiting_reason"] = str(ord_fresh.get("note") or "").strip() or "order waiting"
+            elif item["state"] == "active" and host_simq:
+                m_sq = _match_worker_simq_jobs(
+                    host_simq,
+                    worker_session=sess,
+                    worker_cwd=str(item.get("cwd") or ""),
+                    worker_host=host_name,
+                    order=ord_fresh,
+                )
+                sq_run = [j for j in m_sq if str(j.get("state") or "").lower() == "running"]
+                sq_wait = [j for j in m_sq if str(j.get("state") or "").lower() == "waiting"]
+                if not sq_run and sq_wait:
+                    item["state"] = "waiting"
+                    item["waiting"] = True
+                    item["waiting_reason"] = _simq_waiting_reason(sq_wait)
             item["parked"] = bool(item.get("parked", item["state"] == "parked"))
             item["parked_reason"] = str(item.get("parked_reason") or "")
+            item["waiting"] = bool(item.get("waiting", item["state"] == "waiting"))
+            item["waiting_reason"] = str(item.get("waiting_reason") or "")
         rank = _worker_rank(item, ord_fresh)
         prev = by_name.get(short)
         if prev is None or rank < prev[0]:
@@ -6444,8 +6664,9 @@ def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None
     for hs in load_remote_host_states(conn):
         rhost = hs["host"]
         hs_upd = str(hs.get("updated_at") or "")
+        hs_simq = [j for j in (hs.get("simq") or []) if isinstance(j, dict)]
         for rw in hs.get("workers") or []:
-            consider(rw, rhost, hs_updated_at=hs_upd)
+            consider(rw, rhost, hs_updated_at=hs_upd, host_simq=hs_simq)
 
     merged = [pair[1] for pair in by_name.values()]
     merged.sort(key=lambda w: (w["name"], 0 if _is_local_host(w.get("host")) else 1, (w.get("host") or "").lower()))
@@ -7692,8 +7913,9 @@ def merged_active_work(
     )
     hosts_simq: dict[str, int] = {me: int(aw["simq_slots"])}
     hosts_load: dict[str, dict] = {me: local_hl}
-    local_active_w = sum(1 for w in local_w if not w.get("parked"))
-    local_parked_w = sum(1 for w in local_w if w.get("parked"))
+    local_parked_w = sum(1 for w in local_w if w.get("parked") or str(w.get("state") or "") == "parked")
+    local_waiting_w = sum(1 for w in local_w if w.get("waiting") or str(w.get("state") or "") == "waiting")
+    local_active_w = max(0, len(local_w) - local_parked_w - local_waiting_w)
     local_overlord_active = any(
         (str(w.get("session") or "").lower() == "w-overlord" or str(w.get("name") or "").lower() == "overlord")
         and not w.get("parked")
@@ -7716,6 +7938,7 @@ def merged_active_work(
         "simq_slots": int(aw["simq_slots"]),
         "workers": len(local_w),
         "active_workers": local_active_w,
+        "waiting_workers": local_waiting_w,
         "parked_workers": local_parked_w,
         "overlord_active": local_overlord_active,
         "subagents": len(aw["subagents"]),
@@ -7725,15 +7948,29 @@ def merged_active_work(
     for hs in remote_states:
         rhost = hs["host"]
         r_workers = [w for w in (hs.get("workers") or []) if isinstance(w, dict)]
-        r_parked_w = sum(
-            1 for w in r_workers
-            if w.get("parked") or str(w.get("state") or "") == "parked"
-            or (
-                str(w.get("state") or "") not in ("active", "parked", "exited")
-                and classify_worker_state(str(w.get("tail") or w.get("last_line") or "").splitlines(), order=w.get("order"))[0] == "parked"
-            )
-        )
-        r_active_w = max(0, len(r_workers) - r_parked_w)
+        r_simq = [j for j in (hs.get("simq") or []) if isinstance(j, dict)]
+        r_parked_w = 0
+        r_waiting_w = 0
+        for w in r_workers:
+            wst = str(w.get("state") or "").lower()
+            if w.get("parked") or wst == "parked":
+                r_parked_w += 1
+            elif w.get("waiting") or wst == "waiting":
+                r_waiting_w += 1
+            elif wst not in ("active", "waiting", "parked", "exited"):
+                cls_st = classify_worker_state(
+                    str(w.get("tail") or w.get("last_line") or "").splitlines(),
+                    order=w.get("order"),
+                    simq_jobs=r_simq,
+                    worker_session=str(w.get("session") or ""),
+                    worker_cwd=str(w.get("cwd") or ""),
+                    worker_host=rhost,
+                )[0]
+                if cls_st == "parked":
+                    r_parked_w += 1
+                elif cls_st == "waiting":
+                    r_waiting_w += 1
+        r_active_w = max(0, len(r_workers) - r_parked_w - r_waiting_w)
         r_overlord_active = any(
             (str(w.get("session") or "").lower() == "w-overlord" or str(w.get("name") or "").lower() == "overlord")
             and not w.get("parked")
@@ -7741,7 +7978,6 @@ def merged_active_work(
             for w in r_workers
         )
         r_subs = [a for a in (hs.get("active_work") or hs.get("subagents") or []) if isinstance(a, dict)]
-        r_simq = [j for j in (hs.get("simq") or []) if isinstance(j, dict)]
         r_slots = max(SIMQ_MIN_SLOTS, min(SIMQ_MAX_SLOTS, int(hs.get("simq_slots") or 2)))
         hosts_simq[rhost] = r_slots
         for a in r_subs:
@@ -7776,6 +8012,7 @@ def merged_active_work(
             "simq_slots": r_slots,
             "workers": len(r_workers),
             "active_workers": r_active_w,
+            "waiting_workers": r_waiting_w,
             "parked_workers": r_parked_w,
             "overlord_active": r_overlord_active,
             "subagents": len(r_subs),
@@ -7868,6 +8105,10 @@ def _worker_is_parked(worker: dict | None) -> bool:
     return bool(worker and (worker.get("parked") or str(worker.get("state") or "").strip().lower() == "parked"))
 
 
+def _worker_is_waiting(worker: dict | None) -> bool:
+    return bool(worker and (worker.get("waiting") or str(worker.get("state") or "").strip().lower() == "waiting"))
+
+
 def enrich_orders_with_est_eta(
     conn: sqlite3.Connection,
     orders: list[dict],
@@ -7875,11 +8116,11 @@ def enrich_orders_with_est_eta(
     workers: list[dict] | None = None,
     now: float | None = None,
 ) -> list[dict]:
-    """Attach strictly-anchored est_eta_at (started_at + median) to active running orders.
+    """Attach strictly-anchored est_eta_at (started_at + median) and live worker waiting state to orders.
 
     Never stamps a rolling `now + X` estimate: once an order passes its anchored estimate or
-    explicit `eta_at`, `est_eta_at` is empty and `eta_overdue` is True. Parked workers never
-    receive an estimated ETA.
+    explicit `eta_at`, `est_eta_at` is empty and `eta_overdue` is True. Parked and waiting
+    workers never receive a guessed median ETA.
     """
     now_ts = time.time() if now is None else float(now)
     global_med, room_meds = order_median_duration_sec(conn)
@@ -7891,11 +8132,29 @@ def enrich_orders_with_est_eta(
         item = dict(o)
         w = _match_order_worker(item, by_host_sess, by_sess)
         is_parked = bool(item.get("worker_parked")) or _worker_is_parked(w)
+        w_waiting = _worker_is_waiting(w)
+        raw_status = str(item.get("status") or "").strip().lower()
+        if raw_status == "waiting":
+            eff_status = "waiting"
+            is_waiting = True
+            wait_reason = str(item.get("note") or "").strip() or str((w or {}).get("waiting_reason") or "").strip() or "order waiting"
+        elif raw_status == "running" and w_waiting:
+            eff_status = "waiting"
+            is_waiting = True
+            wait_reason = str((w or {}).get("waiting_reason") or "").strip() or "waiting"
+        else:
+            eff_status = raw_status
+            is_waiting = False
+            wait_reason = ""
         item["worker_parked"] = is_parked
+        item["worker_waiting"] = w_waiting
+        item["waiting"] = is_waiting
+        item["waiting_reason"] = wait_reason
+        item["effective_status"] = eff_status
         item["est_eta_at"] = ""
         item["eta_estimated"] = False
         item["eta_overdue"] = False
-        if str(item.get("status") or "").lower() == "running":
+        if raw_status == "running":
             started_str = str(item.get("started_at") or "").strip()
             if not started_str:
                 w_created = str((w or {}).get("created_at") or "").strip()
@@ -7908,7 +8167,7 @@ def enrich_orders_with_est_eta(
                 else:
                     started_str = o_created or w_created
             item["started_at"] = started_str
-            if not is_parked:
+            if not is_parked and not is_waiting:
                 exp_ts = _parse_iso_ts(str(item.get("eta_at") or ""))
                 if exp_ts > 0:
                     if exp_ts <= now_ts:
@@ -8258,6 +8517,7 @@ def evaluate_host_capacity(
     *,
     host_load: dict,
     active_workers: int,
+    waiting_workers: int = 0,
     parked_workers: int = 0,
     disk_free_gb: float | None = None,
     is_local: bool = False,
@@ -8333,6 +8593,7 @@ def evaluate_host_capacity(
         worker_cap = total_worker_cap
 
     act_n = max(0, int(active_workers))
+    wait_n = max(0, int(waiting_workers))
     park_n = max(0, int(parked_workers))
     ol_act = bool(overlord_active) and act_n > 0
     general_active = max(0, act_n - (1 if (is_homebase and ol_act) else 0))
@@ -8368,6 +8629,7 @@ def evaluate_host_capacity(
         "ineligible_reason": ineligible_reason,
         "active_workers": act_n,
         "general_active_workers": general_active,
+        "waiting_workers": wait_n,
         "parked_workers": park_n,
         "worker_cap": worker_cap,
         "total_worker_cap": total_worker_cap,
@@ -8428,6 +8690,7 @@ def select_spawn_host(
             str(h.get("host") or ""),
             host_load=h.get("host_load") or h,
             active_workers=int(h.get("active_workers") if h.get("active_workers") is not None else h.get("workers") or 0),
+            waiting_workers=int(h.get("waiting_workers") or 0),
             parked_workers=int(h.get("parked_workers") or 0),
             disk_free_gb=h.get("disk_free_gb"),
             is_local=bool(h.get("local")),
@@ -8669,7 +8932,7 @@ def _find_thread_prior_order(
     if tid:
         orow_room = str(orow["room"] or post["channel"] or "").strip().lower()
         sibs = conn.execute(
-            "SELECT * FROM orders WHERE id != ? AND status IN ('delivered', 'running', 'open', 'blocked') "
+            "SELECT * FROM orders WHERE id != ? AND status IN ('delivered', 'running', 'waiting', 'open', 'blocked') "
             "AND (delivery_post_id IN (SELECT id FROM posts WHERE thread_id = ?) "
             "     OR post_id IN (SELECT id FROM posts WHERE thread_id = ?)) "
             "ORDER BY id DESC LIMIT 30",
@@ -8770,7 +9033,7 @@ def run_network_auto_resume(
         ):
             d = row_to_dict(r)
             wkey = str(d["worker"])
-            if d["status"] in ("running", "blocked"):
+            if d["status"] in ("running", "waiting", "blocked"):
                 active_orders_by_worker.setdefault(wkey, d)
                 if d.get("host"):
                     active_orders_by_host_worker.setdefault((str(d["host"]).lower(), wkey), d)
@@ -8804,6 +9067,7 @@ def run_network_auto_resume(
             hname,
             host_load=h.get("host_load") or h,
             active_workers=int(h.get("active_workers") if h.get("active_workers") is not None else h.get("workers") or 0),
+            waiting_workers=int(h.get("waiting_workers") or 0),
             parked_workers=int(h.get("parked_workers") or 0),
             disk_free_gb=h.get("disk_free_gb"),
             is_local=bool(h.get("local")),
@@ -9653,7 +9917,7 @@ def run_worker(
             if action == "rollover":
                 with conn:
                     prev_rows = conn.execute(
-                        "SELECT id, host FROM orders WHERE worker = ? AND status IN ('open', 'running')",
+                        "SELECT id, host FROM orders WHERE worker = ? AND status IN ('open', 'running', 'waiting')",
                         (sess,),
                     ).fetchall()
                     for pr in prev_rows:
@@ -9709,7 +9973,7 @@ def run_worker(
                     "worker_session_id = COALESCE(NULLIF(?, ''), worker_session_id), "
                     "worktree = ?, host = ?, "
                     "started_at = CASE WHEN started_at = '' OR status != 'running' THEN ? ELSE started_at END, updated_at = ? "
-                    "WHERE id = ? AND status IN ('open', 'running')",
+                    "WHERE id = ? AND status IN ('open', 'running', 'waiting')",
                     (sess, st_tool, st_sid, str(work_dir), me, ts_run, ts_run, eff_order_id),
                 )
         refresh_html_snapshot(conn)
@@ -9839,7 +10103,9 @@ def cmd_worker(args) -> int:
         finally:
             conn.close()
         if getattr(args, "active", False):
-            workers = [w for w in workers if not w.get("parked")]
+            workers = [w for w in workers if not w.get("parked") and not w.get("waiting")]
+        elif getattr(args, "waiting", False):
+            workers = [w for w in workers if w.get("waiting")]
         elif getattr(args, "parked", False):
             workers = [w for w in workers if w.get("parked")]
         if args.json:
@@ -9850,7 +10116,13 @@ def cmd_worker(args) -> int:
             return 0
         for w in workers:
             ht = f" @{w['host']}" if w.get("host") and not _is_local_host(w["host"]) else ""
-            st_tag = " [parked]" if w.get("parked") else ""
+            if w.get("parked"):
+                st_tag = " [parked]"
+            elif w.get("waiting"):
+                wr = str(w.get("waiting_reason") or "").strip()
+                st_tag = f" [waiting: {wr}]" if wr else " [waiting]"
+            else:
+                st_tag = ""
             mig = f" [-> {w['migrate_to']}]" if w.get("migrate_to") else ""
             ord_s = f" [order #{w['order']['id']}: {w['order']['title']}]" if w.get("order") else ""
             tail_s = f" | {w['last_line']}" if w.get("last_line") else ""
@@ -9878,7 +10150,9 @@ def cmd_worker(args) -> int:
             flag_s = f" [{', '.join(flags)}]" if flags else ""
             res_s = f" (+{h['overlord_reserved_slots']} overlord)" if h.get("overlord_active") else ""
             w_act = h.get("general_active_workers", h["active_workers"]) if h.get("overlord_active") else h["active_workers"]
-            print(f"  {h['host']}: {state_s} | workers {w_act} active{res_s} ({h['parked_workers']} parked) | {cpu_s}{disk_s}{flag_s}")
+            w_wait = int(h.get("waiting_workers") or 0)
+            w_extra = f"{w_wait} waiting, {h['parked_workers']} parked" if w_wait else f"{h['parked_workers']} parked"
+            print(f"  {h['host']}: {state_s} | workers {w_act} active{res_s} ({w_extra}) | {cpu_s}{disk_s}{flag_s}")
         return 0
     if action == "tail":
         try:
@@ -12064,18 +12338,27 @@ def cmd_status(args) -> int:
     online = get_online(conn)
     orders = list_orders(conn, reconcile=False)
     workers = merged_workers(conn)
-    active_workers = sum(1 for w in workers if not w.get("parked"))
+    active_workers = sum(1 for w in workers if not w.get("parked") and not w.get("waiting"))
+    waiting_workers = sum(1 for w in workers if w.get("waiting"))
     parked_workers = sum(1 for w in workers if w.get("parked"))
     if args.json:
         print(json.dumps({
             "db": str(db_path()), "posts": totals["posts"], "threads": totals["threads"],
             "open_threads": totals["open_threads"] or 0, "last_id": totals["last_id"] or 0,
             "online_count": len(online), "open_orders": len(orders),
-            "workers": len(workers), "active_workers": active_workers, "parked_workers": parked_workers,
+            "workers": len(workers), "active_workers": active_workers, "waiting_workers": waiting_workers, "parked_workers": parked_workers,
             "channels": [row_to_dict(c) for c in boards],
         }))
         return 0
-    w_part = f"{len(workers)} ({active_workers} active, {parked_workers} parked)" if parked_workers else str(len(workers))
+    if waiting_workers or parked_workers:
+        bits = [f"{active_workers} active"]
+        if waiting_workers:
+            bits.append(f"{waiting_workers} waiting")
+        if parked_workers:
+            bits.append(f"{parked_workers} parked")
+        w_part = f"{len(workers)} ({', '.join(bits)})"
+    else:
+        w_part = str(len(workers))
     print(f"db: {db_path()} | posts: {totals['posts']} | threads: {totals['threads']} ({totals['open_threads'] or 0} open) | orders: {len(orders)} | workers: {w_part} | online: {len(online)} | last_id: {totals['last_id'] or 0}")
     for c in boards:
         latest = preview_text(c["latest"] or c["description"] or "", full=False, limit_n=64)
@@ -12686,7 +12969,8 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
         "host": me,
         "updated_at": ts_now,
         "workers": local_w,
-        "active_workers": sum(1 for w in local_w if not w.get("parked")),
+        "active_workers": sum(1 for w in local_w if not w.get("parked") and not w.get("waiting")),
+        "waiting_workers": sum(1 for w in local_w if w.get("waiting")),
         "parked_workers": sum(1 for w in local_w if w.get("parked")),
         "active_work": local_aw["subagents"],
         "simq": local_aw["simq"],
@@ -13963,7 +14247,7 @@ def active_metrics_counts(orders: list[dict], active_work: dict | None) -> dict[
     simq = [j for j in (aw.get("simq") or []) if isinstance(j, dict)]
     jobs = (((aw.get("ops_worker") or {}).get("jobs") or {}).get("active")) or []
     jobs = [j for j in jobs if isinstance(j, dict)]
-    st = [str(o.get("status") or "") for o in orders if isinstance(o, dict)]
+    st = [str(o.get("effective_status") or o.get("status") or "") for o in orders if isinstance(o, dict)]
     return {
         "running": st.count("running"),
         "queued": st.count("open"),
@@ -14009,7 +14293,7 @@ def _backfill_active_metrics(conn: sqlite3.Connection, start: float, end: float,
     """Reconstruct running/queued history from order timestamps (blocked and simq are not recoverable: 0)."""
     spans: list[tuple[float, float, float]] = []
     for r in conn.execute(
-        "SELECT created_at, started_at, delivered_at, status FROM orders WHERE status IN ('open','running','blocked','delivered')"
+        "SELECT created_at, started_at, delivered_at, status FROM orders WHERE status IN ('open','running','waiting','blocked','delivered')"
     ):
         created = _parse_iso_ts(r["created_at"])
         started = _parse_iso_ts(r["started_at"])
@@ -16043,7 +16327,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_st.add_argument("id", type=int)
         p_st.add_argument("--json", action="store_true")
 
-    p_ord = sub.add_parser("order", aliases=["orders"], help="deliverable ledger (add|ls|assign|block|note|done|cancel|migrate|eta|reorder)")
+    p_ord = sub.add_parser("order", aliases=["orders"], help="deliverable ledger (add|ls|assign|wait|block|note|done|cancel|migrate|eta|reorder)")
     osub = p_ord.add_subparsers(dest="order_action", required=True)
     o_add = osub.add_parser("add", help=f"record an order for {NAME}")
     o_add.add_argument("title")
@@ -16063,6 +16347,10 @@ def build_parser() -> argparse.ArgumentParser:
     o_asgn.add_argument("worker")
     o_asgn.add_argument("--worktree", default="")
     o_asgn.add_argument("--json", action="store_true")
+    o_wt = osub.add_parser("wait", help="mark an order waiting on a dependency, queue, or resource")
+    o_wt.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
+    o_wt.add_argument("reason", nargs="*")
+    o_wt.add_argument("--json", action="store_true")
     for act in ("block", "cancel"):
         o_bc = osub.add_parser(act, help=f"mark an order {act}ed")
         o_bc.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
@@ -16137,8 +16425,9 @@ def build_parser() -> argparse.ArgumentParser:
     w_rn.add_argument("--max-context-k", type=int, default=None, help="override hard context token cap in thousands (default: board full_k / agy_full_k)")
     w_rn.add_argument("--dry-run", action="store_true", help="evaluate and print rollover decision without mutating tmux or orders")
     w_rn.add_argument("--json", action="store_true")
-    w_ls = wsub.add_parser("ls", help="list live w-* tmux workers (marking active vs parked)")
-    w_ls.add_argument("--active", action="store_true", help="only active (non-parked) workers")
+    w_ls = wsub.add_parser("ls", help="list live w-* tmux workers (marking active vs waiting vs parked)")
+    w_ls.add_argument("--active", action="store_true", help="only actively executing (non-waiting, non-parked) workers")
+    w_ls.add_argument("--waiting", action="store_true", help="only waiting workers (queued in simq/cloud or waiting order)")
     w_ls.add_argument("--parked", action="store_true", help="only parked/idle workers")
     w_ls.add_argument("--json", action="store_true")
     w_hs = wsub.add_parser("hosts", help="show compute hosts, active-vs-parked capacity, and --host auto selection")

@@ -344,6 +344,10 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
   background: var(--bad);
   opacity: 1;
 }
+.dot.parked {
+  background: var(--dim);
+  opacity: .45;
+}
 .dot.unread-dot {
   background: var(--acc);
   opacity: 1;
@@ -2728,6 +2732,21 @@ button.act-row:hover { background: var(--hover); }
   padding: 0 7px;
   border-radius: 10px;
 }
+.order-note-inline.is-waiting {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 11%, transparent);
+  font-weight: 500;
+}
+.worker-wait-reason {
+  padding-left: 15px;
+  font-size: var(--font-size-sm);
+  line-height: 1.3;
+  color: var(--warn);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
 .simq-summary:hover,
 .order-summary:hover,
 .worker-summary:hover { background: var(--hover); }
@@ -2961,6 +2980,7 @@ button.act-row:hover { background: var(--hover); }
   font-variant-numeric: lining-nums tabular-nums;
 }
 .simq-col-elapsed.running { color: var(--ok); font-weight: 500; }
+.simq-col-elapsed.waiting { color: var(--warn); font-weight: 500; }
 .simq-col-elapsed.blocked { color: var(--bad); font-weight: 500; }
 .order-num { color: var(--dim); font-variant-numeric: tabular-nums; }
 .order-link { white-space: nowrap; }
@@ -6105,7 +6125,7 @@ function partitionActiveWork(
       continue;
     }
     let owner = workers.find((w) => w.order && o.id != null && w.order.id === o.id) || null;
-    if (!owner && o.status === 'running' && o.worker) {
+    if (!owner && (o.status === 'running' || o.status === 'waiting') && o.worker) {
       owner = findByWorkerRef(o.worker, o.host);
     }
     if (owner) {
@@ -6139,10 +6159,10 @@ function partitionActiveWork(
   };
   for (const w of workers) {
     const own = ownedByWorker.get(w);
-    const o = own.orders[0] || ((w.order && w.order.status === 'running') ? w.order : null);
+    const o = own.orders[0] || ((w.order && (w.order.status === 'running' || w.order.status === 'waiting')) ? w.order : null);
     if (o && o.id != null) for (const j of own.simq) attachToOrder(o, j);
   }
-  const runningOrders = orders.filter((o) => o && o.status === 'running' && o.id != null);
+  const runningOrders = orders.filter((o) => o && (o.status === 'running' || o.status === 'waiting') && o.id != null);
   const wref = (v) => String(v || '').trim().replace(/^w-/, '').toLowerCase();
   const orderOwnsJob = (o, j) => {
     const jh = normHost(j.host || localHost);
@@ -6427,18 +6447,52 @@ function fmtCountdown(sec) {
   return fmtDuration(sec);
 }
 
-function isOrderParked(o, workers = null) {
-  if (!o) return false;
-  if (o.worker_parked || o.status === 'blocked') return true;
+function isWorkerWaiting(w) {
+  return !!(w && (w.waiting || w.state === 'waiting'));
+}
+
+function findOrderWorker(o, workers = null) {
+  if (!o) return null;
   const rawW = String(o.worker || '').trim();
-  if (!rawW) return false;
+  if (!rawW) return null;
   const sess = rawW.startsWith('w-') ? rawW : `w-${rawW}`;
   const short = rawW.replace(/^w-/, '');
   const oHost = String(o.host || '').toLowerCase();
   const list = workers || dedupWorkers(DATA.workers);
-  const w = list.find((item) => (item.session === sess || item.name === short) && (!oHost || !item.host || String(item.host).toLowerCase() === oHost))
-    || list.find((item) => item.session === sess || item.name === short);
+  return list.find((item) => (item.session === sess || item.name === short) && (!oHost || !item.host || String(item.host).toLowerCase() === oHost))
+    || list.find((item) => item.session === sess || item.name === short)
+    || null;
+}
+
+function isOrderParked(o, workers = null) {
+  if (!o) return false;
+  if (o.worker_parked || o.status === 'blocked') return true;
+  const w = findOrderWorker(o, workers);
   return !!(w && (w.parked || w.state === 'parked'));
+}
+
+function isOrderWaiting(o, workers = null) {
+  if (!o) return false;
+  if (o.status === 'blocked' || o.status === 'open') return false;
+  if (o.status === 'waiting' || o.effective_status === 'waiting' || o.waiting || o.worker_waiting) return true;
+  const w = findOrderWorker(o, workers);
+  return isWorkerWaiting(w);
+}
+
+function orderEffectiveStatus(o, workers = null) {
+  if (!o) return '';
+  if (o.status === 'blocked' || o.status === 'open') return o.status;
+  if (isOrderWaiting(o, workers)) return 'waiting';
+  return o.effective_status || o.status || '';
+}
+
+function orderWaitingReason(o, workers = null) {
+  if (!o) return '';
+  if (o.waiting_reason) return String(o.waiting_reason);
+  if (o.status === 'waiting' && o.note) return String(o.note);
+  const w = findOrderWorker(o, workers);
+  if (w && w.waiting_reason) return String(w.waiting_reason);
+  return isOrderWaiting(o, workers) ? 'waiting' : '';
 }
 
 function simqJobEtaMs(j, nowMs = Date.now()) {
@@ -6475,13 +6529,14 @@ function simqJobEtaMs(j, nowMs = Date.now()) {
 }
 
 function orderEtaMs(o, nowMs = Date.now(), workers = null) {
-  if (!o || o.status !== 'running') return { ms: NaN, estimated: false, overdue: false, parked: false };
+  if (!o || (o.status !== 'running' && o.status !== 'waiting')) return { ms: NaN, estimated: false, overdue: false, parked: false };
   if (isOrderParked(o, workers)) return { ms: NaN, estimated: false, overdue: false, parked: true };
   const ts = o.eta_at ? Date.parse(o.eta_at) : NaN;
   if (Number.isFinite(ts)) {
     if (ts > nowMs) return { ms: ts, estimated: false, overdue: false, parked: false };
     return { ms: NaN, estimated: false, overdue: true, parked: false };
   }
+  if (isOrderWaiting(o, workers)) return { ms: NaN, estimated: false, overdue: false, parked: false };
   const estTs = o.est_eta_at ? Date.parse(o.est_eta_at) : NaN;
   if (Number.isFinite(estTs)) {
     if (estTs > nowMs) return { ms: estTs, estimated: true, overdue: false, parked: false };
@@ -6625,6 +6680,7 @@ function renderNextEta(nowMs = Date.now()) {
 
 function workerTiming(w, linkedOrd, workers, nowMs = Date.now()) {
   const isParked = !!(w && (w.parked || w.state === 'parked'));
+  const isWaiting = !isParked && isWorkerWaiting(w);
   let wEta = { ms: NaN, estimated: false, overdue: false, parked: isParked };
   if (!isParked && w?.eta_at) {
     const wMs = Date.parse(w.eta_at);
@@ -6633,15 +6689,15 @@ function workerTiming(w, linkedOrd, workers, nowMs = Date.now()) {
         ? { ms: wMs, estimated: false, overdue: false, parked: false }
         : { ms: NaN, estimated: false, overdue: true, parked: false };
     }
-  } else if (!isParked && linkedOrd && linkedOrd.status === 'running') {
+  } else if (!isParked && !isWaiting && linkedOrd && linkedOrd.status === 'running') {
     wEta = orderEtaMs(linkedOrd, nowMs, workers);
   }
-  const startIso = (linkedOrd && linkedOrd.status === 'running' ? (linkedOrd.started_at || '') : '') || w?.created_at || '';
+  const startIso = (linkedOrd && (linkedOrd.status === 'running' || linkedOrd.status === 'waiting') ? (linkedOrd.started_at || '') : '') || w?.created_at || '';
   const startMs = startIso ? Date.parse(startIso) : NaN;
   const elapsedSec = Number.isFinite(startMs) ? Math.max(0, (nowMs - startMs) / 1000) : -1;
   const age = startIso ? fmtElapsed(startIso, nowMs) : '—';
   let wEtaCell = '—';
-  let wEtaTip = 'No ETA';
+  let wEtaTip = isWaiting ? (w?.waiting_reason || 'Waiting') : 'No ETA';
   if (isParked) {
     wEtaCell = 'parked';
     wEtaTip = w?.parked_reason || 'Worker parked';
@@ -6655,7 +6711,7 @@ function workerTiming(w, linkedOrd, workers, nowMs = Date.now()) {
   const etaRank = isParked
     ? Number.POSITIVE_INFINITY
     : (Number.isFinite(wEta.ms) && wEta.ms > nowMs ? (wEta.ms - nowMs) / 1000 : Number.POSITIVE_INFINITY - 1);
-  return { isParked, startIso, elapsedSec, age, wEta, wEtaCell, wEtaTip, etaRank };
+  return { isParked, isWaiting, startIso, elapsedSec, age, wEta, wEtaCell, wEtaTip, etaRank };
 }
 
 function tickActiveTimes(nowMs = Date.now()) {
@@ -6828,7 +6884,7 @@ function renderWorkers() {
     return `<span class="host-badge" title="${esc(raw)}">${esc(hostLabel(raw))}</span>`;
   };
   const total = looseWorkers.length + subs.length + simq.length + orders.length + opsActiveJobs.length;
-  const anyRunning = workers.length > 0
+  const anyRunning = workers.some((w) => !w.parked && w.state !== 'parked' && !isWorkerWaiting(w))
     || subs.some((s) => s.state === 'running')
     || simq.some((j) => j.state === 'running')
     || opsActiveJobs.some((j) => j.state === 'running');
@@ -6986,7 +7042,7 @@ function renderWorkers() {
           <span class="simq-col-eta">—</span>
         </div></li>`;
       }
-      const { w, ord, owned, isParked, wEta, startIso, age, wEtaCell, wEtaTip } = item;
+      const { w, ord, owned, isParked, isWaiting, wEta, startIso, age, wEtaCell, wEtaTip } = item;
       const ordLine = ord ? `#${ord.id} ${shortTitle(ord.title, 9)}` : '';
       const subText = ordLine || (owned.simq.length ? '' : (w.last_line || ''));
       const subIsMono = !ordLine && !owned.simq.length && !!w.last_line;
@@ -6995,6 +7051,9 @@ function renderWorkers() {
         const jTag = j.state === 'running' ? 'running' : 'queued';
         return `<span class="worker-col-simq" data-worker-simq="${esc(j.id)}" data-state="${esc(j.state)}" title="#${esc(j.id)} ${esc(j.label || '')}"><span class="worker-simq-tag">${esc(jTag)}</span><span class="worker-simq-lbl">${esc(jLbl)}</span></span>`;
       }).join('');
+      const waitReasonHtml = isWaiting && w.waiting_reason && !owned.simq.length
+        ? `<span class="worker-wait-reason" title="${esc(w.waiting_reason)}">${esc(w.waiting_reason)}</span>`
+        : '';
       const subCountBadge = owned.subs.length
         ? `<span class="worker-sub-count" data-worker-subs="${owned.subs.length}" title="${esc(owned.subs.map((s) => s.role || s.short_id).join(', '))}">+${owned.subs.length} agent${owned.subs.length === 1 ? '' : 's'}</span>`
         : '';
@@ -7005,24 +7064,30 @@ function renderWorkers() {
         : '';
       const mig = w.migrate_to || ord?.migrate_to || '';
       const migBadge = mig ? `<span class="migrate-badge" data-migrate-badge="worker:${esc(w.name)}">→ ${esc(mig)}</span>` : '';
-      const tipTitle = [w.cwd || w.session, ord ? `Order #${ord.id}: ${ord.title}` : '', w.last_line || ''].filter(Boolean).join(' · ');
-      const elSinceAttr = !isParked && startIso ? ` data-elapsed-since="${esc(startIso)}"` : '';
+      const tipTitle = [w.cwd || w.session, isWaiting && w.waiting_reason ? `Waiting: ${w.waiting_reason}` : '', ord ? `Order #${ord.id}: ${ord.title}` : '', w.last_line || ''].filter(Boolean).join(' · ');
+      const elSinceAttr = !isParked && !isWaiting && startIso ? ` data-elapsed-since="${esc(startIso)}"` : '';
       const etaLiveAttr = !isParked && Number.isFinite(wEta.ms) && wEta.ms > nowMs
         ? ` data-eta-ms="${wEta.ms}" data-eta-est="${wEta.estimated ? '1' : '0'}"`
         : '';
+      const wDotCls = isParked ? 'parked' : (isWaiting ? 'waiting' : 'working');
+      const wElapsedCls = isParked ? '' : (isWaiting ? 'waiting' : 'running');
+      const wElapsedTxt = isWaiting ? 'waiting' : age;
+      const wElapsedTip = isParked ? (w.parked_reason || 'Parked') : (isWaiting ? (w.waiting_reason || 'Waiting') : 'Elapsed');
+      const wStateAttr = w.state || (isParked ? 'parked' : (isWaiting ? 'waiting' : 'active'));
       const canDel = canDeleteWorker(w.name);
-      return `<li class="act-item${canDel ? ' has-del' : ''}"><button type="button" class="act-row worker-btn worker-summary" data-worker="${esc(w.name)}" data-host="${esc(wHost)}" data-parked="${isParked ? '1' : '0'}" title="${esc(tipTitle)}">
+      return `<li class="act-item${canDel ? ' has-del' : ''}"><button type="button" class="act-row worker-btn worker-summary" data-worker="${esc(w.name)}" data-host="${esc(wHost)}" data-state="${esc(wStateAttr)}" data-parked="${isParked ? '1' : '0'}" data-waiting="${isWaiting ? '1' : '0'}" title="${esc(tipTitle)}">
         <span class="worker-col-main">
           <span class="worker-col-top">
-            <span class="dot ${isParked ? 'waiting' : 'working'}"></span>
+            <span class="dot ${wDotCls}"></span>
             <span class="simq-summary-title">${esc(w.session || `w-${w.name}`)}</span>
             ${subCountBadge}
             ${migBadge}
           </span>
           ${wSubRow}
           ${simqInline}
+          ${waitReasonHtml}
         </span>
-        <span class="simq-col-elapsed ${isParked ? '' : 'running'}"${elSinceAttr} title="${isParked ? esc(w.parked_reason || 'Parked') : 'Elapsed'}">${esc(age)}</span>
+        <span class="simq-col-elapsed ${wElapsedCls}"${elSinceAttr} title="${esc(wElapsedTip)}">${esc(wElapsedTxt)}</span>
         <span class="simq-col-eta"${etaLiveAttr} title="${esc(wEtaTip)}">${esc(wEtaCell)}</span>
       </button>${canDel ? `<button type="button" class="worker-del" data-worker-delete="${esc(w.name)}" data-host="${esc(wHost)}" aria-label="Delete ${esc(w.session || `w-${w.name}`)}" title="Delete worker"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.6 8.2a1 1 0 0 0 1 .8h4.8a1 1 0 0 0 1-.8l.6-8.2M6.7 7v3.7M9.3 7v3.7"/></svg></button>` : ''}</li>`;
     }).join('');
@@ -7082,13 +7147,16 @@ function renderWorkers() {
   const workerByName = new Map(workers.map((w) => [w.name, w]));
   for (const o of orders) {
     const oParked = isOrderParked(o, workers);
-    const isStarted = o.status === 'running';
+    const effStatus = orderEffectiveStatus(o, workers);
+    const oWaiting = effStatus === 'waiting';
+    const oWaitReason = oWaiting ? orderWaitingReason(o, workers) : '';
+    const isStarted = o.status === 'running' || o.status === 'waiting';
     const oRef = isStarted ? (o.started_at || o.updated_at || o.created_at) : '';
     const oRefMs = oRef ? Date.parse(oRef) : NaN;
-    const elapsedSec = isStarted && Number.isFinite(oRefMs) ? Math.max(0, (nowMs - oRefMs) / 1000) : -1;
+    const elapsedSec = isStarted && !oWaiting && Number.isFinite(oRefMs) ? Math.max(0, (nowMs - oRefMs) / 1000) : -1;
     const oEta = isStarted ? orderEtaMs(o, nowMs, workers) : { ms: NaN, estimated: false, overdue: false, parked: oParked };
     const etaMs = isStarted && !oParked && Number.isFinite(oEta.ms) && oEta.ms > nowMs ? oEta.ms : Number.POSITIVE_INFINITY;
-    const groupRank = isStarted ? 1 : (o.status === 'blocked' ? 3 : 4);
+    const groupRank = effStatus === 'running' ? 1 : (effStatus === 'waiting' ? 2 : (effStatus === 'open' ? 3 : 4));
     taskItems.push({
       kind: 'order',
       groupRank,
@@ -7098,6 +7166,9 @@ function renderWorkers() {
       etaMs,
       o,
       oParked,
+      effStatus,
+      oWaiting,
+      oWaitReason,
       oEta,
       isStarted,
       oRef,
@@ -7236,7 +7307,7 @@ function renderWorkers() {
           ${detailHtml}
         </div></li>`;
       }
-      const { o, oParked, oEta, isStarted, oRef } = item;
+      const { o, oParked, effStatus, oWaiting, oWaitReason, oEta, isStarted, oRef } = item;
       const idStr = String(o.id);
       const isExpanded = simqUi.expandedOrders.has(idStr);
       const wshort = (o.worker || '').replace(/^w-/, '');
@@ -7247,32 +7318,40 @@ function renderWorkers() {
         const wo = ownedByWorker.get(w) || { simq: [], subs: [] };
         const jobs = wo.simq.map((j) => `<span class="worker-simq-lbl">${esc(j.state === 'running' ? 'running' : 'queued')} ${esc(shortTitle(j.label || j.project || 'job', 7))}</span>`).join('');
         const tm = workerTiming(w, o, workers, nowMs);
-        return `<div class="order-worker"><span class="dot ${tm.isParked ? 'waiting' : 'working'}"></span><button type="button" class="act-link" data-worker="${esc(w.name)}" data-host="${esc(w.host || '')}">${esc(w.session || `w-${w.name}`)} →</button>${hostBadge(w.host)}<span class="order-worker-sub">${esc(tm.age)}</span>${jobs}</div>`;
+        const wDot = tm.isParked ? 'parked' : (tm.isWaiting ? 'waiting' : 'working');
+        const waitBit = tm.isWaiting && !wo.simq.length ? `<span class="act-status waiting" title="${esc(w.waiting_reason || 'Waiting')}">${esc(w.waiting_reason || 'waiting')}</span>` : '';
+        return `<div class="order-worker"><span class="dot ${wDot}"></span><button type="button" class="act-link" data-worker="${esc(w.name)}" data-host="${esc(w.host || '')}">${esc(w.session || `w-${w.name}`)} →</button>${hostBadge(w.host)}<span class="order-worker-sub">${esc(tm.age)}</span>${jobs}${waitBit}</div>`;
       });
       if (!assigned.length && o.worker) workerRows.push(`<div class="order-worker"><span class="order-worker-sub">${esc(o.worker)}</span></div>`);
       const workersHtml = `<div class="order-workers"><span class="order-workers-lbl">${assigned.length > 1 ? 'Workers' : 'Worker'}</span>${workerRows.length ? workerRows.join('') : '<div class="order-worker"><span class="order-worker-sub">None assigned yet</span></div>'}</div>`;
-      const dotCls = o.status === 'blocked' ? 'blocked' : (isStarted ? (oParked ? 'waiting' : 'working') : '');
+      const dotCls = effStatus === 'blocked' ? 'blocked' : (oWaiting ? 'waiting' : (isStarted ? (oParked ? 'parked' : 'working') : ''));
       const ownerPart = liveW
         ? `<button type="button" class="act-link" data-worker="${esc(wshort)}" data-host="${esc(liveW.host || o.host || '')}">${esc(o.worker)} →</button>`
         : (o.worker ? `<span>${esc(o.worker)}</span>` : '');
       const roomPart = o.room ? `<button type="button" class="act-link" data-room="${esc(o.room)}">#${esc(o.room)}</button>` : '';
       const oMig = o.migrate_to || '';
       const oMigBadge = oMig ? `<span class="migrate-badge" data-migrate-badge="order:${esc(o.id)}">→ ${esc(oMig)}</span>` : '';
+      const oSimq = ownedSimqByOrder.get(o.id) || [];
       const oNoteInline = o.note
-        ? `<span class="order-note-inline" data-order-note="${esc(o.id)}" title="${esc(o.note)}">${esc(shortTitle(o.note, 5))}</span>`
-        : '';
+        ? `<span class="order-note-inline${oWaiting ? ' is-waiting' : ''}" data-order-note="${esc(o.id)}" title="${esc(o.note)}">${esc(shortTitle(o.note, 5))}</span>`
+        : (oWaiting && !oSimq.length && oWaitReason
+          ? `<span class="order-note-inline is-waiting" data-order-waiting-reason="${esc(o.id)}" title="${esc(oWaitReason)}">${esc(shortTitle(oWaitReason, 5))}</span>`
+          : '');
+      const noteDetailCls = effStatus === 'blocked' ? 'act-status blocked' : (oWaiting ? 'act-status waiting' : '');
+      const detailReason = oWaiting ? (oWaitReason || o.note || '') : (o.note || '');
       const footBits = [
         o.deliverable ? `<span>${esc(o.deliverable)}</span>` : '',
         roomPart,
         hostBadge(o.host),
-        `<span class="act-status ${esc(o.status)}">${esc(o.status)}</span>`,
-        o.note ? `<span class="act-status blocked">${esc(o.note)}</span>` : '',
+        `<span class="act-status ${esc(effStatus)}">${esc(effStatus)}</span>`,
+        detailReason ? `<span${noteDetailCls ? ` class="${noteDetailCls}"` : ''}>${esc(detailReason)}</span>` : '',
       ].filter(Boolean).join('');
-      const oAge = isStarted && oRef ? fmtElapsed(oRef, nowMs) : (o.status === 'blocked' ? 'blocked' : 'queued');
-      const oAgeCls = isStarted && !oParked ? 'running' : (o.status === 'blocked' ? 'blocked' : '');
-      const oSinceAttr = isStarted && !oParked && oRef ? ` data-elapsed-since="${esc(oRef)}"` : '';
+      const oAge = oWaiting ? 'waiting' : (isStarted && oRef ? fmtElapsed(oRef, nowMs) : (effStatus === 'blocked' ? 'blocked' : 'queued'));
+      const oAgeCls = oWaiting ? 'waiting' : (isStarted && !oParked ? 'running' : (effStatus === 'blocked' ? 'blocked' : ''));
+      const oAgeTip = oWaiting ? ` title="${esc(oWaitReason || 'Waiting')}"` : '';
+      const oSinceAttr = isStarted && !oParked && !oWaiting && oRef ? ` data-elapsed-since="${esc(oRef)}"` : '';
       let oEtaCell = '—';
-      let oEtaTip = 'No ETA';
+      let oEtaTip = oWaiting ? (oWaitReason || 'Waiting') : 'No ETA';
       let oEtaAttr = '';
       if (isStarted && oParked) {
         oEtaCell = 'parked';
@@ -7283,7 +7362,6 @@ function renderWorkers() {
         oEtaAttr = ` data-eta-ms="${oEta.ms}" data-eta-est="${oEta.estimated ? '1' : '0'}"`;
       }
       const oTitleShort = shortTitle(o.title, 40);
-      const oSimq = ownedSimqByOrder.get(o.id) || [];
       const oSimqRun = oSimq.filter((j) => j.state === 'running').length;
       const oSimqWait = oSimq.length - oSimqRun;
       const oSimqTxt = [oSimqRun ? `${oSimqRun} running` : '', oSimqWait ? `${oSimqWait} queued` : ''].filter(Boolean).join(' · ');
@@ -7334,10 +7412,10 @@ function renderWorkers() {
               ${oNoteInline}
               ${oMigBadge}
             </span>
-            <span class="simq-col-elapsed ${oAgeCls}"${oSinceAttr}>${esc(oAge)}</span>
+            <span class="simq-col-elapsed ${oAgeCls}"${oSinceAttr}${oAgeTip}>${esc(oAge)}</span>
             <span class="simq-col-eta"${oEtaAttr} title="${esc(oEtaTip)}">${esc(oEtaCell)}</span>
           </button>`;
-      return `<li class="act-item"><div class="act-row order-row${isExpanded ? ' is-expanded' : ''}" data-order="${esc(o.id)}" data-status="${esc(o.status)}" data-host="${esc(o.host || '')}"${reorderable ? ' draggable="true"' : ''}>
+      return `<li class="act-item"><div class="act-row order-row${isExpanded ? ' is-expanded' : ''}" data-order="${esc(o.id)}" data-status="${esc(o.status)}" data-effective-status="${esc(effStatus)}" data-host="${esc(o.host || '')}"${reorderable ? ' draggable="true"' : ''}>
         ${summaryHtml}
         ${detailHtml}
       </div></li>`;
@@ -7380,7 +7458,8 @@ function renderWorkers() {
       const hbLoad = hbEntry ? buildHostLoadBrief(hbEntry, 'homebase') : null;
       const hbCno = fmtCnoChip(opsWorker?.homebase, originInfo);
       const hbActive = hbEntry ? Number(hbEntry.active_workers || 0) : 0;
-      const hbDot = hbLoad?.cls === 'bad' ? 'blocked' : (hbActive > 0 ? 'working' : '');
+      const hbWaiting = hbEntry ? Number(hbEntry.waiting_workers || 0) : 0;
+      const hbDot = hbLoad?.cls === 'bad' ? 'blocked' : (hbActive > 0 ? 'working' : (hbWaiting > 0 ? 'waiting' : ''));
       const hbCpus = hbEntry?.host_load?.cpus || hbEntry?.cpus || 0;
       const hbStats = [
         hbLoad ? `<span class="host-state-txt${hbLoad.cls ? ` ${hbLoad.cls}` : ''}" data-host-mode="${esc(hbLoad.mode)}">${esc(hbLoad.text)}</span>` : '',
@@ -7468,7 +7547,8 @@ function renderWorkers() {
       if (key === 'homebase' || key === 'ops-cno-worker' || (key === 'ops' && opsWorker)) continue;
       const hLoad = buildHostLoadBrief(h, key);
       const activeW = Number(h.active_workers || 0);
-      const hDot = hLoad.cls === 'bad' ? 'blocked' : (activeW > 0 ? 'working' : '');
+      const waitingW = Number(h.waiting_workers || 0);
+      const hDot = hLoad.cls === 'bad' ? 'blocked' : (activeW > 0 ? 'working' : (waitingW > 0 ? 'waiting' : ''));
       const hCpus = h.host_load?.cpus || h.cpus || 0;
       const hStats = [
         `<span class="host-state-txt${hLoad.cls ? ` ${hLoad.cls}` : ''}" data-host-mode="${esc(hLoad.mode)}">${esc(hLoad.text)}</span>`,
@@ -7525,17 +7605,23 @@ function renderWorkerMeta(nowMs = Date.now()) {
   const timing = workerTiming(w, ord, workers, nowMs);
   const repo = (w?.cwd || '').split('/').filter(Boolean).pop() || '';
   const wHost = state.workerHost || w?.host || '';
-  const elSinceAttr = !timing.isParked && timing.startIso ? ` data-elapsed-since="${esc(timing.startIso)}"` : '';
+  const elSinceAttr = !timing.isParked && !timing.isWaiting && timing.startIso ? ` data-elapsed-since="${esc(timing.startIso)}"` : '';
   const hasFutureEta = !timing.isParked && Number.isFinite(timing.wEta.ms) && timing.wEta.ms > nowMs;
   const etaPart = timing.isParked
     ? `<span class="worker-meta-eta" title="${esc(timing.wEtaTip)}">parked</span>`
     : (hasFutureEta
       ? `<span class="worker-meta-eta" data-eta-ms="${timing.wEta.ms}" data-eta-est="${timing.wEta.estimated ? '1' : '0'}" data-eta-prefix="ETA " title="${esc(timing.wEtaTip)}">ETA ${esc(timing.wEtaCell)}</span>`
       : '');
+  const metaDotCls = timing.isParked ? 'parked' : (timing.isWaiting ? 'waiting' : 'working');
+  const waitMetaPart = timing.isWaiting
+    ? `<span class="act-status waiting" title="${esc(w?.waiting_reason || 'Waiting')}">${esc(w?.waiting_reason ? `waiting · ${w.waiting_reason}` : 'waiting')}</span>`
+    : '';
   const html = [
-    `<span class="dot ${timing.isParked ? 'waiting' : 'working'}"></span>`,
-    timing.startIso ? `<span class="worker-meta-elapsed${timing.isParked ? '' : ' running'}"${elSinceAttr} title="${timing.isParked ? esc(w?.parked_reason || 'Parked') : 'Elapsed'}">${esc(timing.age)}</span>` : '',
-    timing.startIso && etaPart ? `<span class="worker-meta-sep" aria-hidden="true">·</span>` : '',
+    `<span class="dot ${metaDotCls}"></span>`,
+    timing.isWaiting
+      ? waitMetaPart
+      : (timing.startIso ? `<span class="worker-meta-elapsed${timing.isParked ? '' : ' running'}"${elSinceAttr} title="${timing.isParked ? esc(w?.parked_reason || 'Parked') : 'Elapsed'}">${esc(timing.age)}</span>` : ''),
+    (timing.isWaiting || timing.startIso) && etaPart ? `<span class="worker-meta-sep" aria-hidden="true">·</span>` : '',
     etaPart,
     wHost ? `<span class="host-badge" title="${esc(wHost)}">${esc(hostLabel(wHost))}</span>` : '',
     w?.migrate_to ? `<span class="migrate-badge">→ ${esc(w.migrate_to)}</span>` : '',
@@ -7949,7 +8035,7 @@ function renderCi() {
       subHtml = esc(subTip);
     } else if (st === 'fail') {
       if (owner && owner.worker_short) {
-        const prefix = owner.parked ? 'Parked' : (owner.kind === 'shared_fix' ? 'Shared fix' : 'Fixing');
+        const prefix = owner.parked ? 'Parked' : (owner.waiting ? 'Waiting' : (owner.kind === 'shared_fix' ? 'Shared fix' : 'Fixing'));
         const etaMs = owner.eta_at ? Date.parse(owner.eta_at) : NaN;
         const etaRemSec = Number.isFinite(etaMs) ? Math.round((etaMs - Date.now()) / 1000) : -1;
         const etaBit = etaRemSec > 0 ? `<span class="ci-owner-eta"> · ETA ${esc(fmtCountdown(etaRemSec))}</span>` : '';
@@ -7957,7 +8043,7 @@ function renderCi() {
         subTip = [baseTxt, p.failure_reason || ''].filter(Boolean).join(' · ');
         subHtml = `${esc(baseTxt)}${etaBit}`;
       } else if (owner && owner.order_id) {
-        const prefix = owner.status === 'blocked' ? 'Blocked' : 'Queued';
+        const prefix = owner.status === 'blocked' ? 'Blocked' : (owner.status === 'waiting' ? 'Waiting' : 'Queued');
         subTip = `${prefix}: #${owner.order_id}${p.failure_reason ? ` · ${p.failure_reason}` : ''}`;
         subHtml = esc(subTip);
       } else {
