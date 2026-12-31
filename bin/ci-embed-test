@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Tests for continuo.fm embed widgets on the Mix CI Sentinels page (#8266)."""
+"""#342: Mix CI sentinels must NEVER create continuo.fm user shares; Listen plays natively in Jolly.
+
+(Replaces the #8266 embed-widget tests, which asserted the now-removed ci-* share mirroring.)"""
 from __future__ import annotations
 
-import re
 import sqlite3
 import sys
 import tempfile
@@ -13,7 +14,6 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import continuo_review
 import mix_ci
-import mix_showcase
 
 passed = failed = 0
 
@@ -28,116 +28,49 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  FAIL  {name}" + (f" :: {detail}" if detail else ""))
 
 
-def make_db(tmp: Path) -> sqlite3.Connection:
+print("== no share-mirroring API remains")
+check("continuo_review has no sentinel share/embed helpers",
+      not any(hasattr(continuo_review, n) for n in ("sync_sentinel_embed_share", "sentinel_share_slug", "sentinel_embed_url", "_sentinel_embed_files")))
+check("mix_ci has no set_sentinel_continuo_embed", not hasattr(mix_ci, "set_sentinel_continuo_embed"))
+check("continuo_review never touches /api/v1/shares", "/api/v1/shares" not in (ROOT / "lib" / "continuo_review.py").read_text(encoding="utf-8"))
+
+print("== sentinel sync makes zero share calls")
+with tempfile.TemporaryDirectory() as td:
+    tmp = Path(td)
+    (tmp / "mix.wav").write_bytes(b"RIFFmix")
     conn = sqlite3.connect(str(tmp / "board.db"))
     conn.row_factory = sqlite3.Row
     mix_ci.ensure_ci_schema(conn)
     now = "2026-01-01T00:00:00Z"
-    conn.execute(
-        "INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, sequence, updated_at) "
-        "VALUES ('fortepiano', 'Fortepiano', 'a/b', 'F.cno', '', 'active', 'a', 'Concert', ?)", (now,))
-    conn.execute(
-        "INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, excerpt_title, wav_path, "
-        "stem_lead_path, run_uid, status, sort_order, updated_at) VALUES ('fortepiano', 'concert', 'Concert', 'Concert', "
-        "'Concert', ?, ?, 'run1', 'pass', 0, ?)", (str(tmp / "mix.wav"), str(tmp / "solo.wav"), now))
+    conn.execute("INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, sequence, updated_at) "
+                 "VALUES ('fortepiano', 'Fortepiano', 'a/b', 'F.cno', '', 'active', 'a', 'Concert', ?)", (now,))
+    conn.execute("INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, excerpt_title, wav_path, run_uid, status, sort_order, updated_at) "
+                 "VALUES ('fortepiano', 'concert', 'Concert', 'Concert', 'Concert', ?, 'run1', 'pass', 0, ?)", (str(tmp / "mix.wav"), now))
     conn.commit()
-    return conn
-
-
-print("== schema + persistence")
-with tempfile.TemporaryDirectory() as td:
-    tmp = Path(td)
-    (tmp / "mix.wav").write_bytes(b"RIFFmix")
-    (tmp / "solo.wav").write_bytes(b"RIFFsolo")
-    conn = make_db(tmp)
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(ci_mix_sentinels)")}
-    check("table has continuo share/embed columns", {"continuo_share_slug", "continuo_share_url", "continuo_embed_url", "continuo_embed_sig"} <= cols)
-
-    # Legacy table without the columns migrates in place.
-    old = sqlite3.connect(":memory:")
-    old.row_factory = sqlite3.Row
-    mix_ci.ensure_ci_schema(old)
-    old.execute("DROP TABLE ci_mix_sentinels")
-    old.execute("CREATE TABLE ci_mix_sentinels (project_slug TEXT NOT NULL, mix_key TEXT NOT NULL, mix_name TEXT NOT NULL, "
-                "sequence_name TEXT NOT NULL, excerpt_title TEXT NOT NULL DEFAULT '', from_s REAL, to_s REAL, wav_path TEXT NOT NULL DEFAULT '', "
-                "status TEXT NOT NULL DEFAULT 'pending', sort_order INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (project_slug, mix_key))")
-    mix_ci.ensure_ci_schema(old)
-    ocols = {r[1] for r in old.execute("PRAGMA table_info(ci_mix_sentinels)")}
-    check("legacy ci_mix_sentinels gains continuo_embed_url", "continuo_embed_url" in ocols)
-
-    mix_ci.set_sentinel_continuo_embed(
-        conn, "fortepiano", "concert", share_slug="ci-abc", share_url="https://continuo.fm/ben/ci-abc",
-        embed_url="https://continuo.fm/embed/ben/ci-abc?tracks=0", sig="s1")
-    row = mix_ci.list_mix_sentinels(conn, "fortepiano")[0]
-    check("embed url persisted", row["continuo_embed_url"] == "https://continuo.fm/embed/ben/ci-abc?tracks=0" and row["continuo_share_url"].endswith("/ben/ci-abc"))
-
-    # A later re-render upsert (same SQL shape as the CI recorder) must not wipe the embed.
-    conn.execute(
-        "INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, status, sort_order, updated_at) "
-        "VALUES ('fortepiano','concert','Concert','Concert','pass',0,'x') ON CONFLICT(project_slug, mix_key) DO UPDATE SET status=excluded.status")
-    conn.commit()
-    check("embed survives sentinel upsert", mix_ci.list_mix_sentinels(conn, "fortepiano")[0]["continuo_embed_url"] != "")
-
-    print("== snapshot serialization")
-    state = mix_ci.build_ci_state(conn, cache_root=tmp / "cache")
-    proj = next(p for p in state["projects"] if p["slug"] == "fortepiano")
-    sent = proj["sentinels"][0]
-    check("snapshot carries continuo_embed_url", sent["continuo_embed_url"] == "https://continuo.fm/embed/ben/ci-abc?tracks=0", str(sent))
-    check("snapshot carries continuo_share_url", sent["continuo_share_url"] == "https://continuo.fm/ben/ci-abc")
-    conn.execute("UPDATE ci_mix_sentinels SET continuo_embed_url='', continuo_share_url=''")
-    conn.commit()
-    state = mix_ci.build_ci_state(conn, cache_root=tmp / "cache")
-    sent = next(p for p in state["projects"] if p["slug"] == "fortepiano")["sentinels"][0]
-    check("unsynced sentinel serializes empty embed (UI shows status)", sent["continuo_embed_url"] == "" and sent["continuo_share_url"] == "")
-
-    print("== continuo.fm share sync")
-    check("share slug is deterministic and SLUG_RE-safe",
-          continuo_review.sentinel_share_slug("fortepiano", "concert") == continuo_review.sentinel_share_slug("fortepiano", "concert")
-          and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,28}[a-z0-9]", continuo_review.sentinel_share_slug("x" * 80, "y" * 80)) is not None)
-    check("embed url from share url (compact)", continuo_review.sentinel_embed_url("https://continuo.fm/ben/ci-abc") == "https://continuo.fm/embed/ben/ci-abc?tracks=0")
-    check("embed url from share url (stems keep track list)", continuo_review.sentinel_embed_url("https://continuo.fm/ben/ci-abc", stems=True) == "https://continuo.fm/embed/ben/ci-abc")
-    check("bad share url -> no embed", continuo_review.sentinel_embed_url("nonsense") == "" and continuo_review.sentinel_embed_url("") == "")
-
     calls: list[tuple] = []
-    uploads: list[tuple] = []
 
     def fake_http(method, url, **kw):
-        calls.append((method, url, kw.get("payload")))
-        if url.endswith("/links"):
-            return 200, {"url": "https://continuo.fm/ben/" + url.split("/shares/")[1].split("/")[0]}
-        return 200, {"ok": True}
+        calls.append((method, url))
+        return (200, []) if method == "GET" else (200, {"ok": True})
 
-    def fake_upload(cfg, slug, fname, path, **kw):
-        uploads.append((slug, fname))
-        return True, {}
-
-    real_http, real_up = continuo_review._http_json, mix_showcase.upload_share_file
-    continuo_review._http_json, mix_showcase.upload_share_file = fake_http, fake_upload
+    real = continuo_review._http_json
+    continuo_review._http_json = fake_http
     try:
-        c = {"url": "https://continuo.fm", "token": "t"}
-        files, sig = continuo_review._sentinel_embed_files(mix_ci.list_mix_sentinels(conn, "fortepiano")[0], tmp / "mix.wav")
-        check("embed files = Mix + Solo", [n for n, _ in files] == ["Mix.wav", "Solo.wav"] and bool(sig))
-        res = continuo_review.sync_sentinel_embed_share(c, conn, "fortepiano", "concert", title="Fortepiano · Concert", files=files, sig=sig)
-        row = mix_ci.list_mix_sentinels(conn, "fortepiano")[0]
-        check("sync creates unlisted share and stores embed url",
-              res.get("ok") and row["continuo_embed_url"].startswith("https://continuo.fm/embed/ben/ci-")
-              and any(m == "POST" and u.endswith("/api/v1/shares") and p.get("is_public") is False for m, u, p in calls), str(res))
-        check("sync uploads each file", len(uploads) == 2)
-        n_calls = len(calls)
-        res2 = continuo_review.sync_sentinel_embed_share(c, conn, "fortepiano", "concert", title="t", files=files, sig=sig)
-        check("unchanged sentinel is not re-uploaded", res2.get("skipped") == "unchanged" and len(calls) == n_calls and len(uploads) == 2)
-        res3 = continuo_review.sync_sentinel_embed_share(c, conn, "fortepiano", "concert", title="t", files=files, sig="new", force=False)
-        check("changed render re-uploads", res3.get("uploaded") and len(uploads) == 4)
+        continuo_review.sync_project_sentinels(conn, cfg={"url": "https://continuo.fm", "token": "t", "enabled": "1"}, cache_root=tmp / "cache", force_upload=True)
+    except Exception as exc:  # network-free best effort; the invariant is what matters
+        print(f"  note: sync raised {exc!r}")
     finally:
-        continuo_review._http_json, mix_showcase.upload_share_file = real_http, real_up
+        continuo_review._http_json = real
+    check("no request ever targets /api/v1/shares", not any("/api/v1/shares" in u for _, u in calls), str(calls))
+    state = mix_ci.build_ci_state(conn, cache_root=tmp / "cache")
+    sent = next(p for p in state["projects"] if p["slug"] == "fortepiano")["sentinels"][0]
+    check("snapshot carries no continuo share/embed urls", "continuo_embed_url" not in sent and "continuo_share_url" not in sent)
 
-print("== board.html widget")
+print("== board.html native player")
 html = (ROOT / "lib" / "board.html").read_text(encoding="utf-8")
-check("board.html renders continuo.fm iframe widget", "iframe class=\"ci-sentinel-embed\"" in html and 'loading="lazy"' in html and 'allow="autoplay"' in html)
-check("embed src restricted to continuo.fm /embed/ and themed auto", "continuo\\.fm\\/embed\\/" in html and "theme=auto" in html)
-check("sentinels page no longer builds local audio players", "tracks.push({ label: 'Mix', url: s.audio_url })" not in html)
-check("unsynced status text present", "Syncing to continuo.fm…" in html)
-check("iframe CSS is fluid with no horizontal overflow", re.search(r"\.ci-sentinel-embed\s*\{[^}]*width:\s*100%[^}]*max-width:\s*100%", html, re.S) is not None)
+check("no continuo.fm iframe/embed in board.html", "ci-sentinel-embed" not in html and "ciEmbedSrc" not in html and "continuo.fm/embed" not in html)
+check("Listen renders Jolly's own mix player over s.audio_url",
+      "tracks.push({ label: 'Mix', url: s.audio_url })" in html and 'class="mix ci-mix"' in html)
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
