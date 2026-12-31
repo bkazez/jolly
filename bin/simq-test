@@ -990,7 +990,7 @@ if sys.platform == "linux" and shutil_which("systemd-run"):
 simq._CGROUP_OK = _ok
 os.environ["SIMQ_TEST_FORCE_TASKPOLICY"] = "1"
 simq._CGROUP_OK = False
-check("macOS path wraps in taskpolicy -b", simq.contain_wrap({"req_cores": 1, "req_ram_gb": 1.0}, ["x"])[:2] == ["/usr/sbin/taskpolicy", "-b"])
+check("macOS path wraps in taskpolicy -c utility (never -b which pins to E-cores)", simq.contain_wrap({"req_cores": 1, "req_ram_gb": 1.0}, ["x"])[:3] == ["/usr/sbin/taskpolicy", "-c", "utility"])
 simq._CGROUP_OK = _ok
 del os.environ["SIMQ_TEST_FORCE_TASKPOLICY"]
 if sys.platform == "linux" and shutil_which("systemd-run"):

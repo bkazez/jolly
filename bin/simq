@@ -1709,11 +1709,11 @@ def taskpolicy_available():
 
 
 def contain_wrap(job, argv):
-    """Kernel containment where there is one (cgroups v2), else macOS background QoS (`taskpolicy -b`)."""
+    """Kernel containment where there is one (cgroups v2), else macOS utility QoS (`taskpolicy -c utility`, keeps P-cores)."""
     if cgroup_available():
         return cgroup_wrap(job, argv)
     if taskpolicy_available() or os.environ.get("SIMQ_TEST_FORCE_TASKPOLICY") == "1":
-        return ["/usr/sbin/taskpolicy", "-b", *argv]
+        return ["/usr/sbin/taskpolicy", "-c", "utility", *argv]
     return argv
 
 
@@ -1721,7 +1721,7 @@ def containment_text():
     if cgroup_available():
         return "containment: linux cgroups v2 ACTIVE (CPUQuota/MemoryHigh/MemoryMax/TasksMax per job)"
     if taskpolicy_available():
-        return "containment: macOS taskpolicy -b + userspace SIGSTOP/SIGCONT CPU quota + RSS ceiling"
+        return "containment: macOS taskpolicy -c utility + userspace SIGSTOP/SIGCONT CPU quota + RSS ceiling"
     return "containment: userspace SIGSTOP/SIGCONT CPU quota + RSS ceiling (no kernel cgroups)"
 
 
