@@ -1893,8 +1893,8 @@ button.media-ctx-pill:hover { color: var(--fg); }
   max-width: 100%;
 }
 .ci-view[hidden] { display: none; }
-/* Active and CI: one font size, the body size, for every line (#331). Weight and color carry the hierarchy. */
-.active-view, .ci-view { font-size: var(--font-size); }
+/* Active and CI: one compact font size (--font-size-sm: 12px, 13px on phones) for every line (#331, #339). Weight and color carry the hierarchy. */
+.active-view, .ci-view { font-size: var(--font-size-sm); }
 .active-view *, .ci-view * { font-size: inherit !important; }
 .ben-short, .room-hash { display: none; }
 @media (max-width: 600px) {
@@ -3648,6 +3648,124 @@ button.act-row:hover { background: var(--hover); }
 }
 @media (max-width: 600px) {
   .next-eta { display: none !important; }
+}
+/* #339 CI + Active: compact utility scale (one 12/13px size, weight and colour carry hierarchy), nothing fixed-height or clipped, no boxes inside boxes. */
+.ci-head {
+  grid-template-rows: auto;
+  height: auto;
+  overflow: visible;
+  align-items: start;
+  padding-bottom: 12px;
+}
+.ci-head-meta { overflow: visible; justify-content: flex-start; gap: 2px; }
+.ci-head-build, .ci-head-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  height: auto;
+  line-height: 1.4;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+.ci-head-actions { flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.ci-notice { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+.ci-col-head { height: auto; padding: 0 6px 6px; }
+.ci-summary {
+  height: auto;
+  min-height: 44px;
+  max-height: none;
+  padding: 12px 6px 6px;
+  overflow: visible;
+  align-items: start;
+}
+.ci-summary > .ci-col-stage, .ci-summary > .ci-col-state { padding-top: 0; }
+.ci-col-proj { overflow: visible; gap: 1px; }
+.ci-proj-top { height: auto; line-height: 1.4; overflow: visible; align-items: baseline; }
+.ci-proj-name, .ci-col-stage, .ci-col-state, .ci-proj-sub, .ci-audio-label, .ci-audio-meta, .ci-sentinel-name, .ci-sentinel-excerpt {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ci-col-stage, .ci-col-state { line-height: 1.4; }
+.ci-proj-sub { height: auto; line-height: 1.4; }
+.ci-detail { background: none; border-radius: 0; margin: 0; padding: 0 6px 14px 21px; gap: 6px; }
+.ci-audio { background: none; padding: 0; overflow: visible; }
+.ci-audio-head { height: auto; line-height: 1.4; overflow: visible; }
+.ci-audio .mix-takes { height: auto; min-height: 0; max-height: none; flex-wrap: wrap; overflow: visible; }
+.ci-audio .mix-take span { white-space: normal; overflow: visible; text-overflow: clip; }
+.ci-audio .mix-time { overflow: visible; text-overflow: clip; }
+.ci-assert-item, .ci-assert-item.fail { background: none; padding: 2px 0; border-radius: 0; }
+.ci-assert-item.fail .ci-assert-id { color: var(--bad); }
+.ci-sentinels { padding: 0 6px 14px 21px; gap: 8px; }
+.ci-sentinel-row { background: none; padding: 0; border-radius: 0; overflow: visible; gap: 2px; }
+.ci-sentinel-head { align-items: start; min-height: 0; }
+.ci-sentinel-labels { flex-wrap: wrap; white-space: normal; overflow: visible; gap: 2px 6px; }
+.ci-sentinel-name { flex-shrink: 0; max-width: 100%; }
+.ci-sentinel-right { flex-wrap: wrap; justify-content: flex-end; }
+.ci-sentinel-row .mix-takes { flex-wrap: wrap; overflow: visible; }
+
+.active-view { gap: 36px; }
+.active-body { gap: 36px; }
+#active-tasks .order-summary-lead, #active-tasks .order-summary-main, #active-tasks .order-reorder { height: auto; min-height: 0; }
+.simq-grip { width: 15px; margin-left: 0; height: 28px; }
+.act-sec { gap: 0; }
+.act-sec-head, .simq-col-head {
+  padding: 0 6px 6px;
+  font-weight: 600;
+  color: var(--dim);
+  border-bottom: 1px solid var(--line);
+}
+.act-sec-head:has(+ .simq-col-head) { padding: 0; border-bottom: 0; }
+.simq-col-head { padding-top: 0; }
+.act-item:last-child { border-bottom: 0; }
+.worker-col-main, .worker-col-top, .worker-col-sub-row, .worker-col-simq { overflow: visible; }
+.worker-col-top { align-items: baseline; flex-wrap: wrap; }
+.worker-col-sub-row { align-items: baseline; flex-wrap: nowrap; }
+.worker-col-sep { margin-inline: 3px; }
+.worker-col-sub, .worker-simq-lbl, .worker-col-sub-row .worker-col-sub {
+  flex: 1 1 0;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+.worker-summary .simq-summary-title, .worker-summary .act-title {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+.worker-summary { align-items: start; padding-block: 8px; }
+.worker-summary .simq-col-elapsed, .worker-summary .simq-col-eta { line-height: 1.4; }
+.simq-col-elapsed, .simq-col-eta, .worker-col-sub-row .host-badge { overflow: visible; text-overflow: clip; }
+.host-item { padding: 8px 6px; }
+.host-name { white-space: normal; overflow-wrap: anywhere; }
+.host-spec, .host-stat, .host-cno { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 780px), (max-height: 500px) and (max-width: 960px) {
+  .ci-head { grid-template-rows: auto; grid-template-columns: minmax(0, 1fr); height: auto; gap: 10px; }
+  .ci-head-actions { justify-content: flex-start; gap: 8px; }
+  .ci-head-build, .ci-head-sub { height: auto; line-height: 1.4; }
+  .ci-col-head { height: auto; padding-inline: 2px; }
+  .ci-summary { height: auto; min-height: 48px; max-height: none; padding: 14px 2px 6px; }
+  .ci-proj-top, .ci-proj-sub { height: auto; line-height: 1.4; }
+  .ci-head-actions, .ci-actions { gap: 8px; }
+  .ci-audio-head { height: auto; line-height: 1.4; }
+  .ci-audio .mix-takes { height: auto; min-height: 44px; max-height: none; gap: 12px; }
+  .ci-detail, .ci-sentinels { padding-left: 17px; padding-right: 2px; }
+  .simq-grip { display: none; }
+  .simq-sort-btn.num { min-width: 44px; }
+  #active-tasks .order-summary-main, #active-tasks .order-summary-lead { min-height: 44px; }
+  .order-summary-lead, .simq-summary-wrap > .simq-summary .simq-col-job { padding-left: 15px; }
+  .act-sec-head, .simq-col-head { padding-inline: 2px; }
+  .worker-summary { padding-block: 10px; min-height: 48px; }
+  #active-workers .simq-col-head, .worker-summary, button.act-row.worker-summary { grid-template-columns: minmax(0, 1fr) 64px 44px; gap: 10px; }
+  .worker-col-sub-row { display: block; }
+  .worker-col-sub-row > * { display: inline; }
+  .worker-col-sub-row .worker-col-sub { white-space: normal; }
+  .host-item { padding: 10px 2px; min-height: 44px; }
 }
 </style>
 <script>

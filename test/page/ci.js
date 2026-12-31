@@ -151,17 +151,16 @@ const check = (what, ok, detail) => {
       return { before, afterLong, afterFlip };
     });
     const allSame = (arr) => arr.length > 0 && arr.every((v) => v === arr[0]);
-    check('desktop CI omits hardware runners list, caps every collapsed summary row to <=2 lines (<=54px) with 0 px shift on long text and status flips (#6172, #6870)',
+    // #339: long text wraps in full (never clipped), so only the rows whose text changed may grow; every other row keeps its height.
+    const untouched = (x, y) => JSON.stringify(x.slice(2)) === JSON.stringify(y.slice(2));
+    check('desktop CI omits hardware runners list, wraps long summaries/failure reasons in full (no row clipped), and leaves every other row untouched on long text and status flips (#6172, #6870, #339)',
       !desktopStability.before.hasRunners
       && desktopStability.before.ownerRowCount === 0
-      && desktopStability.before.maxLinesPerRow <= 2
-      && desktopStability.afterLong.maxLinesPerRow <= 2
-      && allSame(desktopStability.before.sumHs) && desktopStability.before.sumHs[0] <= 54
-      && desktopStability.before.headH === desktopStability.afterLong.headH
-      && JSON.stringify(desktopStability.before.sumHs) === JSON.stringify(desktopStability.afterLong.sumHs)
-      && JSON.stringify(desktopStability.before.sumHs) === JSON.stringify(desktopStability.afterFlip.sumHs)
-      && JSON.stringify(desktopStability.before.rowHs) === JSON.stringify(desktopStability.afterLong.rowHs)
-      && JSON.stringify(desktopStability.before.rowHs) === JSON.stringify(desktopStability.afterFlip.rowHs),
+      && allSame(desktopStability.before.sumHs)
+      && untouched(desktopStability.before.sumHs, desktopStability.afterLong.sumHs)
+      && untouched(desktopStability.before.rowHs, desktopStability.afterLong.rowHs)
+      && untouched(desktopStability.before.sumHs, desktopStability.afterFlip.sumHs)
+      && untouched(desktopStability.before.rowHs, desktopStability.afterFlip.rowHs),
       desktopStability);
 
     // 2. Expand green project (demo-guitar), verify assertions + inline sentinel audio player + Promote -> b -> c works live
@@ -601,6 +600,58 @@ const check = (what, ok, detail) => {
       && ciTermNav.returned.workerHidden && !ciTermNav.returned.ciHidden && ciTermNav.returned.activeHidden
       && Math.abs(ciTermNav.returned.restoredScroll - ciTermNav.returned.savedScroll) <= 2,
       ciTermNav);
+
+    // 6. #339: CI + Active compact utility scale, zero text cutoff, clean layout, desktop 1280 and phone 375
+    for (const [label, vp] of [['desktop 1280x900', { width: 1280, height: 900, hasTouch: false, isMobile: false }], ['phone 375x812', { width: 375, height: 812, hasTouch: true, isMobile: true }]]) {
+      await page.setViewport(vp);
+      for (const [view, tab, sel] of [['CI', '#ci-tab', '#ci-view'], ['Active', '#active-tab', '#active-view']]) {
+        await page.click(tab);
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const m = await page.evaluate((sel) => {
+          const root = document.querySelector(sel);
+          const sizes = new Set();
+          const clipped = [];
+          const ellipsis = [];
+          const small = [];
+          const isMobile = innerWidth <= 780;
+          for (const el of root.querySelectorAll('*')) {
+            if (el.closest('svg')) continue;
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            if (!r.width || !r.height || cs.display === 'none' || cs.visibility === 'hidden') continue;
+            const ownText = [...el.childNodes].some((n) => n.nodeType === 3 && n.nodeValue.trim());
+            if (ownText) {
+              sizes.add(cs.fontSize);
+              const name = `${el.tagName.toLowerCase()}.${String(el.className).split(/\s+/)[0]}:${el.textContent.trim().slice(0, 24)}`;
+              if (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) clipped.push(name);
+              if (cs.textOverflow === 'ellipsis' && cs.overflow !== 'visible') ellipsis.push(name);
+              if (r.right > root.getBoundingClientRect().right + 1 || r.left < root.getBoundingClientRect().left - 1) clipped.push('outside:' + name);
+            }
+            if (isMobile && (el.tagName === 'BUTTON' || el.tagName === 'SELECT' || el.tagName === 'INPUT') && (r.height < 43.5 || r.width < 43.5) && el.type !== 'hidden' && !el.closest('.mix')) {
+              small.push(`${el.tagName}.${String(el.className).split(/\s+/)[0]}:${Math.round(r.width)}x${Math.round(r.height)}`);
+            }
+          }
+          const containers = [root, ...root.querySelectorAll('.ci-head, .ci-summary, .ci-col-proj, .simq-summary, .order-summary, .worker-summary, .act-sec')];
+          const boxClip = containers.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => String(el.className).split(/\s+/)[0]);
+          const bg = (el) => getComputedStyle(el).backgroundColor !== 'rgba(0, 0, 0, 0)';
+          const nestedBoxes = [...root.querySelectorAll('.ci-detail, .ci-audio, .ci-sentinel-row, .ci-assert-item')].filter(bg).map((el) => el.className);
+          const stripes = [...root.querySelectorAll('*')].filter((el) => parseFloat(getComputedStyle(el).borderLeftWidth) > 0 && getComputedStyle(el).borderLeftStyle !== 'none' && el.getBoundingClientRect().height > 12 && !/^(INPUT|SELECT|BUTTON|TEXTAREA)$/.test(el.tagName)).map((el) => el.className);
+          return {
+            sizes: [...sizes], clipped: clipped.slice(0, 8), ellipsis: ellipsis.slice(0, 8), small: small.slice(0, 8), boxClip, nestedBoxes, stripes,
+            fontPx: parseFloat(getComputedStyle(root).fontSize),
+            docOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+            rootOverflow: root.scrollWidth > root.clientWidth + 1,
+            hasText: sizes.size > 0,
+            rows: root.querySelectorAll('.ci-row, .act-item').length,
+          };
+        }, sel);
+        check(`#339 ${label} ${view}: compact scale (one size <= 13px), zero clipped/ellipsised text, no horizontal overflow, no nested boxes or left stripes${vp.width <= 780 ? ', all buttons >=44px' : ''}`,
+          m.hasText && m.rows > 0 && m.sizes.length <= 2 && m.fontPx <= 13.5 && m.sizes.every((x) => parseFloat(x) <= 13.5)
+          && !m.clipped.length && !m.ellipsis.length && !m.small.length && !m.boxClip.length && !m.nestedBoxes.length && !m.stripes.length
+          && !m.docOverflow && !m.rootOverflow,
+          m);
+      }
+    }
   } finally {
     await browser.close();
   }
