@@ -312,10 +312,10 @@ check("same-checkout wait never preempts any running job",
 with tempfile.TemporaryDirectory() as tmp:
     kept = {name: getattr(simq, name) for name in ("JOBS", "ENDED", "locked", "slot_available", "jobs", "POLL")}
     simq.JOBS, simq.ENDED, simq.locked = Path(tmp), Path(tmp) / "ended.json", contextlib.nullcontext
-    simq.slot_available = lambda *_: (True, None)
+    simq.slot_available = lambda *_, **__: (True, None)
     mine = {"id": 31, "pid": os.getpid(), "state": "waiting", "priority": "normal", "kind": "heavy",
             "label": "raised", "cwd": "", "session": "", "enqueued": time.time(), "est_sec": 60}
-    simq.jobs = lambda: [json.loads(f.read_text()) for f in Path(tmp).glob("*.json")]
+    simq.jobs = lambda *_: [json.loads(f.read_text()) for f in Path(tmp).glob("*.json")]
     simq.write(mine)
     with contextlib.redirect_stdout(io.StringIO()):
         simq.set_priority(["31", "high"])
@@ -1074,6 +1074,46 @@ with tempfile.TemporaryDirectory() as td:
     unknown = ask("--heavy", "--core", "4", "--", "echo", "ran")
     check("simq run refuses an option it does not know", unknown.returncode != 0 and "no option --core" in unknown.stderr and "ran" not in unknown.stdout)
     check("simq run still runs a command, with or without --", ask("--", "echo", "ran").stdout == "ran\n" == ask("echo", "ran").stdout)
+
+# Nothing slow runs under the queue lock: with two dozen jobs waiting, each poll's probes kept every other simq out.
+with tempfile.TemporaryDirectory() as td:
+    d = Path(td)
+    saved = (simq.DIR, simq.JOBS, simq.LOCK, simq.LOCK_HOLDER, simq.ENDED)
+    simq.DIR, simq.JOBS, simq.LOCK, simq.LOCK_HOLDER, simq.ENDED = d, d / "jobs", d / "lock", d / "lock.holder", d / "ended.json"
+    simq.JOBS.mkdir()
+    sleepers = [subprocess.Popen(["sleep", "60"]) for _ in range(6)]
+    real_run, real_acquire, inside = subprocess.run, simq._acquire_lock, []
+    held = []
+    def acquire():
+        f = real_acquire()
+        held.append(f)
+        return f
+    def counted(argv, *a, **k):
+        if held and not held[-1].closed:
+            inside.append(argv[0])
+        return real_run(argv, *a, **k)
+    try:
+        for i, sl in enumerate(sleepers):
+            simq.write({"id": 100 + i, "pid": sl.pid, "state": "waiting", "kind": "heavy", "priority": "low", "enqueued": time.time(), "cwd": f"/w{i}",
+                        "est_sec": 60, "req_cores": 1.0, "req_ram_gb": 1.0, "label": f"w{i}"})
+        mine = {"id": 1, "pid": os.getpid(), "state": "waiting", "kind": "heavy", "priority": "high", "enqueued": time.time() - 5, "cwd": "/mine",
+                "est_sec": 60, "req_cores": 1.0, "req_ram_gb": 1.0, "label": "mine"}
+        simq.write(mine)
+        subprocess.run, simq._acquire_lock = counted, acquire
+        simq.wait_for_slot(mine, simq.JOBS / "1.json", lambda code: None, float("inf"))
+        check("a waiting simq starts no process while it holds the queue lock", mine["state"] == "running" and held and inside == [])
+        seen = simq.queued_processes()
+        late = subprocess.Popen(["sleep", "60"])
+        sleepers.append(late)
+        simq.write({"id": 200, "pid": late.pid, "state": "waiting", "enqueued": time.time(), "label": "late"})
+        sleepers[0].kill(); sleepers[0].wait()
+        ids = [j["id"] for j in simq.jobs(seen)]
+        check("a job that joined after the processes were listed is kept, and one that died since is evicted", 200 in ids and 100 not in ids and 101 in ids)
+    finally:
+        subprocess.run, simq._acquire_lock = real_run, real_acquire
+        for sl in sleepers:
+            sl.kill(); sl.wait()
+        simq.DIR, simq.JOBS, simq.LOCK, simq.LOCK_HOLDER, simq.ENDED = saved
 
 from concurrent.futures import ThreadPoolExecutor
 ways = ("passes", "fails", "times out", "is stopped", "has its simq killed")

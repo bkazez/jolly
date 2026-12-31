@@ -95,6 +95,7 @@ behind itself. The queue lives in ~/.cache/simq; `SIMQ=off` runs CMD at once.
 import contextlib
 import ctypes
 import fcntl
+import functools
 import importlib.machinery
 import importlib.util
 import json
@@ -474,15 +475,24 @@ def evict(job, path, why):
     ended(job)
 
 
-def jobs():
-    """Every live job, oldest first; a stale entry (dead, zombie, recycled pid, wedged) is evicted."""
+def queued_processes():
+    """The processes behind the queue's entries. Slow (a ps), so a waiting simq calls it before it takes the lock."""
+    return _ps_batch([read_json(path, {}).get("pid") for path in JOBS.glob("*.json")])
+
+
+def jobs(seen=None):
+    """Every live job, oldest first; a stale entry (dead, zombie, recycled pid, wedged) is evicted.
+    With SEEN from `queued_processes`, only processes that joined the queue since are looked up."""
     loaded = []
     for path in JOBS.glob("*.json"):
         try:
             loaded.append((path, json.loads(path.read_text())))
         except (OSError, ValueError):
             continue
-    proc_info = _ps_batch([j.get("pid") for _, j in loaded])
+    unseen = [j.get("pid") for _, j in loaded if j.get("pid") not in (seen or {})]
+    proc_info = _ps_batch(unseen)
+    if seen and (proc_info is not None or not unseen):
+        proc_info = {**seen, **(proc_info or {})}
     out = []
     for path, job in loaded:
         why = stale_reason(job, path, proc_info=proc_info)
@@ -1135,6 +1145,21 @@ def weak_charger_factor(battery_pct):
     return BATTERY_SCALE + (1.0 - BATTERY_SCALE) * max(0.0, min(1.0, charge))
 
 
+def shared_hardware():
+    """The hardware probe every waiting simq shares, at most POLL seconds old. Each probe is several
+    subprocesses: run by every waiter, and inside the queue lock, it kept new jobs out for minutes."""
+    cache = DIR / "hardware.json"
+    kept = read_json(cache, {})
+    if 0 <= time.time() - float(kept.get("at") or 0) < POLL:
+        return kept["hw"]
+    hw = {**probe_hardware(), "total_ram_gb": total_ram_gb()}
+    tmp = DIR / f"hardware.json.{os.getpid()}"
+    with contextlib.suppress(OSError):
+        tmp.write_text(json.dumps({"at": time.time(), "hw": hw}))
+        os.replace(tmp, cache)
+    return hw
+
+
 def hardware_load_policy(hw=None, *, load_1m=None, cpu_idle_pct=None, waiting_count=0):
     """Compute automatic hardware-appropriate CPU + load ceilings and plain-English status.
 
@@ -1687,10 +1712,8 @@ THREAD_ENV = ("CNO_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM
               "CMAKE_BUILD_PARALLEL_LEVEL", "NINJA_JOBS")
 
 
-def total_ram_gb():
-    env = os.environ.get("SIMQ_TEST_RAM_GB", "").strip()
-    if env:
-        return float(env)
+@functools.cache
+def _physical_ram_gb():
     try:
         if sys.platform == "linux":
             with open("/proc/meminfo", encoding="utf-8") as fh:
@@ -1701,6 +1724,13 @@ def total_ram_gb():
         return int(out.strip()) / (1024 ** 3)
     except (OSError, ValueError, subprocess.SubprocessError):
         return 16.0
+
+
+def total_ram_gb():
+    env = os.environ.get("SIMQ_TEST_RAM_GB", "").strip()
+    if env:
+        return float(env)
+    return _physical_ram_gb()
 
 
 def allocatable(cpus=None, ram_gb=None):
@@ -2630,6 +2660,7 @@ def wait_for_slot(job, path, finish, wait_limit):
     said = None
     warned = False
     while True:
+        hw, seen = shared_hardware(), queued_processes()
         with locked():
             if not path.exists():
                 print(f"simq: #{job['id']} was removed from the queue", file=sys.stderr)
@@ -2638,10 +2669,10 @@ def wait_for_slot(job, path, finish, wait_limit):
             heed_priority(job, path)
             with contextlib.suppress(OSError):
                 os.utime(path)
-            everyone = jobs()
+            everyone = jobs(seen)
             running = [j for j in everyone if j["state"] == "running"]
             waiting = in_line(everyone)
-            policy = hardware_load_policy(waiting_count=len(waiting)) if len(waiting) > 1 else None
+            policy = hardware_load_policy(hw, waiting_count=len(waiting)) if len(waiting) > 1 else None
             runnable = runnable_line(waiting, running, policy=policy)
             place = next(i for i, j in enumerate(waiting) if j["id"] == job["id"])
             run_place = next((i for i, j in enumerate(runnable) if j["id"] == job["id"]), place)
@@ -2650,7 +2681,7 @@ def wait_for_slot(job, path, finish, wait_limit):
             if reason:
                 free = False
             else:
-                free, load_reason = slot_available(job, running, run_place)
+                free, load_reason = slot_available(job, running, run_place, hw=hw)
                 if not free and load_reason:
                     reason = load_reason
             if free and not job.get("calm"):
