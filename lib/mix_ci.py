@@ -5949,6 +5949,15 @@ def _region_media_files(proj_path: Path | None, seq: str, region: str) -> list[s
                            WHERE t.sequence_id = ?""",
                         (seq_id,),
                     ).fetchall()
+                # cno opens the first clip on each track of a sequence it reads, even outside the region it mixes.
+                rows += conn.execute(
+                    """SELECT i.src, NULL, NULL
+                       FROM item i JOIN track t ON t.id = i.track_id
+                       WHERE t.sequence_id = ? AND i.src IS NOT NULL AND NOT EXISTS (
+                         SELECT 1 FROM item e WHERE e.track_id = i.track_id AND e.src IS NOT NULL
+                           AND COALESCE(e.at, 0) < COALESCE(i.at, 0))""",
+                    (seq_id,),
+                ).fetchall()
                 for src, ref_seq, ref_reg in rows:
                     if src and (inside := _path_in_project(str(src), proj_path.parent)):
                         files.add(inside)

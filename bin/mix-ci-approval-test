@@ -394,6 +394,23 @@ class RunCheckouts(unittest.TestCase):
                  ("/Users/me/Old Place/Media/a.wav", "./Media/a.wav", "/Users/me/elsewhere/b.wav")}
         self.assertEqual(list(found.values()), ["Media/a.wav", "Media/a.wav", ""])
 
+    def test_the_first_clip_of_each_track_is_sent_even_outside_the_region(self):
+        proj = self.src / "media.cno"
+        db = sqlite3.connect(proj)
+        db.executescript("""
+            CREATE TABLE sequence (id, ord, name, through); CREATE TABLE track (id, sequence_id);
+            CREATE TABLE region (sequence_id, name, start, finish); CREATE TABLE embed (sequence_id, of_sequence);
+            CREATE TABLE item (track_id, src, ref_sequence, ref_region, at, len);
+            CREATE TABLE fx (id, owner_id, owner_kind); CREATE TABLE fx_param (fx_id, text);
+            INSERT INTO sequence VALUES ('s', 0, 'S', NULL);
+            INSERT INTO track VALUES ('t', 's');
+            INSERT INTO region VALUES ('s', 'Song', 100, 110);
+            INSERT INTO item VALUES ('t', 'first.wav', NULL, NULL, 0, 5), ('t', 'between.wav', NULL, NULL, 50, 5),
+                                    ('t', 'song.wav', NULL, NULL, 100, 10);""")
+        db.commit()
+        db.close()
+        self.assertEqual(mix_ci._region_media_files(proj, "S", "Song"), ["first.wav", "song.wav"])
+
 
 class InstalledCno(unittest.TestCase):
     def test_a_build_newer_than_the_last_fetch_is_not_called_old(self):
