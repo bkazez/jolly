@@ -9,6 +9,8 @@ dumb tmux Workers (spawn/worktree/ls/tail/send/kill), and live worker HTTP APIs.
     board-test --list
     board-test orders workers
 """
+from __future__ import annotations
+
 import argparse
 import concurrent.futures
 import contextlib
@@ -2445,8 +2447,8 @@ def test_eta(etmp):
     _bh = (Path(__file__).resolve().parent.parent / "lib" / "board.html").read_text(encoding="utf-8")
     _bb = (Path(__file__).resolve().parent / "board").read_text(encoding="utf-8")
     check("board.html Delete worker: header + row buttons, two-tap confirm, POSTs /kill with host, hidden for overlord; server refuses overlord",
-          'id="worker-delete"' in _bh and "data-worker-delete=" in _bh and "function canDeleteWorker" in _bh
-          and "n !== 'overlord'" in _bh and "/kill`" in _bh and "host: host || ''" in _bh
+          'id="worker-delete"' in _bh and "data-worker-delete=" in _bh and "return !!name && !isOverlord(name);" in _bh
+          and "/kill`" in _bh and "host: host || ''" in _bh
           and "DATA.workers = d.workers" in _bh and "DATA.orders = d.orders" in _bh
           and "min-height: 44px" in _bh and "w-overlord cannot be deleted" in _bb,
           "delete wiring missing")
