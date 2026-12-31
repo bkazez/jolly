@@ -679,7 +679,7 @@ def order_fixture(tmp):
 
 def test_orders(tmp):
     ord_env, ben_req = order_fixture(tmp)
-    # 20. GRIMM PRIMITIVE 1: Orders lifecycle (from-post verbatim, dead-worker reconciliation, verify_cmd gate)
+    # 20. GRIMM PRIMITIVE 1: Orders lifecycle (from-post link and words, dead-worker reconciliation, verify_cmd gate)
     flag_file = Path(tmp) / "verified.ok"
     o1 = json.loads(run(
         ord_env, "order", "add", "Chamber 25% room",
@@ -688,10 +688,34 @@ def test_orders(tmp):
         "--verify", f"test -f {flag_file}",
         "--json",
     ).stdout)
-    check("order add --from-post pulls Ben's verbatim words and inherits room",
-          o1["post_id"] == ben_req["id"] and o1["room"] == "continuo"
-          and o1["ben_words"] == "Make the Chamber room 25% max and verify with cno check."
+    check("order add --from-post links the thread and inherits its room, and copies none of the post",
+          o1["post_id"] == ben_req["id"] and o1["room"] == "continuo" and o1["ben_words"] == ""
           and o1["status"] == "open", o1)
+    # Order #405: an instruction to the overlord must never read as Ben's request for a task that came out of it.
+    pid1 = str(ben_req["id"])
+    agent_post = json.loads(run(ord_env, "post", "-b", "continuo", "--from", "agent-x", "--json", "Make it louder").stdout)
+    o_w = json.loads(run(ord_env, "order", "add", "Room size", "--deliverable", "Room at 25%", "--from-post", pid1,
+                         "--words", "Make the  Chamber room\n25% max", "--json").stdout)
+    check("order add --words stores the part that asks for this result, as the post spells it",
+          o_w["ben_words"] == "Make the Chamber room 25% max", o_w)
+    for label, extra in (("words that are not in the post", ["--from-post", pid1, "--words", "Make the Chamber room 50% max"]),
+                         ("words of an agent's post", ["--from-post", str(agent_post["id"]), "--words", "Make it louder"]),
+                         ("words without a post", ["--words", "Make the Chamber room"])):
+        bad = run(ord_env, "order", "add", "Refused order", "--deliverable", "x", *extra, expect_ok=False)
+        check(f"order add refuses {label}", bad.returncode != 0 and "board order add:" in bad.stderr, bad.stderr)
+    bare = run(ord_env, "order", "add", "Refused order", "--from-post", pid1, expect_ok=False)
+    check("order add --from-post refuses an order that says neither what it delivers nor which words ask for it",
+          bare.returncode != 0 and "--deliverable" in bare.stderr, bare.stderr)
+    oid_w = str(o_w["id"])
+    cleared = json.loads(run(ord_env, "order", "words", oid_w, "--clear", "--json").stdout)
+    check("order words --clear empties the words, keeps the thread, and is newer so it syncs",
+          cleared["ben_words"] == "" and cleared["post_id"] == ben_req["id"] and cleared["updated_at"] > o_w["updated_at"], cleared)
+    reset = json.loads(run(ord_env, "order", "words", oid_w, "verify with cno check", "--json").stdout)
+    bad_w = run(ord_env, "order", "words", oid_w, "something else", expect_ok=False)
+    empty_w = run(ord_env, "order", "words", oid_w, expect_ok=False)
+    check("order words sets only an exact part of the order's post",
+          reset["ben_words"] == "verify with cno check" and bad_w.returncode != 0 and empty_w.returncode != 0, [reset, bad_w.stderr, empty_w.stderr])
+    run(ord_env, "order", "cancel", oid_w, "test")
 
     # Dead-worker reconciliation: assign to non-existent tmux worker, then `order ls` flips running -> open!
     asgn = json.loads(run(ord_env, "order", "assign", str(o1["id"]), "ghost-worker", "--json").stdout)
@@ -780,7 +804,7 @@ def test_orders(tmp):
           done_ok["status"] == "delivered" and bool(done_ok["delivered_at"]), done_ok)
     check("order ls hides delivered by default and shows with --all",
           json.loads(run(ord_env, "order", "ls", "--json").stdout) == []
-          and len(json.loads(run(ord_env, "order", "ls", "--all", "--json").stdout)) == 1)
+          and [o["status"] for o in json.loads(run(ord_env, "order", "ls", "--all", "--json").stdout) if o["id"] == o1["id"]] == ["delivered"])
 
     # block & cancel
     o2 = json.loads(run(ord_env, "order", "add", "Color grade pass", "--deliverable", "ProRes cut", "--room", "video", "--json").stdout)
@@ -917,7 +941,9 @@ def test_workers(tmp):
                 break
             time.sleep(0.1)
         check("worker spawn scrubs session env, sets BOARD_CAPTURE_CHAT=0 & BOARD_WORKER, and delivers order + prompt",
-              "SCRUB=clean:clean:clean:CAP=0:WRK=w-ui-fix" in tail_txt and "tighten header padding" in tail_txt and "Chamber room 25% max" in tail_txt, tail_txt)
+              "SCRUB=clean:clean:clean:CAP=0:WRK=w-ui-fix" in tail_txt and "tighten header padding" in tail_txt and "clean CSS" in tail_txt, tail_txt)
+        check("worker prompt names the post an order came out of as background, and quotes none of it as the request",
+              "background only" in tail_txt.replace("\n", "") and "verbatim request" not in tail_txt and "Chamber room" not in tail_txt, tail_txt)
 
         wls = json.loads(run(ord_env, "worker", "ls", "--json").stdout)
         check("worker ls reports live w-ui-fix with attached order and last_line",
@@ -12853,14 +12879,15 @@ def test_mix_feedback_route(tmp):
         r3 = bmod.route_mix_feedback(conn, p3, workers_fn=lambda c: [], send_fn=lambda w, t: sent.append(1), spawn_fn=lambda a, b: sent.append("SPAWN"))
         o3 = conn.execute("SELECT * FROM orders WHERE id=?", (r3["order_id"],)).fetchone() if r3 else None
         prior_id = conn.execute("SELECT id FROM orders WHERE uid='u1'").fetchone()[0]
-        check("no live worker: open #continuo-mix Order with verbatim words linked to prior resumable order, no spawn by default",
-              r3 and r3["action"] == "queued-order" and o3["status"] == "open" and o3["ben_words"] == "Hugo: more hall please"
+        check("no live worker: open #continuo-mix Order that names the post, copies none of it, and links the prior resumable order, no spawn by default",
+              r3 and r3["action"] == "queued-order" and o3["status"] == "open" and o3["ben_words"] == "" and f"post #{p3['id']}" in o3["deliverable"]
               and o3["room"] == "continuo-mix" and f"resume_order={prior_id}" in o3["note"] and f"from_post={p3['id']}" in o3["note"]
               and o3["post_id"] == p3["id"] and "SPAWN" not in sent)
         p3b = mk("Hugo: also less bass", reply=p3["id"])
         r3b = bmod.route_mix_feedback(conn, p3b, workers_fn=lambda c: parked, send_fn=lambda w, t: sent.append(2))
         check("parked worker is not messaged; second feedback links the same open Order (thread context matches too)",
-              r3b and r3b["action"] == "linked-open-order" and r3b["order_id"] == r3["order_id"] and 2 not in sent)
+              r3b and r3b["action"] == "linked-open-order" and r3b["order_id"] == r3["order_id"] and 2 not in sent
+              and f"post #{p3b['id']}" in conn.execute("SELECT deliverable FROM orders WHERE id=?", (r3["order_id"],)).fetchone()[0])
 
         spawned = []
         p4 = mk("Hugo: brighter strings")
@@ -14385,11 +14412,11 @@ def test_ui_worker_expand_367(tmp):
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
     run(env, "create", "agent-ops", "Agent ops")
-    pid = int(re.search(r"#(\d+)", run(env, "post", "-b", "agent-ops",
+    pid = int(re.search(r"#(\d+)", run(env, "post", "-b", "agent-ops", "--from", "ben",
               "When expanding a worker: the resulting view is totally not designed. Make it apple barren clean simple.").stdout).group(1))
     o_run = json.loads(run(env, "order", "add", "Redesign expanded worker and live worker views",
                            "--deliverable", "Long internal engineering spec that should not clutter the expanded row when ben_words exists",
-                           "--room", "agent-ops", "--from-post", str(pid), "--eta", "+25m", "--json").stdout)
+                           "--room", "agent-ops", "--from-post", str(pid), "--words", "Make it apple barren clean simple.", "--eta", "+25m", "--json").stdout)
     run(env, "order", "assign", str(o_run["id"]), "w-demo-expand")
     o_blk = json.loads(run(env, "order", "add", "Blocked task waiting on approval",
                            "--deliverable", "Ship after thumbs up",

@@ -2146,11 +2146,24 @@ def _extract_matching_phrase(text_spaced: str, repo_compact: str) -> str:
     return ""
 
 
+def words_from_post(post: sqlite3.Row | dict, words: str) -> str:
+    """The part of Ben's post that asks for one order's result, as the post spells it; line breaks and spacing may differ."""
+    if not words.split():
+        return ""
+    if str(post["author"] or "").lower() != USER:
+        raise ValueError(f"post #{post['id']} is not {NAME}'s, so it holds none of {NAME}'s words")
+    text = "\n".join(x for x in (post["title"], post["body"]) if x)
+    m = re.search(r"\s+".join(re.escape(w) for w in words.split()), text)
+    if not m:
+        raise ValueError(f"these words are not in post #{post['id']}: {words.strip()!r}. Copy the exact part that asks for this result")
+    return m.group(0)
+
+
 def resolve_order_project_room(
     conn: sqlite3.Connection,
     *,
     title: str,
-    ben_words: str,
+    post_text: str,
     requested_room: str,
     post_channel: str,
 ) -> str:
@@ -2195,7 +2208,7 @@ def resolve_order_project_room(
         if rc not in candidates:
             candidates[rc] = (board_by_compact.get(rc), rs, rl)
 
-    for haystack in (title or "", ben_words or ""):
+    for haystack in (title or "", post_text or ""):
         if not haystack.strip():
             continue
         hs, _ = mix_ci.norm_project_tokens(haystack)
@@ -2367,15 +2380,15 @@ def route_mix_feedback(
         oid = int(existing["id"])
         with conn:
             conn.execute(
-                "UPDATE orders SET ben_words = ben_words || ? , updated_at = ? WHERE id = ?",
-                (f"\n\n#{pid}: {text}", now_utc(), oid),
+                "UPDATE orders SET deliverable = deliverable || ? , updated_at = ? WHERE id = ?",
+                (f" Also apply post #{pid}.", now_utc(), oid),
             )
         return finish("linked-open-order", "", oid)
     nm = str(proj["name"] or slug)
     created = _ci_create_order(
         conn,
         title=f"Mix feedback ({nm})",
-        ben_words=text,
+        ben_words="",
         deliverable=f"Apply {NAME}'s mix feedback (post #{pid}) to {nm} ({slug}), resuming the prior mix session, and verify with `board ci run --project {slug} --json`.",
         verify_cmd=f"board ci run --project {slug} --json",
         room="continuo-mix",
@@ -5896,22 +5909,30 @@ def cmd_order(args) -> int:
     conn = connect()
     try:
         if action == "add":
-            ben_words = ""
+            ben_words = post_text = ""
             requested_room = norm_board(args.room) if args.room else ""
             post_channel = ""
             post_tid = None
             post_id = args.from_post
             if post_id is not None:
-                prow = conn.execute("SELECT id, thread_id, channel, title, body FROM posts WHERE id = ?", (post_id,)).fetchone()
+                prow = conn.execute("SELECT id, thread_id, channel, author, title, body FROM posts WHERE id = ?", (post_id,)).fetchone()
                 if not prow:
                     sys.exit(f"board order add: post #{post_id} not found")
-                ben_words = "\n".join(x for x in (prow["title"], prow["body"]) if x).strip()
+                try:
+                    ben_words = words_from_post(prow, args.words)
+                except ValueError as exc:
+                    sys.exit(f"board order add: {exc}")
+                if not ben_words and not args.deliverable.strip():
+                    sys.exit(f"board order add: say what the order delivers (--deliverable), or which part of post #{post_id} asks for it (--words)")
+                post_text = "\n".join(x for x in (prow["title"], prow["body"]) if x).strip()
                 post_channel = norm_board(prow["channel"] or "")
                 post_tid = prow["thread_id"] or prow["id"]
+            elif args.words.strip():
+                sys.exit("board order add: --words needs --from-post, the post they are in")
             room = resolve_order_project_room(
                 conn,
                 title=args.title.strip(),
-                ben_words=ben_words,
+                post_text=post_text,
                 requested_room=requested_room,
                 post_channel=post_channel,
             )
@@ -5970,7 +5991,7 @@ def cmd_order(args) -> int:
                 print(json.dumps(row_to_dict(row)))
             else:
                 ptag = f" [{priority}]" if priority != "normal" else ""
-                print(f"order #{row['id']} [open]{ptag} {row['title']}" + (f" (ben_words from #{post_id})" if post_id else ""))
+                print(f"order #{row['id']} [open]{ptag} {row['title']}" + (f" (from #{post_id}{', with its words' if ben_words else ''})" if post_id else ""))
             return 0
 
         if action == "backfill-sessions":
@@ -6080,6 +6101,28 @@ def cmd_order(args) -> int:
             refresh_html_snapshot(conn)
             trigger_bg_sync()
             print(json.dumps(row_to_dict(updated)) if args.json else (f"order #{oid} -> eta {eta_at}" if eta_at else f"order #{oid} -> eta cleared"))
+            return 0
+
+        if action == "words":
+            text = ""
+            if not args.clear:
+                src = args.from_post or row["post_id"]
+                prow = conn.execute("SELECT id, author, title, body FROM posts WHERE id = ?", (src,)).fetchone()
+                if not prow:
+                    sys.exit(f"board order words: order #{oid} has no post to take words from; name it with --from-post")
+                try:
+                    text = words_from_post(prow, args.words)
+                except ValueError as exc:
+                    sys.exit(f"board order words: {exc}")
+                if not text:
+                    sys.exit("board order words: give the exact part of the post that asks for this result, or --clear")
+            ts = _next_order_updated_at(str(row["updated_at"] or ""), now_utc())
+            with conn:
+                conn.execute("UPDATE orders SET ben_words = ?, updated_at = ? WHERE id = ?", (text, ts, oid))
+            updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            print(json.dumps(row_to_dict(updated)) if args.json else (f"order #{oid} -> words: {text}" if text else f"order #{oid} -> words cleared"))
             return 0
 
         if action == "note":
@@ -9982,6 +10025,8 @@ def spawn_tmux_worker(
                 raise KeyError(f"order #{order_id} not found")
             if orow["ben_words"]:
                 parts.append(f"{NAME}'s verbatim request (order #{order_id}):\n{agy_tokens.quote_markdown(orow['ben_words'])}")
+            elif orow["post_id"]:
+                parts.append(f"Order #{order_id} came out of {NAME}'s post #{orow['post_id']} (`board read {orow['post_id']} --ben`): background only, the deliverable is the request.")
             if orow["deliverable"]:
                 parts.append(f"Deliverable: {orow['deliverable']}")
             if orow["verify_cmd"]:
@@ -16937,12 +16982,13 @@ def build_parser() -> argparse.ArgumentParser:
         p_st.add_argument("id", type=int)
         p_st.add_argument("--json", action="store_true")
 
-    p_ord = sub.add_parser("order", aliases=["orders"], help="deliverable ledger (add|ls|assign|wait|block|note|done|cancel|migrate|priority|eta|reorder)")
+    p_ord = sub.add_parser("order", aliases=["orders"], help="deliverable ledger (add|ls|assign|wait|block|note|words|done|cancel|migrate|priority|eta|reorder)")
     osub = p_ord.add_subparsers(dest="order_action", required=True)
     o_add = osub.add_parser("add", help=f"record an order for {NAME}")
     o_add.add_argument("title")
     o_add.add_argument("--deliverable", default="", help=f"what {NAME} gets when delivered")
-    o_add.add_argument("--from-post", type=lambda x: int(str(x).lstrip("#")), default=None, help="pull ben_words verbatim from post ID")
+    o_add.add_argument("--from-post", type=lambda x: int(str(x).lstrip("#")), default=None, help="the post this order comes from (keeps the link to its thread)")
+    o_add.add_argument("--words", default="", help=f"the exact part of that post in which {NAME} asks for this result; leave out when the post asks for something else")
     o_add.add_argument("--verify", default="", help="shell command that must exit 0 before `order done`")
     o_add.add_argument("--room", "-b", default="")
     o_add.add_argument("--note", default="", help="short inline scheduling or waiting reason (e.g. 'Scheduled: surplus budget only')")
@@ -16968,6 +17014,12 @@ def build_parser() -> argparse.ArgumentParser:
         o_bc.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
         o_bc.add_argument("reason", nargs="*")
         o_bc.add_argument("--json", action="store_true")
+    o_words = osub.add_parser("words", help=f"set or clear the words with which {NAME} asked for an order's result")
+    o_words.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
+    o_words.add_argument("words", nargs="?", default="", help="the exact part of the post")
+    o_words.add_argument("--from-post", type=lambda x: int(str(x).lstrip("#")), default=None, help="the post they are in, when it is not the order's own")
+    o_words.add_argument("--clear", action="store_true")
+    o_words.add_argument("--json", action="store_true")
     o_note = osub.add_parser("note", help="set or clear an order's inline scheduling/waiting note")
     o_note.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
     o_note.add_argument("text", nargs="*")
