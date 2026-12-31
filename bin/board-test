@@ -9882,7 +9882,7 @@ def test_blind_ab(tmp):
         s_env = {**env, "BOARD_BLIND_SEED": seed}
         res = run(
             s_env, "share", "--blind", str(clip_a), str(clip_b),
-            "-b", "team", "--from", "ann", "--not-a-mix", "test tone", "--json",
+            "-b", "team", "--from", "ann", "--to", "", "--not-a-mix", "test tone", "--json",
         )
         obj = json.loads(res.stdout)
         files = obj["attachment"]["files"]
@@ -9911,6 +9911,39 @@ def test_blind_ab(tmp):
           and "bright" not in first_obj["attachment"]["label"].lower()
           and len(orders_seen) == 2,
           {"names": [f["name"] for f in first_files], "body": first_obj["body"], "label": first_obj["attachment"]["label"], "orders": sorted(orders_seen)})
+
+    # 3b. Agent -> Ben blind A/B must name the piece + musical dimension (controls fail in both directions).
+    sys.path.insert(0, str(BOARD.resolve().parent.parent / "lib"))
+    import continuo_review as cr0
+    dirs_before = set(share_dir.iterdir())
+    bare_errs = {}
+    for label, note_args in (("empty", ["-m", ""]), ("bare", ["-m", "Which sounds better?"]),
+                             ("stamp", ["-m", "@ben Which sounds better? (0:15)"])):
+        rr = run(env, "share", "--blind", str(clip_a), str(clip_b), "-b", "team", "--from", "ann",
+                 "--to", "ben", "--not-a-mix", "test tone", *note_args, expect_ok=False)
+        bare_errs[label] = (rr.returncode, rr.stderr)
+    check("agent->Ben --blind refuses empty / bare / timestamp-only notes with a clear error and no orphan stage dirs",
+          all(rc != 0 and "musical dimension" in err for rc, err in bare_errs.values())
+          and set(share_dir.iterdir()) == dirs_before,
+          bare_errs)
+    ctx_note = "Cathedral recital: testing vocal clarity and room warmth — which sounds better?"
+    ctx = json.loads(run(
+        {**env, "BOARD_BLIND_SEED": "seed-alpha"}, "share", "--blind", str(clip_a), str(clip_b), "-b", "team",
+        "--from", "ann", "--to", "ben", "--not-a-mix", "test tone", "-m", ctx_note, "--json",
+    ).stdout)
+    ctx_files = ctx["attachment"]["files"]
+    ctx_q = cr0.extract_review_prompt("", ctx["body"], ["A", "B"])["question"]
+    ctx_blob = json.dumps({"files": [f["name"] for f in ctx_files], "label": ctx["attachment"]["label"], "q": ctx_q}).lower()
+    check("agent->Ben --blind with piece + dimension succeeds, keeps context in body and continuo question, stays blind/shuffled",
+          ctx["body"].count("Which sounds better?") == 1 and "vocal clarity" in ctx["body"]
+          and "vocal clarity" in ctx_q.lower() and "room warmth" in ctx_q.lower()
+          and [f["name"] for f in ctx_files] == ["A.wav", "B.wav"]
+          and "warm.wav" not in ctx_blob and "bright" not in ctx_blob and "01-cathedral" not in ctx_blob,
+          {"body": ctx["body"], "q": ctx_q, "blob": ctx_blob})
+    nb = json.loads(run(env, "share", "--blind", str(clip_a), str(clip_b), "-b", "team", "--from", "ann",
+                        "--to", "", "--not-a-mix", "test tone", "-m", "", "--json").stdout)
+    check("non-Ben blind share with empty note still defaults to 'Which sounds better?'",
+          nb["body"].startswith("Which sounds better?"), nb["body"])
 
     # 4. --ab (non-blind) keeps original filenames while still gain-matching <= 0.15 LU.
     res_ab = run(

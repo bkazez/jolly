@@ -9101,7 +9101,7 @@ def spawn_tmux_worker(
             parts.append(
                 "Worker board etiquette:\n"
                 "- Live ETA: as soon as you know roughly when the ENTIRE remaining order will be delivered (including builds, tests, renders, rebase/push/ship, and the final board report — never just the next sub-step or current simq job), run `board worker eta \"+25m\"` (or `\"15:40 PST\"`) and refresh whenever a step shifts it. It is your honest estimate of final delivery, not a deadline.\n"
-                f"- Sharing audio with {NAME}: default to blind, loudness-matched A/B listening tests (`board share --blind` or `cno ask`) whenever {NAME}'s ears decide a real question — never attach intermediate steps or synthetic test clips that already passed deterministically. Never tell the listener what to listen for (zero priming): ask only \"Which sounds better?\" and give at most an unprimed timestamp cue if needed. Name source clips in plain English with zero DSP/internal jargon (e.g. `01-cathedral-before.wav`, `02-cathedral-after.wav`) so the reveal is clear after he votes, and keep any DSP explanation out of the prompt until after he decides.\n"
+                f"- Sharing audio with {NAME}: default to blind, loudness-matched A/B listening tests (`board share --blind` or `cno ask`) whenever {NAME}'s ears decide a real question — never attach intermediate steps or synthetic test clips that already passed deterministically. Never tell the listener what to listen for (zero priming): for blind A/B, `-m` must name the piece and the musical dimension being improved in plain words (e.g. \"Cathedral recital: testing vocal clarity and room warmth — which sounds better?\"; a bare \"Which sounds better?\" is refused) while A/B stays shuffled and unlabelled — never say which clip is which and hold DSP jargon until after he votes; give at most an unprimed timestamp cue if needed. Name source clips in plain English with zero DSP/internal jargon (e.g. `01-cathedral-before.wav`, `02-cathedral-after.wav`) so the reveal is clear after he votes, and keep any DSP explanation out of the prompt until after he decides.\n"
                 f"- Plain-English finish: open your final message to `@{USER}` with 1–2 short plain-English sentences saying what changed for {NAME} and what he can now try, see, or hear (never open with \"Order #N delivered\" + walls of filenames/commits). Then run{ord_hint} so the board marks that post with the delivered gem."
             )
         return "\n\n".join(p.strip() for p in parts if p and p.strip())
@@ -11133,6 +11133,34 @@ def cmd_review_sync(args) -> int:
         conn.close()
 
 
+BARE_BLIND_PROMPT_RE = re.compile(
+    r"which\s+(?:one\s+)?sounds\s+better|which\s+do\s+you\s+prefer|which\s+is\s+better|prefer\s+a\s+or\s+b|"
+    r"pick\s+a\s+or\s+b|a\s+or\s+b|blind\s+a\s*/\s*b|before\s+or\s+after",
+    re.I,
+)
+
+
+def refuse_bare_blind_note(is_blind: bool, author: str, to_val: str | None, note: str, title: str) -> None:
+    """Blind A/B shares aimed at the owner must say which piece and which musical dimension is improving."""
+    if not is_blind or author.lower() == USER:
+        return
+    if USER not in extract_mentions(to_val, title or "", note or "").split(","):
+        return
+    text = re.sub(r"(?:^|\s)@[A-Za-z0-9._/-]+", " ", note or "")
+    text = re.sub(r"\d{1,2}:[0-5]\d(?:\.\d+)?(?:\s*[-–—]\s*\d{1,2}:[0-5]\d(?:\.\d+)?)?", " ", text)
+    text = BARE_BLIND_PROMPT_RE.sub(" ", text)
+    text = re.sub(r"[^\w\s]|_", " ", text)
+    words = text.split()
+    if len(words) >= 3 and len("".join(words)) >= 12:
+        return
+    sys.exit(
+        f"board: blind A/B for {NAME} needs context. Add -m naming the piece and the musical dimension "
+        "being improved (e.g. vocal clarity, room warmth, low-end weight, stereo width), without saying "
+        "which clip is which or naming DSP/tool jargon until after he votes. A/B stays shuffled and unlabelled.\n"
+        "  e.g. -m \"Cathedral recital: testing vocal clarity and room warmth — which sounds better?\""
+    )
+
+
 def cmd_share(args) -> int:
     conn = connect()
     author, project, host, session_id = detect_meta(args.author)
@@ -11149,7 +11177,10 @@ def cmd_share(args) -> int:
         tags_base.append(args.tags)
     tags_seed = ",".join(tags_base)
     note_raw = (args.note or "").strip()
-    if is_blind and not note_raw and not stdin_has_text():
+    if note_raw == "-" or (not note_raw and stdin_has_text()):
+        note_raw = sys.stdin.read().strip()
+    refuse_bare_blind_note(is_blind, author, to_val, note_raw, args.title or "")
+    if is_blind and not note_raw:
         note_raw = "Which sounds better?"
     tags_raw = ask_ben_once(conn, args, to_val, args.title or "", note_raw, author, tags_seed)
     refuse_mix_hold(conn, args.paths, to_val, args.not_a_mix)
@@ -11182,10 +11213,6 @@ def cmd_share(args) -> int:
                     shutil.rmtree(stage_dir, ignore_errors=True)
             raise
     note = note_raw
-    if note == "-" or (not note and stdin_has_text()):
-        note = sys.stdin.read().strip()
-    if is_blind and not note:
-        note = "Which sounds better?"
     note = "\n".join(x for x in (note, said) if x)
     board_name = args.board or (norm_board(project) if project and project not in (Path.home().name, "Desktop", "tmp") else HOME_ROOM)
     refuse_removed_room(conn, args.board if args.reply else board_name, args.reply)
