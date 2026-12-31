@@ -2379,9 +2379,11 @@ def run_project_ci(
     run_uid = f"ci-{slug}-{eff_stage}-{uuid.uuid4().hex[:10]}"
     ts_start = now_utc()
 
-    # Pending-remote laptop projects skip cleanly without failing the pipeline (#5826)
-    if proj["status"] == "pending-remote":
-        reason = "pending-remote: no GitHub repo yet (auto-activates on push)"
+    # A project not active skips cleanly, however the run was started: a paused one stays stopped when a fixer or a
+    # runner that listed its projects before the pause asks for it by name.
+    if proj["status"] in ("pending-remote", "paused"):
+        reason = ("pending-remote: no GitHub repo yet (auto-activates on push)" if proj["status"] == "pending-remote"
+                  else f"paused: `board ci register {slug} --status active` lets it run again")
         conn.execute(
             """INSERT INTO ci_runs (
                 uid, project_slug, stage, status, trigger, cno_sha, cno_build,
@@ -7091,6 +7093,8 @@ def run_ci_parallel(
                 with contextlib.closing(conn_factory()) as cg:
                     if active_run_for_project(cg, slug) is not None:
                         return None  # one live run per project
+                    if (get_project(cg, slug) or proj)["status"] == "paused":
+                        return None  # paused since this runner made its list
                     if album_hold(cg, slug, eff_stage, for_order=for_order):
                         rkind = "local"  # run_project_ci records what it waits for
             if rkind == "ops" and not dry_run:

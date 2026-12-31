@@ -318,6 +318,39 @@ class DuplicateRuns(unittest.TestCase):
         self.assertEqual(res["uid"], "ci-brian-c-live")
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM ci_runs").fetchone()[0], 1)
 
+    def _start(self, **kw):
+        started = []
+        stop = mock.patch.object(mix_ci, "prepare_isolated_project",
+                                 side_effect=lambda *a, **k: started.append(a[0]["slug"]) or (None, "", "", "stop here"))
+        with stop, mock.patch.object(mix_ci.continuo_gate, "red_main", return_value=""):
+            res = mix_ci.run_project_ci(self.conn, "brian", stage="c", use_simq=False,
+                                        continuo_dir=self.tmp, cache_root=self.tmp, **kw)
+        return started, res
+
+    def test_a_paused_project_is_not_started_by_name(self):
+        self.assertEqual(self._start(trigger="manual")[0], ["brian"])   # control: active, it starts
+        mix_ci.register_project(self.conn, {"slug": "brian", "status": "paused"})
+        for trigger in ("manual", "tick"):
+            started, res = self._start(trigger=trigger)
+            self.assertEqual((started, res["status"]), ([], "skipped"))
+            self.assertIn("paused", res["skipped_reason"])
+
+    def test_a_runner_that_listed_it_before_the_pause_does_not_start_it(self):
+        add_project(self.conn, "hugo", stage="c", seq="x")
+        sent = []
+        def plan(projects, *a, **k):   # the pause lands after the runner made its list
+            mix_ci.register_project(self.conn, {"slug": "hugo", "status": "paused"})
+            return [(p, {"id": "ops", "kind": "ops"}) for p in projects]
+        def ops(proj, stage, **k):
+            sent.append(proj["slug"])
+            return {"uid": "x", "project_slug": proj["slug"], "status": "fail"}
+        runners = {"runners": [{"id": "ops", "kind": "ops", "slots": 1, "ready": True}]}
+        with mock.patch.object(mix_ci, "select_ci_runners", return_value=runners), \
+             mock.patch.object(mix_ci, "plan_parallel_assignments", side_effect=plan):
+            mix_ci.run_ci_parallel(lambda: fresh_db(self.tmp), ["brian", "hugo"], stage="c", use_simq=False,
+                                   continuo_dir=self.tmp, cache_root=self.tmp, ops_exec_fn=ops)
+        self.assertEqual(sent, ["brian"])
+
     def test_stale_running_row_does_not_block(self):
         self._running("ci-brian-c-old", 9 * 3600)
         self.assertIsNone(mix_ci.active_run_for_project(self.conn, "brian"))
