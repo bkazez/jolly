@@ -1431,7 +1431,100 @@ def test_workers(tmp):
         subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
 
 
+def test_simq_budgets(tmp):
+    """#346: persistent k8s-style core/RAM budgets, thread caps, and learned peaks in bin/simq."""
+    sq_dir = Path(tmp) / "simq-budgets"
+    sq_dir.mkdir()
+    os.environ["SIMQ_DIR"] = str(sq_dir)
+    try:
+        ld = importlib.machinery.SourceFileLoader("simq_budget_mod", str(BOARD.parent / "simq"))
+        sq = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+        ld.exec_module(sq)
+    finally:
+        os.environ.pop("SIMQ_DIR", None)
+    now = time.time()
+    hw = {"cpus": 10, "os": "linux", "cpu_idle_pct": 95.0, "memory_pressure": 1}  # cpu_busy ~5%
+    ram = 32.0
+    os.environ["SIMQ_TEST_RAM_GB"] = str(ram)
+    try:
+        def heavy(i, started):
+            return {"id": i, "kind": "heavy", "state": "running", "started": started, "req_cores": 4, "req_ram_gb": 4.0}
+        old = now - 15 * 60
+        run2 = [heavy(1, old), heavy(2, old)]
+        cand = {"id": 3, "kind": "heavy", "req_cores": 4, "req_ram_gb": 4.0}
+        kw = dict(now=now, load_1m=1.0, disk_free_gb=500.0, hw=hw)
+        ok3, why3 = sq.load_room(run2, job=cand, **kw)
+        check("simq #346: persistent budget blocks a 3rd 4-core heavy job on 10 cores at 5% CPU after 15 minutes",
+              not ok3 and "core budget" in why3, why3)
+        check("simq #346: the same job is admitted once a running job exits",
+              sq.load_room(run2[:1], job=cand, **kw)[0])
+        check("simq #346: allocatable is max(2,cpus-2) cores and 70% of RAM",
+              sq.allocatable(10, 32.0) == (8.0, 22.4) and sq.allocatable(3, 8.0)[0] == 2.0)
+        ram_hog = {"id": 9, "kind": "heavy", "req_cores": 1, "req_ram_gb": 20.0}
+        okr, whyr = sq.load_room(run2[:1], job=ram_hog, **kw)
+        check("simq #346: RAM budget alone refuses a job when cores would fit",
+              not okr and "ram budget" in whyr and sq.load_room(run2[:1], job={**ram_hog, "req_ram_gb": 14.0}, **kw)[0], whyr)
+        check("simq #346: the first job is admitted even when it requests every allocatable core and more RAM",
+              sq.load_room([], job={"id": 4, "req_cores": 8, "req_ram_gb": 40.0}, **kw)[0]
+              and sq.slot_available({"id": 4, "req_cores": 8, "req_ram_gb": 40.0}, [], 0, **kw)[0])
+        check("simq #346: budget line reads cores 8/8, ram 8.0/22.4 GB",
+              sq.budget_line(run2, 10, 32.0) == "cores 8/8, ram 8.0/22.4 GB")
+
+        # defaults by class / signature
+        argv_mix = ["bash", "-c", "cd x && cno mix song.yaml"]
+        check("simq #346: defaults — mix/build/pytest 4c/4GB, render 2c, check/sim 1c/1.5GB",
+              all(sq.compute_req(a, history={})[k] == v for a, k, v in (
+                  (argv_mix, "req_cores", 4.0), (["bin/build"], "req_ram_gb", 4.0), (["pytest", "-q"], "req_cores", 4.0),
+                  (["cno", "render", "a"], "req_cores", 2.0), (["cno", "check"], "req_cores", 1.0),
+                  (["xcodebuild"], "req_ram_gb", 1.5)))
+              and sq.compute_req(["sleep"], kind="heavy", history={})["req_cores"] == 4.0
+              and sq.compute_req(["sleep"], cores=3, ram_gb=2.5, history={})["req_ram_gb"] == 2.5)
+
+        # thread caps
+        env = sq.thread_cap_env({"req_cores": 3, "req_ram_gb": 4.0},
+                                {"OMP_NUM_THREADS": "1", "CNO_THREADS": "64", "NINJA_JOBS": "junk"})
+        check("simq #346: thread caps are injected for every knob, clamped to req_cores, never raising a smaller caller cap",
+              env["OMP_NUM_THREADS"] == "1" and env["CNO_THREADS"] == "3" and env["CMAKE_BUILD_PARALLEL_LEVEL"] == "3"
+              and env["NINJA_JOBS"] == "3" and all(env[k] == "3" for k in sq.THREAD_ENV if k != "OMP_NUM_THREADS"))
+        check("simq #346: sub-core requests still cap at 1 thread",
+              sq.thread_cap_env({"req_cores": 0.4, "req_ram_gb": 1}, {})["MKL_NUM_THREADS"] == "1")
+        out_file = Path(tmp) / "child-env.txt"
+        e2e_env = {**os.environ, "SIMQ_DIR": str(Path(tmp) / "simq-e2e"), "SIMQ_NO_CGROUP": "1", "SIMQ_NO_REEXEC": "1",
+                   "OMP_NUM_THREADS": "1", "CNO_THREADS": "99"}
+        for k in ("SIMQ", "SIMQ_JOB"):
+            e2e_env.pop(k, None)
+        r = subprocess.run([sys.executable, str(BOARD.parent / "simq"), "run", "--cores", "3", "--ram", "2", "--",
+                            "bash", "-c", f"echo $OMP_NUM_THREADS $CNO_THREADS $CMAKE_BUILD_PARALLEL_LEVEL > {out_file}"],
+                           env=e2e_env, capture_output=True, text=True, timeout=120)
+        check("simq #346: a real `simq run --cores 3` child sees the caps (OMP stays 1, CNO 99->3, CMake 3)",
+              out_file.exists() and out_file.read_text().split() == ["1", "3", "3"], r.stderr[-400:])
+
+        # learned history
+        for rss, cpu in [(2.0, 2.0)] * 8 + [(9.0, 6.5)] * 2:
+            sq.record_history("cno:mix", rss, cpu)
+        hist = json.loads((sq_dir / "resource_history.json").read_text())
+        learned = sq.compute_req(["cno", "mix", "a.yaml"])
+        explicit = sq.compute_req(["cno", "mix", "a.yaml"], cores=2, ram_gb=1.0)
+        check("simq #346: learned p90 peaks raise reservations for the same signature; explicit flags still win",
+              len(hist["cno:mix"]) == 10 and learned["req_ram_gb"] == 9.0 and learned["req_cores"] == 6.5
+              and explicit["req_cores"] == 2.0 and explicit["req_ram_gb"] == 1.0
+              and sq.compute_req(["cno", "check"])["req_cores"] == 1.0, json.dumps(learned))
+        for _ in range(80):
+            sq.record_history("pytest", 1.0, 1.0)
+        check("simq #346: history is bounded to 50 samples and clamped to allocatable",
+              len(json.loads((sq_dir / "resource_history.json").read_text())["pytest"]) == 50
+              and sq.compute_req(["cno", "mix"], history={"cno:mix": [[99.0, 99.0]]}, cpus=10, ram_total=32.0)["req_cores"] == 8.0)
+        check("simq #346: runaway kill needs RSS above max(3x req, 16 GB) AND critical memory pressure",
+              sq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 4.0}) == 16.0
+              and sq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 8.0}) == 24.0
+              and not sq.PeakSampler({"req_ram_gb": 4.0, "req_cores": 4}, 1).runaway(20.0, pressure=1)
+              and sq.PeakSampler({"req_ram_gb": 4.0, "req_cores": 4}, 1).runaway(20.0, pressure=4))
+    finally:
+        os.environ.pop("SIMQ_TEST_RAM_GB", None)
+
+
 def test_simq(tmp):
+    test_simq_budgets(tmp)
     ord_env = board_env(tmp)
     ord_env["BOARD_NO_TMUX"] = "0"
     try:
@@ -11513,6 +11606,7 @@ GROUPS = {
     "orders": test_orders,
     "workers": test_workers,
     "simq": test_simq,
+    "simq_budgets": test_simq_budgets,
     "multihost": test_multihost,
     "compat": test_compat,
     "dictation": test_dictation,

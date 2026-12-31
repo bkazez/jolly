@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One queue for the simulators on this Mac, shared by every session on it.
 
-  simq run [--label TEXT] [--timeout MIN] [--priority low|normal|high|urgent] [--due SPEC] [--heavy] [--calm | --calm-minutes MIN] -- CMD ARGS...
+  simq run [--label TEXT] [--timeout MIN] [--priority low|normal|high|urgent] [--due SPEC] [--heavy] [--cores N] [--ram GB] [--class heavy|mix|build|light] [--calm | --calm-minutes MIN] -- CMD ARGS...
                                            wait for a slot, run CMD, free the slot;
                                            CMD is stopped after MIN minutes (30);
                                            --due sets a hard deadline (e.g. "22:00 CET", "+90m",
@@ -9,7 +9,11 @@
                                            and sort Earliest-Deadline-First ahead of open-ended work;
                                            --heavy queues any CPU-heavy job (build, test, mix)
                                            in the same slot pool with `nice`, skips battery
-                                           refusal and simulator reap
+                                           refusal and simulator reap;
+                                           every job reserves --cores/--ram (defaults: heavy 4c/4GB,
+                                           light 1c/1.5GB, learned p90 per command) for its WHOLE run;
+                                           admission refuses past allocatable cores/RAM (k8s-style),
+                                           and the child gets OMP/CNO/CMAKE/NINJA thread caps (+cgroup on Linux)
   simq hold PID [--label TEXT]             wait for a slot and leave it held until
                                            process PID exits (a CI job's runner worker);
                                            a `simq run` under PID runs inside that slot
@@ -1468,7 +1472,273 @@ def is_focus_cwd(cwd):
         return False
 
 
-def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_gb=None, cpus=None, cap=None, hw=None):
+# ---- Kubernetes-style persistent core/RAM budgets (#346) -------------------------------------------
+# Every job carries req_cores/req_ram_gb for its WHOLE lifetime. Admission refuses when the sum of
+# running requests plus the candidate exceeds allocatable (like a scheduler's node allocatable), so a
+# momentary I/O lull in live CPU can never admit a 3rd heavy job.
+ALLOC_RAM_FRACTION = 0.70
+HEAVY_DEFAULT = (4.0, 4.0)       # cores, GB: heavy / cno mix / bin/build / cmake / pytest
+LIGHT_DEFAULT = (1.0, 1.5)       # light / cno check / sim
+RENDER_DEFAULT = (2.0, 1.5)      # cno render
+HISTORY_MAX = 50
+GENERIC_WRAPPERS = ("bash", "sh", "zsh", "env", "nice", "python", "python3", "time", "sleep")
+CLASSES = ("heavy", "mix", "build", "light")
+THREAD_ENV = ("CNO_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+              "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS",
+              "CMAKE_BUILD_PARALLEL_LEVEL", "NINJA_JOBS")
+
+
+def total_ram_gb():
+    env = os.environ.get("SIMQ_TEST_RAM_GB", "").strip()
+    if env:
+        return float(env)
+    try:
+        if sys.platform == "linux":
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        return int(line.split()[1]) / (1024 ** 2)
+        out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3).stdout
+        return int(out.strip()) / (1024 ** 3)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 16.0
+
+
+def allocatable(cpus=None, ram_gb=None):
+    """(allocatable_cores, allocatable_ram_gb): headroom left for the OS and the interactive board."""
+    if cpus is None:
+        cpus = _env_int("SIMQ_TEST_CPUS") or os.cpu_count() or 4
+    if ram_gb is None:
+        ram_gb = total_ram_gb()
+    return float(max(2, int(cpus) - 2)), float(ram_gb) * ALLOC_RAM_FRACTION
+
+
+def command_signature(argv, kind="sim"):
+    """Normalized signature + default class for an unknown command: cno:mix, cno:render, bin/build, pytest..."""
+    text = " ".join(str(a) for a in argv)
+    m = re.search(r"\bcno\s+(?:\S+\s+)*?(mix|render|check)\b", text)
+    if m:
+        return f"cno:{m.group(1)}"
+    if re.search(r"(^|[\s/])bin/build\b", text):
+        return "bin/build"
+    if re.search(r"\b(cmake|ninja)\b", text):
+        return "cmake"
+    if re.search(r"\bpytest\b", text):
+        return "pytest"
+    base = os.path.basename(str(argv[0])) if argv else "?"
+    return f"{kind}:{base}"
+
+
+def default_req(sig, kind="sim", cls=None):
+    """(cls, cores, ram_gb) defaults by explicit class, command signature, then job kind."""
+    if cls in ("heavy", "mix", "build"):
+        return cls, *HEAVY_DEFAULT
+    if cls == "light":
+        return "light", *LIGHT_DEFAULT
+    if sig == "cno:render":
+        return "light", *RENDER_DEFAULT
+    if sig == "cno:check":
+        return "light", *LIGHT_DEFAULT
+    if sig in ("cno:mix", "bin/build", "cmake", "pytest"):
+        return ("mix" if sig == "cno:mix" else "build" if sig in ("bin/build", "cmake") else "heavy"), *HEAVY_DEFAULT
+    if kind == "heavy":
+        return "heavy", *HEAVY_DEFAULT
+    return "light", *LIGHT_DEFAULT
+
+
+def _history_path():
+    return DIR / "resource_history.json"
+
+
+def load_history():
+    try:
+        data = json.loads(_history_path().read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def record_history(sig, peak_rss_gb, peak_cpu_cores):
+    """Append one (rss, cpu) sample for SIG, bounded to HISTORY_MAX, written atomically."""
+    if not sig or (peak_rss_gb <= 0 and peak_cpu_cores <= 0) or sig.split(":", 1)[-1] in GENERIC_WRAPPERS:
+        return  # a bare shell/interpreter says nothing about what it ran
+    try:
+        DIR.mkdir(parents=True, exist_ok=True)
+        with locked():
+            data = load_history()
+            samples = [s for s in data.get(sig, []) if isinstance(s, list) and len(s) == 2]
+            samples.append([round(float(peak_rss_gb), 3), round(float(peak_cpu_cores), 3)])
+            data[sig] = samples[-HISTORY_MAX:]
+            tmp = _history_path().with_name(f".resource_history.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, _history_path())
+    except OSError:
+        pass
+
+
+def _p90(values):
+    vals = sorted(values)
+    return vals[max(0, -(-9 * len(vals) // 10) - 1)] if vals else 0.0
+
+
+def learned_req(sig, history=None):
+    """(p90 peak cores, p90 peak rss GB) learned for SIG, or (0, 0) with no samples."""
+    samples = (history if history is not None else load_history()).get(sig) or []
+    if not samples:
+        return 0.0, 0.0
+    return _p90([float(s[1]) for s in samples]), _p90([float(s[0]) for s in samples])
+
+
+def compute_req(argv, kind="sim", cls=None, cores=None, ram_gb=None, history=None, cpus=None, ram_total=None):
+    """Reservation for a new job: explicit flags win, else p90 of learned peaks clamped to [default, allocatable]."""
+    sig = command_signature(argv, kind)
+    cls, d_cores, d_ram = default_req(sig, kind, cls)
+    a_cores, a_ram = allocatable(cpus, ram_total)
+    l_cores, l_ram = learned_req(sig, history)
+    req_cores = float(cores) if cores is not None else min(max(d_cores, l_cores), max(d_cores, a_cores))
+    req_ram = float(ram_gb) if ram_gb is not None else min(max(d_ram, l_ram), max(d_ram, a_ram))
+    return {"sig": sig, "cls": cls, "req_cores": req_cores, "req_ram_gb": req_ram}
+
+
+def job_req(job):
+    """(cores, ram_gb) a job holds for its entire life; legacy jobs without a stored request use kind defaults."""
+    if job.get("req_cores") is not None and job.get("req_ram_gb") is not None:
+        return float(job["req_cores"]), float(job["req_ram_gb"])
+    _, c, r = default_req("", job.get("kind") or "sim")
+    return c, r
+
+
+def budget_totals(running, cpus=None, ram_total=None):
+    a_cores, a_ram = allocatable(cpus, ram_total)
+    used = [job_req(j) for j in running]
+    return sum(c for c, _ in used), sum(r for _, r in used), a_cores, a_ram
+
+
+def budget_line(running, cpus=None, ram_total=None):
+    used_c, used_r, a_c, a_r = budget_totals(running, cpus, ram_total)
+    return f"cores {used_c:g}/{a_c:g}, ram {used_r:.1f}/{a_r:.1f} GB"
+
+
+def budget_refusal(job, running, cpus=None, ram_total=None):
+    """Reason JOB does not fit beside RUNNING in the persistent budget, or '' (first job always fits)."""
+    if not running or job is None:
+        return ""
+    used_c, used_r, a_c, a_r = budget_totals(running, cpus, ram_total)
+    need_c, need_r = job_req(job)
+    if used_c + need_c > a_c + 1e-9:
+        return f"core budget {used_c:g}+{need_c:g} > {a_c:g} allocatable ({budget_line(running, cpus, ram_total)})"
+    if used_r + need_r > a_r + 1e-9:
+        return f"ram budget {used_r:.1f}+{need_r:.1f} > {a_r:.1f} GB allocatable ({budget_line(running, cpus, ram_total)})"
+    return ""
+
+
+def thread_cap_env(job, env):
+    """ENV copy with every thread knob clamped to the job's reserved cores (never raising a smaller value)."""
+    cap = int(max(1, round(job_req(job)[0])))
+    out = dict(env)
+    for key in THREAD_ENV:
+        try:
+            cur = int(str(out.get(key, "")).strip())
+        except ValueError:
+            cur = 0
+        out[key] = str(cur if 0 < cur < cap else cap)
+    return out
+
+
+def hard_ram_ceiling_gb(job):
+    return max(3.0 * job_req(job)[1], 16.0)
+
+
+_CGROUP_OK = None
+
+
+def cgroup_available():
+    """Whether unprivileged `systemd-run --user --scope` with CPUQuota/MemoryMax works (probed once)."""
+    global _CGROUP_OK
+    if os.environ.get("SIMQ_NO_CGROUP") == "1" or sys.platform != "linux" or not shutil.which("systemd-run"):
+        return False
+    if _CGROUP_OK is None:
+        try:
+            r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "-p", "CPUQuota=100%",
+                                "-p", "MemoryMax=1G", "true"], capture_output=True, timeout=10)
+            _CGROUP_OK = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _CGROUP_OK = False
+    return _CGROUP_OK
+
+
+def cgroup_wrap(job, argv):
+    if not cgroup_available():
+        return argv
+    ceiling = min(hard_ram_ceiling_gb(job), total_ram_gb() * 0.9)
+    return ["systemd-run", "--user", "--scope", "--quiet", "-p", f"CPUQuota={int(job_req(job)[0] * 100)}%",
+            "-p", f"MemoryMax={max(1, int(ceiling))}G", "--", *argv]
+
+
+def _cpu_seconds(text):
+    """ps TIME ([[dd-]hh:]mm:ss[.ss]) to seconds."""
+    try:
+        days, _, rest = text.rpartition("-")
+        parts = [float(p) for p in rest.split(":")]
+        secs = 0.0
+        for p in parts:
+            secs = secs * 60 + p
+        return secs + (float(days) * 86400 if days else 0.0)
+    except ValueError:
+        return 0.0
+
+
+def sample_group(pgid):
+    """(rss_gb, cpu_seconds) summed over every process in process group PGID."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pgid=,rss=,time="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0.0, 0.0
+    rss_kb = cpu = 0.0
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) == 3 and f[0] == str(pgid):
+            try:
+                rss_kb += float(f[1])
+            except ValueError:
+                continue
+            cpu += _cpu_seconds(f[2])
+    return rss_kb / (1024 ** 2), cpu
+
+
+def memory_pressure_level():
+    env = _env_int("SIMQ_TEST_MEM_PRESSURE")
+    if env is not None:
+        return env
+    try:
+        return int(hardware_load_policy().get("memory_pressure") or 1)
+    except Exception:
+        return 1
+
+
+class PeakSampler:
+    """Tracks peak process-group RSS/CPU for a running job and flags a runaway."""
+
+    def __init__(self, job, pgid):
+        self.job, self.pgid = job, pgid
+        self.peak_rss_gb = self.peak_cpu_cores = 0.0
+        self._last = None
+
+    def sample(self, now=None):
+        rss, cpu = sample_group(self.pgid)
+        now = time.time() if now is None else now
+        if self._last is not None and now - self._last[0] >= 0.5 and cpu >= self._last[1]:
+            self.peak_cpu_cores = max(self.peak_cpu_cores, (cpu - self._last[1]) / (now - self._last[0]))
+        self._last = (now, cpu)
+        self.peak_rss_gb = max(self.peak_rss_gb, rss)
+        return rss
+
+    def runaway(self, rss_gb, pressure=None):
+        pressure = memory_pressure_level() if pressure is None else pressure
+        return rss_gb > hard_ram_ceiling_gb(self.job) and pressure >= 4
+
+
+def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_gb=None, cpus=None, cap=None, hw=None, job=None):
     """Whether this Mac has headroom to admit another job (simulator or heavy) right now.
 
     Unified hardware-adaptive staggered admission (no manual load cap or fixed slot count):
@@ -1478,11 +1748,18 @@ def load_room(running, now=None, *, load_1m=None, cpu_idle_pct=None, disk_free_g
     - Incorporates real CPU headroom (cpu_busy_pct + reserve_pct < cpu_cap_pct) so I/O-inflated
       macOS load averages do not throttle healthy cores, while strictly preserving disk, RAM,
       thermal, battery, and extreme-load safety rails.
+    - With JOB given, a persistent k8s-style core/RAM budget (req_cores/req_ram_gb held for the job's whole
+      life, never decaying) is a hard gate that live CPU/load lulls can never bypass.
     Returns (allowed: bool, reason: str).
     """
     now = time.time() if now is None else now
     if not running:
         return True, ""
+    if job is not None:
+        b_cpus = (hw or {}).get("cpus") if hw else cpus
+        refusal = budget_refusal(job, running, b_cpus)
+        if refusal:
+            return False, refusal
     policy = None
     if cap is not None:
         effective_cap = float(cap)
@@ -1608,7 +1885,7 @@ def slot_available(job, running, place, now=None, *, load_1m=None, cpu_idle_pct=
         paused = battery_pause_reason(job, policy, now=now)
         if paused:
             return False, paused
-    return load_room(running, now=now, load_1m=load_1m, cpu_idle_pct=cpu_idle_pct, disk_free_gb=disk_free_gb, cpus=cpus, cap=cap, hw=hw)
+    return load_room(running, now=now, load_1m=load_1m, cpu_idle_pct=cpu_idle_pct, disk_free_gb=disk_free_gb, cpus=cpus, cap=cap, hw=hw, job=job)
 
 
 def _deadline_info(job, now=None):
@@ -1810,7 +2087,8 @@ def run(argv):
     calm_minutes = CALM_MINUTES
     ops_slug = ""
     no_auto_offload = False
-    while argv[:1] in (["--label"], ["--timeout"], ["--priority"], ["--due"], ["--heavy"], ["--kind"], ["--calm"], ["--calm-minutes"], ["--ops-slug"], ["--no-auto-offload"]):
+    req_cores_opt = req_ram_opt = job_class = None
+    while argv[:1] in (["--label"], ["--timeout"], ["--priority"], ["--due"], ["--heavy"], ["--kind"], ["--calm"], ["--calm-minutes"], ["--ops-slug"], ["--no-auto-offload"], ["--cores"], ["--ram"], ["--class"]):
         if argv[0] == "--calm":
             calm = True
             argv = argv[1:]
@@ -1833,6 +2111,22 @@ def run(argv):
             continue
         if argv[0] == "--label":
             label = argv[1]
+        elif argv[0] == "--cores":
+            try:
+                req_cores_opt = float(argv[1])
+                assert req_cores_opt > 0
+            except (ValueError, AssertionError, IndexError):
+                sys.exit("simq run: --cores is a positive number")
+        elif argv[0] == "--ram":
+            try:
+                req_ram_opt = float(argv[1])
+                assert req_ram_opt > 0
+            except (ValueError, AssertionError, IndexError):
+                sys.exit("simq run: --ram is a positive number of GB")
+        elif argv[0] == "--class":
+            job_class = argv[1] if len(argv) > 1 else ""
+            if job_class not in CLASSES:
+                sys.exit(f"simq run: --class is one of {', '.join(CLASSES)}")
         elif argv[0] == "--timeout":
             timeout = float(argv[1])
         elif argv[0] == "--due":
@@ -1906,6 +2200,7 @@ def run(argv):
                    "session": session_name(), "worker": worker_name(), "enqueued": time.time(),
                    "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("LC_CLAUDE_SESSION_ID"),
                    "caller": (os.environ.get("SSH_CLIENT") or "").split(" ")[0] or None}
+            job.update(compute_req(argv, kind=kind, cls=job_class, cores=req_cores_opt, ram_gb=req_ram_opt))
             if due_at:
                 job["due_at"] = due_at
             write(job)
@@ -1930,6 +2225,8 @@ def run(argv):
         code = run_in_slot(job, path, cmd, timeout, run_limit)
         if code is not None:
             break
+    if job.get("sig") and (job.get("peak_rss_gb") or job.get("peak_cpu_cores")):
+        record_history(job["sig"], float(job.get("peak_rss_gb") or 0.0), float(job.get("peak_cpu_cores") or 0.0))
     with locked():
         path.unlink(missing_ok=True)
         ended(job)
@@ -2047,8 +2344,11 @@ def run_in_slot(job, path, argv, timeout, run_limit):
     """Runs CMD in the slot JOB holds; its exit code, or None when it stepped aside
     for a higher-priority job and has gone back in line."""
     print(f"simq: #{job['id']} running" + (f", {job['quiet']}" if job.get("quiet") else ""), file=sys.stderr)
-    child = subprocess.Popen(argv, start_new_session=True,
-                             env={**os.environ, "SIMQ_JOB": str(job["id"])})
+    cores, ram = job_req(job)
+    print(f"simq: #{job['id']} reserves {cores:g} cores, {ram:.1f} GB for its whole run", file=sys.stderr)
+    child = subprocess.Popen(cgroup_wrap(job, argv), start_new_session=True,
+                             env=thread_cap_env(job, {**os.environ, "SIMQ_JOB": str(job["id"])}))
+    sampler = PeakSampler(job, child.pid)
 
     def forward(sig, _):
         try:
@@ -2070,6 +2370,17 @@ def run_in_slot(job, path, argv, timeout, run_limit):
             break
         except subprocess.TimeoutExpired:
             pass
+        if sampler.runaway(sampler.sample()):
+            print(f"simq: #{job['id']} stopped: {sampler.peak_rss_gb:.1f} GB RSS exceeds its hard ceiling "
+                  f"{hard_ram_ceiling_gb(job):.1f} GB while memory is critical", file=sys.stderr)
+            forward(signal.SIGTERM, None)
+            try:
+                child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                forward(signal.SIGKILL, None)
+                child.wait()
+            code = 137
+            break
         with locked():
             asked = json.loads(path.read_text()).get("yield") if path.exists() else None
         if asked:
@@ -2109,6 +2420,9 @@ def run_in_slot(job, path, argv, timeout, run_limit):
             print(f"simq: #{job['id']} warning: has run {seconds(ran)}, past its limit of "
                   f"{seconds(run_limit)} from earlier runs of `{job['label'][:80]}`", file=sys.stderr)
             warned = True
+    if sampler.peak_rss_gb or sampler.peak_cpu_cores:
+        job["peak_rss_gb"] = round(sampler.peak_rss_gb, 3)
+        job["peak_cpu_cores"] = round(sampler.peak_cpu_cores, 3)
     return code
 
 
@@ -2127,6 +2441,12 @@ def queue_pressure(waiting, now=None):
     now = time.time() if now is None else now
     waits = [max(0.0, now - float(j["enqueued"])) for j in waiting if j.get("enqueued")]
     return {"simq_waiting": len(waiting), "oldest_wait_sec": round(max(waits), 1) if waits else 0.0}
+
+
+def _budget_json(running, policy):
+    used_c, used_r, a_c, a_r = budget_totals(running, policy.get("cpus"))
+    return {"budget": {"cores_used": used_c, "cores_allocatable": a_c, "ram_gb_used": round(used_r, 2),
+                       "ram_gb_allocatable": round(a_r, 2), "text": budget_line(running, policy.get("cpus"))}}
 
 
 def ls(args):
@@ -2154,14 +2474,17 @@ def ls(args):
         print(json.dumps({
             "jobs": enriched,
             **policy,
+            **_budget_json(running, policy),
             **queue_pressure(waiting, now_ts),
         }))
         return
     status = _format_cli_policy(policy)
+    budget = budget_line(running, policy.get("cpus"))
     if not ordered:
-        print(f"simq: nothing running or waiting ({status})")
+        print(f"simq: nothing running or waiting ({status}; {budget})")
         return
     print(status)
+    print(f"budget: {budget}")
     for j in ordered:
         when = age(j["started"]) if j["state"] == "running" else age(j["enqueued"])
         print(f"{describe(j, now=now_ts)}  [{j['state']} {when}]  in {j['cwd']}")
@@ -2169,10 +2492,13 @@ def ls(args):
 
 def status_cmd(args):
     policy = hardware_load_policy()
+    with locked():
+        running = [j for j in jobs() if j.get("state") == "running"]
     if "--json" in args:
-        print(json.dumps(policy))
+        print(json.dumps({**policy, **_budget_json(running, policy)}))
         return
     print(_format_cli_policy(policy))
+    print(f"budget: {budget_line(running, policy.get('cpus'))}")
 
 
 def rm(ids):

@@ -130,7 +130,7 @@ with tempfile.TemporaryDirectory(prefix="simq-cap-unit-") as cap_tmp:
               simq.hardware_load_policy(hw_studio, load_1m=30.0)["mode"] == "full"
               and simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=35.0, disk_free_gb=100.0, hw=hw_studio)[0])
         check("second and parallel jobs admitted below hardware cap and held back at cap",
-              simq.slot_available(heavy_job, run_old * 3, 0, now=now_t, load_1m=14.0, disk_free_gb=100.0, hw=hw_homebase)[0]
+              simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=14.0, disk_free_gb=100.0, hw=hw_homebase)[0]
               and simq.slot_available(sim_job, run_sim_old * 3, 0, now=now_t, load_1m=14.0, disk_free_gb=100.0, hw=hw_homebase)[0]
               and not simq.slot_available(heavy_job, run_old, 0, now=now_t, load_1m=18.5, disk_free_gb=100.0, hw=hw_homebase)[0]
               and not simq.slot_available(sim_job, run_sim_old, 0, now=now_t, load_1m=18.5, disk_free_gb=100.0, hw=hw_homebase)[0])
