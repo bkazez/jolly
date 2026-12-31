@@ -296,6 +296,10 @@ class Queue:
     def why(self, p):
         return until(lambda: self.read("line.json").get("why", {}).get(str(p.id), ""))
 
+    def log(self, name):
+        path = self.dir / name
+        return path.read_text() if path.exists() else ""
+
     def file(self, name):
         """The number a job wrote in NAME, once it is there."""
         path = self.root / name
@@ -453,15 +457,16 @@ def case_full_disk(q):
     try:
         q.machine["memory_pressure"] = 1
         passes = q.run("--cores", "1", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done; exit 0")
+        removed = q.run("--cores", "1", sh="sleep 300")
+        check("both others run before the disk fills", q.is_running(passes) and q.is_running(removed))
         limited = q.run("--cores", "1", "--timeout", "0.15", sh=fill + f"touch {q.root}/full; sleep 300")
-        removed = q.run("--cores", "1", sh=f"sleep 300")
-        q.is_running(removed)
         check("the disk is full", until((q.root / "full").exists) and shutil.disk_usage(disk).free < 65536, str(shutil.disk_usage(disk)))
         (q.root / "go").touch()
         check("on a full disk a job that passed says so", q.end(passes)[0] == 0)
         check("one past its limit is stopped", q.end(limited)[0] in (124, 143))
-        q.ask("rm", removed.id)
-        check("and one can be removed", q.end(removed)[0] == 143)
+        said = q.ask("rm", removed.id)
+        ended = q.end(removed)
+        check("and one can be removed", ended[0] == 143, f"rm said {said}; the job ended {ended}; {q.log('leader.log')}")
         for f in disk.glob("fill*"):
             f.unlink()
         code, out = q.end(q.run(sh="exit 0"))
