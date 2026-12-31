@@ -6681,12 +6681,15 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
   }
 }
 
-function simqIsInteracting() {
-  if (simqUi.dueEditId || orderDrag.id || simqDrag.id || ptrDrag.active) return true;
-  if (activePointerDown || (Date.now() - lastActiveInteractAt) < 4000) return true;
+function simqIsEditing() {
+  if (simqUi.dueEditId || orderDrag.id || simqDrag.id || ptrDrag.active || activePointerDown) return true;
   const sec = $('active-tasks');
   const ae = document.activeElement;
   return !!(sec && ae && sec.contains(ae) && ae.matches('input, select, textarea'));
+}
+
+function simqIsInteracting() {
+  return simqIsEditing() || (Date.now() - lastActiveInteractAt) < 4000;
 }
 
 async function simqPost(action, payload) {
@@ -8435,7 +8438,7 @@ async function refreshActive({ force = false } = {}) {
   if (Array.isArray(d.orders)) DATA.orders = d.orders;
   if (Array.isArray(d.hosts)) DATA.hosts = d.hosts;
   if (d.usage && typeof d.usage === 'object') DATA.usage = d.usage;
-  if (!force && simqIsInteracting()) return;
+  if (force ? simqIsEditing() : simqIsInteracting()) return;
   let sig = '';
   try {
     sig = JSON.stringify([DATA.workers, DATA.active_work, DATA.orders, DATA.hosts, DATA.usage]);
@@ -11165,7 +11168,7 @@ if (LIVE) {
   if (DATA.partial) fetch('/api/state').then((r) => r.json()).then((all) => {
     DATA.posts = mergePosts(all.posts, DATA.posts);
     if (Array.isArray(all.attention)) DATA.attention = applyAttentionState(all.attention);
-    render(false);
+    if (!simqIsInteracting()) render(false);
   }).catch(() => {});
   setInterval(() => { if (document.visibilityState === 'visible') refresh(false); }, 60000);
 }

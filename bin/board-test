@@ -14332,10 +14332,19 @@ const blkId = {int(o_blk["id"])};
       }}, runId, blkId);
       expanded.paneFonts = Object.keys(await page.evaluate(collectFontSizes, ".active-view"));
 
-      // Inline reply works inside expanded order
+      // Inline reply works inside expanded order and stays attached across background refreshActive({{force:true}})
       let replyOk = true;
+      let replyStableOnRefresh = true;
       if (isMobile) {{
         await page.type(`#order-detail-${{runId}} .order-reply-input`, "looks clean");
+        replyStableOnRefresh = await page.evaluate(async (rId) => {{
+          const form = document.querySelector(`#order-detail-${{rId}} .order-reply-form`);
+          const ta = form?.querySelector(".order-reply-input");
+          const btn = form?.querySelector('button[type="submit"]');
+          if (!ta || !btn) return false;
+          await refreshActive({{ force: true }});
+          return ta.isConnected && btn.isConnected && document.activeElement === ta;
+        }}, runId);
         const [resp] = await Promise.all([
           page.waitForResponse((r) => /\\/api\\/posts$/.test(r.url()) && r.request().method() === "POST"),
           page.click(`#order-detail-${{runId}} .order-reply-form button[type=submit]`),
@@ -14372,7 +14381,7 @@ const blkId = {int(o_blk["id"])};
         }};
       }});
       workerView.fonts = Object.keys(await page.evaluate(collectFontSizes, "#worker-view"));
-      return {{ expanded, replyOk, workerView }};
+      return {{ expanded, replyOk, replyStableOnRefresh, workerView }};
     }};
     const desktop = await inspect({{ width: 1440, height: 900 }}, false);
     const mobile = await inspect({{ width: 375, height: 812, isMobile: true, hasTouch: true }}, true);
@@ -14407,6 +14416,7 @@ const blkId = {int(o_blk["id"])};
               ), detail)
         check("375px mobile: expanded order interactive targets are >=44px with >=16px gap and inline reply posts cleanly",
               m.get("replyOk") is True
+              and m.get("replyStableOnRefresh") is True
               and m.get("expanded", {}).get("run", {}).get("minCtrlW", 0) >= 44
               and m["expanded"]["run"]["minCtrlH"] >= 44
               and m["expanded"]["run"]["minCtrlGap"] >= 16, detail)
