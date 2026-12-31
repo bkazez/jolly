@@ -5710,9 +5710,11 @@ def plan_parallel_assignments(
         eff_stage = ((stage_by_slug or {}).get(str(proj.get("slug") or "")) or stage or proj.get("stage") or "a").strip().lower()
         ops_slug = resolve_ops_cloud_slug(proj, ops_cloud_slugs=ops_cloud_slugs, ops_cloud_repos=ops_cloud_repos)
         candidates: list[dict[str, Any]] = []
-        # Stage c (full record + continuo.fm delivery) stays on the local host unless it is busy
-        # (battery/CPU); then an up-to-date ops-cno-worker takes the build and delivery still fires (#309).
-        if eff_stage != "c" or bool(runner_plan.get("local_busy")):
+        # Stage c (full record + continuo.fm delivery) PREFERS an up-to-date, ready ops-cno-worker
+        # (#343: long full-album runs piled up on homebase simq while ops idled). Homebase only runs it
+        # when ops is not ready/eligible or BOARD_CI_FORCE_LOCAL=1. Stage c never goes to AC peers.
+        force_local = os.environ.get("BOARD_CI_FORCE_LOCAL", "").strip().lower() in ("1", "true", "yes")
+        if not force_local:
             if ops_r is not None and ops_slug:
                 if ops_r.get("sha_matches", True):
                     candidates.append(ops_r)
@@ -5731,6 +5733,11 @@ def plan_parallel_assignments(
             if use_peer and eff_stage != "c":
                 candidates.extend(peer_rs)
         candidates.append(local_r)
+        if eff_stage == "c" and any(c["kind"] == "ops" for c in candidates):
+            pick = next(c for c in candidates if c["kind"] == "ops")
+            counts[pick["id"]] = counts.get(pick["id"], 0) + 1
+            assignments.append((proj, pick))
+            continue
         # Pick candidate with lowest load ratio (assigned / slots); prefer ops strongly when local is busy.
         local_is_busy = bool(runner_plan.get("local_busy"))
         def _cand_key(r: dict[str, Any]) -> tuple[float, int, str]:

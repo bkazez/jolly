@@ -792,6 +792,53 @@ def test_workers(tmp):
             run(codex_env, "worker", "kill", "cx", expect_ok=False)
             args_file.unlink(missing_ok=True)
 
+    # #343: deterministic homebase cap on concurrent workers per heavy C++ repo (sibling worktrees share one key)
+    cpp_repo = Path(tmp) / "cpp-repo"
+    cpp_repo.mkdir()
+    subprocess.run(["git", "-C", str(cpp_repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(cpp_repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(cpp_repo), "config", "user.name", "Test"], check=True)
+    (cpp_repo / "CMakeLists.txt").write_text("project(x)\n")
+    subprocess.run(["git", "-C", str(cpp_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(cpp_repo), "commit", "-m", "init"], check=True, capture_output=True)
+    cpp_wts = []
+    for i in range(5):
+        wtp = Path(tmp) / f"cpp-repo-wt{i}"
+        subprocess.run(["git", "-C", str(cpp_repo), "worktree", "add", "-b", f"cap{i}", str(wtp)], check=True, capture_output=True)
+        cpp_wts.append(wtp)
+    cap_env = {**ord_env, "BOARD_HOST": "homebase", "BOARD_MAX_CPP_WORKERS": "3",
+               "BOARD_WORKER_CMD": "sh -c 'while IFS= read -r l; do :; done'"}
+    cap_names = []
+    try:
+        for i in range(3):
+            run(cap_env, "worker", "spawn", f"cpp{i}", "--dir", str(cpp_wts[i]), "--tool", "claude", "--json")
+            cap_names.append(f"cpp{i}")
+        r4 = run(cap_env, "worker", "spawn", "cpp3", "--dir", str(cpp_wts[3]), "--tool", "claude", expect_ok=False)
+        check("homebase C++ cap refuses the 4th worker across sibling worktrees and lists active workers + remedies",
+              r4.returncode != 0 and "cap reached" in r4.stderr and "w-cpp0" in r4.stderr and "w-cpp2" in r4.stderr
+              and "ops" in r4.stderr and "--allow-overcap" in r4.stderr, r4.stderr)
+        r_empty = run(cap_env, "worker", "spawn", "cpp3", "--dir", str(cpp_wts[3]), "--tool", "claude", "--allow-overcap", "  ", expect_ok=False)
+        check("--allow-overcap requires a non-empty reason", r_empty.returncode != 0 and "non-empty reason" in r_empty.stderr, r_empty.stderr)
+        r_ops = run({**cap_env, "BOARD_HOST": "ops"}, "worker", "spawn", "cpp-ops", "--dir", str(cpp_wts[3]), "--tool", "claude", "--json")
+        cap_names.append("cpp-ops")
+        check("C++ cap does not apply to ops spawns", json.loads(r_ops.stdout)["session"] == "w-cpp-ops")
+        r_over = json.loads(run(cap_env, "worker", "spawn", "cpp3", "--dir", str(cpp_wts[3]), "--tool", "claude",
+                                "--allow-overcap", "urgent hotfix", "--json").stdout)
+        cap_names.append("cpp3")
+        check("--allow-overcap REASON permits a 4th C++ worker and records the override",
+              r_over["session"] == "w-cpp3" and r_over.get("overcap", {}).get("reason") == "urgent hotfix", r_over)
+        r_dup = run(cap_env, "worker", "spawn", "cpp0", "--dir", str(cpp_wts[0]), "--tool", "claude", expect_ok=False)
+        check("already-live worker is not treated as a cap violation (normal already-running error)",
+              r_dup.returncode != 0 and "cap reached" not in r_dup.stderr, r_dup.stderr)
+        # Non-C++ repo (git_repo has no CMakeLists) passes freely even though homebase is saturated with C++ workers
+        for i in range(4):
+            r_non = json.loads(run(cap_env, "worker", "spawn", f"plain{i}", "--dir", str(git_repo), "--tool", "claude", "--json").stdout)
+            cap_names.append(f"plain{i}")
+        check("non-C++ repos are never blocked by the C++ cap", r_non["session"] == "w-plain3")
+    finally:
+        for n in cap_names:
+            run(cap_env, "worker", "kill", n, expect_ok=False)
+
     o3 = json.loads(run(ord_env, "order", "add", "Fix UI spacing", "--deliverable", "clean CSS", "--from-post", str(ben_req["id"]), "--json").stdout)
     w_env = {
         **ord_env,
@@ -4372,11 +4419,11 @@ def test_overflow(atmp):
                     [mci.get_project(cc, "mm-album"), {"slug": "stage-a-proj", "stage": "a"}],
                     rp_mm, ops_cloud_slugs={"mm-album", "stage-a-proj"},
                 ))
-                # Stage c stays local while homebase is free; when busy (#309) an up-to-date ops worker takes it (never a peer).
+                # Stage c prefers a ready, up-to-date ops worker even when homebase is free (#343); never a peer.
                 mm_assign_free = dict((p["slug"], r["id"]) for p, r in mci.plan_parallel_assignments(
                     [mci.get_project(cc, "mm-album")], {**rp_mm, "local_busy": False}, ops_cloud_slugs={"mm-album"},
                 ))
-                check("Stage c multi-master mixes/checks every sequence, blocks auto-delivery when one fails, delivers all sets when green, stays local when homebase is free, and moves to ops when homebase is busy",
+                check("Stage c multi-master mixes/checks every sequence, blocks auto-delivery when one fails, delivers all sets when green, and prefers ops-cno-worker even when homebase is free (#343)",
                       r_mm_fail["status"] == "fail" and not r_mm_fail["delivered"]
                       and not any(c and c[0] == "deliver" for c in mm_calls_fail)
                       and any(a["assertion_id"] == "solo_balance" and "[Piano]" in a["detail"] for a in mm_fail_asserts)
@@ -4384,7 +4431,7 @@ def test_overflow(atmp):
                       and mm_mix_seqs == ["MASTER", "Piano"] and mm_chk_seqs == ["MASTER", "Piano"]
                       and mm_del_sets == ["masters", "piano"]
                       and set((r_mm_pass["metrics"].get("sequences") or {}).keys()) == {"MASTER", "Piano"}
-                      and mm_assign_free["mm-album"] == "homebase"
+                      and mm_assign_free["mm-album"] == "ops-cno-worker"
                       and mm_assign["mm-album"] == "ops-cno-worker" and mm_assign["stage-a-proj"] == "peer-mac",
                       json.dumps({"fail": r_mm_fail["status"], "pass": r_mm_pass["status"], "mix": mm_mix_seqs, "del": mm_del_sets, "assign": mm_assign, "free": mm_assign_free}))
 
@@ -10213,6 +10260,27 @@ def test_ops_first(tmp):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+    # 2b. Stage C prefers ops-cno-worker when ready; falls back to homebase when ops is down or forced local (#343)
+    import mix_ci as _mci_c
+    def _stage_c_runners(ops_ready, local_busy=False):
+        return {"target_cno_sha": "abc1234", "local_busy": local_busy, "runners": [
+            {"id": "ops-cno-worker", "kind": "ops", "ready": ops_ready, "slots": 4, "sha_matches": True},
+            {"id": "homebase", "kind": "local", "ready": True, "slots": 1},
+        ]}
+    c_projs = [{"slug": "brian", "stage": "c"}, {"slug": "hugo", "stage": "c"}, {"slug": "laurens", "stage": "c"}]
+    c_slugs = {"brian", "hugo", "laurens"}
+    c_ready = [r["id"] for _, r in _mci_c.plan_parallel_assignments(c_projs, _stage_c_runners(True), ops_cloud_slugs=c_slugs)]
+    c_down = [r["id"] for _, r in _mci_c.plan_parallel_assignments(c_projs, _stage_c_runners(False), ops_cloud_slugs=c_slugs)]
+    check("Stage C full-album runs all prefer ops-cno-worker when ops is ready, even with idle homebase (#343)",
+          c_ready == ["ops-cno-worker"] * 3, json.dumps(c_ready))
+    check("Stage C falls back to homebase when ops is unavailable", c_down == ["homebase"] * 3, json.dumps(c_down))
+    os.environ["BOARD_CI_FORCE_LOCAL"] = "1"
+    try:
+        c_forced = [r["id"] for _, r in _mci_c.plan_parallel_assignments(c_projs, _stage_c_runners(True), ops_cloud_slugs=c_slugs)]
+    finally:
+        os.environ.pop("BOARD_CI_FORCE_LOCAL", None)
+    check("BOARD_CI_FORCE_LOCAL=1 keeps Stage C on homebase", c_forced == ["homebase"] * 3, json.dumps(c_forced))
 
 
 def test_eval_push(tmp: str):

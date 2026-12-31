@@ -3555,6 +3555,7 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                                 no_resume=bool(payload.get("no_resume")),
                                 tool_explicit=bool(payload.get("tool_explicit")),
                                 iterm=bool(payload.get("iterm")),
+                                allow_overcap=payload.get("allow_overcap"),
                             )
                             result = {"ok": True, "host": local_host(), **info}
                         elif kind == "worker_migrate":
@@ -8253,6 +8254,61 @@ def _repo_identity(path_str: str) -> str:
     return resolved
 
 
+def _is_cpp_repo(repo_root: str) -> bool:
+    """Heavy C++ repo marker: CMakeLists.txt, or bin/build next to C++ sources."""
+    r = Path(repo_root)
+    if (r / "CMakeLists.txt").is_file():
+        return True
+    return (r / "bin" / "build").is_file() and any(r.glob("src/**/*.cpp"))
+
+
+def _live_worker_cwds() -> dict[str, str]:
+    """Map live local `w-*` tmux session -> pane cwd (empty string when unknown)."""
+    out: dict[str, str] = {}
+    for sess in sorted(tmux_worker_names() or set()):
+        cwd = ""
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            res = _tmux("display-message", "-p", "-t", sess, "#{pane_current_path}", timeout=2.0)
+            if res.returncode == 0:
+                cwd = res.stdout.strip()
+        out[sess] = cwd
+    return out
+
+
+def enforce_cpp_worker_cap(sess: str, work_dir: str, *, allow_overcap: str | None = None) -> dict | None:
+    """Deterministic homebase cap on concurrent workers per heavy C++ repo (#343).
+
+    All sibling worktrees share one repo key via git common-dir. Default cap 3 (BOARD_MAX_CPP_WORKERS);
+    BOARD_CPP_CAP_HOSTS (default "homebase") lists hosts where it applies. Returns info when overridden.
+    """
+    if allow_overcap is not None and not str(allow_overcap).strip():
+        raise ValueError("--allow-overcap requires a non-empty reason")
+    hosts = {h.strip().lower() for h in os.environ.get("BOARD_CPP_CAP_HOSTS", "homebase").split(",") if h.strip()}
+    if local_host().lower() not in hosts:
+        return None
+    try:
+        cap = int(os.environ.get("BOARD_MAX_CPP_WORKERS", "3"))
+    except ValueError:
+        cap = 3
+    if cap <= 0:
+        return None
+    key = _repo_identity(work_dir)
+    if not key or not _is_cpp_repo(key):
+        return None
+    active = [(s, c) for s, c in _live_worker_cwds().items() if s != sess and c and _repo_identity(c) == key]
+    if len(active) < cap:
+        return None
+    reason = (allow_overcap or "").strip()
+    if reason:
+        return {"overcap": True, "reason": reason, "active": [s for s, _ in active], "cap": cap}
+    listing = "\n".join(f"  - {s} ({c})" for s, c in active)
+    raise RuntimeError(
+        f"homebase C++ worker cap reached for {Path(key).name}: {len(active)}/{cap} live workers already target it:\n{listing}\n"
+        f"Route this worker to ops (`--host auto` or `--host ops`), wait for a slot (park/finish an idle waiter above), "
+        f"or override explicitly with --allow-overcap \"REASON\" (cap tunable via BOARD_MAX_CPP_WORKERS)."
+    )
+
+
 def _find_thread_prior_order(
     conn: sqlite3.Connection,
     *,
@@ -8679,6 +8735,7 @@ def spawn_tmux_worker(
     iterm: bool = False,
     inspected_resume_tx: dict | None = None,
     inspected_live_worker: dict | None = None,
+    allow_overcap: str | None = None,
 ) -> dict:
     short = _worker_short_name(name)
     sess = f"w-{short}"
@@ -8894,6 +8951,7 @@ def spawn_tmux_worker(
     base_dir = base_dir.resolve()
     if not base_dir.is_dir():
         raise ValueError(f"directory not found: {base_dir}")
+    cap_info = enforce_cpp_worker_cap(sess, str(base_dir), allow_overcap=allow_overcap)
     work_dir = base_dir
     if worktree_branch:
         top = subprocess.run(["git", "-C", str(base_dir), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
@@ -9012,6 +9070,8 @@ def spawn_tmux_worker(
             out["iterm_error"] = it_res["error"]
     if direnv_note:
         out["direnv"] = direnv_note
+    if cap_info:
+        out["overcap"] = cap_info
     if resume_decision is not None:
         out["resumed"] = bool(active_resume_sid)
         out["auto_resumed"] = auto_resumed_from_thread
@@ -9045,6 +9105,7 @@ def spawn_worker(
     tool_explicit: bool = False,
     iterm: bool = False,
     needs_mac: bool = False,
+    allow_overcap: str | None = None,
 ) -> dict:
     """Spawn a local or remote `w-*` worker (supporting `--host auto` ops-first routing, AC-laptop overflow, and thread-aware auto-resume)."""
     short = _worker_short_name(name)
@@ -9110,6 +9171,8 @@ def spawn_worker(
             payload["no_resume"] = True
         if iterm:
             payload["iterm"] = True
+        if (allow_overcap or "").strip():
+            payload["allow_overcap"] = allow_overcap
         if combined_prompt:
             payload["prompt"] = combined_prompt
         queued = enqueue_remote_action(conn, target_host, "worker_spawn", payload)
@@ -9137,7 +9200,7 @@ def spawn_worker(
         resume_order=resume_order, resume_session_id=resume_session_id,
         fresh_reason=fresh_reason, no_resume=no_resume,
         expected_turns=expected_turns, max_idle_sec=max_idle_sec, max_context_k=max_context_k,
-        tool_explicit=tool_explicit, iterm=iterm,
+        tool_explicit=tool_explicit, iterm=iterm, allow_overcap=allow_overcap,
     )
     res = {"ok": True, "host": local_host(), **info}
     if auto_plan is not None:
@@ -9505,6 +9568,7 @@ def cmd_worker(args) -> int:
                     tool_explicit=args.tool is not None,
                     iterm=bool(getattr(args, "iterm", False)),
                     needs_mac=bool(getattr(args, "mac", False)),
+                    allow_overcap=getattr(args, "allow_overcap", None),
                 )
             except (KeyError, ValueError, RuntimeError) as exc:
                 sys.exit(f"board worker spawn: {exc}")
@@ -15384,6 +15448,7 @@ def build_parser() -> argparse.ArgumentParser:
     w_sp.add_argument("--resume-order", type=lambda x: int(str(x).lstrip("#")), default=None, help="resume the original worker's conversation from a prior order when context headroom & cache fit (falls back cleanly to fresh spawn with transcript path)")
     w_sp.add_argument("--resume", default="", help="directly resume a specific agy conversation or claude session ID when context headroom fits")
     w_sp.add_argument("--fresh", default=None, metavar="REASON", help="explicitly override thread auto-resume and spawn cold (requires a non-empty reason)")
+    w_sp.add_argument("--allow-overcap", default=None, metavar="REASON", help="override the homebase C++ worker cap (BOARD_MAX_CPP_WORKERS, default 3 per repo) with a non-empty reason")
     w_sp.add_argument("--no-resume", action="store_true", help="refused on threads with a resumable prior order unless --fresh \"REASON\" is provided")
     w_sp.add_argument("--turns", type=int, default=worker_rollover.DEFAULT_EXPECTED_TURNS, help="expected follow-up turns for cache break-even when resuming (default 6)")
     w_sp.add_argument("--max-idle-sec", type=int, default=worker_rollover.DEFAULT_MAX_IDLE_SEC, help="max idle age before falling back to fresh spawn (default 14400 = 4h)")
