@@ -8661,7 +8661,8 @@ def test_attention(atmp):
     with contextlib.closing(sqlite3.connect(bf_db)) as bc:
         # A peer on older code still files the tag and the item.
         bc.execute("UPDATE posts SET tags = 'needs-reply' WHERE id = ?", (upd_post["id"],))
-        bc.execute("UPDATE attention_items SET source_ref = ?, subject_key = ? WHERE source_ref = ?", (f"post:{upd_post['id']}", f"post:{upd_post['id']}", f"post:{p_live['id']}"))
+        bc.execute("UPDATE attention_items SET source_ref = ?, subject_key = ?, payload_json = json_set(payload_json, '$.post_id', ?) WHERE source_ref = ?",
+                   (f"post:{upd_post['id']}", f"post:{upd_post['id']}", upd_post["id"], f"post:{p_live['id']}"))
         bc.commit()
     upd_open = json.loads(run(bf_env, "attention", "ls", "--json").stdout)["items"]
     check("an update tagged needs-reply is filed as fyi, says so, and an older row of it is not listed",
@@ -12822,7 +12823,7 @@ def test_bare_cmd_output_362(tmp):
     simq_bin = BOARD.parent / "simq"
     sq_dir = Path(tmp) / "simq-362"
     sq_env = {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if k != "SIMQ_JOB"},
         "SIMQ_DIR": str(sq_dir),
         "SIMQ_NO_CGROUP": "1",
     }
