@@ -2517,8 +2517,13 @@ def run(argv):
             if priority not in PRIORITIES:
                 sys.exit(f"simq run: --priority is one of {', '.join(PRIORITIES)}")
         argv = argv[2:]
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+        return
     if argv[:1] == ["--"]:
         argv = argv[1:]
+    elif argv and argv[0].startswith("-"):
+        sys.exit(f"simq run: no option {argv[0]}; see simq --help")
     if not argv:
         sys.exit("simq run: no command; usage: simq run [--label TEXT] [--heavy] -- CMD ARGS...")
     red_rc = _refuse_on_red_main(argv)

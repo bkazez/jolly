@@ -1065,6 +1065,16 @@ with sandbox() as d:
         with contextlib.suppress(Exception):
             p_wait.wait(timeout=3)
 
+with tempfile.TemporaryDirectory() as td:
+    env = {**os.environ, "SIMQ": "off", "HOME": td}
+    env.pop("SIMQ_JOB", None)
+    ask = lambda *args: subprocess.run([sys.executable, SIMQ, "run", *args], env=env, capture_output=True, text=True, timeout=30)
+    asked = ask("--help")
+    check("simq run --help prints the usage and runs nothing", asked.returncode == 0 and "simq run" in asked.stdout)
+    unknown = ask("--heavy", "--core", "4", "--", "echo", "ran")
+    check("simq run refuses an option it does not know", unknown.returncode != 0 and "no option --core" in unknown.stderr and "ran" not in unknown.stdout)
+    check("simq run still runs a command, with or without --", ask("--", "echo", "ran").stdout == "ran\n" == ask("echo", "ran").stdout)
+
 from concurrent.futures import ThreadPoolExecutor
 ways = ("passes", "fails", "times out", "is stopped", "has its simq killed")
 with ThreadPoolExecutor() as pool:
