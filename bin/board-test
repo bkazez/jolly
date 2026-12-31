@@ -11609,6 +11609,107 @@ def test_continuo_two_way_sync(tmp):
         srv.server_close()
 
 
+def test_mix_feedback_route(tmp):
+    """Order #350: Ben's mix feedback goes straight into the matching mix session (bidirectional)."""
+    from unittest.mock import patch
+    env = board_env(tmp)
+    bmod = load_board_module()
+    with patch.dict(os.environ, {"BOARD_DB": env["BOARD_DB"], "BOARD_NO_TMUX": "1", "BOARD_NO_SYNC": "1", "BOARD_HOST": "testbox"}):
+        conn = bmod.connect()
+        ts = "2026-12-29T00:00:00Z"
+        for slug, name, repo, pf in (
+            ("leuven-cd", "2026-09-13 Leuven CD", "bkazez/music-leuven-cd", "Leuven CD.cno"),
+            ("hugo", "Hugo", "bkazez/music-hugo", "hugo.cno"),
+            ("dover-beach", "Dover Beach", "bkazez/music-dover-beach", "Dover Beach.cno"),
+        ):
+            conn.execute("INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, updated_at) VALUES (?, ?, ?, ?, '', 'active', 'a', ?)", (slug, name, repo, pf, ts))
+        conn.commit()
+
+        def mk(body, *, reply=None, author="ben", tags=None, board="agent-ops", title=""):
+            return bmod.create_post_record(conn, board=board, title=title, body=body, author=author, to=None, tags=tags,
+                                           reply_id=reply, project="t", host="testbox", session_id="")
+        sent = []
+        live = [{"name": "leuvenfix", "session": "w-leuvenfix", "host": "testbox", "cwd": "/w/music-leuven-cd", "parked": False,
+                 "order": {"id": 7, "title": "Leuven CD: mix pass", "note": ""}},
+                {"name": "other", "session": "w-other", "host": "testbox", "cwd": "/w/jolly", "parked": False,
+                 "order": {"id": 8, "title": "board graph", "note": ""}}]
+        kw = dict(workers_fn=lambda c: live, send_fn=lambda w, t: (sent.append((w["name"], t)) or "sent"))
+
+        check("matcher: name with date prefix, slug, project_file stem, repo suffix, and non-match",
+              all(bmod.match_ci_project(conn, x) == "leuven-cd" for x in ("Leuven CD: not enough early refl", "leuven-cd too dry", "Leuven CD.cno bright", "music-leuven-cd vocal"))
+              and bmod.match_ci_project(conn, "Hugo: more hall") == "hugo"
+              and bmod.match_ci_project(conn, "Dover Beach vocal") == "dover-beach"
+              and bmod.match_ci_project(conn, "Add a graph to Active") is None
+              and bmod.match_ci_project(conn, "Hugo and Dover Beach both too bright") is None)
+
+        p1 = mk("Leuven CD: not enough early refl on my voice")
+        r1 = bmod.route_mix_feedback(conn, p1, **kw)
+        r1b = bmod.route_mix_feedback(conn, p1, **kw)
+        check("Leuven feedback forwards verbatim to the live leuven worker only; second call is idempotent",
+              r1 and r1["action"].startswith("forwarded") and r1["target_worker"] == "leuvenfix"
+              and len(sent) == 1 and sent[0][0] == "leuvenfix" and f"#{p1['id']}" in sent[0][1]
+              and "Leuven CD: not enough early refl on my voice" in sent[0][1] and r1b is None,
+              json.dumps({"r1": r1, "sent": sent}))
+        check("forwarded thread was lifted out of #agent-ops into #continuo-mix",
+              conn.execute("SELECT channel FROM posts WHERE id=?", (p1["id"],)).fetchone()[0] == "continuo-mix")
+
+        n_orders = conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        p2 = mk("Add a graph to Active")
+        r2 = bmod.route_mix_feedback(conn, p2, **kw)
+        pa = mk("Hugo: more hall", author="agent-ops/x")
+        pc = mk("Leuven CD notes", tags="chat")
+        pg = mk("[Sounds good]", title="Leuven CD", tags="")
+        check("control: non-mix, non-Ben, chat-tagged and pure approval posts never route",
+              r2 is None and bmod.route_mix_feedback(conn, pa, **kw) is None and bmod.route_mix_feedback(conn, pc, **kw) is None
+              and bmod.route_mix_feedback(conn, pg, **kw) is None and len(sent) == 1
+              and conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == n_orders)
+
+        parked = [dict(live[0], parked=True)]
+        conn.execute("INSERT INTO orders (uid, title, ben_words, deliverable, status, worker, worker_tool, worker_session_id, worktree, host, room, created_at, updated_at) VALUES ('u1','Hugo: reverb pass','x','d','delivered','w-hugofix','claude','sess-123','/w/music-hugo','testbox','continuo-mix',?,?)", (ts, ts))
+        conn.commit()
+        p3 = mk("Hugo: more hall please")
+        r3 = bmod.route_mix_feedback(conn, p3, workers_fn=lambda c: [], send_fn=lambda w, t: sent.append(1), spawn_fn=lambda a, b: sent.append("SPAWN"))
+        o3 = conn.execute("SELECT * FROM orders WHERE id=?", (r3["order_id"],)).fetchone() if r3 else None
+        prior_id = conn.execute("SELECT id FROM orders WHERE uid='u1'").fetchone()[0]
+        check("no live worker: open #continuo-mix Order with verbatim words linked to prior resumable order, no spawn by default",
+              r3 and r3["action"] == "queued-order" and o3["status"] == "open" and o3["ben_words"] == "Hugo: more hall please"
+              and o3["room"] == "continuo-mix" and f"resume_order={prior_id}" in o3["note"] and f"from_post={p3['id']}" in o3["note"]
+              and o3["post_id"] == p3["id"] and "SPAWN" not in sent)
+        p3b = mk("Hugo: also less bass", reply=p3["id"])
+        r3b = bmod.route_mix_feedback(conn, p3b, workers_fn=lambda c: parked, send_fn=lambda w, t: sent.append(2))
+        check("parked worker is not messaged; second feedback links the same open Order (thread context matches too)",
+              r3b and r3b["action"] == "linked-open-order" and r3b["order_id"] == r3["order_id"] and 2 not in sent)
+
+        spawned = []
+        p4 = mk("Hugo: brighter strings")
+        with patch.object(bmod, "enforce_cpp_worker_cap", side_effect=RuntimeError("cap reached")):
+            conn.execute("UPDATE orders SET status='delivered' WHERE id=?", (r3["order_id"],))
+            conn.commit()
+            r4 = bmod.route_mix_feedback(conn, p4, auto_spawn=True, workers_fn=lambda c: [], spawn_fn=lambda a, b: spawned.append((a, b)))
+        check("auto_spawn respects host cap: over cap -> queued only, no spawn", r4 and r4["action"] == "queued-order" and not spawned)
+        p5 = mk("Hugo: more width")
+        conn.execute("UPDATE orders SET status='delivered' WHERE note LIKE '%mix-feedback:hugo%'")
+        conn.commit()
+        with patch.object(bmod, "enforce_cpp_worker_cap", return_value=None):
+            r5 = bmod.route_mix_feedback(conn, p5, auto_spawn=True, workers_fn=lambda c: [], spawn_fn=lambda a, b: spawned.append((a, b)))
+        check("auto_spawn with capacity resumes prior order", r5 and r5["action"] == "queued-order+resume" and spawned and spawned[0][1] == prior_id)
+
+        # continuo.fm reply path uses the same helper
+        share = mk("mix", author="mix-ci", title="Dover Beach", tags="share,review", board="continuo-mix")
+        live2 = [{"name": "dover", "session": "w-dover", "host": "testbox", "cwd": "/w/music-dover-beach", "parked": False, "order": {"id": 9, "title": "t", "note": ""}}]
+        sent.clear()
+        with patch.object(bmod, "send_to_tmux_worker", side_effect=lambda n, t: sent.append((n, t))), patch.object(bmod, "merged_workers", return_value=live2):
+            rp, created = bmod.create_external_reply(conn, post_id=share["id"], body="too much reverb on the vocal", external_reply_id="x1")
+            _, again = bmod.create_external_reply(conn, post_id=share["id"], body="too much reverb on the vocal", external_reply_id="x1")
+        check("continuo.fm feedback reply (thread names project) forwards verbatim exactly once",
+              created and not again and len(sent) == 1 and sent[0][0] == "dover" and "too much reverb on the vocal" in sent[0][1],
+              json.dumps(sent))
+        with patch.object(bmod, "merged_workers", return_value=live2):
+            ap, _ = bmod.create_external_reply(conn, post_id=share["id"], body="[Sounds good]", external_reply_id="x2")
+        check("continuo.fm approval reply is not routed", conn.execute("SELECT COUNT(*) FROM mix_feedback_routes WHERE post_id=?", (ap["id"],)).fetchone()[0] == 0)
+        conn.close()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -11651,6 +11752,7 @@ GROUPS = {
     "auto_project_room": test_auto_project_room,
     "active_metrics_345": test_active_metrics_345,
     "continuo_two_way_sync": test_continuo_two_way_sync,
+    "mix_feedback_route": test_mix_feedback_route,
 }
 
 

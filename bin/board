@@ -2228,6 +2228,232 @@ def resolve_order_project_room(
     return req or src
 
 
+# ---- Mix feedback auto-routing (#350)
+
+_DATE_PREFIX_RE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}[\s_-]*")
+
+
+def _ci_project_keys(r) -> set[str]:
+    """Normalized (spaced) names a registered ci_projects row answers to; drives 100% from the registry."""
+    keys: set[str] = set()
+
+    def add(raw: str) -> None:
+        raw = _DATE_PREFIX_RE.sub("", (raw or "").strip())
+        raw = re.sub(r"\.(cno|json|toml|ya?ml)$", "", raw, flags=re.I)
+        sp, comp = _norm_project_tokens(raw)
+        if len(comp) >= 4:
+            keys.add(sp)
+
+    add(str(r["slug"] or ""))
+    add(str(r["name"] or ""))
+    add(Path(str(r["project_file"] or "")).stem)
+    repo = str(r["repo"] or "").rsplit("/", 1)[-1]
+    add(re.sub(r"^music-", "", repo, flags=re.I))
+    return keys
+
+
+def _project_hits(rows, text: str) -> dict[str, str]:
+    """slug -> longest matched key for rows whose key appears word-bounded in text."""
+    hs, _ = _norm_project_tokens(text or "")
+    if not hs:
+        return {}
+    hits: dict[str, str] = {}
+    for r in rows:
+        best = ""
+        for k in _ci_project_keys(r):
+            if re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", hs) and len(k) > len(best):
+                best = k
+        if best:
+            hits[str(r["slug"])] = best
+    # a project whose matched key is a word-subset of another hit's key is shadowed (leuven vs leuven cd)
+    out = {}
+    for slug, k in hits.items():
+        kw = set(k.split())
+        if any(o != slug and k != ok and kw < set(ok.split()) for o, ok in hits.items()):
+            continue
+        out[slug] = k
+    return out
+
+
+def match_ci_project(conn: sqlite3.Connection, text: str, thread_posts=()) -> str | None:
+    """Deterministically map a post (then its thread context, nearest first) to exactly one ci_projects slug.
+
+    Fails closed: returns None when nothing, or more than one project, is named at the same level.
+    """
+    try:
+        rows = conn.execute("SELECT slug, name, repo, project_file, local_dir FROM ci_projects").fetchall()
+    except sqlite3.Error:
+        return None
+    if not rows:
+        return None
+    for chunk in (text, *thread_posts):
+        hits = _project_hits(rows, chunk or "")
+        if len(hits) == 1:
+            return next(iter(hits))
+        if len(hits) > 1:
+            return None
+    return None
+
+
+def _mix_route_workers(conn: sqlite3.Connection) -> list[dict]:
+    return merged_workers(conn)
+
+
+def _mix_route_send(conn: sqlite3.Connection, w: dict, text: str) -> str:
+    """Deliver text into worker w (local tmux, else remote_actions queue). Returns 'sent'|'queued'."""
+    short = _worker_short_name(str(w.get("name") or w.get("session") or ""))
+    host = str(w.get("host") or "").strip()
+    if host and host.lower() != local_host().lower():
+        enqueue_remote_action(conn, host, "worker_send", {"name": short, "text": text})
+        trigger_bg_sync()
+        return "queued"
+    send_to_tmux_worker(short, text)
+    return "sent"
+
+
+def route_mix_feedback(
+    conn: sqlite3.Connection,
+    post,
+    *,
+    auto_spawn: bool = False,
+    workers_fn=None,
+    send_fn=None,
+    spawn_fn=None,
+    slug_hint: str = "",
+    text_override: str = "",
+    queue_order: bool = True,
+) -> dict | None:
+    """Route Ben's mix feedback post into the matching live mix worker, else queue a resumable Order (#350).
+
+    Idempotent per post id via mix_feedback_routes. Returns the route record, or None when not applicable.
+    """
+    author = str(post["author"] or "").lower()
+    tags = {t.strip().lower() for t in str(post["tags"] or "").split(",") if t.strip()}
+    body = str(post["body"] or "")
+    title = str(post["title"] or "")
+    if author != USER or "chat" in tags or "approval" in tags:
+        return None
+    if _is_mix_ci_approval_choice("", body):
+        return None
+    pid = int(post["id"])
+    if conn.execute("SELECT 1 FROM mix_feedback_routes WHERE post_id = ?", (pid,)).fetchone():
+        return None
+    ctx: list[str] = []
+    cur = post["parent_id"]
+    for _ in range(8):
+        if not cur:
+            break
+        pr = conn.execute("SELECT parent_id, title, body FROM posts WHERE id = ?", (int(cur),)).fetchone()
+        if not pr:
+            break
+        ctx.append("\n".join(x for x in (pr["title"], pr["body"]) if x))
+        cur = pr["parent_id"]
+    text = text_override or "\n".join(x for x in (title, body) if x)
+    slug = slug_hint or match_ci_project(conn, text, ctx)
+    if not slug:
+        return None
+    proj = conn.execute("SELECT slug, name, repo, project_file, local_dir FROM ci_projects WHERE slug = ?", (slug,)).fetchone()
+    if proj is None:
+        return None
+    with conn:
+        cur_ins = conn.execute(
+            "INSERT OR IGNORE INTO mix_feedback_routes (post_id, slug, action, created_at) VALUES (?, ?, 'pending', ?)",
+            (pid, slug, now_utc()),
+        )
+    if cur_ins.rowcount == 0:
+        return None
+
+    def names_project(*texts: str) -> bool:
+        return _project_hits([proj], "\n".join(t for t in texts if t)) != {}
+
+    def finish(action: str, target: str = "", order_id: int | None = None) -> dict:
+        with conn:
+            conn.execute(
+                "UPDATE mix_feedback_routes SET action = ?, target_worker = ?, order_id = ? WHERE post_id = ?",
+                (action, target, order_id, pid),
+            )
+        return {"post_id": pid, "slug": slug, "action": action, "target_worker": target, "order_id": order_id}
+
+    # (c) keep Ben's thread consistent: lift generic-inbox threads into #continuo-mix
+    ch = norm_board(post["channel"] or "")
+    if ch in _GENERIC_INBOX_ROOMS and ch != "continuo-mix":
+        with contextlib.suppress(Exception):
+            move_thread(conn, pid, "continuo-mix")
+
+    # (a) live, non-parked worker
+    send = send_fn or (lambda w, t: _mix_route_send(conn, w, t))
+    try:
+        ws = (workers_fn or _mix_route_workers)(conn)
+    except Exception:
+        ws = []
+    for w in ws:
+        if _worker_is_parked(w) or w.get("exited"):
+            continue
+        o = w.get("order") or {}
+        if names_project(str(o.get("title") or ""), str(o.get("note") or ""), str(w.get("cwd") or ""), str(w.get("name") or "")):
+            try:
+                how = send(w, f"Ben (#{pid}, mix feedback for {slug}): {text}")
+            except (KeyError, ValueError, RuntimeError):
+                continue
+            return finish(f"forwarded:{how}", str(w.get("name") or ""), int(o["id"]) if o.get("id") else None)
+
+    if not queue_order:
+        return finish("no-live-worker")
+
+    # (b) most recent resumable prior order for this project; queue a linked open Order
+    prior = None
+    for o in conn.execute(
+        "SELECT * FROM orders WHERE worker_session_id != '' AND status IN ('delivered','running','open','blocked','closed') ORDER BY id DESC LIMIT 400"
+    ):
+        if names_project(str(o["title"] or ""), str(o["note"] or ""), str(o["worktree"] or ""), str(o["room"] or "")):
+            prior = o
+            break
+    dedupe = f"mix-feedback:{slug}"
+    existing = conn.execute(
+        "SELECT id FROM orders WHERE status IN ('open','claimed') AND note LIKE ? ORDER BY id DESC LIMIT 1", (f"%{dedupe}%",)
+    ).fetchone()
+    if existing:
+        oid = int(existing["id"])
+        with conn:
+            conn.execute(
+                "UPDATE orders SET ben_words = ben_words || ? , updated_at = ? WHERE id = ?",
+                (f"\n\n#{pid}: {text}", now_utc(), oid),
+            )
+        return finish("linked-open-order", "", oid)
+    nm = str(proj["name"] or slug)
+    created = _ci_create_order(
+        conn,
+        title=f"Mix feedback ({nm})",
+        ben_words=text,
+        deliverable=f"Apply {NAME}'s mix feedback (post #{pid}) to {nm} ({slug}), resuming the prior mix session, and verify with `board ci run --project {slug} --json`.",
+        verify_cmd=f"board ci run --project {slug} --json",
+        room="continuo-mix",
+        note=f"{dedupe} from_post={pid}" + (f" resume_order={prior['id']}" if prior else ""),
+    )
+    with conn:
+        conn.execute("UPDATE orders SET post_id = ? WHERE id = ?", (pid, int(created["id"])))
+    action = "queued-order"
+    if auto_spawn and prior is not None:
+        try:
+            enforce_cpp_worker_cap("w-mixfb", str(prior["worktree"] or proj["local_dir"] or ""))
+            (spawn_fn or (lambda oid, rid: subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "worker", "spawn", f"mixfb-{slug}"[:40], "--order", str(oid), "--resume-order", str(rid)],
+                capture_output=True, text=True, timeout=120)))(int(created["id"]), int(prior["id"]))
+            action = "queued-order+resume"
+        except Exception:
+            pass
+    return finish(action, "", int(created["id"]))
+
+
+def maybe_route_mix_feedback(conn: sqlite3.Connection, post, **kw) -> dict | None:
+    """Never let routing break posting."""
+    try:
+        return route_mix_feedback(conn, post, **kw)
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"board: mix feedback routing skipped: {exc}", file=sys.stderr)
+        return None
+
+
 def room_for(conn: sqlite3.Connection, to_agent: str, room: str) -> str:
     """Route a root post Ben starts to the target room/project when he tags one other room or project."""
     known_boards = {r[0].lower() for r in conn.execute("SELECT name FROM boards WHERE archived = 0")}
@@ -10133,6 +10359,8 @@ def cmd_post(args) -> int:
                 priority=str(getattr(args, "priority", "normal") or "normal"),
                 due_at=str(getattr(args, "due_at", "") or ""),
             )
+    if author.lower() == USER and not atts:
+        maybe_route_mix_feedback(conn, row)
     refresh_html_snapshot(conn)
     trigger_bg_sync()
     has_audio_att = any(
@@ -10192,6 +10420,8 @@ def create_external_reply(
                 "INSERT OR IGNORE INTO external_replies (external_id, post_id, source, created_at) VALUES (?, ?, ?, ?)",
                 (ext_id, int(row["id"]), source, now_utc()),
             )
+    if author.lower() == USER:
+        maybe_route_mix_feedback(conn, row)
     return row, True
 
 
@@ -10317,6 +10547,8 @@ def create_mix_ci_feedback_post(
             host=local_host(),
             session_id="",
         )
+        if project_slug and author.lower() == USER:
+            maybe_route_mix_feedback(conn, row, slug_hint=project_slug, text_override=body_clean, queue_order=False)
     if ext_id:
         with conn:
             conn.execute(
