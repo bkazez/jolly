@@ -1115,6 +1115,29 @@ with tempfile.TemporaryDirectory() as td:
             sl.kill(); sl.wait()
         simq.DIR, simq.JOBS, simq.LOCK, simq.LOCK_HOLDER, simq.ENDED = saved
 
+if sys.platform == "darwin":
+    live, dead = subprocess.Popen(["sleep", "60"]), subprocess.Popen(["true"])
+    gone = subprocess.Popen(["true"]); gone.wait()
+    time.sleep(0.3)
+    real_run, started = subprocess.run, []
+    def spying(argv, *a, **k):
+        started.append(argv)
+        return real_run(argv, *a, **k)
+    try:
+        subprocess.run = spying
+        seen = simq._ps_batch([os.getpid(), live.pid, dead.pid, gone.pid])
+        check("looking up the queue's own processes starts no ps", started == [])
+        check("a process reads with the start time ps gives it, which entries already queued hold",
+              all(seen[p][1] == simq._ps_field(p, "lstart") for p in (os.getpid(), live.pid)))
+        check("a zombie reads as one, and a process that is gone is not listed",
+              seen[dead.pid][0] == "Z" and seen[live.pid][0] != "Z" and gone.pid not in seen)
+        check("another user's process is still found", simq._ps_batch([1])[1][1] == simq._ps_field(1, "lstart"))
+        check("a start time early in the month is padded as ps pads it",
+              simq._lstart(time.mktime((2026, 3, 5, 4, 3, 2, 0, 0, -1))) == "Thu Mar  5 04:03:02 2026")
+    finally:
+        subprocess.run = real_run
+        live.kill(); live.wait(); dead.wait()
+
 from concurrent.futures import ThreadPoolExecutor
 ways = ("passes", "fails", "times out", "is stopped", "has its simq killed")
 with ThreadPoolExecutor() as pool:

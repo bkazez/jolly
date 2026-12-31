@@ -94,6 +94,7 @@ behind itself. The queue lives in ~/.cache/simq; `SIMQ=off` runs CMD at once.
 """
 import contextlib
 import ctypes
+import errno
 import fcntl
 import functools
 import importlib.machinery
@@ -105,6 +106,7 @@ import re
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -277,13 +279,50 @@ def _is_simq_pid(pid):
     return any(os.path.basename(a).startswith(b"simq") for a in raw.split(b"\0") if a)
 
 
+_PROC_PIDTBSDINFO = 3
+_PROC_BSDINFO_SIZE = 136
+_BSD_STATE = {1: "I", 2: "R", 3: "S", 4: "T", 5: "Z"}
+
+
+def _libproc_batch(pids):
+    """({pid: (state_char, lstart_str)}, [pids it may not read]) from the macOS process table, starting no process."""
+    try:
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    except OSError:
+        return {}, list(pids)
+    buf = ctypes.create_string_buffer(_PROC_BSDINFO_SIZE)
+    out, unread = {}, []
+    for pid in pids:
+        # arg 1 asks for zombies too.
+        n = lib.proc_pidinfo(pid, _PROC_PIDTBSDINFO, ctypes.c_uint64(1), buf, _PROC_BSDINFO_SIZE)
+        if n == _PROC_BSDINFO_SIZE:
+            status, = struct.unpack_from("<I", buf, 4)
+            started, = struct.unpack_from("<Q", buf, 120)
+            out[pid] = (_BSD_STATE.get(status, "?"), _lstart(started))
+        elif ctypes.get_errno() != errno.ESRCH:
+            unread.append(pid)
+    return out, unread
+
+
+def _lstart(started):
+    """STARTED as `ps -o lstart=` prints it in the C locale, which is what the queue's entries hold."""
+    t = time.localtime(started)
+    day = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[t.tm_wday]
+    month = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")[t.tm_mon - 1]
+    return f"{day} {month} {t.tm_mday:2d} {t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d} {t.tm_year}"
+
+
 def _ps_batch(pids):
-    """Query {pid: (state_char, lstart_str)} in one ps(1) call on platforms without Linux /proc."""
+    """Query {pid: (state_char, lstart_str)} on platforms without Linux /proc.
+    Every waiting simq asks every POLL, so on macOS a ps(1) runs only for what the process table refuses."""
     if Path("/proc").is_dir() or not pids:
         return None
     pid_list = sorted({int(p) for p in pids if isinstance(p, int) and p > 0})
     if not pid_list:
         return None
+    out, pid_list = _libproc_batch(pid_list) if sys.platform == "darwin" else ({}, pid_list)
+    if not pid_list:
+        return out
     try:
         r = subprocess.run(
             ["ps", "-o", "pid=,state=,lstart=", "-p", ",".join(str(p) for p in pid_list)],
@@ -292,7 +331,6 @@ def _ps_batch(pids):
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    out = {}
     for line in r.stdout.splitlines():
         parts = line.strip().split(None, 2)
         if len(parts) >= 3:
