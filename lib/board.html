@@ -6406,7 +6406,7 @@ function setSimqNotice(text) {
 
 let lastActiveInteractAt = 0;
 let activePointerDown = false;
-{
+if (typeof window !== 'undefined') {
   const markActiveInteract = (e) => {
     const av = $('active-view');
     if (av && (e.target === av || av.contains(e.target))) lastActiveInteractAt = Date.now();
