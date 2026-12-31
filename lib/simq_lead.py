@@ -261,8 +261,9 @@ class Leader:
                                       "reason": rules["reason"], "stop": rules["stop"], "budget": rules["budget"], "used": [cores, ram]})
         return bool(jobs)
 
-    def lead(self):
-        """Works until there are no jobs, or until simq itself has been updated and the new one checks out."""
+    def lead(self, turn):
+        """Works until there are no jobs, until the lock TURN is no longer the queue's (somebody deleted its folder), or
+        until simq itself has been updated and the new one checks out."""
         with contextlib.suppress(OSError):
             store.write_json(store.LEADER_INFO, {"pid": os.getpid(), "start": machine.started(os.getpid())})
         mine, refused = LOADED, None
@@ -272,6 +273,8 @@ class Leader:
                 busy = self.one_pass()
             except Exception as e:   # a full disk passes; a queue without its leader does not
                 note(f"pass failed: {e!r}")
+            if not holds(turn):
+                return
             if not busy and not store.job_ids() and not any(store.REQUESTS.glob("*.json")):
                 store.LEADER_INFO.unlink(missing_ok=True)
                 return
@@ -285,6 +288,14 @@ class Leader:
                     note("the new simq fails its own check; the old one stays")
                     refused = found
             time.sleep(PASS_SEC)
+
+
+def holds(turn):
+    """Whether the open file TURN is still the leader's lock file."""
+    try:
+        return os.path.samestat(os.fstat(turn.fileno()), store.LEADER.stat())
+    except FileNotFoundError:
+        return False
 
 
 def time_held(job):
@@ -326,4 +337,4 @@ def main(args):
             if time.monotonic() > until:
                 return
             time.sleep(0.02)
-        Leader().lead()
+        Leader().lead(turn)

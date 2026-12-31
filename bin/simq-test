@@ -609,6 +609,14 @@ def case_reboot(q):
     check("with nothing left", q.empty(), str(q.ids()))
 
 
+def case_deleted(q):
+    q.run(sh="exec sleep 60")
+    leader = until(q.leader)
+    shutil.rmtree(q.dir, ignore_errors=True)
+    q.dir.mkdir(exist_ok=True)   # as a job still writing its log does
+    check("a leader ends when its queue's folder is deleted, though something makes it again", leader and until(lambda: not running(leader), 10))
+
+
 def simulator_after(q, how):
     """Runs a job that boots a simulator and ends HOW; '' once that is down, or what the job said."""
     udid = str(uuid.uuid4()).upper()
