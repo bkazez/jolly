@@ -704,6 +704,10 @@ const cookieHeader = {json.dumps(me["Cookie"])};
     await page.setViewport({{ width: 1280, height: 800 }});
     await page.setExtraHTTPHeaders({{ Cookie: cookieHeader }});
     await page.goto(base + "/", {{ waitUntil: "networkidle0" }});
+    // With the switch off, what waits without a post of its own still sits among the messages (#8906).
+    await page.waitForSelector(`[data-att-uid="${{abUid}}"] .mix audio`, {{ timeout: 10000 }});
+    const offView = await page.evaluate(() => document.getElementById("ben-filter-reply").getAttribute("aria-checked"));
+    if (offView !== "false") throw new Error(`Needs reply starts ${{offView}}, not off`);
     await page.click("#ben-filter-reply");
     await page.waitForSelector(`[data-att-uid="${{abUid}}"] .mix audio`, {{ timeout: 10000 }});
     const beforeInfo = await page.evaluate((u1, u2) => {{

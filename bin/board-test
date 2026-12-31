@@ -8619,9 +8619,9 @@ def test_attention(atmp):
     bf_db = a_dir / "backfill.db"
     bf_env = {**a_env, "BOARD_DB": str(bf_db)}
     p_old = json.loads(run(bf_env, "post", "-b", "team", "--from", "old-bot", "--plan", "--json", "@ben stale Dec 23 plan").stdout)
-    p_ans = json.loads(run(bf_env, "post", "-b", "team", "--from", "old-bot", "--needs-reply", "--json", "@ben old question answered later").stdout)
+    p_ans = json.loads(run(bf_env, "post", "-b", "team", "--from", "old-bot", "--needs-reply", "--json", "@ben old question, answered later?").stdout)
     p_ben_later = json.loads(run(bf_env, "post", "-b", "team", "--from", "ben", "--reply", str(p_ans["id"]), "--json", "already handled").stdout)
-    p_live = json.loads(run(bf_env, "post", "-b", "team", "--from", "live-bot", "--needs-reply", "--json", "@ben live question today").stdout)
+    p_live = json.loads(run(bf_env, "post", "-b", "team", "--from", "live-bot", "--needs-reply", "--json", "@ben live question today?").stdout)
     # Clear auto-created attention_items and backdate old posts to simulate pre-attention DB
     with contextlib.closing(sqlite3.connect(bf_db)) as bc:
         bc.execute("DELETE FROM attention_items")
@@ -8641,6 +8641,32 @@ def test_attention(atmp):
         and bf_all.get(f"post:{p_ans['id']}") == "superseded",
         {"dry": bf_dry, "live": bf_live, "all": bf_all},
     )
+
+    # 31e2. Needs reply is judged by the words, never the tag alone (#8906)
+    import attention as _attention
+    asks = ["Approve hall tail?", "@ben Should we ship A or B?", "OK, here's the one thing to do now: [Dismiss both](https://x.test).",
+            "Builds are paused until you raise the limit.", "Waiting on your yes to TP 674.", "Need your pick before shipping", "Pick one:\n- Approve A"]
+    reports = ["@ben xyz is done.", "Done: the hall render is live on homebase and ops.", "Fixed the `which?` flag.", 'Ben asked "is it done?" and it is.',
+               "See https://x.test/?q=1 for the log.", "> Should we ship?\nShipped."]
+    check("text_asks tells a question or an action from a report, in both directions",
+          all(_attention.text_asks(t) for t in asks) and not any(_attention.text_asks(t) for t in reports),
+          {"missed": [t for t in asks if not _attention.text_asks(t)], "wrong": [t for t in reports if _attention.text_asks(t)]})
+    check("needs_answer: audio always, a plan always, a delivered report or an fyi never",
+          _attention.needs_answer(["share"], "Mix", "Here it is.", has_audio=True, has_files=True)
+          and _attention.needs_answer(["plan"], "Plan", "The plan.")
+          and not _attention.needs_answer(["share", "delivered"], "Report", "The report is done.", has_files=True)
+          and not _attention.needs_answer(["fyi"], "Mix", "Which one?", has_audio=True))
+    upd = run(bf_env, "post", "-b", "team", "--from", "live-bot", "--needs-reply", "--json", "@ben xyz is done")
+    upd_post = json.loads(upd.stdout)
+    with contextlib.closing(sqlite3.connect(bf_db)) as bc:
+        # A peer on older code still files the tag and the item.
+        bc.execute("UPDATE posts SET tags = 'needs-reply' WHERE id = ?", (upd_post["id"],))
+        bc.execute("UPDATE attention_items SET source_ref = ?, subject_key = ? WHERE source_ref = ?", (f"post:{upd_post['id']}", f"post:{upd_post['id']}", f"post:{p_live['id']}"))
+        bc.commit()
+    upd_open = json.loads(run(bf_env, "attention", "ls", "--json").stdout)["items"]
+    check("an update tagged needs-reply is filed as fyi, says so, and an older row of it is not listed",
+          "fyi" in upd_post["tags"] and "asks" in upd.stderr and not [i for i in upd_open if i["source_ref"] == f"post:{upd_post['id']}"],
+          {"post": upd_post, "err": upd.stderr, "open": upd_open})
 
     # 31f. JSONL cross-host sync propagates attention_items (open + updates + resolutions)
     run(a_peer_env, "import", stdin=run(a_env, "export").stdout)
@@ -10936,7 +10962,7 @@ const pid = {pid_multi};
       }}, pid);
 
       await page.goto(base + "/#ben", {{ waitUntil: "networkidle0" }});
-      await page.click("#ben-filter-reply");
+      if (await page.$('#ben-filter-reply[aria-checked="false"]')) await page.click("#ben-filter-reply");
       await page.waitForSelector("#msgs .att-item", {{ timeout: 8000 }});
       const att = await page.evaluate(() => {{
         const cards = [...document.querySelectorAll("#msgs .att-item")];
@@ -11389,7 +11415,7 @@ def test_read_sync(tmp: str):
                 )
                 conn.execute(
                     """INSERT INTO posts(id, uid, thread_id, created_at, updated_at, channel, author, to_agent, tags, title, body, status, arrived)
-                       VALUES (102, 'hb-102', 102, ?, ?, 'agent-ops', 'overlord', 'ben', 'needs-reply', 'Old Ask', 'Question read on web', 'open', 102)""",
+                       VALUES (102, 'hb-102', 102, ?, ?, 'agent-ops', 'overlord', 'ben', 'needs-reply', 'Old Ask', 'Shall I ship it?', 'open', 102)""",
                     (ts, ts),
                 )
             p102 = conn.execute("SELECT * FROM posts WHERE id = 102").fetchone()

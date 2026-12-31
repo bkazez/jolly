@@ -470,8 +470,7 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
     padding-right: var(--chat-pad-r);
   }
   .pane-chat .ben-filter {
-    padding: 10px var(--chat-pad-r) 2px calc(var(--chat-pad-l) - 10px);
-    border-bottom: 0;
+    padding: 10px var(--chat-pad-r) 6px var(--chat-pad-l);
   }
   .pane-chat .waiting-strip {
     padding-left: var(--chat-pad-l);
@@ -644,54 +643,51 @@ h1 {
 .search-scope button[aria-pressed=true] { border-color: var(--acc); color: var(--acc); }
 .ben-filter {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  justify-content: flex-end;
   padding: 6px 24px;
-  border-bottom: 1px solid var(--line);
   background: var(--bg);
   flex: none;
 }
 .ben-filter[hidden] { display: none; }
-.ben-filter-btn {
+.ben-switch {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-height: 30px;
-  padding: 4px 10px;
+  padding: 0;
   border: 0;
-  border-radius: 7px;
   background: none;
   color: var(--dim);
   font: inherit;
-  font-weight: 400;
-  line-height: 1.25;
+  font-size: var(--font-size-sm);
   cursor: pointer;
   white-space: nowrap;
-  font-variant-numeric: lining-nums tabular-nums;
-  transition: background .12s ease, color .12s ease;
   -webkit-tap-highlight-color: transparent;
 }
-.ben-filter-btn:hover { background: var(--hover); color: var(--fg); }
-.ben-filter-btn[aria-pressed="true"] {
-  background: var(--acc-bg);
-  color: var(--acc);
-  font-weight: 500;
-}
-.ben-filter-btn.has-pending {
-  color: var(--acc);
-  font-weight: 500;
-}
-.ben-filter-btn.has-pending::after {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--acc);
-  order: -1;
+.ben-switch[aria-checked="true"] { color: var(--fg); }
+.ben-switch-track {
   flex: none;
+  width: 32px;
+  height: 20px;
+  padding: 2px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dim) 35%, transparent);
+  transition: background .18s ease;
 }
+.ben-switch-track::before {
+  content: "";
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform .18s ease;
+}
+.ben-switch[aria-checked="true"] .ben-switch-track { background: var(--acc); }
+.ben-switch[aria-checked="true"] .ben-switch-track::before { transform: translateX(12px); }
 .ben-filter-count {
-  opacity: .85;
+  color: var(--dim);
   font-variant-numeric: lining-nums tabular-nums;
 }
 .ben-filter-count[hidden] { display: none; }
@@ -802,43 +798,6 @@ h1 {
   gap: 8px;
 }
 .att-item:last-child { border-bottom: 0; }
-.att-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.att-head-left {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-.att-head-right {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  flex: none;
-  font-variant-numeric: lining-nums tabular-nums;
-}
-.att-src {
-  color: var(--body);
-  font-size: var(--font-size-sm);
-  font-weight: 500;
-  white-space: nowrap;
-}
-.att-head-sep {
-  color: var(--dim);
-  font-size: var(--font-size-sm);
-}
-.att-kind, .att-owner, .att-age {
-  font-size: var(--font-size-sm);
-  color: var(--dim);
-  white-space: nowrap;
-}
 .att-due {
   font-size: var(--font-size-sm);
   color: var(--dim);
@@ -847,18 +806,29 @@ h1 {
 }
 .att-due.is-urgent { color: var(--bad); font-weight: 600; }
 .att-due.is-soon { color: var(--warn); font-weight: 500; }
+.att-item .msg-head { align-items: baseline; }
+.att-item .msg-right { gap: 12px; }
+.att-open {
+  color: inherit;
+  text-decoration: none;
+  white-space: normal;
+}
+.att-open:hover { color: var(--acc); }
+.att-open-arrow { color: var(--dim); font-weight: 400; }
+.att-item .mix-play span { width: 30px; height: 30px; }
+.att-item .lt-card { max-width: none; padding: 0; border: 0; border-radius: 0; }
+.att-item .att-audio .mix, .att-item .lt-card .mix:first-child:last-child { padding: 0; }
+.att-item .att-actions { flex-wrap: nowrap; align-items: flex-start; }
+/* With nothing before it, the reply arrow itself starts on the text's edge, not its padding. */
+.att-item .att-actions > .att-icon-btn:first-child { margin-left: calc((16px - var(--icon-btn, 36px)) / 2); }
+.att-picks { display: flex; flex-wrap: wrap; gap: inherit; min-width: 0; }
 .att-title {
   margin: 0;
+  white-space: normal;
   color: var(--fg);
   font-weight: 600;
   overflow-wrap: anywhere;
 }
-.att-summary {
-  color: var(--body);
-  overflow-wrap: anywhere;
-}
-.att-summary > :first-child { margin-top: 0; }
-.att-summary > :last-child { margin-bottom: 0; }
 .att-audio {
   display: flex;
   flex-direction: column;
@@ -880,7 +850,6 @@ h1 {
   font-size: var(--font-size-sm);
 }
 .lt-head { display: flex; align-items: center; justify-content: space-between; min-height: 36px; color: var(--dim); }
-.lt-head .att-ext-link { min-height: 0; padding: 0; }
 .lt-card .att-audio-list { gap: 0; }
 .lt-card .mix { padding: var(--lt-row-pad) 0; gap: 6px; }
 .lt-card .mix:first-child { padding-top: var(--lt-row-pad); }
@@ -1022,19 +991,7 @@ h1 {
   font-weight: 400;
 }
 .att-btn-quiet:hover { color: var(--fg); background: var(--hover); }
-.att-ext-link {
-  color: var(--acc);
-  text-decoration: none;
-  font-size: var(--font-size-sm);
-  font-weight: 500;
-  display: inline-flex;
-  align-items: center;
-  min-height: 36px;
-  padding: 0 4px;
-}
-.att-ext-link:hover { text-decoration: underline; }
 @media (max-width: 720px), (pointer: coarse) {
-  .att-item { gap: 16px; }
   .att-audio { gap: 16px; margin: 0; }
   .att-audio .mix { gap: 16px; padding: 0; }
   .att-audio .mix-takes { gap: 16px; row-gap: 16px; }
@@ -1050,8 +1007,9 @@ h1 {
     justify-content: center;
   }
   .att-actions { gap: 16px; margin-top: 0; }
+  .att-item { --icon-btn: 44px; }
   .att-choice-btn, .att-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
-  .att-ext-link { min-height: 44px; padding: 0 6px; }
+  .att-open { display: inline-block; min-width: 44px; padding-block: 13px; margin-block: -13px; }
 }
 .att-reply-form {
   display: flex;
@@ -1639,7 +1597,21 @@ button.media-ctx-pill:hover { color: var(--fg); }
 .mix-play span { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: var(--acc); }
 .mix-play span::before { content: ""; width: 12px; height: 14px; background: var(--bg); clip-path: polygon(8% 0, 100% 50%, 8% 100%); }
 .playing .mix-play span::before { clip-path: polygon(0 0, 35% 0, 35% 100%, 65% 100%, 65% 0, 100% 0, 100% 100%, 0 100%); }
-.mix-seek { width: 100%; margin: 0; accent-color: var(--acc); }
+.mix-seek {
+  --at: 0%;
+  --bar: linear-gradient(to right, var(--acc) var(--at), var(--line) var(--at));
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 20px;
+  margin: 0;
+  background: none;
+  cursor: pointer;
+}
+.mix-seek::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: var(--bar); }
+.mix-seek::-moz-range-track { height: 3px; border-radius: 2px; background: var(--bar); }
+.mix-seek::-webkit-slider-thumb { -webkit-appearance: none; width: 11px; height: 11px; margin-top: -4px; border: 0; border-radius: 50%; background: var(--acc); }
+.mix-seek::-moz-range-thumb { width: 11px; height: 11px; border: 0; border-radius: 50%; background: var(--acc); }
 .mix-time { color: var(--dim); font-variant-numeric: tabular-nums; }
 .att-img-grid {
   display: flex;
@@ -3363,31 +3335,18 @@ button.act-row:hover { background: var(--hover); }
   .subbar-back { min-height: 44px; min-width: 44px; padding: 0 8px; }
   .search-scope { padding: 6px 16px; }
   .search-scope button { min-height: 44px; }
-  .ben-filter { padding: 4px 16px; gap: 16px; }
+  .ben-filter { padding: 0 16px; }
+  .ben-switch { min-height: 44px; }
   .waiting-strip { min-height: 44px; padding: 8px 16px; margin-bottom: 4px; }
-  .att-item { padding: 16px 12px; }
+  .att-item { padding: 16px; }
   .att-actions, .att-reply-row { gap: 16px; }
-  .att-choice-btn, .att-btn, .att-ext-link { min-height: 44px; min-width: 44px; padding: 8px 14px; }
+  .att-choice-btn, .att-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
+  /* Prefer A, Prefer B, Same and the two icons share one 390px row. */
+  .att-item .att-choice-btn { padding-inline: 9px; }
+  .att-item .att-actions .att-icon-btn { padding-inline: 0; }
   .att-reply-input { min-height: 44px; }
   .att-media-ctx { padding: 2px 4px 2px 10px; gap: 12px; }
   .att-media-ctx-dismiss { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
-  .ben-filter-btn {
-    min-height: 44px;
-    min-width: 44px;
-    padding: 6px 12px;
-    justify-content: center;
-    position: relative;
-    isolation: isolate;
-  }
-  .ben-filter-btn[aria-pressed="true"] { background: none; }
-  .ben-filter-btn[aria-pressed="true"]::before {
-    content: "";
-    position: absolute;
-    inset: 6px 0;
-    background: var(--acc-bg);
-    border-radius: 8px;
-    z-index: -1;
-  }
   .active-view, .ci-view { padding: 12px 16px 24px; gap: 14px; }
   .ci-head {
     grid-template-columns: minmax(0, 1fr);
@@ -4132,9 +4091,8 @@ __SMOOTH_CORNERS__</script></head>
         <button type="button" class="worker-del" id="worker-delete" aria-label="Delete worker" title="Delete worker" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.6 8.2a1 1 0 0 0 1 .8h4.8a1 1 0 0 0 1-.8l.6-8.2M6.7 7v3.7M9.3 7v3.7"/></svg></button>
       </div>
       <div class="search-scope" id="search-scope" role="group" aria-label="Where to search" hidden></div>
-      <div class="ben-filter" id="ben-filter" role="group" aria-label="Filter inbox messages" hidden>
-        <button type="button" class="ben-filter-btn" id="ben-filter-all" data-ben-filter="all" aria-pressed="true">All</button>
-        <button type="button" class="ben-filter-btn" id="ben-filter-reply" data-ben-filter="needs-reply" aria-pressed="false">Needs reply<span class="ben-filter-count" id="ben-filter-count" hidden></span></button>
+      <div class="ben-filter" id="ben-filter" hidden>
+        <button type="button" class="ben-switch" id="ben-filter-reply" role="switch" aria-checked="false">Needs reply<span class="ben-filter-count" id="ben-filter-count" hidden></span><span class="ben-switch-track" aria-hidden="true"></span></button>
       </div>
       <button type="button" class="waiting-strip" id="ben-waiting-strip" hidden><span class="waiting-strip-dot" aria-hidden="true"></span><span class="waiting-strip-lbl" id="ben-waiting-lbl"></span><span class="waiting-strip-preview" id="ben-waiting-preview"></span><span class="waiting-strip-go" aria-hidden="true">→</span></button>
 
@@ -5092,14 +5050,7 @@ function postAsksReply(p) {
   if (tags.includes('fyi')) return false;
   return tags.includes('needs-reply') || tags.includes('plan') || tags.includes('review') || tags.includes('share');
 }
-function benWithdrawnIds(posts) {
-  const w = new Set();
-  for (const p of posts || []) {
-    if (p.parent_id && postTags(p).includes('withdrawn')) w.add(p.parent_id);
-  }
-  return w;
-}
-// What Ben is asked: a plan, review, share, or explicit --needs-reply (never --no-reply / fyi).
+// Rings for him. What waits for his reply is DATA.attention, which the server judges by the words (attention.needs_answer).
 function asksBen(p) {
   return matchesPerson(p, ME_LOWER) && (p.author || '').toLowerCase() !== ME_LOWER && postAsksReply(p);
 }
@@ -5121,14 +5072,6 @@ function forBen(p, byId) {
   if (matchesPerson(p, ME_LOWER)) return true;
   if (!p.parent_id || p.to_agent) return false;
   return (byId.get(p.parent_id)?.author || '').toLowerCase() === ME_LOWER;
-}
-
-function needsBenReply(p, byId, answered, withdrawn) {
-  if (!forBen(p, byId)) return false;
-  if (!postAsksReply(p)) return false;
-  if (answered && answered.has(p.id)) return false;
-  if (withdrawn && withdrawn.has(p.id)) return false;
-  return true;
 }
 
 function matchesQuery(p, q) {
@@ -5736,24 +5679,6 @@ function isMessageUnread(p, byId, answered) {
   return (p.arrived || 0) > seen;
 }
 
-const ATT_SOURCE_LABELS = {
-  'continuo.fm': 'Continuo',
-  tournee: 'Tournee',
-  manager: 'Manager',
-  jolly: 'Board',
-  github: 'GitHub',
-};
-const ATT_KIND_LABELS = {
-  audio_review: 'Audio review',
-  mix_sentinel: 'Mix CI',
-  share_review: 'Review',
-  decision: 'Decision',
-  approval: 'Approval',
-  question: 'Question',
-  travel: 'Travel',
-  venture: 'Venture',
-};
-
 const BOARD_POST_REF_RE = /^(?:board:)?post:(\d+)$/i;
 function linkedPostIdForAttention(it) {
   if (!it || typeof it !== 'object') return 0;
@@ -5836,7 +5761,6 @@ function renderAttentionAudio(it, payload, titleText, rawSummary) {
   if (!tracks.length) return '';
 
   const isMulti = tracks.length > 1;
-  const normCmp = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const cues = Array.isArray(payload.cues)
     ? payload.cues.filter((c) => c && Number.isFinite(Number(c.t)) && Number(c.t) >= 0)
     : [];
@@ -5869,10 +5793,7 @@ function renderAttentionAudio(it, payload, titleText, rawSummary) {
     }).join('')}</div>`;
   } else {
     const lbl = String(tracks[0].label || '').trim();
-    const tNorm = normCmp(titleText);
-    const sNorm = normCmp(rawSummary);
-    const lNorm = normCmp(lbl);
-    if (lbl && lNorm && lNorm !== tNorm && lNorm !== sNorm && !tNorm.includes(lNorm) && !sNorm.includes(lNorm)) {
+    if (lbl && !saysAll(`${titleText} ${rawSummary}`, lbl)) {
       topHtml = `<div class="att-audio-label">${esc(lbl)}</div>`;
     }
   }
@@ -5904,36 +5825,27 @@ function isUselessAttentionChoice(label) {
   return USELESS_ATT_CHOICE_RE.test(String(label || '').trim());
 }
 
+const wordsOf = (text) => String(text || '').replace(/(^|\s)@[\w.-]+/g, ' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+const saysAll = (shown, text) => { const has = new Set(wordsOf(shown)); return wordsOf(text).every((w) => has.has(w)); };
+
 function attentionItemHtml(it, byId) {
   const payload = (it && typeof it.payload === 'object' && it.payload) ? it.payload : {};
-  const srcRaw = String(it.source_system || 'jolly').toLowerCase();
-  const srcLabel = ATT_SOURCE_LABELS[srcRaw] || srcRaw;
-  const kindLabel = ATT_KIND_LABELS[String(it.kind || 'question').toLowerCase()] || String(it.kind || 'question');
   const postId = linkedPostIdForAttention(it);
   const linkedPost = postId > 0 ? byId.get(postId) : null;
   const channel = String(payload.channel || linkedPost?.channel || '').trim();
-  const roomAction = (postId > 0 && channel)
-    ? `<button type="button" class="att-btn att-btn-quiet" data-go="${postId}" title="Open in #${esc(channel)}">#${esc(channel)}</button>`
-    : '';
-  const normKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
-  const ownerNorm = normKey(it.owner);
-  const ownerBit = it.owner && it.owner !== srcRaw && it.owner !== 'jolly'
-    && ownerNorm !== normKey(srcLabel) && ownerNorm !== normKey(kindLabel)
-    ? `<span class="att-head-sep" aria-hidden="true">·</span><span class="att-owner">${shortName(it.owner)}</span>`
-    : '';
   const due = fmtAttentionDue(it);
   const dueHtml = due ? `<span class="att-due${due.cls ? ` ${due.cls}` : ''}">${esc(due.text)}</span>` : '';
-  const ageStr = fmtAgo(it.updated_at || it.created_at || '');
   const titleText = cleanAudioDisplayTitle(String(it.title || '').trim());
   const rawSummary = String(it.summary || '').trim();
-  const normCmp = (s) => s.replace(/\s+/g, ' ').trim().toLowerCase();
-  const showSummary = rawSummary && normCmp(rawSummary) !== normCmp(titleText);
+  const showSummary = rawSummary && !saysAll(titleText, rawSummary);
+  // A title with no space in it is a share's file name.
+  const showTitle = !showSummary || (/\s/.test(titleText) && !wordsOf(rawSummary).join('').startsWith(wordsOf(titleText).join('')));
 
   const choices = Array.isArray(payload.choices)
     ? payload.choices.map((c) => String(c || '').trim()).filter((c) => c && !isUselessAttentionChoice(c))
     : [];
   const choiceBtnsHtml = (LIVE && choices.length)
-    ? choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${esc(c)}</button>`).join('')
+    ? `<div class="att-picks">${choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${esc(c)}</button>`).join('')}</div>`
     : '';
 
   const hasTrackAudio = Array.isArray(payload.tracks) && payload.tracks.some((t) => t && (t.stream_path || t.stream_url || t.url));
@@ -5949,21 +5861,20 @@ function attentionItemHtml(it, byId) {
   }
 
   const extUrl = String(payload.url || '').trim();
-  const safeExtUrl = /^https?:\/\//i.test(extUrl) ? extUrl : '';
-  const extLabel = srcRaw === 'continuo.fm' ? 'Open on Continuo ↗'
-    : (srcRaw === 'tournee' ? 'Open on Tournee ↗'
-      : (srcRaw === 'manager' || srcRaw === 'github' ? 'Open issue ↗' : 'Open ↗'));
-  const extLinkHtml = safeExtUrl
-    ? `<a class="att-ext-link" href="${esc(safeExtUrl)}" target="_blank" rel="noopener noreferrer">${esc(extLabel)}</a>`
-    : '';
+  const opens = (html) => (/^https?:\/\//i.test(extUrl)
+    ? `<a class="att-open" href="${esc(extUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${esc(titleText)}">${html}<span class="att-open-arrow" aria-hidden="true">${html ? '&nbsp;' : ''}↗</span></a>`
+    : html);
+  const titleHtml = `<span class="att-title">${esc(titleText)}</span>`;
+  const author = linkedPost?.author || (postId > 0 ? it.owner : '');
+  const whoHtml = author
+    ? `<span class="msg-author">${shortName(author)}</span>${channel ? `<button type="button" class="msg-room msg-re" data-go="${postId}" title="Open in its room">#${esc(channel)}</button>` : ''}${opens('')}`
+    : opens(titleHtml);
 
   const actionsHtml = LIVE
     ? `<div class="att-actions">
         ${choiceBtnsHtml}
-        <button type="button" class="att-btn att-icon-btn" data-att-reply-toggle="${esc(it.uid)}" title="Reply" aria-label="Reply">${REPLY_SVG}</button>
+        <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-reply-toggle="${esc(it.uid)}" title="Reply" aria-label="Reply">${REPLY_SVG}</button>
         <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-dismiss="${esc(it.uid)}" title="Dismiss" aria-label="Dismiss">${DISMISS_SVG}</button>
-        ${roomAction}
-        ${extLinkHtml}
       </div>
       <form class="att-reply-form" data-att-reply-form="${esc(it.uid)}"${postId ? ` data-att-post-id="${postId}"` : ''} hidden>
         <div class="att-media-ctx" hidden><span class="att-media-ctx-text"><span>About:</span><span class="att-media-ctx-clip"></span><span class="att-media-ctx-at"></span></span><button type="button" class="att-media-ctx-dismiss" data-att-media-dismiss="${esc(it.uid)}" aria-label="Clear audio context" title="Clear audio context">${CLOSE_X_SVG}</button></div>
@@ -5973,23 +5884,15 @@ function attentionItemHtml(it, byId) {
           <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-reply-cancel="${esc(it.uid)}" title="Cancel reply" aria-label="Cancel reply">${CLOSE_X_SVG}</button>
         </div>
       </form>`
-    : ((roomAction || extLinkHtml) ? `<div class="att-actions">${roomAction}${extLinkHtml}</div>` : '');
+    : '';
 
   return `<li class="att-item" data-id="att:${esc(it.uid)}" data-att-uid="${esc(it.uid)}">
-    <div class="att-head">
-      <span class="att-head-left">
-        <span class="att-src">${esc(srcLabel)}</span>
-        <span class="att-head-sep" aria-hidden="true">·</span>
-        <span class="att-kind">${esc(kindLabel)}</span>
-        ${ownerBit}
-      </span>
-      <span class="att-head-right">
-        ${dueHtml}
-        ${ageStr ? `<span class="att-age">${esc(ageStr)}</span>` : ''}
-      </span>
+    <div class="msg-head">
+      <span class="msg-who">${whoHtml}</span>
+      <span class="msg-right">${dueHtml}<span class="msg-time">${fmtTime(it.created_at)}</span></span>
     </div>
-    <div class="att-title">${esc(titleText)}</div>
-    ${showSummary ? `<div class="att-summary">${renderMarkdown(rawSummary)}</div>` : ''}
+    ${author && showTitle ? titleHtml : ''}
+    ${showSummary ? `<div class="msg-body att-summary">${renderMarkdown(rawSummary)}</div>` : ''}
     ${attachmentsHtml}
     ${inlineAudioHtml}
     ${actionsHtml}
@@ -5999,14 +5902,12 @@ function attentionItemHtml(it, byId) {
 function roomMessages(posts, room, person, latest = Infinity) {
   const byId = new Map(posts.map((p) => [p.id, p])), answered = benAnsweredIds(posts);
   const onlyNeedsReply = room === FOR_YOU && !state.query && state.benFilter === 'needs-reply';
+  const needle = String(person || '').toLowerCase();
+  const waiting = room !== FOR_YOU || state.query ? [] : openAttentionItems()
+    .filter((it) => !needle || [it.owner, it.source_system].some((who) => String(who || '').toLowerCase() === needle));
   if (onlyNeedsReply) {
-    let items = openAttentionItems();
-    if (person) {
-      const needle = person.toLowerCase();
-      items = items.filter((it) => String(it.owner || '').toLowerCase() === needle || String(it.source_system || '').toLowerCase() === needle);
-    }
     earlier = false;
-    return items.map((it) => attentionItemHtml(it, byId));
+    return waiting.map((it) => attentionItemHtml(it, byId));
   }
   const found = posts.filter((p) => {
     if (!(state.query && state.everywhere)) {
@@ -6016,9 +5917,19 @@ function roomMessages(posts, room, person, latest = Infinity) {
     if (state.query && !matchesQuery(p, state.query)) return false;
     return true;
   });
-  earlier = found.length > latest;
   const showRoom = room === FOR_YOU || !!(state.query && state.everywhere);
-  return found.slice(-latest).map((p) => messageHtml(p, byId, showRoom, isMessageUnread(p, byId, answered)));
+  // What waits on him without being a message here (a mix to approve, a manager's errand) takes its place in time.
+  const drawn = new Set(found.map((p) => p.id)), at = (x) => parseUtcMs(x.created_at) || 0;
+  const loose = waiting.filter((it) => !drawn.has(linkedPostIdForAttention(it))).sort((a, b) => at(a) - at(b));
+  const rows = [];
+  for (const p of found) {
+    while (loose.length && at(loose[0]) < at(p)) rows.push({ it: loose.shift() });
+    rows.push({ p });
+  }
+  rows.push(...loose.map((it) => ({ it })));
+  earlier = rows.length > latest;
+  return rows.slice(-latest).map(({ p, it }) => (it ? attentionItemHtml(it, byId)
+    : messageHtml(p, byId, showRoom, isMessageUnread(p, byId, answered))));
 }
 
 // Plans and finished work he has not answered: the server says which, and what he answers leaves at once.
@@ -6056,12 +5967,8 @@ function renderBenFilter(posts) {
   if (el) {
     el.hidden = !showFilter;
     if (showFilter) {
-      const allBtn = $('ben-filter-all'), repBtn = $('ben-filter-reply'), cnt = $('ben-filter-count');
-      if (allBtn) allBtn.setAttribute('aria-pressed', String(state.benFilter !== 'needs-reply'));
-      if (repBtn) {
-        repBtn.setAttribute('aria-pressed', String(state.benFilter === 'needs-reply'));
-        repBtn.classList.toggle('has-pending', pending > 0);
-      }
+      const cnt = $('ben-filter-count');
+      $('ben-filter-reply').setAttribute('aria-checked', String(state.benFilter === 'needs-reply'));
       if (cnt) {
         cnt.hidden = pending === 0;
         const txt = pending ? String(pending) : '';
@@ -6257,7 +6164,7 @@ function syncLongMessages(root = $('msgs')) {
     const w = $('stream')?.clientWidth || 0;
     if (w > 0) lastStreamWidth = w;
   }
-  const items = root.classList?.contains('msg') ? [root] : root.querySelectorAll('.msg');
+  const items = root.matches?.('.msg, .att-item') ? [root] : root.querySelectorAll('.msg, .att-item');
   for (const li of items) {
     const body = li.querySelector('.msg-body');
     if (!body) continue;
@@ -6301,7 +6208,7 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
   document.addEventListener('click', (e) => {
     const btn = e.target.closest?.('.msg-more');
     if (!btn) return;
-    const li = btn.closest('.msg');
+    const li = btn.closest('.msg, .att-item');
     if (!li) return;
     const id = li.dataset.id;
     if (expandedMsgs.has(id)) expandedMsgs.delete(id); else expandedMsgs.add(id);
@@ -10164,11 +10071,8 @@ $('search-scope').addEventListener('click', (e) => {
   renderChat(activePosts(), true);
 });
 $('ben-filter').addEventListener('click', (e) => {
-  const b = e.target.closest('[data-ben-filter]');
-  if (!b) return;
-  const next = b.dataset.benFilter === 'needs-reply' ? 'needs-reply' : 'all';
-  if (state.benFilter === next) return;
-  state.benFilter = next;
+  if (!e.target.closest('#ben-filter-reply')) return;
+  state.benFilter = state.benFilter === 'needs-reply' ? 'all' : 'needs-reply';
   renderChat(activePosts(), true);
 });
 const pendingAttentionDone = new Map();
@@ -10421,11 +10325,14 @@ const once = (el, event, most = 4000) => new Promise((done) => {
   el.addEventListener(event, () => { clearTimeout(t); done(); }, { once: true });
 });
 
+const paintSeek = (seek) => seek.style.setProperty('--at', `${seek.value / 10}%`);
 function paintMix(mix) {
   const a = heard(mix);
   mix.classList.toggle('playing', !a.paused);
   if (!a.duration) return;
-  mix.querySelector('.mix-seek').value = 1000 * a.currentTime / a.duration;
+  const seek = mix.querySelector('.mix-seek');
+  seek.value = 1000 * a.currentTime / a.duration;
+  paintSeek(seek);
   mix.querySelector('.mix-time').textContent = `${clock(a.currentTime)} / ${clock(a.duration)}`;
 }
 const _audioHeardSent = new Set();
@@ -10584,6 +10491,7 @@ async function openTake(mix, n) {
 
 document.addEventListener('input', (e) => {
   const mix = e.target.matches('.mix-seek') && e.target.closest('.mix');
+  if (mix) paintSeek(e.target);
   if (mix) seekMix(heard(mix), (length) => length * e.target.value / 1000);
 });
 

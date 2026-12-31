@@ -572,7 +572,7 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
       && afterRevisit === 0,
       { freshRow, benRow, oldRow, afterRevisit });
 
-    // #5936: All vs Needs reply filter in @ben (desktop + mobile >=44px touch targets & >=16px gap, lining figures, FYI excluded, replied-to kept in All)
+    // #5936/#8906: one Needs reply switch in @ben (>=44px on a phone, lining figures, FYI and updates excluded, replied-to kept when it is off)
     const filterHiddenInRoom = await page.evaluate(() => document.getElementById('ben-filter').hidden);
     await open('For you');
     await page.evaluate(async () => {
@@ -586,13 +586,17 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ board: 'team', author: 'cy', to: 'ben', tags: 'needs-reply', body: '@ben Should we ship option A or B?' }),
       });
+      await fetch('/api/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ board: 'team', author: 'cy', to: 'ben', tags: 'needs-reply', body: '@ben The hall render is done.' }),
+      });
       await refresh(false);
     });
     const allView = await page.evaluate(() => ({
       filterHidden: document.getElementById('ben-filter').hidden,
-      allPressed: document.getElementById('ben-filter-all').getAttribute('aria-pressed'),
-      replyPressed: document.getElementById('ben-filter-reply').getAttribute('aria-pressed'),
-      replyHasPending: document.getElementById('ben-filter-reply').classList.contains('has-pending'),
+      on: document.getElementById('ben-filter-reply').getAttribute('aria-checked'),
+      controls: [...document.querySelectorAll('#ben-filter button')].map((b) => b.getAttribute('role')).join(),
       stripHiddenInBen: document.getElementById('ben-waiting-strip').hidden,
       count: document.getElementById('ben-filter-count').textContent.trim(),
       countFvn: getComputedStyle(document.getElementById('ben-filter-count')).fontVariantNumeric,
@@ -614,13 +618,13 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
     });
     await page.click('#ben-waiting-strip');
     const replyOnly = await page.evaluate(() => ({
-      allPressed: document.getElementById('ben-filter-all').getAttribute('aria-pressed'),
-      replyPressed: document.getElementById('ben-filter-reply').getAttribute('aria-pressed'),
+      on: document.getElementById('ben-filter-reply').getAttribute('aria-checked'),
       stripHiddenAfterJump: document.getElementById('ben-waiting-strip').hidden,
       count: document.getElementById('ben-filter-count').textContent.trim(),
       text: document.getElementById('msgs').innerText,
+      titles: document.querySelectorAll('#msgs .att-title').length,
     }));
-    // Answer the --needs-reply item via inline Needs reply form -> count drops to 0 and shows calm empty state; switching back to All keeps both the ask and Ben's reply visible (#5930/#6592)
+    // Answer the --needs-reply item via inline Needs reply form -> count drops to 0 and shows calm empty state; switching it off keeps both the ask and Ben's reply visible (#5930/#6592)
     await page.click('#msgs .att-item [data-att-reply-toggle]');
     await page.type('#msgs .att-item .att-reply-input', 'Ship option A');
     const [ansNr] = await Promise.all([
@@ -632,38 +636,39 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
       countHidden: document.getElementById('ben-filter-count').hidden,
       text: document.getElementById('msgs').innerText,
     }));
-    await page.click('#ben-filter-all');
+    await page.click('#ben-filter-reply');
     const backToAll = await page.evaluate(() => ({
-      allPressed: document.getElementById('ben-filter-all').getAttribute('aria-pressed'),
+      on: document.getElementById('ben-filter-reply').getAttribute('aria-checked'),
       text: document.getElementById('msgs').innerText,
     }));
     // Mobile 390x844 touch targets & spacing on #ben-filter
     await page.setViewport({ width: 390, height: 844, hasTouch: true, isMobile: true });
     const mobFilter = await page.evaluate(() => {
-      const a = document.getElementById('ben-filter-all').getBoundingClientRect();
       const r = document.getElementById('ben-filter-reply').getBoundingClientRect();
       const bar = document.getElementById('ben-filter');
-      return { aW: a.width, aH: a.height, rW: r.width, rH: r.height, gap: r.left - a.right, overflow: bar.scrollWidth > bar.clientWidth + 1 };
+      return { rW: r.width, rH: r.height, fromRight: bar.getBoundingClientRect().right - r.right, overflow: bar.scrollWidth > bar.clientWidth + 1 };
     });
-    check('@ben All vs Needs reply filter + Waiting-on-you strip exclude FYI and answered posts, jump straight to Needs reply from any room (#5930/#5936/#6562/#6592), and pass 44px/16px mobile touch targets',
+    check('@ben Needs reply switch + Waiting-on-you strip exclude FYI, updates and answered posts, jump straight to Needs reply from any room (#5930/#5936/#6562/#6592), and pass 44px mobile touch targets',
       filterHiddenInRoom
-      && !allView.filterHidden && allView.allPressed === 'true' && allView.replyPressed === 'false'
-      && allView.replyHasPending && allView.stripHiddenInBen
+      && !allView.filterHidden && allView.on === 'false' && allView.controls === 'switch'
+      && allView.stripHiddenInBen
       && !stripInRoom.hidden && stripInRoom.lbl === 'Waiting on you (1)'
       && /Should we ship option A/.test(stripInRoom.preview) && stripInRoom.leftBorder === '0px'
       && allView.count === '1' && /lining-nums/.test(allView.countFvn)
       && allView.fyiMarks >= 1 && allView.text.includes('Nightly backup finished') && allView.text.includes('Should we ship option A or B?')
-      && replyOnly.allPressed === 'false' && replyOnly.replyPressed === 'true' && replyOnly.stripHiddenAfterJump
+      && replyOnly.on === 'true' && replyOnly.titles === 0 && replyOnly.stripHiddenAfterJump
       && replyOnly.text.includes('Should we ship option A or B?')
       && !replyOnly.text.includes('Nightly backup finished')
+      && allView.text.includes('hall render is done') && !replyOnly.text.includes('hall render is done')
+      && !/\bQuestion\b/.test(replyOnly.text)
       && !replyOnly.text.includes('which hall')
       && ansJson && ansJson.ok === true && ansJson.reply_post && ansJson.reply_post.body === 'Ship option A'
       && afterReplyInFilter.countHidden && /Nothing waiting for your reply/.test(afterReplyInFilter.text)
-      && backToAll.allPressed === 'true'
+      && backToAll.on === 'false'
       && backToAll.text.includes('Should we ship option A or B?')
       && backToAll.text.includes('Ship option A')
       && backToAll.text.includes('Nightly backup finished')
-      && mobFilter.aW >= 44 && mobFilter.aH >= 44 && mobFilter.rW >= 44 && mobFilter.rH >= 44 && mobFilter.gap >= 15.5 && !mobFilter.overflow,
+      && mobFilter.rW >= 44 && mobFilter.rH >= 44 && mobFilter.fromRight <= 24 && !mobFilter.overflow,
       { filterHiddenInRoom, allView, stripInRoom, replyOnly, ansJson, afterReplyInFilter, backToAll, mobFilter });
   } finally { await browser.close(); }
   process.exit(failed);
