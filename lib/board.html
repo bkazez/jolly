@@ -3827,8 +3827,8 @@ __SMOOTH_CORNERS__</script></head>
       </div>
     </div>
     <div class="topbar-right">
-      <nav class="side-nav" aria-label="Active and CI views">
-        <button type="button" class="nav-tab active-pill" id="active-tab" data-view="active" aria-label="Active"><span class="active-badge" id="active-dot"></span><span class="nav-tab-lbl">Active</span><span class="nav-count" id="active-count" hidden></span></button>
+      <nav class="side-nav" aria-label="Jobs and CI views">
+        <button type="button" class="nav-tab active-pill" id="active-tab" data-view="active" aria-label="Jobs"><span class="active-badge" id="active-dot"></span><span class="nav-tab-lbl">Jobs</span><span class="nav-count" id="active-count" hidden></span></button>
         <button type="button" class="nav-tab ci-pill" id="ci-tab" data-view="ci" aria-label="Mix CI"><span class="ci-dot" id="ci-dot" hidden></span><span class="nav-tab-lbl">CI</span><span class="nav-count" id="ci-count" hidden></span></button>
       </nav>
       <div class="topbar-util">
@@ -3865,7 +3865,7 @@ __SMOOTH_CORNERS__</script></head>
   <main class="chat" id="workspace">
     <section class="pane pane-chat" id="chat-pane" aria-label="Messages">
       <div class="subbar" id="subbar" hidden>
-        <button type="button" class="subbar-back" id="worker-back" hidden><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5"/></svg><span>Active</span></button>
+        <button type="button" class="subbar-back" id="worker-back" hidden><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5"/></svg><span>Jobs</span></button>
         <span class="subbar-sep" id="worker-sep" aria-hidden="true" hidden>/</span>
         <h1 id="room-heading"></h1>
         <button type="button" class="btn" id="clear-person" hidden>Clear</button>
@@ -3896,7 +3896,7 @@ __SMOOTH_CORNERS__</script></head>
       </form>
     </section>
 
-    <section class="pane pane-active" id="active-pane" aria-label="Active" hidden>
+    <section class="pane pane-active" id="active-pane" aria-label="Jobs" hidden>
       <div class="active-view" id="active-view" hidden>
         <div class="act-graph" id="active-graph" aria-label="Queue history" hidden></div>
         <div class="active-body" id="active-body"></div>
@@ -6844,7 +6844,7 @@ function renderWorkers() {
       countEl.textContent = total ? String(total) : '';
       countEl.hidden = !total;
     }
-    const base = total ? `Active (${total})` : 'Active';
+    const base = total ? `Jobs (${total})` : 'Jobs';
     if (tab.title !== base) tab.title = base;
     if (tab.getAttribute('aria-label') !== base) tab.setAttribute('aria-label', base);
   }
@@ -8221,7 +8221,7 @@ function render(scrollToBottom = false) {
     subbar.hidden = false;
     $('worker-back').hidden = false;
     const backLbl = $('worker-back').querySelector('span');
-    if (backLbl) backLbl.textContent = state.workerReturn === 'ci' ? 'CI' : 'Active';
+    if (backLbl) backLbl.textContent = state.workerReturn === 'ci' ? 'CI' : 'Jobs';
     $('worker-sep').hidden = false;
     $('clear-person').hidden = true;
     { const wd = $('worker-delete'); wd.hidden = !(LIVE && canDeleteWorker(state.worker)); if (wd.dataset.for !== state.worker) { wd.dataset.for = state.worker; resetDeleteBtn(wd); } }
