@@ -982,7 +982,7 @@ def handler(board: Board, key: str, review_webhook_secret: str | None = None):
                 if target.is_file():
                     return send_file(self, target, {"Cache-Control": "private, max-age=86400"})
                 return self.pass_on(got)
-            if u.path in ("/api/attention", "/api/read", "/api/workers", "/api/orders", "/api/simq", "/api/ci") or u.path.startswith(("/api/workers/", "/api/ci/")):
+            if u.path in ("/api/attention", "/api/read", "/api/workers", "/api/active", "/api/usage", "/api/orders", "/api/simq", "/api/ci") or u.path.startswith(("/api/workers/", "/api/ci/")):
                 return self.pass_on(board.ask("GET", self.path, wait=25))
             if u.path.startswith("/files/"):
                 raw_rel = u.path[len("/files/"):]

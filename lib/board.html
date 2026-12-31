@@ -27,6 +27,7 @@
   --ok: #1a7f37;
   --warn: #b45309;
   --bad: #d1242f;
+  --comp: #d97300;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -41,6 +42,7 @@
     --ok: #3fb950;
     --warn: #e3a008;
     --bad: #f85149;
+    --comp: #ffa64d;
   }
 }
 * { box-sizing: border-box; }
@@ -3840,6 +3842,63 @@ button.act-row:hover { background: var(--hover); }
   .ag-range { justify-self: end; margin-top: 4px; }
   .ag-range button { min-width: 56px; min-height: 44px; }
 }
+/* Active subscriptions 7-day pace graph (#364) */
+.active-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+.active-usage[hidden] { display: none; }
+.usage-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+.usage-legend {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-weight: 400;
+  color: var(--fg);
+}
+.usage-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.usage-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--acc);
+  flex: none;
+}
+.usage-swatch.c2 { background: var(--comp); }
+.usage-pct { font-weight: 600; color: var(--fg); }
+.usage-name { color: var(--body); }
+.usage-5h { color: var(--dim); }
+.usage-chart { width: 100%; min-width: 0; overflow: hidden; }
+.usage-svg { display: block; width: 100%; height: auto; }
+.usage-svg .grid { stroke: color-mix(in srgb, var(--fg) 8%, var(--bg)); stroke-width: 1; }
+.usage-svg .axis { fill: var(--dim); font-variant-numeric: lining-nums tabular-nums; }
+.usage-svg .quota { stroke: color-mix(in srgb, var(--fg) 35%, var(--bg)); stroke-width: 1.5; }
+.usage-svg .even { stroke: color-mix(in srgb, var(--fg) 45%, var(--bg)); stroke-width: 1.5; stroke-dasharray: 4 4; }
+.usage-svg .over-zone { fill: var(--bad); fill-opacity: .06; stroke: none; }
+.usage-svg .used { fill: none; stroke: var(--acc); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.usage-svg .used.c2 { stroke: var(--comp); }
+.usage-svg .ahead { fill: none; stroke: var(--acc); stroke-width: 1.5; stroke-dasharray: 1.5 4; stroke-linecap: round; }
+.usage-svg .ahead.c2 { stroke: var(--comp); }
+.usage-svg .now { fill: var(--acc); stroke: var(--bg); stroke-width: 2; }
+.usage-svg .now.c2 { fill: var(--comp); }
+.usage-svg .fast polyline { stroke: var(--bad); }
+.usage-svg .now.fast { fill: var(--bad); }
 </style>
 <script>
 __SMOOTH_CORNERS__</script></head>
@@ -3928,6 +3987,7 @@ __SMOOTH_CORNERS__</script></head>
       <div class="active-view" id="active-view" hidden>
         <div class="act-graph" id="active-graph" aria-label="Queue history" hidden></div>
         <div class="active-body" id="active-body"></div>
+        <section class="act-sec active-usage" id="active-usage" aria-label="Subscriptions" hidden></section>
       </div>
       <div class="worker-view" id="worker-view" hidden>
         <div class="worker-meta" id="worker-meta"></div>
@@ -7590,6 +7650,7 @@ function renderWorkers() {
     host._rendered = nextHtml;
     host.innerHTML = nextHtml;
   }
+  renderActiveUsage();
   if (state.focusOrder) {
     const row = host.querySelector(`.order-row[data-order="${CSS.escape(String(state.focusOrder))}"]`);
     if (row) {
@@ -7601,6 +7662,153 @@ function renderWorkers() {
   }
   if (state.worker) renderWorkerMeta(nowMs);
   else if (state.job) renderJobMeta(nowMs);
+}
+
+const USAGE_WEEK = 7 * 86400;
+const usageUi = { sig: '', ro: null };
+
+function hasActiveWeekUsage(p) {
+  return typeof p?.seven_day === 'number' && Number.isFinite(p.seven_day)
+    && typeof p?.seven_day_resets === 'number' && Number.isFinite(p.seven_day_resets) && p.seven_day_resets > 0;
+}
+
+function usageClock(epoch) {
+  return new Date(epoch * 1000).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+}
+
+function usageShortClock(epoch) {
+  const d = new Date(epoch * 1000);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  }
+  return usageClock(epoch);
+}
+
+function usageWeekday(epoch) {
+  return new Date(epoch * 1000).toLocaleDateString('en-US', { weekday: 'short' });
+}
+
+function shapedUsage(history, spend) {
+  const hours = Object.entries(spend ?? {}).map(([h, w]) => [Number(h), w]).sort((a, b) => a[0] - b[0]);
+  const out = [history[0]];
+  for (let i = 1; i < history.length; i++) {
+    const [from, before] = history[i - 1];
+    const [to, after] = history[i];
+    const inside = hours.filter(([h]) => h >= from && h < to);
+    const total = inside.reduce((sum, [, w]) => sum + w, 0);
+    let used = before;
+    if (total > 0) {
+      for (const [h, w] of inside) {
+        used += (Math.max(0, after - before) * w) / total;
+        if (h + 3600 < to) out.push([h + 3600, used]);
+      }
+    }
+    out.push([to, after]);
+  }
+  return out;
+}
+
+function usageChartSvg(plan, spend, gemini, geminiSpend, width) {
+  const providers = [
+    hasActiveWeekUsage(plan) && { name: 'Anthropic', plan, spend, cls: '' },
+    hasActiveWeekUsage(gemini) && { name: 'Gemini', plan: gemini, spend: geminiSpend, cls: ' c2' },
+  ].filter(Boolean);
+  if (!providers.length) return '';
+  const both = providers.length > 1;
+  const sameReset = !both || Math.abs(providers[0].plan.seven_day_resets - providers[1].plan.seven_day_resets) < 3600;
+  const W = Math.round(Math.max(320, width || 460));
+  const H = 152, L = 48, R = W - 6, T = 10, B = 128;
+  const xFrac = (f) => (L + Math.max(0, Math.min(1, f)) * (R - L)).toFixed(1);
+  const y = (u) => (B - Math.min(1, Math.max(0, u)) * (B - T)).toFixed(1);
+  const colW = (R - L) / 7;
+  const xLabels = sameReset
+    ? Array.from({ length: 7 }, (_, d) => usageWeekday(providers[0].plan.seven_day_resets - USAGE_WEEK + d * 86400))
+    : Array.from({ length: 7 }, (_, d) => `Day ${d + 1}`);
+
+  const series = providers.map(({ name, plan: p, spend: sp, cls }) => {
+    const used = p.seven_day;
+    const resets = p.seven_day_resets;
+    const start = resets - USAGE_WEEK;
+    const now = p.at ?? Date.now() / 1000;
+    const gone = p.week_gone ?? Math.min(1, Math.max(1 / (7 * 24), (now - start) / USAGE_WEEK));
+    const atReset = p.week_at_reset ?? (used / gone);
+    const fullAt = p.week_full_at !== undefined
+      ? p.week_full_at
+      : (used > 0 && start + (now - start) / used < resets ? start + (now - start) / used : null);
+    const x = (t) => xFrac((t - start) / USAGE_WEEK);
+    const history = [...(p.week_history?.length ? p.week_history : [[start, 0]])];
+    if (history[history.length - 1][0] < now) history.push([now, used]);
+    const ahead = fullAt ? [fullAt, 1] : [resets, atReset];
+    const pts = shapedUsage(history, sp).map(([t, u]) => `${x(t)},${y(u)}`).join(' ');
+    const aheadPts = `${x(now)},${y(used)} ${x(ahead[0])},${y(ahead[1])}`;
+    const fiveBit = typeof p.five_hour === 'number'
+      ? `, 5h ${Math.round(p.five_hour * 100)}%${p.five_hour_resets ? ` resets ${usageShortClock(p.five_hour_resets)}` : ''}`
+      : '';
+    const tip = `${name}: ${Math.round(used * 100)}% used (${Math.round(gone * 100)}% of week gone, resets ${usageClock(resets)}${fiveBit})`;
+    return { name, used, gone, cls, xNow: x(now), yNow: y(used), pts, aheadPts, tip };
+  });
+
+  const aria = series.map((s) => `${s.name} ${Math.round(s.used * 100)}% against ${Math.round(s.gone * 100)}% even pace`).join('; ');
+  const body = both
+    ? `<polygon class="over-zone" points="${L},${B} ${R},${T} ${L},${T}"/>`
+      + series.map((s) => `<polyline class="ahead${s.cls}" points="${s.aheadPts}"/>`
+        + `<polyline class="used${s.cls}" points="${s.pts}"/>`
+        + `<circle class="now${s.cls}" cx="${s.xNow}" cy="${s.yNow}" r="3.5"><title>${esc(s.tip)}</title></circle>`).join('')
+    : `<clipPath id="usage-too-fast"><polygon points="${L},${B} ${R},${T} ${L},${T}"/></clipPath>`
+      + [0, 1].map((fast) => `<g${fast ? ' class="fast" clip-path="url(#usage-too-fast)"' : ''}>`
+        + `<polyline class="ahead${series[0].cls}" points="${series[0].aheadPts}"/>`
+        + `<polyline class="used${series[0].cls}" points="${series[0].pts}"/></g>`).join('')
+      + `<circle class="now${series[0].cls}${series[0].used > series[0].gone ? ' fast' : ''}" cx="${series[0].xNow}" cy="${series[0].yNow}" r="3.5"><title>${esc(series[0].tip)}</title></circle>`;
+
+  return `<svg class="usage-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Active subscription usage this week: ${esc(aria)}">`
+    + Array.from({ length: 8 }, (_, d) => `<line class="grid" x1="${xFrac(d / 7)}" x2="${xFrac(d / 7)}" y1="${T}" y2="${B}"/>${d < 7 ? `<text class="axis" x="${(L + (d + 0.5) * colW).toFixed(1)}" y="${H - 3}" text-anchor="middle">${xLabels[d]}</text>` : ''}`).join('')
+    + [0, 0.5, 1].map((u) => `<line class="${u === 1 ? 'quota' : 'grid'}" x1="${L}" x2="${R}" y1="${y(u)}" y2="${y(u)}"/><text class="axis" x="${L - 6}" y="${(+y(u) + 4).toFixed(1)}" text-anchor="end">${u * 100}%</text>`).join('')
+    + `<line class="even" x1="${L}" y1="${B}" x2="${R}" y2="${T}"/>`
+    + body
+    + '</svg>';
+}
+
+function renderActiveUsage() {
+  const el = $('active-usage');
+  if (!el) return;
+  const q = DATA.usage;
+  const items = q ? [
+    hasActiveWeekUsage(q.plan) && { name: 'Anthropic', plan: q.plan, cls: '' },
+    hasActiveWeekUsage(q.gemini) && { name: 'Gemini', plan: q.gemini, cls: ' c2' },
+  ].filter(Boolean) : [];
+  if (!items.length) {
+    el.hidden = true;
+    if (el.innerHTML) el.innerHTML = '';
+    usageUi.sig = '';
+    return;
+  }
+  el.hidden = false;
+  if (!usageUi.ro && typeof ResizeObserver === 'function') {
+    usageUi.ro = new ResizeObserver(() => {
+      if (el.clientWidth > 0) renderActiveUsage();
+    });
+    usageUi.ro.observe(el);
+  }
+  const width = Math.round(el.clientWidth || 460);
+  const sig = `${width}|${items.map(({ name, plan: p }) => `${name}:${p.seven_day}:${p.seven_day_resets}:${p.five_hour ?? ''}:${p.at ?? ''}:${p.week_history?.length ?? 0}`).join('|')}|${Object.keys(q.spend || {}).length}|${Object.keys(q.gemini_spend || {}).length}`;
+  if (sig === usageUi.sig) return;
+  usageUi.sig = sig;
+  const legend = items.map(({ name, plan: p, cls }) => {
+    const pct = Math.round(p.seven_day * 100);
+    const fivePct = typeof p.five_hour === 'number' ? Math.round(p.five_hour * 100) : null;
+    const tipParts = [`${name}: ${pct}% week`, `resets ${usageClock(p.seven_day_resets)}`];
+    if (fivePct !== null) {
+      tipParts.push(`5h ${fivePct}%${p.five_hour_resets ? ` (resets ${usageShortClock(p.five_hour_resets)})` : ''}`);
+    }
+    const fiveHtml = fivePct !== null ? `<span class="usage-5h">· 5h ${fivePct}%</span>` : '';
+    return `<span class="usage-leg-item" data-usage-provider="${name.toLowerCase()}" title="${esc(tipParts.join(' · '))}">`
+      + `<span class="usage-swatch${cls}"></span>`
+      + `<b class="usage-pct">${pct}%</b>`
+      + `<span class="usage-name">${name}</span>${fiveHtml}</span>`;
+  }).join('');
+  const chart = usageChartSvg(q.plan, q.spend, q.gemini, q.gemini_spend, width);
+  el.innerHTML = `<div class="act-sec-head usage-head"><span>Subscriptions</span><div class="usage-legend">${legend}</div></div><div class="usage-chart">${chart}</div>`;
 }
 
 function renderWorkerMeta(nowMs = Date.now()) {
@@ -7856,10 +8064,11 @@ async function refreshActive({ force = false } = {}) {
   if (d.active_work) DATA.active_work = d.active_work;
   if (Array.isArray(d.orders)) DATA.orders = d.orders;
   if (Array.isArray(d.hosts)) DATA.hosts = d.hosts;
+  if (d.usage && typeof d.usage === 'object') DATA.usage = d.usage;
   if (!force && simqIsInteracting()) return;
   let sig = '';
   try {
-    sig = JSON.stringify([DATA.workers, DATA.active_work, DATA.orders, DATA.hosts]);
+    sig = JSON.stringify([DATA.workers, DATA.active_work, DATA.orders, DATA.hosts, DATA.usage]);
   } catch {}
   if (!force && sig && sig === lastActiveRenderSig) return;
   lastActiveRenderSig = sig;

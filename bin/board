@@ -103,6 +103,7 @@ import mix_ci
 import mix_showcase
 import net_resume
 import node_caps
+import subscription_usage
 import tmux_reaper
 import trust
 import watchdog
@@ -14797,6 +14798,7 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
         "orders": orders_enriched,
         "hosts": active_work["hosts"],
         "active_metrics": active_metrics_series(conn),
+        "usage": subscription_usage.collect_usage(),
         "ci": _build_ci_state(conn, workers=workers, orders=orders_enriched, active_work=active_work, include_live=include_os_scan),
         "limits": {k: {"value": limit(conn, k), "original": o, "min": lo, "max": hi} for k, (o, lo, hi) in LIMITS.items()},
         "computers": computer_names(conn),
@@ -15422,7 +15424,7 @@ def cmd_serve(args) -> int:
             if path_only == "/files" or path_only.startswith("/files/"):
                 self.send_shared_file(path_only[len("/files"):], u.query)
                 return
-            if path_only == "/api/workers":
+            if path_only in ("/api/workers", "/api/active"):
                 with contextlib.closing(connect()) as c:
                     reconcile_orders(c)
                     local_w = list_tmux_workers(c)
@@ -15433,8 +15435,14 @@ def cmd_serve(args) -> int:
                         "active_work": active_work,
                         "orders": enrich_orders_with_est_eta(c, list_orders(c, reconcile=False), workers=workers),
                         "hosts": active_work["hosts"],
+                        "usage": subscription_usage.collect_usage(),
                     }
+                    if path_only == "/api/active":
+                        payload["active_metrics"] = active_metrics_series(c)
                     self.send_bytes(200, "application/json", json.dumps(payload).encode())
+                return
+            if path_only == "/api/usage":
+                self.send_bytes(200, "application/json", json.dumps(subscription_usage.collect_usage()).encode())
                 return
             if (m := re.fullmatch(r"/api/workers/([A-Za-z0-9._-]+)/tail", path_only)):
                 try:

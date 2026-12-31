@@ -13187,6 +13187,249 @@ const runId = {json.dumps(str(jid))};
             srv.kill()
 
 
+def test_jobs_usage_364(tmp):
+    """Order #364: active subscription % usage and 7-day pace graph at bottom of Jobs queue, zero-probe cached only."""
+    import shutil
+    import socket as _sock
+    import urllib.request as _ureq
+
+    # 1. Zero-probe trap binaries in PATH: must NEVER be executed by backend or HTTP endpoints
+    trap_bin = Path(tmp) / "trap_bin"
+    trap_bin.mkdir()
+    probe_marker = Path(tmp) / "probe_was_called"
+    for tool in ("claude-usage", "claude", "agy"):
+        p = trap_bin / tool
+        p.write_text(f"#!/bin/sh\necho {tool} >> {shlex.quote(str(probe_marker))}\nexit 99\n")
+        p.chmod(0o755)
+
+    cache_dir = Path(tmp) / "usage_cache"
+    cache_dir.mkdir()
+    now = time.time()
+    c_reset = int(now + 3 * 86400)
+    c_start = c_reset - 7 * 86400
+    g_reset = int(now + 5 * 86400)
+    g_start = g_reset - 7 * 86400
+
+    def write_both():
+        (cache_dir / "claude-usage.json").write_text(json.dumps({
+            "five_hour": 0.15, "five_hour_resets": int(now + 3600),
+            "seven_day": 0.42, "seven_day_resets": c_reset,
+            "status": "allowed", "overage": False, "at": now - 60,
+        }))
+        (cache_dir / "claude-usage-history.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in [
+                [c_start + 86400, 0.10],
+                [c_start + 2 * 86400, 0.25],
+                [int(now - 60), 0.42],
+            ])
+        )
+        (cache_dir / "claude-usage-spend.json").write_text(json.dumps({
+            "/tmp/a.jsonl": {"offset": 1, "folders": {"/tmp/repo": {
+                str(c_start + 3600): 50.0,
+                str(c_start + 7200): 150.0,
+                str(c_start + 86400 + 3600): 200.0,
+            }}}
+        }))
+        (cache_dir / "gemini-usage.json").write_text(json.dumps({
+            "five_hour": 0.09, "five_hour_resets": int(now + 7200),
+            "seven_day": 0.78, "seven_day_resets": g_reset,
+            "status": "allowed", "overage": False, "at": now - 30,
+        }))
+        (cache_dir / "gemini-usage-history.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in [
+                [g_start + 43200, 0.35],
+                [int(now - 30), 0.78],
+            ])
+        )
+        (cache_dir / "gemini-usage-spend.json").write_text(json.dumps({
+            "/tmp/g.jsonl": {"offset": 1, "folders": {"/tmp/repo": {
+                str(g_start + 3600): 120.0,
+                str(g_start + 7200): 80.0,
+            }}}
+        }))
+
+    write_both()
+    env = board_env(tmp)
+    env["BOARD_NO_SYNC"] = "1"
+    env["BOARD_USAGE_CACHE_DIR"] = str(cache_dir)
+    env["PATH"] = f"{trap_bin}:{env.get('PATH', os.environ.get('PATH', ''))}"
+    run(env, "create", "team", "Team room")
+    run(env, "order", "add", "Test queued task", "--deliverable", "ok", "--room", "team")
+
+    with _sock.create_server(("127.0.0.1", 0)) as cs:
+        port = cs.getsockname()[1]
+    srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
+                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            if srv.poll() is not None:
+                break
+            try:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+
+        def get_json(path):
+            with _ureq.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        # 2. HTTP endpoints: /api/active, /api/usage, /api/workers, /api/state all return both active plans
+        active_data = get_json("/api/active")
+        usage_only = get_json("/api/usage")
+        workers_data = get_json("/api/workers")
+        state_data = get_json("/api/state")
+        check("GET /api/active returns active_work, orders, active_metrics, and both active subscription usages",
+              isinstance(active_data.get("orders"), list)
+              and isinstance(active_data.get("active_metrics"), list)
+              and abs((active_data.get("usage") or {}).get("plan", {}).get("seven_day", -1) - 0.42) < 1e-6
+              and abs((active_data.get("usage") or {}).get("gemini", {}).get("seven_day", -1) - 0.78) < 1e-6
+              and abs((active_data.get("usage") or {}).get("plan", {}).get("five_hour", -1) - 0.15) < 1e-6
+              and len((active_data.get("usage") or {}).get("plan", {}).get("week_history") or []) >= 4
+              and len((active_data.get("usage") or {}).get("spend") or {}) == 3
+              and len((active_data.get("usage") or {}).get("gemini_spend") or {}) == 2,
+              active_data.get("usage"))
+        check("GET /api/usage, /api/workers, and /api/state expose identical cached usage",
+              usage_only.get("plan", {}).get("seven_day") == 0.42
+              and workers_data.get("usage", {}).get("gemini", {}).get("seven_day") == 0.78
+              and state_data.get("usage", {}).get("plan", {}).get("seven_day") == 0.42)
+        check("ZERO LLM probe executed when serving /api/active, /api/usage, /api/workers, /api/state",
+              not probe_marker.exists(),
+              probe_marker.read_text() if probe_marker.exists() else "")
+
+        # 3. Headless Chrome rendering checks across both-active, single-active, and empty states
+        vtt_root = Path.home() / "Projects/visual-test-tools"
+        vtt_chrome = vtt_root / "lib/chrome.mjs"
+        vtt_mods = vtt_root / "node_modules"
+        node_bin = shutil.which("node")
+        if node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir():
+            def run_browser_check(tag):
+                js = f"""
+const puppeteer = require("puppeteer");
+const base = {json.dumps(f"http://127.0.0.1:{port}")};
+{FONT_SIZE_COLLECTOR_JS}
+(async () => {{
+  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
+  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  try {{
+    const page = await browser.newPage();
+    page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
+    const out = {{}};
+    for (const [name, vp, scheme] of [
+      ["desktop_light", {{ width: 1440, height: 900 }}, "light"],
+      ["desktop_dark", {{ width: 1440, height: 900 }}, "dark"],
+      ["mobile_light", {{ width: 375, height: 812, isMobile: true, hasTouch: true }}, "light"],
+    ]) {{
+      await page.emulateMediaFeatures([{{ name: "prefers-color-scheme", value: scheme }}]);
+      await page.setViewport(vp);
+      await page.goto(base + "/#active", {{ waitUntil: "networkidle0" }});
+      await new Promise((r) => setTimeout(r, 350));
+      out[name] = await page.evaluate(() => {{
+        const sec = document.getElementById("active-usage");
+        const body = document.getElementById("active-body");
+        const svg = sec ? sec.querySelector("svg.usage-svg") : null;
+        const secR = sec ? sec.getBoundingClientRect() : null;
+        const bodyR = body ? body.getBoundingClientRect() : null;
+        const svgR = svg ? svg.getBoundingClientRect() : null;
+        const axisTexts = svg ? [...svg.querySelectorAll("text.axis")].map((t) => ({{
+          text: t.textContent,
+          left: t.getBoundingClientRect().left,
+          right: t.getBoundingClientRect().right,
+        }})) : [];
+        const xTicks = axisTexts.filter((t) => !t.text.endsWith("%"));
+        const xOverlap = xTicks.some((t, i) => i > 0 && t.left < xTicks[i - 1].right - 1);
+        const clippedAxis = svgR ? axisTexts.some((t) => t.left < svgR.left - 2 || t.right > svgR.right + 2) : false;
+        const hasLeftBorder = sec ? [...sec.querySelectorAll("*"), sec].some((el) => parseFloat(getComputedStyle(el).borderLeftWidth || "0") > 0) : false;
+        return {{
+          hidden: sec ? sec.hidden : true,
+          belowBody: !!(secR && bodyR && secR.top >= bodyR.bottom - 1),
+          providers: sec ? [...sec.querySelectorAll("[data-usage-provider]")].map((e) => e.dataset.usageProvider) : [],
+          text: sec ? sec.textContent.replace(/\\s+/g, " ").trim() : "",
+          hasEven: !!(svg && svg.querySelector("line.even")),
+          hasOverZone: !!(svg && svg.querySelector("polygon.over-zone")),
+          hasTooFastClip: !!(svg && svg.querySelector("clipPath#usage-too-fast")),
+          usedCount: svg ? svg.querySelectorAll("polyline.used").length : 0,
+          usedPoints: svg ? [...svg.querySelectorAll("polyline.used")].map((p) => (p.getAttribute("points") || "").trim().split(/\\s+/).length) : [],
+          aheadCount: svg ? svg.querySelectorAll("polyline.ahead").length : 0,
+          nowTips: svg ? [...svg.querySelectorAll("circle.now title")].map((t) => t.textContent) : [],
+          xLabels: xTicks.map((t) => t.text),
+          xOverlap,
+          clippedAxis,
+          hasLeftBorder,
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        }};
+      }});
+      out[name].paneFonts = Object.keys(await page.evaluate(collectFontSizes, ".active-view"));
+    }}
+    console.log(JSON.stringify(out));
+  }} finally {{
+    await browser.close();
+  }}
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+                script = Path(tmp) / f"jobs_usage_{tag}.cjs"
+                script.write_text(js, encoding="utf-8")
+                cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
+                cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+                return cp, (json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {})
+
+            # 3a. Both subscriptions active
+            cp_both, out_both = run_browser_check("both")
+            check("both active subscriptions render below #active-body with accurate %, shaped SVG paths, tooltips, 1 font size, zero overflow, zero left border (desktop light/dark + 375px mobile)",
+                  cp_both.returncode == 0 and len(out_both) == 3 and all(
+                      v["hidden"] is False
+                      and v["belowBody"] is True
+                      and v["providers"] == ["anthropic", "gemini"]
+                      and "42%" in v["text"] and "Anthropic" in v["text"] and "5h 15%" in v["text"]
+                      and "78%" in v["text"] and "Gemini" in v["text"] and "5h 9%" in v["text"]
+                      and v["hasEven"] and v["hasOverZone"]
+                      and v["usedCount"] == 2 and all(n >= 4 for n in v["usedPoints"])
+                      and v["aheadCount"] == 2 and len(v["nowTips"]) == 2
+                      and v["xLabels"] == ["Day 1", "Day 2", "Day 3", "Day 4", "Day 5", "Day 6", "Day 7"]
+                      and not v["xOverlap"] and not v["clippedAxis"]
+                      and not v["hasLeftBorder"] and not v["overflow"]
+                      and len(v["paneFonts"]) == 1
+                      for v in out_both.values()
+                  ), {"rc": cp_both.returncode, "stderr": cp_both.stderr[-300:], "out": out_both})
+
+            # 3b. Bidirectional control: Gemini inactive (seven_day_resets = 0) -> omitted, Anthropic alone uses weekday labels + clipPath
+            (cache_dir / "gemini-usage.json").write_text(json.dumps({
+                "five_hour": 0.05, "seven_day": 0.50, "seven_day_resets": 0, "at": now,
+            }))
+            usage_one = get_json("/api/usage")
+            check("inactive subscription (seven_day_resets=0) is omitted from /api/usage",
+                  "plan" in usage_one and "gemini" not in usage_one, usage_one)
+            cp_one, out_one = run_browser_check("one")
+            check("single active subscription omits inactive Gemini and uses weekday axis + too-fast clipPath",
+                  cp_one.returncode == 0 and all(
+                      v["hidden"] is False
+                      and v["providers"] == ["anthropic"]
+                      and "Gemini" not in v["text"]
+                      and v["hasTooFastClip"] and not v["hasOverZone"]
+                      and len(v["xLabels"]) == 7 and all(lbl in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun") for lbl in v["xLabels"])
+                      for v in out_one.values()
+                  ), {"rc": cp_one.returncode, "out": out_one})
+
+            # 3c. Bidirectional control: missing/corrupt cache files -> graceful empty {}, section cleanly hidden
+            for p in cache_dir.iterdir():
+                p.unlink()
+            (cache_dir / "claude-usage.json").write_text("{not valid json")
+            usage_empty = get_json("/api/usage")
+            check("missing/corrupt usage cache returns empty {} gracefully without error", usage_empty == {}, usage_empty)
+            cp_empty, out_empty = run_browser_check("empty")
+            check("empty usage cleanly hides #active-usage on desktop and mobile",
+                  cp_empty.returncode == 0 and all(v["hidden"] is True for v in out_empty.values()),
+                  {"rc": cp_empty.returncode, "out": out_empty})
+            check("still zero LLM probes across all browser & API scenarios", not probe_marker.exists())
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except Exception:
+            srv.kill()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -13233,6 +13476,7 @@ GROUPS = {
     "mix_feedback_route": test_mix_feedback_route,
     "waiting_status_359": test_waiting_status_359,
     "bare_cmd_output_362": test_bare_cmd_output_362,
+    "jobs_usage_364": test_jobs_usage_364,
 }
 
 
