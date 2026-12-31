@@ -83,6 +83,11 @@ DEFAULT_BEN_RELAUNCH_MIN = 10.0
 DEFAULT_OVERLORD_RELAUNCH_COOLDOWN_S = 180.0
 DEFAULT_BEN_LOOKBACK_HOURS = 24.0
 DEFAULT_ETA_OVERDUE_GRACE_MIN = 2.0
+OVERLORD_NEVER_BUILDS = (
+    "**You never build.** You answer Ben, decide what comes next and hand it out. Any task that changes code, "
+    "a recording or a page goes to a dedicated worker, however small, and so does one you already began: "
+    "`board worker spawn <name> --dir <repo> --worktree <branch> --order <id>`."
+)
 DEFAULT_OVERLORD_BOOTSTRAP_PROMPT = (
     "<!-- resume-prompt -->\n"
     "You are **overlord**, running as tmux worker `w-overlord` on homebase. Post as `--from overlord`.\n\n"
@@ -516,6 +521,19 @@ def analyze_orders(
             "summary": f"{len(stalled)} open/running order(s) stalled >{stall_hours:.0f}h: {brief}",
             "details": {"stalled": stalled},
         })
+    overlord_tasks = [
+        dict(r) for r in conn.execute(
+            "SELECT id, title, status, worker FROM orders WHERE status IN ('running', 'waiting', 'blocked') AND worker != '' ORDER BY id"
+        ).fetchall() if is_overlord_name(r["worker"])
+    ]
+    if overlord_tasks:
+        findings.append({
+            "code": "overlord_owns_task",
+            "severity": "degraded",
+            "summary": "the overlord owns " + ", ".join(f"#{o['id']} ({o['title'][:80]})" for o in overlord_tasks)
+                       + "; give each to a dedicated worker: " + dedicated_worker_cmd(overlord_tasks[0]["id"]),
+            "details": {"orders": overlord_tasks},
+        })
 
     metrics = {
         "delivered_24h": done_24h,
@@ -720,6 +738,19 @@ _AUTO_LOGGED_BEN_RE = re.compile(
 )
 
 
+def is_overlord_name(name: str | None) -> bool:
+    return (name or "").strip().lower() in ("overlord", "w-overlord")
+
+
+def dedicated_worker_cmd(order_id: int | None) -> str:
+    return f"board worker spawn <name> --dir <repo> --worktree <branch> --order {order_id if order_id is not None else '<id>'}"
+
+
+def with_overlord_rule(prompt: str) -> str:
+    """The overlord writes its own handoffs, so the rule is put back into each one that lost it."""
+    return prompt if OVERLORD_NEVER_BUILDS in prompt else f"{prompt.rstrip()}\n\n{OVERLORD_NEVER_BUILDS}"
+
+
 def _strip_relaunch_header(text: str) -> str:
     body = (text or "").strip()
     if body.startswith("<!-- resume-prompt -->"):
@@ -762,6 +793,7 @@ def load_overlord_handoff(
             base = _strip_relaunch_header(src.read_text(encoding="utf-8"))
     if not base:
         base = _strip_relaunch_header(DEFAULT_OVERLORD_BOOTSTRAP_PROMPT)
+    base = with_overlord_rule(base)
     if not unanswered_posts and not reason:
         return "<!-- resume-prompt -->\n" + base
     lines = ["<!-- resume-prompt -->"]
@@ -2079,6 +2111,8 @@ def plan_remediation_spawns(
     resolved = set(inline_resolved_codes or set())
     # Overlord health codes are always handled directly by check_overlord_health.
     resolved.update({"overlord_missing", "ben_posts_unanswered", "order_eta_overdue"})
+    # Only the overlord can hand its own task over.
+    resolved.add("overlord_owns_task")
     recent = (
         dict(recent_spawn_keys)
         if recent_spawn_keys is not None

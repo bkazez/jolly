@@ -6091,7 +6091,11 @@ def cmd_order(args) -> int:
             sys.exit(f"board order: order #{oid} not found")
 
         if action == "assign":
-            sess = _worker_session(args.worker)
+            try:
+                sess = _worker_session(args.worker)
+                refuse_overlord_task(sess, oid)
+            except ValueError as exc:
+                sys.exit(f"board order assign: {exc}")
             wt = str(Path(args.worktree).expanduser().resolve()) if args.worktree else row["worktree"]
             me = local_host()
             next_mig = "" if (me.lower().startswith("homebase") and row["migrate_to"] == "homebase") else (row["migrate_to"] or "")
@@ -6372,6 +6376,12 @@ def _worker_short_name(raw: str) -> str:
 
 def _worker_session(raw: str) -> str:
     return f"w-{_worker_short_name(raw)}"
+
+
+def refuse_overlord_task(worker: str, order_id: int | None) -> None:
+    """The overlord answers messages and hands out tasks; a task of its own would fill its context."""
+    if watchdog.is_overlord_name(worker):
+        raise ValueError("the overlord never owns a task. Start a dedicated worker: " + watchdog.dedicated_worker_cmd(order_id))
 
 
 def _tmux(*args: str, timeout: float = SLOW_MAC_SECONDS) -> subprocess.CompletedProcess:
@@ -9575,7 +9585,7 @@ def _find_thread_prior_order(
     live_workers = tmux_worker_names() or set()
 
     def _is_resumable(cand: sqlite3.Row) -> bool:
-        if int(cand["id"]) == int(order_id):
+        if int(cand["id"]) == int(order_id) or watchdog.is_overlord_name(cand["worker"]):
             return False
         if str(cand["status"] or "") not in ("delivered", "running", "open", "blocked"):
             return False
@@ -10000,6 +10010,8 @@ def spawn_tmux_worker(
 ) -> dict:
     short = _worker_short_name(name)
     sess = f"w-{short}"
+    if order_id is not None:
+        refuse_overlord_task(sess, order_id)
     raw_dir = (directory or "").strip()
     raw_tool = tool if tool is not None else subscription_usage.preferred_spawn_tool()
     clean_tool = validate_tool(raw_tool, allowed=SPAWN_TOOLS)
@@ -10052,6 +10064,8 @@ def spawn_tmux_worker(
         prior_sid = prior_sid or str(prev_row["worker_session_id"] or "").strip()
         prior_tool = str(prev_row["worker_tool"] or "").strip().lower()
         prior_worker = str(prev_row["worker"] or "").strip()
+        if order_id is not None:
+            refuse_overlord_task(prior_worker, order_id)
         prior_dir = str(prev_row["worktree"] or "").strip()
         if not prior_sid and prev_row["delivery_post_id"]:
             dpost = conn.execute("SELECT session_id FROM posts WHERE id = ?", (int(prev_row["delivery_post_id"]),)).fetchone()
@@ -10254,7 +10268,8 @@ def spawn_tmux_worker(
 
     def _launch(resume_sid: str) -> None:
         full_prompt = _build_full_prompt(fallback_note="" if resume_sid else _prior_context_note(), target_dir=work_dir)
-        if short == "overlord" and full_prompt:
+        if watchdog.is_overlord_name(short) and full_prompt:
+            full_prompt = watchdog.with_overlord_rule(full_prompt)
             with contextlib.suppress(Exception):
                 watchdog.save_overlord_handoff(full_prompt)
         pf_path = ""
@@ -10378,6 +10393,8 @@ def spawn_worker(
     """Spawn a local or remote `w-*` worker (supporting `--host auto` ops-first routing, AC-laptop overflow, and thread-aware auto-resume)."""
     short = _worker_short_name(name)
     sess = f"w-{short}"
+    if order_id is not None:
+        refuse_overlord_task(sess, order_id)
     raw_dir = (directory or "").strip()
     if fresh_reason is not None:
         if not str(fresh_reason).strip():
@@ -10563,6 +10580,8 @@ def run_worker(
     """Deliver work to `w-<name>`, reusing a warm cache-optimal session or rolling over to a fresh one."""
     short = _worker_short_name(name)
     sess = f"w-{short}"
+    if order_id is not None or order_title.strip():
+        refuse_overlord_task(sess, order_id)
     raw_dir = (directory or "").strip()
     if not raw_dir:
         raise ValueError("directory is required")
@@ -10772,6 +10791,7 @@ def worker_resume(conn: sqlite3.Connection, name: str, note: str = "") -> dict:
                             (sess, sess[2:], PAUSE_NOTE_PREFIX + "%")).fetchall()
         if not rows:
             raise KeyError(f"worker {sess} has no paused order")
+        refuse_overlord_task(sess, int(rows[0]["id"]))
         for r in rows:
             conn.execute("UPDATE orders SET status = 'running', note = '', updated_at = ? WHERE id = ?", (now_utc(), r["id"]))
     ids = [int(r["id"]) for r in rows]

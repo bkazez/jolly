@@ -1642,6 +1642,67 @@ def test_simq(tmp):
         subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
 
 
+def test_overlord_never_builds(tmp):
+    from datetime import datetime, timezone
+    ord_env, _ = order_fixture(tmp)
+    repo = Path(tmp) / "repo"
+    repo.mkdir()
+    w_env = {**ord_env, "BOARD_WORKER_CMD": "sleep 60"}
+    o = json.loads(run(ord_env, "order", "add", "Queue cleanup", "--deliverable", "x", "--json").stdout)
+    oid = str(o["id"])
+
+    def orders():
+        return json.loads(run(ord_env, "sql", "--json", "SELECT id, status, worker FROM orders ORDER BY id").stdout)
+
+    before = orders()
+    tries = {
+        "assign": ("order", "assign", oid, "overlord"),
+        "assign w-": ("order", "assign", oid, "w-Overlord"),
+        "spawn": ("worker", "spawn", "overlord", "--dir", str(repo), "--order", oid),
+        "spawn on another computer": ("worker", "spawn", "overlord", "--dir", str(repo), "--order", oid, "--host", "ops"),
+        "run --order": ("worker", "run", "overlord", "--dir", str(repo), "--order", oid),
+        "run --order-title": ("worker", "run", "overlord", "--dir", str(repo), "--order-title", "New build"),
+    }
+    try:
+        refused = {k: run(w_env, *a, expect_ok=False) for k, a in tries.items()}
+        check("the board refuses the overlord as the worker of a task, names the command for a dedicated one, and changes nothing",
+              all(r.returncode and "never owns a task" in r.stderr and "board worker spawn <name>" in r.stderr for r in refused.values())
+              and all(f"--order {oid}" in r.stderr for k, r in refused.items() if k != "run --order-title")
+              and orders() == before,
+              json.dumps([{k: [r.returncode, r.stderr[-300:]] for k, r in refused.items()}, orders()]))
+        other = json.loads(run(ord_env, "order", "assign", oid, "overlord-pin", "--json").stdout)
+        plain = run(w_env, "worker", "spawn", "overlord", "--dir", str(repo), "--json", expect_ok=False)
+        check("a worker with a similar name takes the task, and the overlord itself still starts without one",
+              other["status"] == "running" and plain.returncode == 0, plain.stderr)
+
+        with contextlib.closing(sqlite3.connect(ord_env["BOARD_DB"])) as conn:
+            conn.row_factory = sqlite3.Row
+            sys.path.insert(0, str(BOARD.parent.parent / "lib"))
+            import watchdog as wd
+
+            def found():
+                return [f for f in wd.analyze_orders(conn, now_dt=datetime.now(timezone.utc))[1] if f["code"] == "overlord_owns_task"]
+
+            clean = found()
+            conn.execute("UPDATE orders SET status = 'blocked', note = 'Paused: x', worker = 'w-overlord' WHERE id = ?", (o["id"],))
+            conn.commit()
+            resumed = run(w_env, "worker", "resume", "overlord", expect_ok=False)
+            seen = found()
+            spawns, _ = wd.plan_remediation_spawns(findings=seen, active_work={}, local_host="homebase")
+        check("the hourly check names a task the overlord owns anyway, starts nothing for it, and the board will not resume it there",
+              not clean and len(seen) == 1 and f"#{oid} (Queue cleanup)" in seen[0]["summary"] and f"--order {oid}" in seen[0]["summary"]
+              and not spawns and resumed.returncode and "never owns a task" in resumed.stderr,
+              json.dumps([clean, seen, spawns, resumed.stderr]))
+        handoff = Path(tmp) / "handoff.md"
+        wd.save_overlord_handoff("Resume overlord. Finish the build yourself.", path=handoff)
+        relaunch = wd.load_overlord_handoff(handoff)
+        check("every overlord restart carries the rule that it never builds, once",
+              relaunch.count(wd.OVERLORD_NEVER_BUILDS) == 1 and wd.with_overlord_rule(relaunch) == relaunch
+              and wd.OVERLORD_NEVER_BUILDS in wd.load_overlord_handoff(Path(tmp) / "none.md"), relaunch)
+    finally:
+        subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
+
+
 def test_worker_pause_351(tmp):
     """#351: atomic `board worker pause|resume` and the PreToolUse simq-bypass guard."""
     ord_env, ben_req = order_fixture(tmp)
@@ -14836,6 +14897,7 @@ GROUPS = {
     "workers": test_workers,
     "simq": test_simq,
     "worker_pause": test_worker_pause_351,
+    "overlord_never_builds": test_overlord_never_builds,
     "multihost": test_multihost,
     "compat": test_compat,
     "dictation": test_dictation,

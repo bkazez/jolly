@@ -967,14 +967,16 @@ def main(argv: list[str] | None = None) -> int:
     title = args.title.strip() or (read_iterm_title(owner_iterm_id) if owner_iterm_id else "")
     board_agent, board_room, board_task = read_board_identity()
     migration = decide_migration(local_only=args.local)
-    handoff_prompt = apply_migration_prompt(prompt, migration)
-
-    # Persist the latest overlord handoff so the deterministic watchdog can relaunch from it (#7732).
     is_overlord_session = (
         title.strip().lower() == "overlord"
         or board_agent.strip().lower() == "overlord"
-        or os.environ.get("BOARD_WORKER", "").strip().lower() in ("overlord", "w-overlord")
+        or watchdog.is_overlord_name(os.environ.get("BOARD_WORKER"))
     )
+    if is_overlord_session:
+        prompt = watchdog.with_overlord_rule(prompt)
+    handoff_prompt = apply_migration_prompt(prompt, migration)
+
+    # Persist the latest overlord handoff so the deterministic watchdog can relaunch from it (#7732).
     if is_overlord_session and not args.dry_run:
         with contextlib.suppress(Exception):
             watchdog.save_overlord_handoff(handoff_prompt)

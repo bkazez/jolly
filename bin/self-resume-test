@@ -207,6 +207,16 @@ check("CLI --dry-run exits 0 and emits structured JSON plan",
       and json.loads(dry.stdout).get("migration") is None,
       dry.stdout + dry.stderr)
 
+chars = {}
+for t in ("overlord", "brisket"):
+    chars[t] = json.loads(subprocess.run(
+        [sys.executable, str(BIN), "--dry-run", "--force", "--local", "--tool", "agy", "--title", t, "Resume task 42"],
+        env={**{k: v for k, v in os.environ.items() if k not in ("BOARD_WORKER", "BOARD_AGENT")}, "BOARD_HOST": "homebase"},
+        capture_output=True, text=True,
+    ).stdout)["prompt_chars"]
+check("the overlord's next session is told that it never builds; a worker's is not",
+      chars["overlord"] - chars["brisket"] > len(sr.watchdog.OVERLORD_NEVER_BUILDS), chars)
+
 # 7. Battery parsing & migration decision logic (bidirectional)
 b_ac_full = sr.parse_battery_status("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t88%; charging; 0:20 remaining present: true\n")
 b_ac_dead = sr.parse_battery_status("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t7%; AC attached; not charging present: true\n")
