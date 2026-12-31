@@ -25,6 +25,7 @@ from typing import Any, Callable
 
 import disk_hygiene
 import mix_ci
+import mix_steps
 import subscription_usage
 
 WATCHDOG_SCHEMA_SQL = """
@@ -244,7 +245,7 @@ def analyze_ci_performance(
     sel_prof = ", r.profile_json" if has_profile_col else ""
     rows = conn.execute(
         f"""SELECT r.uid, r.project_slug, r.stage, r.status, r.runner_host, r.cno_sha, r.cno_build,
-                   r.started_at, r.finished_at, p.stage_a_from_s, p.stage_a_to_s{sel_prof}
+                   r.started_at, r.finished_at, p.steps_json{sel_prof}
             FROM ci_runs r
             LEFT JOIN ci_projects p ON p.slug = r.project_slug
             WHERE r.stage = 'a' AND r.status IN ('pass', 'fail')
@@ -276,9 +277,7 @@ def analyze_ci_performance(
                     wall_s = dt_s
         if wall_s is None or wall_s <= 0:
             continue
-        f_s = rd.get("stage_a_from_s")
-        t_s = rd.get("stage_a_to_s")
-        span_s = float(t_s - f_s) if (isinstance(f_s, (int, float)) and isinstance(t_s, (int, float)) and t_s > f_s) else 30.0
+        span_s = mix_steps.clip_seconds({"steps": json.loads(rd["steps_json"] or "{}")})
         rtf = wall_s / max(1.0, span_s)
         slug = str(rd.get("project_slug") or "")
         entry = {
@@ -2702,7 +2701,7 @@ def run_watchdog(
         )
         and (
             p["slug"] in empty_cloud_slugs
-            or (str(p.get("deliver_share") or "").strip() in empty_cloud_slugs)
+            or (mix_steps.share(p) in empty_cloud_slugs)
         )
     )
 

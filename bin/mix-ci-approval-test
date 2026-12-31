@@ -25,11 +25,13 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "lib"))
+sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "test")]
 os.environ.setdefault("BOARD_NO_CONTINUO", "1")
 import board_db  # noqa: E402
 import mix_ci  # noqa: E402
+import mix_steps  # noqa: E402
 import sentinel_audio  # noqa: E402
+from mix_steps_fixture import steps_json, write_project  # noqa: E402
 
 SR = 16000
 
@@ -66,10 +68,11 @@ def fresh_db(tmp: Path) -> sqlite3.Connection:
 def add_project(conn, slug="hugo", stage="a", last_status="pass", deliver=True, seq="Recital"):
     ts = mix_ci.now_utc()
     conn.execute(
-        """INSERT INTO ci_projects (slug, name, repo, project_file, sequence, stage, status, last_status,
-           deliver_set, deliver_share, deliver_auto, updated_at)
-           VALUES (?, ?, '', 'x.cno', ?, ?, 'active', ?, ?, ?, ?, ?)""",
-        (slug, slug.title(), seq, stage, last_status, "set" if deliver else "", "share", 1 if deliver else 0, ts),
+        """INSERT INTO ci_projects (slug, name, repo, project_file, steps_json, stage, status, last_status,
+           deliver_auto, updated_at)
+           VALUES (?, ?, '', 'x.cno', ?, ?, 'active', ?, ?, ?)""",
+        (slug, slug.title(), steps_json([(seq, "", 0.0, 30.0)], [(seq, "Song 1")], [(seq,)], ["set"] if deliver else [], "share"),
+         stage, last_status, 1 if deliver else 0, ts),
     )
     conn.commit()
 
@@ -567,12 +570,13 @@ class StageCOnOps(unittest.TestCase):
         self.clone = self.tmp / "repos/x/x.cno"
         self.clone.parent.mkdir(parents=True)
         self.project(self.clone, "unmixed")
+        write_project(self.clone, {"masters": [("continuo", "x")]}, x={
+            "clip": [("Album", "Song 1", 0.0, 30.0)], "song": [("Album", "Song 1")], "full": [("Album",)], "deliver": ["masters"]})
         with contextlib.closing(self.connect()) as c:
             mix_ci.ensure_ci_schema(c)
             mix_ci.register_project(c, {"slug": "x", "name": "X", "repo": "", "project_file": "x.cno",
-                                        "status": "active", "stage": "c", "sequence": "Album",
-                                        "stage_c_sequence": "Album", "stage_b_region": "Song 1",
-                                        "deliver_set": "masters", "deliver_share": "x"})
+                                        "status": "active", "stage": "c"})
+            mix_ci.load_steps(c, mix_ci.get_project(c, "x"), self.clone)
 
     def connect(self):
         c = sqlite3.connect(self.db)
@@ -843,7 +847,7 @@ echo '{"assertions": [], "passed": 1, "failed": 0}'
             on_prepare()
             d = self.tmp / f"x@{uid}"
             d.mkdir()
-            (d / "x.cno").touch()
+            write_project(d / "x.cno", x={"clip": [("Mix", "Song", 0.0, 30.0)], "song": [("Mix", "Song")]})
             return d / "x.cno", "sha", "media", ""
         with mock.patch.object(mix_ci, "prepare_isolated_project", prepare), \
                 mock.patch.object(mix_ci.continuo_gate, "red_main", return_value=""):
@@ -995,11 +999,13 @@ elif "--dry-run" not in a:
         self.conn.execute("UPDATE ci_projects SET last_run_uid = 'r', approved_at = 'now' WHERE slug = 'x'")
         self.say(1, mix_ci.USER, "[Approved] Approved (Voice) (x · ci-x-a-1)")
         self.proj = self.tmp / "x y.cno"
+        write_project(self.proj, x={"clip": [("Clip", "Song 1", 0.0, 30.0)], "full": [("Album",)], "deliver": ["set"]})
         with contextlib.closing(sqlite3.connect(self.proj)) as c:
-            c.executescript("""CREATE TABLE sequence (id TEXT, name TEXT); CREATE TABLE render_set (name TEXT, sequence TEXT);
-                CREATE TABLE region (sequence_id TEXT, ord INT, name TEXT);
-                INSERT INTO sequence VALUES ('s', 'Album'), ('o', 'Other'); INSERT INTO render_set VALUES ('set', 'Album');
-                INSERT INTO region VALUES ('s', 1, 'Song 2'), ('s', 0, 'Song 1'), ('s', 2, 'Nell'), ('o', 0, 'Elsewhere');""")
+            c.executescript("""DROP TABLE sequence; DROP TABLE region; DROP TABLE render_set;
+                CREATE TABLE sequence (id TEXT, name TEXT); CREATE TABLE render_set (id INTEGER PRIMARY KEY, name TEXT, sequence TEXT);
+                CREATE TABLE region (sequence_id TEXT, ord INT, name TEXT, start REAL, finish REAL);
+                INSERT INTO sequence VALUES ('s', 'Album'), ('o', 'Other'), ('c', 'Clip'); INSERT INTO render_set VALUES (1, 'set', 'Album');
+                INSERT INTO region (sequence_id, ord, name) VALUES ('c', 0, 'Song 1'), ('s', 1, 'Song 2'), ('s', 0, 'Song 1'), ('s', 2, 'Nell'), ('o', 0, 'Elsewhere');""")
         self.cno = self.tmp / "cno"
         self.cno.write_text(self.FAKE_CNO)
         self.cno.chmod(0o755)
@@ -1041,6 +1047,128 @@ elif "--dry-run" not in a:
         out = self.deliver()
         self.assertEqual((out["ok"], out["delivery_status"]), (False, "failed"))
         self.assertIn("disk full", out["detail"])
+
+
+class BuildSteps(unittest.TestCase):
+    """mix-ci.toml in the recording's repository is the only thing that says what Mix CI builds (#398)."""
+    FAKE_CNO = """#!/usr/bin/env python3
+import json, pathlib, sqlite3, sys
+here = pathlib.Path(__file__).parent
+a = sys.argv[1:]
+with open(here / "calls.jsonl", "a") as f: f.write(json.dumps(a) + "\\n")
+if a[0] == "mix" and (here / "cuts").exists():
+    c = sqlite3.connect(a[1])
+    c.execute("INSERT INTO region (sequence_id, name, start, finish, ord) VALUES (1, 'Made by CI', 5, 9, 0)")
+    c.commit()
+if a[0] == "check":
+    print(json.dumps({"passed": 1, "failed": 0, "assertions": [{"id": "ok", "ok": True}], "metrics": {"integrated_lufs": -18.0}}))
+if a[0] == "render":
+    pathlib.Path(a[a.index("--out") + 1]).write_bytes(b"RIFF0000WAVE")
+if a[0] == "deliver":
+    print(json.dumps({"ok": True, "destinations": [{"kind": "continuo", "url": "https://continuo.fm/me/arias"}]}))
+"""
+    ARIAS = [("RECORD", "Gebt mir"), ("RECORD", "Der Heiland fällt")]
+    STEPS = {"clip": [("RECORD", "Gebt mir", 30.0, 60.0)], "song": ARIAS[:1], "full": ARIAS, "deliver": ["Arias"]}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.conn = fresh_db(self.tmp)
+        self.addCleanup(self.conn.close)
+        self.src = self.tmp / "src"
+        (self.src / "Media").mkdir(parents=True)
+        (self.src / "Media/a.wav").write_bytes(b"RIFF")
+        self.write(**self.STEPS)
+        self.cno = self.tmp / "cno"
+        self.cno.write_text(self.FAKE_CNO)
+        self.cno.chmod(0o755)
+        mix_ci.register_project(self.conn, {"slug": "nphu", "name": "NPhU", "repo": "", "project_file": "x.cno", "local_dir": str(self.src),
+                                            "status": "active", "stage": "c", "deliver_auto": True})
+
+    def write(self, **steps):
+        write_project(self.src / "x.cno", {"Arias": [("continuo", "arias")]}, nphu=steps)
+
+    def run_ci(self, stage="c"):
+        return mix_ci.run_project_ci(self.conn, "nphu", stage=stage, use_simq=False, host="t", continuo_dir=self.tmp / "none",
+                                     cache_root=self.tmp / "cache", cno_bin=str(self.cno))
+
+    def calls(self, verb):
+        log = self.tmp / "calls.jsonl"
+        said = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+        return [c for c in said if c[0] == verb]
+
+    def assert_stops(self, words, stage="c"):
+        run = self.run_ci(stage)
+        self.assertNotIn(run["status"], ("pass", "running"))
+        self.assertIn(words, run["summary"])
+        self.assertEqual((self.calls("mix"), self.calls("deliver")), ([], []))
+
+    def test_only_the_pieces_the_file_names_are_mixed_and_checked(self):
+        run = self.run_ci()
+        self.assertEqual(run["status"], "pass", run["summary"])
+        for verb in ("mix", "check"):
+            self.assertEqual([(c[c.index("--sequence") + 1], c[c.index("--region") + 1]) for c in self.calls(verb)], self.ARIAS)
+        self.assertEqual([c[c.index("--set") + 1] for c in self.calls("deliver")], ["Arias"])
+
+    def test_a_missing_file_stops_the_run(self):
+        (self.src / mix_steps.FILE).unlink()
+        self.assert_stops(f"no {mix_steps.FILE}")
+
+    def test_a_name_that_is_not_in_the_project_stops_the_run(self):
+        path = self.src / mix_steps.FILE
+        good = path.read_text()
+        for name in ("Der Heiland fällt", "RECORD", "Arias"):
+            path.write_text(good.replace(f'"{name}"', '"Not there"'))
+            with self.subTest(name):
+                self.assert_stops("Not there")
+
+    def test_a_round_the_file_leaves_out_builds_nothing_and_cannot_be_entered(self):
+        self.write(clip=self.STEPS["clip"], song=self.ARIAS[:1])
+        self.assert_stops("no [nphu.full]")
+        self.conn.execute("UPDATE ci_projects SET stage = 'b', last_status = 'pass'")
+        with self.assertRaisesRegex(ValueError, "no full step"):
+            mix_ci.promote_project(self.conn, "nphu", "c")
+        self.assertEqual(mix_ci.get_project(self.conn, "nphu")["stage"], "b")
+
+    def test_a_run_leaves_every_region_as_it_was(self):
+        before = mix_steps.regions(self.src / "x.cno")
+        run = self.run_ci()
+        mixed = mix_ci._locate_existing_isolated_project(mix_ci.get_project(self.conn, "nphu"), self.tmp / "cache", run["uid"])
+        self.assertEqual((mix_steps.regions(mixed), mix_steps.regions(self.src / "x.cno")), (before, before))
+
+    def test_a_mix_that_makes_a_region_fails_and_is_not_delivered(self):
+        (self.tmp / "cuts").touch()
+        run = self.run_ci()
+        self.assertEqual(run["status"], "fail")
+        bad = [a for a in mix_ci.get_run_assertions(self.conn, run["uid"]) if not a["ok"]]
+        self.assertEqual([a["assertion_id"] for a in bad], ["regions_changed"])
+        self.assertIn("Made by CI", bad[0]["detail"])
+        self.assertEqual(self.calls("deliver"), [])
+
+    def test_the_old_step_columns_go_and_nothing_can_set_a_step_there(self):
+        self.conn.execute("ALTER TABLE ci_projects ADD COLUMN stage_c_sequence TEXT NOT NULL DEFAULT 'whole album'")
+        mix_ci.ensure_ci_schema(self.conn)
+        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(ci_projects)")}
+        self.assertFalse(columns & set(mix_ci.STEP_COLUMNS_BEFORE_THE_FILE))
+
+    def test_plan_shows_the_commands_and_runs_none(self):
+        self.conn.commit()
+        env = {**os.environ, "BOARD_DB": str(self.tmp / "board.db"), "BOARD_CI_CACHE_DIR": str(self.tmp / "cache"), "BOARD_NO_SYNC": "1",
+               "BOARD_NO_OPEN": "1", "BOARD_NO_AUTO_CI": "1", "BOARD_NO_TMUX": "1", "PATH": f"{self.tmp}:{os.environ['PATH']}"}
+
+        def plan():
+            r = subprocess.run([str(ROOT / "bin/board"), "ci", "plan", "nphu", "--json"], env=env, capture_output=True, text=True, timeout=60)
+            return r.returncode, json.loads(r.stdout)["nphu"]
+        code, said = plan()
+        self.assertEqual((code, said["full"]), (0, [
+            f"cno {verb} x.cno {flag}--sequence RECORD --region {region}"
+            for region in ("'Gebt mir'", "'Der Heiland fällt'") for verb, flag in (("mix", ""), ("check", "--mix "))]))
+        self.assertEqual(said["deliver"], ["cno deliver x.cno --set Arias"])
+        self.assertEqual(self.calls("mix"), [])
+        (self.src / mix_steps.FILE).unlink()
+        code, said = plan()
+        self.assertEqual(code, 1)
+        self.assertIn(f"no {mix_steps.FILE}", said["error"])
 
 
 if __name__ == "__main__":

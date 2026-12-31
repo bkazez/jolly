@@ -20,10 +20,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "lib"))
+sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "test")]
 BOARD = ROOT / "bin" / "board"
 
 import mix_ci
+from mix_steps_fixture import steps_json
 import mix_showcase
 
 passed = 0
@@ -103,15 +104,15 @@ def main() -> int:
 
     # 1. Clean musical titles across representative project/region fixtures (zero internal slugs, stars, or T-numbers)
     sample_projects = [
-        {"slug": "aria", "name": "Aria (Handel)", "stage_a_region": "Aria"},
-        {"slug": "piano", "name": "Fortepiano", "stage_a_region": "Der Schiffer**"},
-        {"slug": "cycle", "name": "Recital", "stage_a_region": "18. Trockne Blumen"},
-        {"slug": "album-a", "name": "Chamber CD", "stage_a_region": "Brahms1 T1"},
-        {"slug": "concert-b", "name": "Live Hall (Schütz)", "stage_a_region": "Schütz Eile T4 video"},
-        {"slug": "guitar", "name": "Studio Duo", "stage_a_region": "Dear Guitar T2"},
-        {"slug": "duo", "name": "Brahms & Fauré", "stage_a_region": "Brahms & Fauré"},
+        {"slug": "aria", "name": "Aria (Handel)", "region": "Aria"},
+        {"slug": "piano", "name": "Fortepiano", "region": "Der Schiffer**"},
+        {"slug": "cycle", "name": "Recital", "region": "18. Trockne Blumen"},
+        {"slug": "album-a", "name": "Chamber CD", "region": "Brahms1 T1"},
+        {"slug": "concert-b", "name": "Live Hall (Schütz)", "region": "Schütz Eile T4 video"},
+        {"slug": "guitar", "name": "Studio Duo", "region": "Dear Guitar T2"},
+        {"slug": "duo", "name": "Brahms & Fauré", "region": "Brahms & Fauré"},
     ]
-    titles = {p["slug"]: mix_showcase.clean_showcase_title(p["name"], p["stage_a_region"]) for p in sample_projects}
+    titles = {p["slug"]: mix_showcase.clean_showcase_title(p["name"], p["region"]) for p in sample_projects}
     check("title avoids duplicate", titles["aria"] == "Aria (Handel)", titles["aria"])
     check("title strips keeper stars", titles["piano"] == "Fortepiano — Der Schiffer", titles["piano"])
     check("title strips leading track number", titles["cycle"] == "Recital — Trockne Blumen", titles["cycle"])
@@ -289,26 +290,27 @@ with wave.open(str(out), "wb") as wf:
             conn.executescript(mix_ci.CI_SCHEMA_SQL)
             conn.execute(
                 """INSERT INTO ci_projects (
-                    slug, name, repo, project_file, local_dir, status, stage, sequence,
-                    stage_a_region, stage_a_from_s, stage_a_to_s, last_status, last_run_uid,
+                    slug, name, repo, project_file, local_dir, status, stage, steps_json,
+                    last_status, last_run_uid,
                     last_project_sha, baseline_run_uid, baseline_wav_path, updated_at
                 ) VALUES (
                     'polyphemus', 'Polyphemus (Handel)', 'demo/music-test', 'Polyphemus mix.cno', '',
-                    'active', 'a', 'Mix', 'Polyphemus', 30.0, 60.0, 'pass', 'ci-polyphemus-a-111111',
+                    'active', 'a', ?, 'pass', 'ci-polyphemus-a-111111',
                     'abc1234', 'ci-polyphemus-a-111111', ?, '2026-12-28T20:00:00Z'
                 )""",
-                (str(after_wav_1),),
+                (steps_json([("Mix", "Polyphemus", 30.0, 60.0)]), str(after_wav_1)),
             )
             conn.execute(
                 """INSERT INTO ci_projects (
-                    slug, name, repo, project_file, local_dir, status, stage, sequence,
-                    stage_a_region, stage_a_from_s, stage_a_to_s, last_status, last_run_uid,
+                    slug, name, repo, project_file, local_dir, status, stage, steps_json,
+                    last_status, last_run_uid,
                     last_summary, updated_at
                 ) VALUES (
                     'dover-beach', 'Dover Beach', 'demo/music-test-2', 'Dover.cno', '',
-                    'active', 'a', '7 Aug', 'Barber Dover Beach', 300.0, 335.0, 'fail', 'ci-dover-a-000',
+                    'active', 'a', ?, 'fail', 'ci-dover-a-000',
                     'FAIL (1): verify_balance_miss', '2026-12-28T20:00:00Z'
-                )"""
+                )""",
+                (steps_json([("7 Aug", "Barber Dover Beach", 300.0, 335.0)]),),
             )
             conn.execute(
                 """INSERT INTO ci_runs (uid, project_slug, stage, status, started_at, finished_at, updated_at)

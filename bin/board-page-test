@@ -230,11 +230,11 @@ python3 - "$work/ci-seed.json" <<'PY'
 import json, sys
 from pathlib import Path
 items = [
-  {"slug": "demo-guitar", "name": "Demo Guitar", "repo": "demo/guitar", "project_file": "Guitar.cno", "local_dir": "~/Projects/demo-guitar", "status": "active", "stage": "a", "sequence": "Voice + guitar", "stage_a_region": "Piece 2", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Piece 2", "stage_c_sequence": "Album", "deliver_set": "album", "deliver_share": "demo-guitar", "subsystems": ["mix"], "mix_args": []},
-  {"slug": "demo-piano", "name": "Demo Piano", "repo": "demo/piano", "project_file": "Piano.cno", "local_dir": "~/Projects/demo-piano", "status": "active", "stage": "a", "sequence": "Voice + Piano", "stage_a_region": "Track 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Track 1", "stage_c_sequence": "Master", "deliver_set": "Master", "deliver_share": "demo-piano", "subsystems": ["mix"], "mix_args": []},
+  {"slug": "demo-guitar", "name": "Demo Guitar", "repo": "demo/guitar", "project_file": "Guitar.cno", "local_dir": "~/Projects/demo-guitar", "status": "active", "stage": "a", "subsystems": ["mix"]},
+  {"slug": "demo-piano", "name": "Demo Piano", "repo": "demo/piano", "project_file": "Piano.cno", "local_dir": "~/Projects/demo-piano", "status": "active", "stage": "a", "subsystems": ["mix"]},
 ]
 for i in range(3, 18):
-  items.append({"slug": f"demo-piece-{i}", "name": f"Demo Piece {i}", "repo": f"demo/piece-{i}", "project_file": f"Piece{i}.cno", "local_dir": f"~/Projects/demo-piece-{i}", "status": "active", "stage": "a", "sequence": "Main", "stage_a_region": "Track 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Track 1", "stage_c_sequence": "Master", "deliver_set": "album", "deliver_share": f"demo-piece-{i}", "subsystems": ["mix"], "mix_args": []})
+  items.append({"slug": f"demo-piece-{i}", "name": f"Demo Piece {i}", "repo": f"demo/piece-{i}", "project_file": f"Piece{i}.cno", "local_dir": f"~/Projects/demo-piece-{i}", "status": "active", "stage": "a", "subsystems": ["mix"]})
 Path(sys.argv[1]).write_text(json.dumps(items, indent=2))
 PY
 export BOARD_CI_SEED_FILE="$work/ci-seed.json"
@@ -243,12 +243,16 @@ mkdir -p "$work/ci-cache/renders"
 ffmpeg -nostdin -v error -y -f lavfi -i "sine=f=330:d=2:r=48000" "$work/ci-cache/renders/ci-demo-guitar-a-pass1.wav"
 ffmpeg -nostdin -v error -y -f lavfi -i "sine=f=220:d=2:r=48000" "$work/ci-cache/renders/ci-demo-piano-a-fail1.wav"
 ffmpeg -nostdin -v error -y -f lavfi -i "sine=f=440:d=2:r=48000" "$work/ci-cache/renders/ci-demo-piano-a-base0.wav"
-python3 - <<'PY'
+PYTHONPATH="$root/test" python3 - <<'PY'
 import json, os, sqlite3, time
 from pathlib import Path
+from mix_steps_fixture import steps_json
 now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 renders = Path(os.environ["BOARD_CI_CACHE_DIR"]) / "renders"
 c = sqlite3.connect(os.environ["BOARD_DB"])
+for slug, sequence, piece, everything, render_set in (("demo-guitar", "Voice + guitar", "Piece 2", "Album", "album"), ("demo-piano", "Voice + Piano", "Track 1", "Master", "Master")):
+    c.execute("UPDATE ci_projects SET steps_json=? WHERE slug=?", (steps_json(
+        [(sequence, piece, 30.0, 60.0)], [(sequence, piece)], [(everything,)], deliver=[render_set], share=slug), slug))
 c.execute(
     "INSERT INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, cno_build, runner_host, passed_count, failed_count, metrics_json, delta_json, summary, started_at, finished_at, updated_at) "
     "VALUES ('ci-demo-guitar-a-pass1', 'demo-guitar', 'a', 'pass', 'manual', '8fe6e3bb', 'cno 4150 (8fe6e3b)', 'homebase', 2, 0, ?, ?, 'PASS 2/2 | Δ integrated_lufs +0.20', ?, ?, ?)",

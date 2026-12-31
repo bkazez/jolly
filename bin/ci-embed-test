@@ -42,8 +42,8 @@ with tempfile.TemporaryDirectory() as td:
     conn.row_factory = sqlite3.Row
     mix_ci.ensure_ci_schema(conn)
     now = "2026-01-01T00:00:00Z"
-    conn.execute("INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, sequence, updated_at) "
-                 "VALUES ('fortepiano', 'Fortepiano', 'a/b', 'F.cno', '', 'active', 'a', 'Concert', ?)", (now,))
+    conn.execute("INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, updated_at) "
+                 "VALUES ('fortepiano', 'Fortepiano', 'a/b', 'F.cno', '', 'active', 'a', ?)", (now,))
     conn.execute("INSERT INTO ci_mix_sentinels (project_slug, mix_key, mix_name, sequence_name, excerpt_title, wav_path, run_uid, status, sort_order, updated_at) "
                  "VALUES ('fortepiano', 'concert', 'Concert', 'Concert', 'Concert', ?, 'run1', 'pass', 0, ?)", (str(tmp / "mix.wav"), now))
     conn.commit()

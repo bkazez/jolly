@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 import continuo_review
 import mix_ci
+import mix_steps
 
 DEFAULT_SHOWCASE_SLUG = "before-after"
 DEFAULT_SHOWCASE_TITLE = "Continuo Automix — Before & After"
@@ -309,15 +310,7 @@ def render_raw_before(
     """Render the raw pre-automix (`Before`) WAV on a temporary `.cno` sibling copy
     so relative `Media/` symlinks resolve identically and the cached repo is untouched.
     """
-    span_args: list[str] = []
-    if proj.get("sequence"):
-        span_args += ["--sequence", str(proj["sequence"])]
-    if proj.get("stage_a_region"):
-        span_args += ["--region", str(proj["stage_a_region"])]
-    if proj.get("stage_a_from_s") is not None:
-        span_args += ["--from", str(proj["stage_a_from_s"])]
-    if proj.get("stage_a_to_s") is not None:
-        span_args += ["--to", str(proj["stage_a_to_s"])]
+    span_args = mix_steps.span_args(mix_steps.main_clip(proj))
 
     suffix = proj_path.suffix or ".cno"
     fd, tmp_name = tempfile.mkstemp(prefix=".showcase-raw-", suffix=suffix, dir=str(proj_path.parent))
@@ -823,8 +816,9 @@ def _sync_mix_ci_showcase_locked(
     skipped: list[dict[str, Any]] = []
 
     for r in rows:
-        proj = dict(r)
+        proj = mix_ci._decode_project_row(r)
         slug = proj["slug"]
+        title = clean_showcase_title(proj["name"], mix_steps.main_clip(proj)["region"])
         if want is not None and slug not in want:
             continue
         if proj.get("status") != "active":
@@ -833,7 +827,7 @@ def _sync_mix_ci_showcase_locked(
         if proj.get("last_status") != "pass":
             pending_red.append({
                 "slug": slug,
-                "title": clean_showcase_title(proj.get("name", ""), proj.get("stage_a_region", "")),
+                "title": title,
                 "last_status": proj.get("last_status") or "never",
                 "summary": proj.get("last_summary") or "",
             })
@@ -846,7 +840,7 @@ def _sync_mix_ci_showcase_locked(
             continue
         proj["_after_run_uid"] = run_uid
         proj["_after_wav"] = after_wav
-        proj["_showcase_title"] = clean_showcase_title(proj.get("name", ""), proj.get("stage_a_region", ""))
+        proj["_showcase_title"] = title
         passing.append(proj)
 
     passing.sort(key=lambda p: p["_showcase_title"].lower())

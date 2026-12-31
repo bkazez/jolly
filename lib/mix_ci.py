@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import continuo_gate
+import mix_steps
 import node_caps
 from jolly_identity import USER
 from typing import Any, Callable, Sequence
@@ -51,14 +52,8 @@ CREATE TABLE IF NOT EXISTS ci_projects (
     local_dir             TEXT NOT NULL DEFAULT '',
     status                TEXT NOT NULL DEFAULT 'active',
     stage                 TEXT NOT NULL DEFAULT 'a',
-    sequence              TEXT NOT NULL DEFAULT '',
-    stage_a_region        TEXT NOT NULL DEFAULT '',
-    stage_a_from_s        REAL,
-    stage_a_to_s          REAL,
-    stage_b_region        TEXT NOT NULL DEFAULT '',
-    stage_c_sequence      TEXT NOT NULL DEFAULT '',
+    steps_json            TEXT NOT NULL DEFAULT '{}',
     subsystems_json       TEXT NOT NULL DEFAULT '[]',
-    mix_args_json         TEXT NOT NULL DEFAULT '[]',
     last_cno_sha          TEXT NOT NULL DEFAULT '',
     last_project_sha      TEXT NOT NULL DEFAULT '',
     last_status           TEXT NOT NULL DEFAULT 'never',
@@ -67,9 +62,6 @@ CREATE TABLE IF NOT EXISTS ci_projects (
     baseline_run_uid      TEXT NOT NULL DEFAULT '',
     baseline_metrics_json TEXT NOT NULL DEFAULT '{}',
     baseline_wav_path     TEXT NOT NULL DEFAULT '',
-    deliver_set           TEXT NOT NULL DEFAULT '',
-    deliver_share         TEXT NOT NULL DEFAULT '',
-    deliver_only          TEXT NOT NULL DEFAULT 'continuo',
     deliver_auto          INTEGER NOT NULL DEFAULT 0,
     last_delivered_at     TEXT NOT NULL DEFAULT '',
     last_delivered_url    TEXT NOT NULL DEFAULT '',
@@ -190,10 +182,6 @@ CREATE INDEX IF NOT EXISTS idx_ci_fixer_slots_host_status ON ci_fixer_slots(host
 STAGE_ORDER = ("a", "b", "c")
 CI_RUN_UID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
-
-def parse_csv_names(raw: str) -> list[str]:
-    """Split a comma-separated list of sequence or render-set names cleanly."""
-    return [s.strip() for s in str(raw or "").split(",") if s.strip()]
 
 STAGE_LABELS = {
     "a": "30s sentinel",
@@ -342,14 +330,18 @@ def ci_run_wav_path(
 default_continuo_dir = continuo_gate.default_continuo_dir
 
 
+STEP_COLUMNS_BEFORE_THE_FILE = (
+    "sequence", "stage_a_region", "stage_a_from_s", "stage_a_to_s", "stage_b_region", "stage_c_sequence",
+    "mix_args_json", "deliver_set", "deliver_share", "deliver_only",
+)
+
+
 def ensure_ci_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(CI_SCHEMA_SQL)
     # Idempotent migrations for existing board.db files created before Stage c delivery columns
     proj_cols = {r[1] for r in conn.execute("PRAGMA table_info(ci_projects)").fetchall()}
     for col, ddl in (
-        ("deliver_set", "TEXT NOT NULL DEFAULT ''"),
-        ("deliver_share", "TEXT NOT NULL DEFAULT ''"),
-        ("deliver_only", "TEXT NOT NULL DEFAULT 'continuo'"),
+        ("steps_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("deliver_auto", "INTEGER NOT NULL DEFAULT 0"),
         ("last_delivered_at", "TEXT NOT NULL DEFAULT ''"),
         ("last_delivered_url", "TEXT NOT NULL DEFAULT ''"),
@@ -362,6 +354,9 @@ def ensure_ci_schema(conn: sqlite3.Connection) -> None:
     ):
         if col not in proj_cols:
             conn.execute(f"ALTER TABLE ci_projects ADD COLUMN {col} {ddl}")
+    for col in STEP_COLUMNS_BEFORE_THE_FILE:
+        if col in proj_cols:
+            conn.execute(f"ALTER TABLE ci_projects DROP COLUMN {col}")
     run_cols = {r[1] for r in conn.execute("PRAGMA table_info(ci_runs)").fetchall()}
     for col, ddl in (
         ("delivered", "INTEGER NOT NULL DEFAULT 0"),
@@ -1054,12 +1049,9 @@ def compute_run_cache_key(
     separator_sha: str,
     cno_sha: str,
     stage: str,
-    sequence: str,
-    region: str,
-    from_s: float | None,
-    to_s: float | None,
+    targets: list[mix_steps.Target],
 ) -> str:
-    raw = f"v1|{project_sha}|{media_sig}|{separator_sha}|{cno_sha}|{stage}|{sequence}|{region}|{from_s}|{to_s}"
+    raw = f"v2|{project_sha}|{media_sig}|{separator_sha}|{cno_sha}|{stage}|{json.dumps(targets)}"
     return hashlib.sha256(raw.encode()).hexdigest()[:24]
 
 
@@ -1283,21 +1275,13 @@ def seed_projects(conn: sqlite3.Connection, *, overwrite: bool = False, projects
             conn.execute(
                 """UPDATE ci_projects SET name=?, repo=?, project_file=?, local_dir=?,
                    status=CASE WHEN status='pending-remote' AND ?='active' THEN 'active' ELSE status END,
-                   sequence=?, stage_a_region=?, stage_a_from_s=?, stage_a_to_s=?,
-                   stage_b_region=?, stage_c_sequence=?, subsystems_json=?, mix_args_json=?,
-                   deliver_set=CASE WHEN deliver_set='' THEN ? ELSE deliver_set END,
-                   deliver_share=CASE WHEN deliver_share='' THEN ? ELSE deliver_share END,
-                   deliver_only=CASE WHEN deliver_only='' THEN ? ELSE deliver_only END,
+                   subsystems_json=?,
                    deliver_auto=CASE WHEN deliver_auto=0 AND ?=1 THEN 1 ELSE deliver_auto END,
                    updated_at=? WHERE slug=?""",
                 (
                     p["name"], p["repo"], p["project_file"], p["local_dir"],
                     p["status"],
-                    p["sequence"], p["stage_a_region"], p["stage_a_from_s"], p["stage_a_to_s"],
-                    p["stage_b_region"], p["stage_c_sequence"],
-                    json.dumps(p["subsystems"]), json.dumps(p["mix_args"]),
-                    str(p.get("deliver_set") or ""), str(p.get("deliver_share") or ""),
-                    str(p.get("deliver_only") or "continuo"), int(bool(p.get("deliver_auto"))),
+                    json.dumps(p["subsystems"]), int(bool(p.get("deliver_auto"))),
                     ts, p["slug"],
                 ),
             )
@@ -1305,29 +1289,17 @@ def seed_projects(conn: sqlite3.Connection, *, overwrite: bool = False, projects
         else:
             conn.execute(
                 """INSERT INTO ci_projects (
-                    slug, name, repo, project_file, local_dir, status, stage, sequence,
-                    stage_a_region, stage_a_from_s, stage_a_to_s, stage_b_region, stage_c_sequence,
-                    subsystems_json, mix_args_json, deliver_set, deliver_share, deliver_only,
-                    deliver_auto, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    slug, name, repo, project_file, local_dir, status, stage,
+                    subsystems_json, deliver_auto, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(slug) DO UPDATE SET
                     name=excluded.name, repo=excluded.repo, project_file=excluded.project_file,
                     local_dir=excluded.local_dir, status=excluded.status, stage=excluded.stage,
-                    sequence=excluded.sequence, stage_a_region=excluded.stage_a_region,
-                    stage_a_from_s=excluded.stage_a_from_s, stage_a_to_s=excluded.stage_a_to_s,
-                    stage_b_region=excluded.stage_b_region, stage_c_sequence=excluded.stage_c_sequence,
-                    subsystems_json=excluded.subsystems_json, mix_args_json=excluded.mix_args_json,
-                    deliver_set=excluded.deliver_set, deliver_share=excluded.deliver_share,
-                    deliver_only=excluded.deliver_only, deliver_auto=excluded.deliver_auto,
+                    subsystems_json=excluded.subsystems_json, deliver_auto=excluded.deliver_auto,
                     updated_at=excluded.updated_at""",
                 (
                     p["slug"], p["name"], p["repo"], p["project_file"], p["local_dir"],
-                    p["status"], p["stage"], p["sequence"], p["stage_a_region"],
-                    p["stage_a_from_s"], p["stage_a_to_s"], p["stage_b_region"], p["stage_c_sequence"],
-                    json.dumps(p["subsystems"]), json.dumps(p["mix_args"]),
-                    str(p.get("deliver_set") or ""), str(p.get("deliver_share") or ""),
-                    str(p.get("deliver_only") or "continuo"), int(bool(p.get("deliver_auto"))),
-                    ts,
+                    p["status"], p["stage"], json.dumps(p["subsystems"]), int(bool(p.get("deliver_auto"))), ts,
                 ),
             )
             seeded.append({"slug": p["slug"], "action": "inserted", "status": p["status"]})
@@ -1358,7 +1330,6 @@ def register_project(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str
         subsystems = ["mix"]
     elif isinstance(subsystems, str):
         subsystems = [s.strip() for s in subsystems.split(",") if s.strip()]
-    mix_args = merged.get("mix_args") or []
     node_selector = node_caps.project_requirements(merged)
     node_selector_json = json.dumps(node_selector) if (node_selector["plugins"] or node_selector["labels"]) else "{}"
     approved_post_id = int(merged.get("approved_post_id") or 0)
@@ -1375,33 +1346,20 @@ def register_project(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str
                 approved_at = ts
     conn.execute(
         """INSERT INTO ci_projects (
-            slug, name, repo, project_file, local_dir, status, stage, sequence,
-            stage_a_region, stage_a_from_s, stage_a_to_s, stage_b_region, stage_c_sequence,
-            subsystems_json, mix_args_json, deliver_set, deliver_share, deliver_only,
-            deliver_auto, approved_at, approved_post_id, node_selector_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            slug, name, repo, project_file, local_dir, status, stage,
+            subsystems_json, deliver_auto, approved_at, approved_post_id, node_selector_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
             name=excluded.name, repo=excluded.repo, project_file=excluded.project_file,
             local_dir=excluded.local_dir, status=excluded.status, stage=excluded.stage,
-            sequence=excluded.sequence, stage_a_region=excluded.stage_a_region,
-            stage_a_from_s=excluded.stage_a_from_s, stage_a_to_s=excluded.stage_a_to_s,
-            stage_b_region=excluded.stage_b_region, stage_c_sequence=excluded.stage_c_sequence,
-            subsystems_json=excluded.subsystems_json, mix_args_json=excluded.mix_args_json,
-            deliver_set=excluded.deliver_set, deliver_share=excluded.deliver_share,
-            deliver_only=excluded.deliver_only, deliver_auto=excluded.deliver_auto,
+            subsystems_json=excluded.subsystems_json, deliver_auto=excluded.deliver_auto,
             approved_at=excluded.approved_at, approved_post_id=excluded.approved_post_id,
             node_selector_json=excluded.node_selector_json,
             updated_at=excluded.updated_at""",
         (
             slug, str(merged.get("name") or slug), str(merged.get("repo") or ""),
             str(merged.get("project_file") or ""), str(merged.get("local_dir") or ""),
-            status, stage, str(merged.get("sequence") or ""),
-            str(merged.get("stage_a_region") or ""),
-            merged.get("stage_a_from_s"), merged.get("stage_a_to_s"),
-            str(merged.get("stage_b_region") or ""), str(merged.get("stage_c_sequence") or ""),
-            json.dumps(subsystems), json.dumps(mix_args),
-            str(merged.get("deliver_set") or ""), str(merged.get("deliver_share") or ""),
-            str(merged.get("deliver_only") or "continuo"), int(bool(merged.get("deliver_auto"))),
+            status, stage, json.dumps(subsystems), int(bool(merged.get("deliver_auto"))),
             approved_at, approved_post_id, node_selector_json, ts,
         ),
     )
@@ -1413,7 +1371,7 @@ def _decode_project_row(r: sqlite3.Row) -> dict[str, Any]:
     d = dict(r)
     for k, target, default in (
         ("subsystems_json", "subsystems", []),
-        ("mix_args_json", "mix_args", []),
+        ("steps_json", "steps", {}),
         ("baseline_metrics_json", "baseline_metrics", {}),
         ("node_selector_json", "node_selector", {}),
     ):
@@ -1486,6 +1444,45 @@ def get_run_assertions(conn: sqlite3.Connection, run_uid: str) -> list[dict[str,
     return out
 
 
+def save_steps(conn: sqlite3.Connection, proj: dict[str, Any], steps: dict[str, Any]) -> None:
+    """Keep the last reading of PROJ's mix-ci.toml, for the pages and for choosing a computer."""
+    text = json.dumps(steps, ensure_ascii=False)
+    if text != proj.get("steps_json"):
+        conn.execute("UPDATE ci_projects SET steps_json = ?, updated_at = ? WHERE slug = ?", (text, now_utc(), proj["slug"]))
+        conn.commit()
+    proj["steps"], proj["steps_json"] = steps, text
+
+
+def load_steps(conn: sqlite3.Connection, proj: dict[str, Any], project: Path) -> dict[str, Any]:
+    """What PROJ builds, read from the checkout that holds PROJECT; `mix_steps.StepsError` says what is wrong with the file."""
+    steps = mix_steps.read(project, proj["project_file"], proj["slug"])
+    save_steps(conn, proj, steps)
+    return steps
+
+
+def read_origin_steps(conn: sqlite3.Connection, proj: dict[str, Any], cache_root: Path) -> tuple[Path, dict[str, Any]]:
+    """(project, steps) of `origin/main` now, for a caller that mixes nothing."""
+    project, _, _, why = prepare_isolated_project(proj, cache_root)
+    if project is None:
+        raise mix_steps.StepsError(why)
+    return project, load_steps(conn, proj, project)
+
+
+def clip_mixes(proj: dict[str, Any]) -> list[dict[str, Any]]:
+    """The clips of the last reading, each with the key its approval is kept under; the first is the one that is mixed."""
+    out: list[dict[str, Any]] = []
+    for i, clip in enumerate((proj.get("steps") or {}).get("clip") or []):
+        key = normalize_mix_key(clip["sequence"])
+        if any(m["mix_key"] == key for m in out):
+            key = normalize_mix_key(f"{clip['sequence']} {clip['region']} {clip['from_s'] or ''}")
+        out.append({**clip, "mix_key": key, "mix_name": clip["sequence"], "is_primary": i == 0, "sort_order": i})
+    return out
+
+
+def primary_mix_key(proj: dict[str, Any]) -> str:
+    return normalize_mix_key(mix_steps.main_clip(proj)["sequence"] or "Mix")
+
+
 def promote_project(
     conn: sqlite3.Connection,
     slug: str,
@@ -1511,6 +1508,8 @@ def promote_project(
         raise ValueError(f"cannot promote '{slug}' directly from stage '{cur_stage}' to '{to_stage}' (promote one stage at a time, or pass --force)")
     if proj["last_status"] != "pass" and not force:
         raise ValueError(f"stage '{cur_stage}' on '{slug}' is '{proj['last_status']}', not green 'pass' (pass --force to override)")
+    if not mix_steps.has_round(proj, to_stage):
+        raise ValueError(f"{mix_steps.FILE} gives '{slug}' no {mix_steps.STEP_OF_STAGE[to_stage]} step, so stage '{to_stage}' would build nothing")
     ts = now_utc()
     if approved_post_id is not None and int(approved_post_id) > 0:
         pid = int(approved_post_id)
@@ -1562,7 +1561,7 @@ def record_project_approval(
     # signature); the project then goes straight to stage c once every sentinel is approved (#309).
     sentinel_rows = list_mix_sentinels(conn, slug)
     if sentinel_rows:
-        pkey = normalize_mix_key(proj.get("sequence") or "Mix")
+        pkey = primary_mix_key(proj)
         target = next((r for r in sentinel_rows if r["mix_key"] == pkey), sentinel_rows[0] if len(sentinel_rows) == 1 else None)
         if target is not None and not target.get("approved_at"):
             with contextlib.suppress(Exception):
@@ -1573,14 +1572,12 @@ def record_project_approval(
             proj = get_project(conn, slug) or proj
     if auto_promote and not sentinel_rows and proj.get("status") == "active" and proj.get("last_status") == "pass":
         cur_stage = str(proj.get("stage") or "a").strip().lower()
-        if cur_stage == "a":
-            promote_project(conn, slug, "b")
-            promoted_to = "b"
-        elif cur_stage == "b":
-            promote_project(conn, slug, "c")
-            promoted_to = "c"
+        next_stage = {"a": "b", "b": "c"}.get(cur_stage, "")
+        if next_stage and mix_steps.has_round(proj, next_stage):
+            promote_project(conn, slug, next_stage)
+            promoted_to = next_stage
     if auto_promote and not promoted_to and proj.get("status") == "active" and proj.get("last_status") == "pass":
-        if str(proj.get("stage") or "") == "c" and proj.get("deliver_auto") and (proj.get("deliver_set") or "").strip():
+        if str(proj.get("stage") or "") == "c" and proj.get("deliver_auto") and mix_steps.deliver_sets(proj):
             fn = deliver_fn or deliver_project_ci
             delivered_res = fn(conn, slug, run_uid=eff_run_uid)
     return {
@@ -1744,6 +1741,9 @@ def _prepare_isolated_project(proj: dict[str, Any], cache_root: Path, run_uid: s
         if src_cno.is_file():
             shutil.copy2(src_cno, work_dir / proj_file)
             proj_sha = hashlib.sha256(src_cno.read_bytes()).hexdigest()[:12]
+        (work_dir / mix_steps.FILE).unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            shutil.copy2(local_dir / mix_steps.FILE, work_dir / mix_steps.FILE)
 
     # Symlink local Media/, non-tracked asset dirs (IR/, Prints/, Rooms/, etc.),
     # and root-level audio files read-only into isolated workdir (and beside nested project files).
@@ -1828,33 +1828,6 @@ def _parse_json_stdout(text: str) -> dict[str, Any]:
     return {}
 
 
-def _infer_single_region_stage_c(proj_path: Path | None, seq_name: str) -> str:
-    """When a Stage C sequence defines exactly one region (e.g. a single piece inside
-    a multi-hour concert timeline), return that region so cno mix/check scope to it
-    rather than processing hours of unregioned raw recording."""
-    if not proj_path or not proj_path.is_file() or not (seq_name or "").strip():
-        return ""
-    with contextlib.suppress(Exception):
-        c = sqlite3.connect(f"file:{proj_path}?mode=ro", uri=True, timeout=5)
-        try:
-            row = c.execute("SELECT id FROM sequence WHERE name = ? LIMIT 1", (seq_name.strip(),)).fetchone()
-            if not row:
-                return ""
-            regs = [
-                str(r[0]).strip()
-                for r in c.execute(
-                    "SELECT name FROM region WHERE sequence_id = ? AND TRIM(COALESCE(name, '')) != '' ORDER BY ord ASC, start ASC",
-                    (row[0],),
-                ).fetchall()
-                if str(r[0] or "").strip()
-            ]
-            if len(regs) == 1:
-                return regs[0]
-        finally:
-            c.close()
-    return ""
-
-
 # Whole-album Stage C mixes can run several hours; never abort a healthy album at 3h (#309, #8362).
 STAGE_C_TIMEOUT_S = 600 * 60
 
@@ -1882,7 +1855,7 @@ def measured_ram_gb(conn: sqlite3.Connection, slug: str, stage: str, phase: str)
             ph = json.loads(r["profile_json"])["phases"][phase]
         except (ValueError, KeyError, TypeError):
             continue
-        parts = [ph, *(ph.get("by_sequence") or {}).values()]
+        parts = [ph, *(ph.get("by_piece") or ph.get("by_sequence") or {}).values()]
         gb = max(float((p.get("cno") or {}).get("peak_rss_mb") or 0.0) for p in parts) / 1024
         if r["project_slug"] == slug:
             own = max(own, gb)
@@ -2143,8 +2116,8 @@ def deliver_project_ci(
 ) -> dict[str, Any]:
     """Execute declarative Stage c `cno deliver` to continuo.fm after a green Stage c build.
 
-    Refuses unless the project is active, promoted to stage c, has a configured
-    `deliver_set`, and its target Stage c run is green (`pass`). Never pushes to
+    Refuses unless the project is active, promoted to stage c, its `mix-ci.toml` names a
+    render set to deliver, and its target Stage c run is green (`pass`). Never pushes to
     the recording project's GitHub remote or modifies active user checkouts.
     `allow` names `cno deliver --allow-*` refusals a person has decided to lift for this push.
     """
@@ -2156,10 +2129,6 @@ def deliver_project_ci(
         raise ValueError(f"project '{slug}' is '{proj['status']}', not active")
     if proj["stage"] != "c":
         raise ValueError(f"project '{slug}' is at stage '{proj['stage']}', not promoted to stage 'c'")
-    deliver_set = (proj.get("deliver_set") or "").strip()
-    if not deliver_set:
-        raise ValueError(f"project '{slug}' has no deliver_set configured for continuo.fm delivery")
-
     target_uid = run_uid or proj.get("last_run_uid") or ""
     if not target_uid:
         raise ValueError(f"project '{slug}' has no completed stage c run to deliver")
@@ -2178,6 +2147,9 @@ def deliver_project_ci(
     if not pfile or not pfile.is_file():
         # A fresh checkout would hold the project before this run mixed it.
         raise RuntimeError(f"the mix run '{target_uid}' made is no longer on this machine; run stage c again")
+    steps = load_steps(conn, proj, pfile)
+    if not steps["deliver"]:
+        raise ValueError(f"{mix_steps.FILE} names no render set for '{slug}' to deliver")
 
     # `cno deliver` requires HEAD to match what renders; commit locally inside the
     # isolated CI cache clone only (never pushed, never touching user repos).
@@ -2193,11 +2165,8 @@ def deliver_project_ci(
                 capture_output=True, timeout=15,
             )
 
-    deliver_only = (proj.get("deliver_only") or "continuo").strip() or "continuo"
-    deliver_sets = parse_csv_names(deliver_set)
-    deliver_all = deliver_only.lower() in ("all", "*")
-    deliver_kinds = [""] if deliver_all else (parse_csv_names(deliver_only) or ["continuo"])
-    wants_continuo = deliver_all or any(k.lower() == "continuo" for k in deliver_kinds)
+    deliver_to = ", ".join(steps["deliver_to"]) or "every destination of the set"
+    wants_continuo = not steps["deliver_to"] or "continuo" in steps["deliver_to"]
     del_env = os.environ.copy()
     del_env["BOARD_CI_RUN"] = "1"
     approval = listener_approval_words(conn, slug)
@@ -2213,51 +2182,45 @@ def deliver_project_ci(
     ok = True
     failed_set = ""
     last_rc = 0
-    for one_set in deliver_sets:
-        for one_kind in deliver_kinds:
-            # --force only skips cno's five-take sample: the green Stage c check just covered every song.
-            cmd = [cno_bin, "deliver", str(pfile), "--set", one_set]
-            if one_kind:
-                cmd += ["--only", one_kind]
-            cmd += ["--force", *(f"--allow-{a}" for a in allow)]
-            if dry_run:
-                cmd.append("--dry-run")
-            elif approval:
-                cmd += ["--approved", approval]
-            r_del = run_cno(cmd)
-            if r_del.returncode != 0 and re.search(r"so render (one|it again) first", f"{r_del.stdout}{r_del.stderr}"):
-                why = _render_first_takes(run_cno, cno_bin, pfile, one_set)
-                r_del = run_cno(cmd) if not why else subprocess.CompletedProcess(cmd, 1, "", why)
-            out_s = (r_del.stdout or "").strip()
-            err_s = (r_del.stderr or "").strip()
-            piece = "\n".join(x for x in (out_s, err_s) if x)
-            if piece:
-                combined_parts.append(f"[{one_set}] {piece}" if len(deliver_sets) > 1 else piece)
-            # Prefer structured destinations[] from cno deliver output before regex fallback.
-            found_url = ""
-            for d in _parse_deliver_destinations(out_s):
-                if isinstance(d.get("url"), str) and d["url"].startswith("https://continuo.fm/"):
-                    if not found_url:
-                        found_url = d["url"]
-                if d.get("kind") == "dir" and isinstance(d.get("path"), str) and d["path"].strip():
-                    dpath = d["path"].strip()
-                    if dpath not in delivered_dirs:
-                        delivered_dirs.append(dpath)
-            if not found_url and wants_continuo:
-                m_url = re.search(r"https://continuo\.fm/[^\s\"'<>]+", piece)
-                if m_url:
-                    found_url = m_url.group(0)
-            if found_url and found_url not in delivered_urls:
-                delivered_urls.append(found_url)
-            if r_del.returncode != 0:
-                ok = False
-                failed_set = one_set
-                last_rc = r_del.returncode
-                break
-        if not ok:
+    for one_set, cmd in mix_steps.deliver_commands(cno_bin, pfile, steps):
+        # --force only skips cno's five-take sample: the green Stage c check just covered every song.
+        cmd += ["--force", *(f"--allow-{a}" for a in allow)]
+        if dry_run:
+            cmd.append("--dry-run")
+        elif approval:
+            cmd += ["--approved", approval]
+        r_del = run_cno(cmd)
+        if r_del.returncode != 0 and re.search(r"so render (one|it again) first", f"{r_del.stdout}{r_del.stderr}"):
+            why = _render_first_takes(run_cno, cno_bin, pfile, one_set)
+            r_del = run_cno(cmd) if not why else subprocess.CompletedProcess(cmd, 1, "", why)
+        out_s = (r_del.stdout or "").strip()
+        err_s = (r_del.stderr or "").strip()
+        piece = "\n".join(x for x in (out_s, err_s) if x)
+        if piece:
+            combined_parts.append(f"[{one_set}] {piece}" if len(steps["deliver"]) > 1 else piece)
+        # Prefer structured destinations[] from cno deliver output before regex fallback.
+        found_url = ""
+        for d in _parse_deliver_destinations(out_s):
+            if isinstance(d.get("url"), str) and d["url"].startswith("https://continuo.fm/"):
+                if not found_url:
+                    found_url = d["url"]
+            if d.get("kind") == "dir" and isinstance(d.get("path"), str) and d["path"].strip():
+                dpath = d["path"].strip()
+                if dpath not in delivered_dirs:
+                    delivered_dirs.append(dpath)
+        if not found_url and wants_continuo:
+            m_url = re.search(r"https://continuo\.fm/[^\s\"'<>]+", piece)
+            if m_url:
+                found_url = m_url.group(0)
+        if found_url and found_url not in delivered_urls:
+            delivered_urls.append(found_url)
+        if r_del.returncode != 0:
+            ok = False
+            failed_set = one_set
+            last_rc = r_del.returncode
             break
     combined = "\n".join(combined_parts).strip()
-    share_slug = (proj.get("deliver_share") or "").strip()
+    share_slug = steps["share"]
     delivery_url = (
         delivered_urls[0]
         if delivered_urls
@@ -2266,8 +2229,8 @@ def deliver_project_ci(
     ts = now_utc()
     if ok:
         del_status = "dry-run" if dry_run else "delivered"
-        fallback_target = ", ".join(delivered_dirs) if delivered_dirs else deliver_only
-        detail = combined[-400:] if combined else f"delivered set '{deliver_set}' ({fallback_target})"
+        fallback_target = ", ".join(delivered_dirs) if delivered_dirs else deliver_to
+        detail = combined[-400:] if combined else f"delivered set '{', '.join(steps['deliver'])}' ({fallback_target})"
     else:
         del_status = "failed"
         detail = combined[-500:] if combined else f"cno deliver --set '{failed_set}' exited {last_rc}"
@@ -2289,9 +2252,8 @@ def deliver_project_ci(
         "slug": slug,
         "run_uid": target_uid,
         "dry_run": dry_run,
-        "deliver_set": deliver_set,
-        "deliver_sets": deliver_sets,
-        "deliver_only": deliver_only,
+        "deliver_sets": steps["deliver"],
+        "deliver_to": deliver_to,
         "delivery_status": del_status,
         "delivery_url": delivery_url,
         "delivery_urls": delivered_urls,
@@ -2486,22 +2448,13 @@ def run_project_ci(
             conn.commit()
             return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
 
-    # Stage span parameters
-    seq = proj["stage_c_sequence"] if eff_stage == "c" and proj["stage_c_sequence"] else proj["sequence"]
-    region = ""
-    from_s: float | None = None
-    to_s: float | None = None
-    if eff_stage == "a":
-        region = proj["stage_a_region"]
-        from_s = proj["stage_a_from_s"]
-        to_s = proj["stage_a_to_s"]
-    elif eff_stage == "b":
-        region = proj["stage_b_region"] or proj["stage_a_region"]
-
     if dry_run:
-        summary = f"dry-run stage {eff_stage} ({STAGE_LABELS[eff_stage]}): seq={seq or '-'} region={region or '-'}"
-        if from_s is not None and to_s is not None:
-            summary += f" [{from_s:.0f}s..{to_s:.0f}s]"
+        summary = f"dry-run stage {eff_stage} ({STAGE_LABELS[eff_stage]}): "
+        try:
+            _, steps = read_origin_steps(conn, proj, croot)
+            summary += " + ".join(mix_steps.span_label(t) for t in mix_steps.targets(steps, eff_stage, slug))
+        except mix_steps.StepsError as exc:
+            summary += f"ERROR: {exc}"
         conn.execute(
             """INSERT INTO ci_runs (
                 uid, project_slug, stage, status, trigger, cno_sha, cno_build,
@@ -2531,7 +2484,7 @@ def run_project_ci(
         with _run_heartbeat(conn, run_uid):
             ended = _execute_project_ci_body(
                 conn, proj, slug, eff_stage, run_uid, ts_start, cdir, croot, cno_sha, cno_build,
-                sep_sha, seq, region, from_s, to_s, skip_mix=skip_mix, deliver=deliver,
+                sep_sha, skip_mix=skip_mix, deliver=deliver,
                 dry_run=dry_run, auto_fix=auto_fix, use_simq=use_simq, cno_bin=cno_bin,
                 share_fn=share_fn, order_fn=order_fn,
             )
@@ -2566,6 +2519,15 @@ def run_project_ci(
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
 
 
+def region_assertion(before: list[tuple[Any, ...]], project: Path) -> list[dict[str, Any]]:
+    """One failed result when PROJECT's regions are not as they were BEFORE; regions are made by a person, never by Mix CI."""
+    changed = mix_steps.region_changes(before, mix_steps.regions(project))
+    return [{
+        "id": "regions_changed", "ok": False, "measured": None, "threshold": "regions as committed", "unit": "",
+        "at_s": None, "detail": f"the mix changed the project's regions: {changed}", "fix": "",
+    }] if changed else []
+
+
 def _execute_project_ci_body(
     conn: sqlite3.Connection,
     proj: dict[str, Any],
@@ -2578,10 +2540,6 @@ def _execute_project_ci_body(
     cno_sha: str,
     cno_build: str,
     sep_sha: str,
-    seq: str,
-    region: str,
-    from_s: float | None,
-    to_s: float | None,
     *,
     skip_mix: bool,
     deliver: bool,
@@ -2617,15 +2575,15 @@ def _execute_project_ci_body(
             raise RunStopped(run_uid)
         return res
 
-    seq_list = parse_csv_names(seq) if eff_stage == "c" else ([seq.strip()] if seq.strip() else [])
-    multi_seq_stage_c = eff_stage == "c" and len(seq_list) > 1
-    if eff_stage == "c" and not multi_seq_stage_c and not region and seq:
-        region = _infer_single_region_stage_c(proj_path, seq)
+    chosen = mix_steps.targets(load_steps(conn, proj, proj_path), eff_stage, slug)
+    if eff_stage == "a":
+        chosen = chosen[:1]   # the other clips are rendered from its mix, not mixed
+    regions_before = mix_steps.regions(proj_path)
 
     stem_key = compute_stem_cache_key(proj_sha, media_sig, sep_sha)
     run_key = compute_run_cache_key(
         project_sha=proj_sha, media_sig=media_sig, separator_sha=sep_sha, cno_sha=cno_sha,
-        stage=eff_stage, sequence=seq, region=region, from_s=from_s, to_s=to_s,
+        stage=eff_stage, targets=chosen,
     )
     stem_cache_dir = croot / "stems" / stem_key
     cache_hit = int(any(p.name not in ("origin", "keep") for p in (stem_cache_dir / slug).glob("*")))
@@ -2644,15 +2602,7 @@ def _execute_project_ci_body(
     run_env["CNO_CACHE_DIR"] = str(stem_cache_dir)
     run_env["BOARD_CI_RUN"] = "1"
 
-    span_args: list[str] = []
-    if seq and not multi_seq_stage_c:
-        span_args += ["--sequence", seq]
-    if region:
-        span_args += ["--region", region]
-    if from_s is not None:
-        span_args += ["--from", str(from_s)]
-    if to_s is not None:
-        span_args += ["--to", str(to_s)]
+    span_args = mix_steps.span_args(chosen[0])
 
     has_media = media_sig not in ("no-media", "empty-media")
     mix_report_path = renders_dir / f"{run_uid}-mix.json"
@@ -2687,19 +2637,19 @@ def _execute_project_ci_body(
     chk_rc = 0
     chk_data: dict[str, Any] = {}
 
-    if multi_seq_stage_c:
-        mix_by_seq: dict[str, Any] = {}
-        chk_by_seq: dict[str, Any] = {}
-        per_seq_metrics: dict[str, Any] = {}
+    if len(chosen) > 1:
+        mix_by_piece: dict[str, Any] = {}
+        chk_by_piece: dict[str, Any] = {}
+        metrics_by_piece: dict[str, Any] = {}
         mix_wall_sum = mix_wait_sum = mix_run_sum = 0.0
         chk_wall_sum = chk_wait_sum = chk_run_sum = 0.0
         mix_rc_agg = 0
-        for s_idx, one_seq in enumerate(seq_list):
-            one_span = ["--sequence", one_seq]
-            seq_mix_err = ""
+        for s_idx, target in enumerate(chosen):
+            piece, one_span = mix_steps.span_label(target), mix_steps.span_args(target)
+            piece_mix_err = ""
             if has_media and not skip_mix:
                 mix_prof_path = renders_dir / f"{run_uid}-prof-mix-{s_idx}.json"
-                mix_cmd = [cno_bin, "mix", str(proj_path), *one_span, *(proj.get("mix_args") or [])]
+                mix_cmd = [cno_bin, "mix", str(proj_path), *one_span]
                 if use_profile_json:
                     mix_cmd += ["--profile-json", str(mix_prof_path)]
                 t_mix = time.monotonic()
@@ -2714,15 +2664,15 @@ def _execute_project_ci_body(
                 total_queue_wait_s += mwait
                 total_run_s += mrun
                 mprof = _read_profile_file(mix_prof_path)
-                mix_by_seq[one_seq] = {
+                mix_by_piece[piece] = {
                     "wall_s": mw, "queue_wait_s": mwait, "run_s": mrun,
                     "rc": r_mix.returncode, **({"cno": mprof} if mprof else {}),
                 }
                 if r_mix.returncode != 0:
                     mix_rc_agg = r_mix.returncode
-                    seq_mix_err = (r_mix.stderr or r_mix.stdout or "cno mix failed").strip()[-600:]
+                    piece_mix_err = (r_mix.stderr or r_mix.stdout or "cno mix failed").strip()[-600:]
                     if not mix_err:
-                        mix_err = f"[{one_seq}] {seq_mix_err}"
+                        mix_err = f"[{piece}] {piece_mix_err}"
                     assertions.append({
                         "id": "cno_mix_error",
                         "ok": False,
@@ -2730,8 +2680,8 @@ def _execute_project_ci_body(
                         "threshold": "exit 0",
                         "unit": "exit",
                         "at_s": None,
-                        "detail": f"[{one_seq}] {seq_mix_err}",
-                        "fix": f"cno mix {proj_path} --sequence {shlex.quote(one_seq)}",
+                        "detail": f"[{piece}] {piece_mix_err}",
+                        "fix": f"cno mix {proj_path} {shlex.join(one_span)}",
                     })
                     failed_count += 1
                     continue
@@ -2754,7 +2704,7 @@ def _execute_project_ci_body(
             total_queue_wait_s += cwait
             total_run_s += crun
             cprof = _read_profile_file(chk_prof_path)
-            chk_by_seq[one_seq] = {
+            chk_by_piece[piece] = {
                 "wall_s": cw, "queue_wait_s": cwait, "run_s": crun,
                 "rc": r_chk.returncode, **({"cno": cprof} if cprof else {}),
             }
@@ -2764,14 +2714,14 @@ def _execute_project_ci_body(
             one_asserts = one_chk.get("assertions") if isinstance(one_chk.get("assertions"), list) else []
             one_metrics = one_chk.get("metrics") if isinstance(one_chk.get("metrics"), dict) else {}
             if one_metrics:
-                per_seq_metrics[one_seq] = one_metrics
+                metrics_by_piece[piece] = one_metrics
                 if not metrics:
                     metrics = dict(one_metrics)
             if one_asserts:
                 for a in one_asserts:
                     a_copy = dict(a)
                     det = str(a_copy.get("detail") or "").strip()
-                    a_copy["detail"] = f"[{one_seq}] {det}" if det else f"[{one_seq}]"
+                    a_copy["detail"] = f"[{piece}] {det}" if det else f"[{piece}]"
                     assertions.append(a_copy)
                 passed_count += int(one_chk.get("passed", sum(1 for a in one_asserts if a.get("ok"))))
                 failed_count += int(one_chk.get("failed", sum(1 for a in one_asserts if not a.get("ok"))))
@@ -2784,28 +2734,28 @@ def _execute_project_ci_body(
                     "threshold": "exit 0",
                     "unit": "exit",
                     "at_s": None,
-                    "detail": f"[{one_seq}] {err_msg}",
+                    "detail": f"[{piece}] {err_msg}",
                     "fix": "",
                 })
                 failed_count += 1
-        if per_seq_metrics:
-            metrics["sequences"] = per_seq_metrics
-        if mix_by_seq:
+        if metrics_by_piece:
+            metrics["pieces"] = metrics_by_piece
+        if mix_by_piece:
             profile_phases["mix"] = {
                 "wall_s": round(mix_wall_sum, 3), "queue_wait_s": round(mix_wait_sum, 3),
-                "run_s": round(mix_run_sum, 3), "rc": mix_rc_agg, "by_sequence": mix_by_seq,
+                "run_s": round(mix_run_sum, 3), "rc": mix_rc_agg, "by_piece": mix_by_piece,
             }
-        if chk_by_seq:
+        if chk_by_piece:
             profile_phases["check"] = {
                 "wall_s": round(chk_wall_sum, 3), "queue_wait_s": round(chk_wait_sum, 3),
-                "run_s": round(chk_run_sum, 3), "rc": chk_rc, "by_sequence": chk_by_seq,
+                "run_s": round(chk_run_sum, 3), "rc": chk_rc, "by_piece": chk_by_piece,
             }
     else:
         # Step 1: Run `cno mix` on isolated clone (preserving git-tracked intent & hand FX)
         if has_media and not skip_mix:
             mix_prof_path = renders_dir / f"{run_uid}-prof-mix.json"
             stems_tmp_dir = (renders_dir / f".stems-{run_uid}") if eff_stage == "a" else None
-            mix_cmd = [cno_bin, "mix", str(proj_path), *span_args, *(proj.get("mix_args") or [])]
+            mix_cmd = [cno_bin, "mix", str(proj_path), *span_args]
             if use_profile_json:
                 mix_cmd += ["--profile-json", str(mix_prof_path)]
             if stems_tmp_dir is not None:
@@ -2935,11 +2885,15 @@ def _execute_project_ci_body(
             })
             failed_count += 1
 
+    moved = region_assertion(regions_before, proj_path)
+    assertions += moved
+    failed_count += len(moved)
+
     status = "pass" if (failed_count == 0 and not mix_err and chk_rc == 0) else "fail"
     ts_end = now_utc()
     if rendered_ok and eff_stage == "a":
         with contextlib.suppress(Exception):
-            primary_key = normalize_mix_key(proj.get("sequence") or "Mix")
+            primary_key = primary_mix_key(proj)
             conn.execute(
                 "UPDATE ci_mix_sentinels SET status = ?, updated_at = ? WHERE project_slug = ? AND mix_key = ?",
                 (status, ts_end, slug, primary_key),
@@ -3044,7 +2998,7 @@ def _execute_project_ci_body(
         status == "pass"
         and eff_stage == "c"
         and proj["stage"] == "c"
-        and bool((proj.get("deliver_set") or "").strip())
+        and bool(proj["steps"]["deliver"])
         and (deliver or bool(proj.get("deliver_auto")))
     )
     if should_deliver:
@@ -4197,7 +4151,7 @@ def _project_match_tokens(proj: dict[str, Any]) -> tuple[list[str], list[str]]:
         if len(stem) >= 5 and stem not in ("remix", "master", "album", "project"):
             exact_raw.append(stem)
             ident_raw.append(stem)
-    deliver_share = str(proj.get("deliver_share") or "").strip().lower()
+    deliver_share = mix_steps.share(proj).lower()
     if len(deliver_share) >= 4 and deliver_share not in ("masters", "album"):
         ident_raw.append(deliver_share)
 
@@ -4553,12 +4507,8 @@ def attach_ci_owners(
 def _estimate_project_run_s(proj: dict[str, Any], run: dict[str, Any] | None) -> tuple[float, float]:
     """Return (measured_or_est_run_s, stage_span_s) for deterministic fastest-reproducer ranking."""
     stage = str(proj.get("stage") or "a").strip().lower()
-    from_s = proj.get("stage_a_from_s")
-    to_s = proj.get("stage_a_to_s")
-    if stage == "a" and isinstance(from_s, (int, float)) and isinstance(to_s, (int, float)) and to_s > from_s:
-        span_s = round(float(to_s) - float(from_s), 2)
-    elif stage == "a":
-        span_s = 30.0
+    if stage == "a":
+        span_s = round(mix_steps.clip_seconds(proj), 2)
     elif stage == "b":
         span_s = 300.0
     else:
@@ -6093,7 +6043,7 @@ def resolve_ops_cloud_slug(
 ) -> str:
     """Resolve the continuo.fm cloud project slug for PROJ (by slug, share slug, or repo URL)."""
     slug = str(proj.get("slug") or "").strip()
-    share_slug = str(proj.get("deliver_share") or "").strip()
+    share_slug = mix_steps.share(proj)
     repo_id = _normalize_repo_id(str(proj.get("repo") or ""))
     if ops_cloud_repos and repo_id and repo_id in ops_cloud_repos:
         return ops_cloud_repos[repo_id]
@@ -6425,7 +6375,7 @@ def plan_parallel_assignments(
     for proj in projects:
         slug = str(proj.get("slug") or "")
         eff_stage = ((stage_by_slug or {}).get(slug) or stage or proj.get("stage") or "a").strip().lower()
-        eff_seq = str(proj.get("stage_c_sequence") or proj.get("sequence") or "") if eff_stage == "c" else str(proj.get("sequence") or "")
+        eff_seq = mix_steps.one_sequence(mix_steps.round_of(proj, eff_stage))
         ppath = (project_paths or {}).get(slug)
         if ppath is None and cache_root is not None:
             ppath = _locate_existing_isolated_project(proj, cache_root)
@@ -6670,16 +6620,8 @@ def _run_project_on_ops(
     slug = str(proj.get("slug") or "")
     eff_cloud_slug = (cloud_slug or slug).strip()
     pfile = str(proj.get("project_file") or "")
-    seq = proj["stage_c_sequence"] if stage == "c" and proj.get("stage_c_sequence") else (proj.get("sequence") or "")
-    if stage == "c" and len(parse_csv_names(seq)) > 1:
-        return None  # several masters: the local path mixes and checks each one
-    region = ""
-    if stage != "c":
-        region = (proj.get("stage_b_region") if stage == "b" else "") or proj.get("stage_a_region") or ""
-
     # Refresh the isolated clone against origin/main so ops-cno-worker never runs a stale commit.
     proj_sha = ""
-    file_filters: list[str] = []
     local_proj: Path | None = None
     if proj.get("repo") or proj.get("local_dir"):
         local_proj, proj_sha, _, _ = prepare_isolated_project(proj, cache_root)
@@ -6705,12 +6647,21 @@ def _run_project_on_ops(
             )
             if r_sha.returncode == 0 and r_sha.stdout.strip():
                 proj_sha = r_sha.stdout.strip()
-    if local_proj is not None:
-        with contextlib.suppress(ValueError):
-            pfile = str(local_proj.relative_to(work_dir))
-        if stage == "c" and seq:
-            region = _infer_single_region_stage_c(local_proj, seq)
-        file_filters = _region_media_files(local_proj, seq, region)
+    if local_proj is None:
+        return None
+    try:
+        steps = mix_steps.read(local_proj, pfile, slug)
+        chosen = mix_steps.targets(steps, stage, slug)
+    except mix_steps.StepsError:
+        return None  # homebase's own run records what is wrong with the file
+    if stage != "a" and len(chosen) > 1:
+        return None  # several pieces: the local path mixes and checks each one
+    target = chosen[0]
+    seq = target["sequence"]
+    regions_before = mix_steps.regions(local_proj)
+    with contextlib.suppress(ValueError):
+        pfile = str(local_proj.relative_to(work_dir))
+    file_filters = _region_media_files(local_proj, seq, target["region"])
 
     eff_caps = (
         node_caps.normalize_node_capabilities(runner_caps, host=runner_id)
@@ -6724,17 +6675,7 @@ def _run_project_on_ops(
     if not cap_ok:
         return None  # runner lacks required plugin/capability: skip R2 media sync and fall back cleanly
 
-    span_parts: list[str] = []
-    if seq:
-        span_parts += ["--sequence", shlex.quote(seq)]
-    if region:
-        span_parts += ["--region", shlex.quote(region)]
-    if stage == "a":
-        if proj.get("stage_a_from_s") is not None:
-            span_parts += ["--from", str(proj["stage_a_from_s"])]
-        if proj.get("stage_a_to_s") is not None:
-            span_parts += ["--to", str(proj["stage_a_to_s"])]
-    span = " ".join(span_parts)
+    span = shlex.join(mix_steps.span_args(target))
     dl_dir = cache_root / "ops-runs" / f"{slug}-{uuid.uuid4().hex[:8]}"
     dl_dir.mkdir(parents=True, exist_ok=True)
     # cloud-script.js runs cno with shell:false and rejects redirects (>); read cno check JSON from streamed stdout.
@@ -6788,6 +6729,10 @@ def _run_project_on_ops(
         mixed_project = next((p for p in (dl_dir / pfile, dl_dir / Path(pfile).name) if p.is_file()), None)
         if stage == "c" and mixed_project is None:
             return None
+        if mixed_project is not None and (moved := region_assertion(regions_before, mixed_project)):
+            checks = chk_data.get("assertions") or []
+            failed = int(chk_data.get("failed", sum(1 for a in checks if not a.get("ok"))))
+            chk_data = {**chk_data, "assertions": checks + moved, "failed": failed + len(moved)}
         # Record the exact cno build/SHA ops-cno-worker actually executed (zero false provenance).
         actual_sha = str(ops_cno_sha or "").strip()
         actual_build = str(ops_cno_build or "").strip()
@@ -6829,6 +6774,7 @@ def _run_project_on_ops(
         )
         return {
             "chk_data": chk_data,
+            "steps": steps,
             "wav_path": str(dl_wav) if dl_wav.is_file() else "",
             "mixed_project_path": str(mixed_project) if mixed_project else "",
             "stem_lead_path": str(dl_lead) if dl_lead else "",
@@ -6934,6 +6880,8 @@ def _record_external_ci_result(
         conn.commit()
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (ext["uid"],)).fetchone())
 
+    if ext.get("steps"):
+        save_steps(conn, proj, ext["steps"])
     # Raw cno check --mix --json payload from ops-cno-worker
     chk_data = ext.get("chk_data") or {}
     assertions = chk_data.get("assertions") if isinstance(chk_data.get("assertions"), list) else []
@@ -7180,7 +7128,7 @@ def run_ci_parallel(
                             runner_host=rid, ext=ext, cache_root=croot, auto_fix=auto_fix, order_fn=order_fn,
                         )
                         if eff_stage == "c" and rec.get("status") == "pass" and (deliver or proj.get("deliver_auto")) \
-                                and (proj.get("deliver_set") or "").strip():
+                                and mix_steps.deliver_sets(proj):
                             rec = _deliver_ops_mix(cw, proj, rec, ext, cache_root=croot, use_simq=use_simq, cno_bin=cno_bin)
                         return rec
             elif rkind == "peer" and not dry_run and eff_stage != "c":
@@ -7384,11 +7332,11 @@ def build_ci_state(
 
         # Attach per-mix sentinels (with inline audio + optional computed solo stem & accompaniment residual).
         raw_sents = sentinels_by_slug.get(p["slug"]) or []
-        primary_mix_key = normalize_mix_key(p.get("sequence") or "Mix")
+        first_clip, primary_key = mix_steps.main_clip(p), primary_mix_key(p)
         encoded_sents: list[dict[str, Any]] = []
         for idx, s in enumerate(raw_sents):
             mk = str(s.get("mix_key") or "default")
-            is_primary = bool(mk == primary_mix_key or (idx == 0 and len(raw_sents) == 1))
+            is_primary = bool(mk == primary_key or (idx == 0 and len(raw_sents) == 1))
             s_uid = str(s.get("run_uid") or "")
             s_run = runs_by_uid.get(s_uid) if s_uid else None
             rendered_at = str(s.get("rendered_at") or (s_run or {}).get("finished_at") or s.get("updated_at") or "")
@@ -7445,16 +7393,15 @@ def build_ci_state(
                 "baseline_audio_cno_build": p["baseline_audio_cno_build"] if is_primary else "",
             })
         if not encoded_sents and p.get("status") != "pending-remote":
-            seq_lbl = str(p.get("sequence") or "Mix")
-            reg_lbl = str(p.get("stage_a_region") or p.get("stage_b_region") or "")
+            seq_lbl = first_clip["sequence"] or "Mix"
             encoded_sents.append({
                 "project_slug": p["slug"],
-                "mix_key": primary_mix_key,
+                "mix_key": primary_key,
                 "mix_name": seq_lbl,
                 "sequence_name": seq_lbl,
-                "excerpt_title": reg_lbl,
-                "from_s": p.get("stage_a_from_s"),
-                "to_s": p.get("stage_a_to_s"),
+                "excerpt_title": first_clip["region"],
+                "from_s": first_clip["from_s"],
+                "to_s": first_clip["to_s"],
                 "run_uid": primary_uid,
                 "cno_sha": str(p.get("last_cno_sha") or ""),
                 "cno_build": p["audio_cno_build"],
@@ -7561,206 +7508,6 @@ def normalize_mix_key(raw: str) -> str:
     return s or "default"
 
 
-def _pick_sentinel_region(regions: list[dict[str, Any]], preferred: str = "") -> tuple[str, float | None, float | None]:
-    if preferred:
-        pref_low = preferred.strip().lower()
-        for r in regions:
-            if str(r.get("name") or "").strip().lower() == pref_low:
-                start = float(r.get("start") or 0.0)
-                finish = float(r.get("finish") or 0.0)
-                dur = max(0.0, finish - start)
-                if dur >= 60.0:
-                    return str(r["name"]), 30.0, 60.0
-                if dur > 0.0:
-                    return str(r["name"]), 0.0, round(min(30.0, dur), 1)
-                return str(r["name"]), 30.0, 60.0
-    if not regions:
-        return "", None, None
-    # Prefer non-archival, starred regions, then regions >= 30s, else first region.
-    def _score(r: dict[str, Any]) -> tuple[int, int, int, float]:
-        name = str(r.get("name") or "").strip()
-        dur = max(0.0, float(r.get("finish") or 0.0) - float(r.get("start") or 0.0))
-        is_archival = 1 if re.search(r"\b(?:archival|full|raw|speech|spoken|applause)\b", name, re.I) else 0
-        is_starred = 0 if "*" in name else 1
-        short = 0 if dur >= 30.0 else 1
-        return (is_archival, is_starred, short, float(r.get("ord") or 0))
-    chosen = min(regions, key=_score)
-    dur = max(0.0, float(chosen.get("finish") or 0.0) - float(chosen.get("start") or 0.0))
-    if dur >= 60.0:
-        return str(chosen["name"]), 30.0, 60.0
-    if dur > 0.0:
-        return str(chosen["name"]), 0.0, round(min(30.0, dur), 1)
-    return str(chosen["name"]), 30.0, 60.0
-
-
-_SCRATCH_MIX_RE = re.compile(
-    r"(?:\bcno[\s_-]*mix\b|\b(?:test|scratch|tmp|temp|draft|backup|old|copy|candidate|before|after)\b|\blufs\b)",
-    re.IGNORECASE,
-)
-
-
-def _sibling_project_sequences(conn: sqlite3.Connection, proj: dict[str, Any]) -> set[str]:
-    """Return primary sequence names owned by other active CI projects sharing the same repo/file."""
-    slug = str(proj.get("slug") or "").strip().lower()
-    repo = str(proj.get("repo") or "").strip().lower()
-    pfile = str(proj.get("project_file") or "").strip().lower()
-    own_seq = str(proj.get("sequence") or "").strip().lower()
-    if not repo and not pfile:
-        return set()
-    out: set[str] = set()
-    for other in list_projects(conn):
-        if other.get("status") != "active":
-            continue
-        if str(other.get("slug") or "").strip().lower() == slug:
-            continue
-        o_repo = str(other.get("repo") or "").strip().lower()
-        o_file = str(other.get("project_file") or "").strip().lower()
-        if (repo and o_repo == repo) and (not pfile or not o_file or o_file == pfile):
-            o_seq = str(other.get("sequence") or "").strip().lower()
-            if o_seq and o_seq != own_seq:
-                out.add(o_seq)
-    return out
-
-
-def discover_project_mixes(
-    proj_path: Path | None,
-    proj: dict[str, Any],
-    *,
-    sibling_sequences: set[str] | None = None,
-) -> list[dict[str, Any]]:
-    """Return every distinct real mix sequence (`sequence.kind = 'mix'`) in a .cno/.arc project
-    with a deterministic sentinel region and 30s span (excluding sibling-owned sequences,
-    scratch/candidate/loudness-variant duplicates, and unreferenced subset copies; falling back
-    to the configured primary sequence when a project has no `kind = 'mix'` rows)."""
-    cfg_seq = str(proj.get("sequence") or "").strip()
-    cfg_reg = str(proj.get("stage_a_region") or proj.get("stage_b_region") or "").strip()
-    cfg_from = proj.get("stage_a_from_s")
-    cfg_to = proj.get("stage_a_to_s")
-    sib_low = {s.strip().lower() for s in (sibling_sequences or set()) if s and s.strip()}
-
-    mixes: list[dict[str, Any]] = []
-    if proj_path is not None and proj_path.is_file():
-        try:
-            c = sqlite3.connect(f"file:{proj_path}?mode=ro", uri=True)
-            c.row_factory = sqlite3.Row
-            tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if "sequence" in tables:
-                cols = {r[1] for r in c.execute("PRAGMA table_info(sequence)").fetchall()}
-                if "kind" in cols:
-                    rows = c.execute(
-                        "SELECT id, name, ord FROM sequence WHERE kind = 'mix' ORDER BY ord ASC, name ASC"
-                    ).fetchall()
-                    # Map each mix sequence name (lowercased) -> set of region names explicitly referenced by master sequences.
-                    master_refs: dict[str, set[str]] = {}
-                    if "item" in tables and "track" in tables:
-                        item_cols = {r[1] for r in c.execute("PRAGMA table_info(item)").fetchall()}
-                        if {"ref_sequence", "ref_region"} <= item_cols:
-                            for mr in c.execute(
-                                """SELECT i.ref_sequence, i.ref_region
-                                   FROM item i
-                                   JOIN track t ON i.track_id = t.id
-                                   JOIN sequence s ON t.sequence_id = s.id
-                                   WHERE s.kind = 'master' AND i.ref_sequence IS NOT NULL AND i.ref_sequence != ''"""
-                            ).fetchall():
-                                rseq = str(mr["ref_sequence"] or "").strip().lower()
-                                rreg = str(mr["ref_region"] or "").strip()
-                                if rseq:
-                                    master_refs.setdefault(rseq, set())
-                                    if rreg:
-                                        master_refs[rseq].add(rreg)
-
-                    # First pass: load regions for each mix sequence so we know the primary's region set.
-                    seq_records: list[tuple[sqlite3.Row, str, bool, list[dict[str, Any]]]] = []
-                    primary_reg_names: set[str] = set()
-                    for r in rows:
-                        seq_name = str(r["name"] or "").strip()
-                        if not seq_name:
-                            continue
-                        regs: list[dict[str, Any]] = []
-                        if "region" in tables:
-                            regs = [
-                                dict(rr)
-                                for rr in c.execute(
-                                    "SELECT name, start, finish, ord FROM region WHERE sequence_id = ? ORDER BY ord ASC, start ASC",
-                                    (r["id"],),
-                                ).fetchall()
-                            ]
-                        is_primary = bool(cfg_seq and seq_name.lower() == cfg_seq.lower())
-                        if is_primary:
-                            primary_reg_names = {str(rr.get("name") or "").strip() for rr in regs if str(rr.get("name") or "").strip()}
-                        seq_records.append((r, seq_name, is_primary, regs))
-
-                    for r, seq_name, is_primary, regs in seq_records:
-                        seq_low = seq_name.lower()
-                        if not is_primary:
-                            if not regs:
-                                continue
-                            if seq_low in sib_low:
-                                continue
-                            if _SCRATCH_MIX_RE.search(seq_name):
-                                continue
-                            reg_name_set = {str(rr.get("name") or "").strip() for rr in regs if str(rr.get("name") or "").strip()}
-                            ref_regs = master_refs.get(seq_low, set())
-                            # Skip secondary sequences whose regions are a strict/full subset of the primary mix,
-                            # unless a master sequence explicitly routes distinct regions through a full multi-region mix
-                            # (e.g., Duet + Piano routing a duet song in MASTER) rather than a single-take scratch copy.
-                            if primary_reg_names and reg_name_set and reg_name_set <= primary_reg_names:
-                                if not ref_regs or (len(reg_name_set) <= 1 and len(primary_reg_names) > 1):
-                                    continue
-
-                        if is_primary and cfg_reg:
-                            reg_name = cfg_reg
-                            from_s = float(cfg_from) if cfg_from is not None else 30.0
-                            to_s = float(cfg_to) if cfg_to is not None else 60.0
-                        else:
-                            cand_regs = regs
-                            if not is_primary:
-                                ref_regs = master_refs.get(seq_low, set())
-                                if ref_regs:
-                                    matched = [rr for rr in regs if str(rr.get("name") or "").strip() in ref_regs]
-                                    if matched:
-                                        cand_regs = matched
-                            reg_name, from_s, to_s = _pick_sentinel_region(cand_regs, preferred=cfg_reg if is_primary else "")
-                        mixes.append({
-                            "mix_key": normalize_mix_key(seq_name),
-                            "mix_name": seq_name,
-                            "sequence": seq_name,
-                            "region": reg_name,
-                            "from_s": from_s,
-                            "to_s": to_s,
-                            "is_primary": is_primary,
-                            "ord": int(r["ord"] or 0),
-                        })
-            c.close()
-        except sqlite3.Error:
-            mixes = []
-
-    if not mixes:
-        fallback_name = cfg_seq or "Mix"
-        mixes.append({
-            "mix_key": normalize_mix_key(fallback_name),
-            "mix_name": fallback_name,
-            "sequence": cfg_seq,
-            "region": cfg_reg,
-            "from_s": float(cfg_from) if cfg_from is not None else 30.0,
-            "to_s": float(cfg_to) if cfg_to is not None else 60.0,
-            "is_primary": True,
-            "ord": 0,
-        })
-
-    # Deduplicate by mix_key and put the configured primary mix first.
-    seen: set[str] = set()
-    unique: list[dict[str, Any]] = []
-    mixes.sort(key=lambda m: (0 if m["is_primary"] else 1, m["ord"], m["mix_name"].lower()))
-    for idx, m in enumerate(mixes):
-        if m["mix_key"] in seen:
-            continue
-        seen.add(m["mix_key"])
-        m["sort_order"] = idx
-        unique.append(m)
-    return unique
-
-
 def _stage_dumped_stems(stems_dir: Path, out_dir: Path, prefix: str) -> tuple[str, str]:
     """Copy computed `lead.wav` and accompaniment residual (`residual.wav` or `accomp.wav`)
     from `cno mix --dump-stems` into `out_dir` with stable sentinel filenames."""
@@ -7835,14 +7582,13 @@ def _dump_stems_dry_run(
     run_env: dict[str, str] | None = None,
     use_simq: bool = False,
     ram_gb: float | None = None,
-    mix_args: list[str] | None = None,
 ) -> tuple[str, str]:
     """Extract computed lead + accompaniment residual stems for a sentinel span without mutating
     the `.cno` document (`cno mix --dry-run --dump-stems`)."""
     stems_tmp = out_dir / f".stems-{prefix}-{uuid.uuid4().hex[:6]}"
     try:
         r = _run_cmd(
-            [cno_bin, "mix", str(proj_path), *span_args, *(mix_args or []), "--dry-run", "--dump-stems", str(stems_tmp)],
+            [cno_bin, "mix", str(proj_path), *span_args, "--dry-run", "--dump-stems", str(stems_tmp)],
             env=run_env,
             timeout=600,
             use_simq=use_simq,
@@ -7871,9 +7617,6 @@ def list_mix_sentinels(conn: sqlite3.Connection, project_slug: str = "", *, incl
             f"SELECT * FROM ci_mix_sentinels {where} ORDER BY project_slug ASC, sort_order ASC, mix_key ASC"
         ).fetchall()
     return [dict(r) for r in rows]
-
-
-discover_mix_sentinels = discover_project_mixes
 
 
 def approved_sentinel_dir(project_slug: str, cache_root: Path | None = None) -> Path:
@@ -7944,7 +7687,7 @@ def set_sentinel_approval(
             with contextlib.suppress(OSError):
                 Path(old_copy).unlink()
     proj = get_project(conn, project_slug)
-    if proj and normalize_mix_key(proj.get("sequence") or "Mix") == mk:
+    if proj and primary_mix_key(proj) == mk:
         if approved:
             conn.execute(
                 "UPDATE ci_projects SET approved_run_uid = COALESCE(NULLIF(?, ''), last_run_uid), approved_stage = stage, approved_cno_sha = last_cno_sha, approved_at = ?, updated_at = ? WHERE slug = ?",
@@ -7986,7 +7729,7 @@ def promote_if_sentinels_approved(conn: sqlite3.Connection, project_slug: str) -
         return ""
     if proj.get("last_status") != "pass" and proj.get("stage") != "a":
         return ""
-    if not project_sentinels_all_approved(conn, project_slug):
+    if not project_sentinels_all_approved(conn, project_slug) or not mix_steps.has_round(proj, "c"):
         return ""
     ts = now_utc()
     conn.execute("UPDATE ci_projects SET stage = 'c', updated_at = ? WHERE slug = ?", (ts, project_slug))
@@ -8052,7 +7795,7 @@ def carry_sentinel_approval(
            updated_at = ? WHERE project_slug = ? AND mix_key = ?""",
         (new_sha, delta, f"re-approval needed: audio changed {delta:.2f} dB vs approved ({cmp_res.get('reason') or 'level/spectrum'})", ts, project_slug, mix_key))
     proj = get_project(conn, project_slug)
-    if proj and normalize_mix_key(proj.get("sequence") or "Mix") == mix_key:
+    if proj and primary_mix_key(proj) == mix_key:
         conn.execute("UPDATE ci_projects SET approved_at = '', updated_at = ? WHERE slug = ?", (ts, project_slug))
     conn.commit()
     return {"action": "invalidated", "delta_db": delta, "approved": False, "compare": cmp_res}
@@ -8078,14 +7821,12 @@ def record_and_render_mix_sentinels(
     dump_stems: bool = True,
     force_render: bool = False,
 ) -> list[dict[str, Any]]:
-    """Record the primary mix sentinel and render 30s sentinels + computed stems for every
-    mix in a project (`#6450`, `#6620`, `#6834`)."""
+    """Record the clip Mix CI mixed, and render the other clips of the project's file with their stems."""
     ensure_ci_schema(conn)
     if conn.in_transaction:
         conn.commit()
     slug = proj["slug"]
-    sib_seqs = _sibling_project_sequences(conn, proj)
-    mixes = discover_project_mixes(proj_path, proj, sibling_sequences=sib_seqs)
+    mixes = clip_mixes(proj)
     existing_by_key = {s["mix_key"]: s for s in list_mix_sentinels(conn, slug)}
     ts = now_utc()
     out_dir = renders_dir or (default_cache_root() / "renders")
@@ -8107,15 +7848,7 @@ def record_and_render_mix_sentinels(
         residual_path = ""
         mix_status = status
         rendered_at = ""
-        span: list[str] = []
-        if m["sequence"]:
-            span += ["--sequence", m["sequence"]]
-        if m["region"]:
-            span += ["--region", m["region"]]
-        if m["from_s"] is not None:
-            span += ["--from", str(m["from_s"])]
-        if m["to_s"] is not None:
-            span += ["--to", str(m["to_s"])]
+        span = mix_steps.span_args(m)
         prefix = f"{run_uid or slug}-{mix_key}"
 
         if m["is_primary"]:
@@ -8134,7 +7867,7 @@ def record_and_render_mix_sentinels(
                     conn.commit()
                 lp, rp = _dump_stems_dry_run(
                     proj_path, span, out_dir, run_uid or prefix,
-                    cno_bin=cno_bin, run_env=run_env, use_simq=use_simq, mix_args=proj.get("mix_args"),
+                    cno_bin=cno_bin, run_env=run_env, use_simq=use_simq,
                     ram_gb=measured_ram_gb(conn, slug, "a", "mix"),
                 )
                 if lp:
@@ -8229,9 +7962,9 @@ def record_and_render_mix_sentinels(
             "status": mix_status,
         })
 
-    # Tombstone stale mix keys removed/filtered from the project document so cross-host sync
+    # Tombstone stale mix keys that the file no longer names, so cross-host sync
     # propagates the removal cleanly instead of resurrecting deleted rows from a peer DB.
-    if proj_path is not None and proj_path.is_file() and mixes:
+    if mixes:
         valid_keys = {m["mix_key"] for m in mixes}
         pruned = False
         for old_k in set(existing_by_key) - valid_keys:
@@ -8260,8 +7993,7 @@ def sync_all_mix_sentinels(
     cache_root: Path | None = None,
     cno_bin: str = "cno",
 ) -> dict[str, Any]:
-    """Discover and backfill `ci_mix_sentinels` (plus computed solo/residual stems) across
-    all active Mix CI projects (`#6620`, `#6834`)."""
+    """Backfill `ci_mix_sentinels`, with their solo and residual stems, for every active Mix CI project."""
     ensure_ci_schema(conn)
     croot = cache_root or default_cache_root()
     renders_dir = croot / "renders"
@@ -8280,6 +8012,9 @@ def sync_all_mix_sentinels(
     for proj in projects:
         slug = proj["slug"]
         proj_path = _locate_project_file(proj, croot)
+        if proj_path is not None and not proj["steps"]:
+            with contextlib.suppress(mix_steps.StepsError):
+                load_steps(conn, proj, proj_path)
         # Resolve existing primary WAV if available from latest or baseline run.
         primary_wav: Path | None = None
         run_uid = str(proj.get("last_run_uid") or "")
@@ -8295,18 +8030,8 @@ def sync_all_mix_sentinels(
                     break
         # If primary WAV is missing and render_missing=True and project file exists locally, render primary too.
         if primary_wav is None and render_missing and proj_path is not None and proj_path.is_file():
-            mixes_preview = discover_project_mixes(proj_path, proj, sibling_sequences=_sibling_project_sequences(conn, proj))
-            if mixes_preview:
-                pm = mixes_preview[0]
-                span: list[str] = []
-                if pm["sequence"]:
-                    span += ["--sequence", pm["sequence"]]
-                if pm["region"]:
-                    span += ["--region", pm["region"]]
-                if pm["from_s"] is not None:
-                    span += ["--from", str(pm["from_s"])]
-                if pm["to_s"] is not None:
-                    span += ["--to", str(pm["to_s"])]
+            if mix_steps.round_of(proj, "a"):
+                span = mix_steps.span_args(mix_steps.main_clip(proj))
                 p_uid = run_uid or f"ci-{slug}-a-sync"
                 target = renders_dir / f"{p_uid}.wav"
                 if conn.in_transaction:

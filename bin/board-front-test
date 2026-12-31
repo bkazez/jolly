@@ -169,7 +169,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ci_wav = b"RIFF" + (4096).to_bytes(4, "little") + b"WAVEfmt " + bytes((i * 19) % 256 for i in range(4088))
         (ci_cache / "renders" / "ci-demo-guitar-a-front1.wav").write_bytes(ci_wav)
         ci_seed_f = Path(tmp) / "ci_seed.json"
-        ci_seed_f.write_text(json.dumps([{"slug": "demo-guitar", "name": "Demo Guitar", "repo": "demo/guitar", "project_file": "Guitar.cno", "local_dir": "~/Projects/demo-guitar", "status": "active", "stage": "a", "sequence": "Main", "stage_a_region": "Track 1", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0, "stage_b_region": "Track 1", "stage_c_sequence": "Master", "subsystems": ["mix"], "mix_args": []}]))
+        ci_seed_f.write_text(json.dumps([{"slug": "demo-guitar", "name": "Demo Guitar", "repo": "demo/guitar", "project_file": "Guitar.cno", "local_dir": "~/Projects/demo-guitar", "status": "active", "stage": "a", "subsystems": ["mix"]}]))
         env["BOARD_CI_SEED_FILE"] = str(ci_seed_f)
         board("ci", "seed")
         import sqlite3 as _sq_f

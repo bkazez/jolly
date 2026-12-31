@@ -41,7 +41,9 @@ from pathlib import Path
 BOARD = Path(__file__).resolve().parent / "board"
 sys.path.append(str(BOARD.parent.parent / "lib"))
 sys.path.append(str(BOARD.parent.parent / "test"))
+from mix_steps_fixture import CLIP, steps_json, write_project
 from queue_job import end_with_me, queue_job
+import mix_steps
 
 end_with_me()
 
@@ -2844,9 +2846,8 @@ def test_scripts(stmp):
         _tmp_seed_file = Path(_seed_td) / "ci-seed-check.json"
         _tmp_seed_file.write_text(json.dumps([
             {"slug": "demo-recital", "name": "Demo Recital", "repo": "demo/recital", "project_file": "Demo.cno",
-             "local_dir": "~/Projects/demo-recital", "status": "active", "stage": "a", "sequence": "Main",
-             "stage_a_region": "Track 1", "stage_a_from_s": 10.0, "stage_a_to_s": 40.0,
-             "stage_b_region": "Track 1", "stage_c_sequence": "Master", "subsystems": ["mix"], "mix_args": []},
+             "local_dir": "~/Projects/demo-recital", "status": "active", "stage": "a",
+             "subsystems": ["mix"]},
         ]))
         _prev_sf = os.environ.get("BOARD_CI_SEED_FILE")
         os.environ["BOARD_CI_SEED_FILE"] = str(_tmp_seed_file)
@@ -3023,6 +3024,8 @@ def test_scripts(stmp):
     _ops_proj_dir.mkdir(parents=True, exist_ok=True)
     _ops_eq_cno = _make_cno_db(_ops_proj_dir / "mix.cno", [("track", "t1", "VST3: EQuilibrium", 0)])
     _ops_plain_cno = _make_cno_db(_ops_proj_dir / "plain.cno", [("track", "t1", "cno: eq", 0)])
+    for _p in (_ops_eq_cno, _ops_plain_cno):
+        write_project(_p, eq_ops_test={"clip": [CLIP]})
     _old_path = os.environ.get("PATH", "")
     try:
         # Pre-flight capability skip: ops lacks VST3: EQuilibrium -> returns None WITHOUT invoking audio-route
@@ -4172,12 +4175,12 @@ def test_overflow(atmp):
             ci_db = ci_tmp / "ci_board.db"
             ci_seed_path = ci_tmp / "ci-projects.json"
             ci_seed_catalog = [
-                {"slug": "demo-album", "name": "Demo Album", "repo": "demo/music-album", "project_file": "Album.cno", "local_dir": "~/Projects/demo-album", "status": "active", "stage": "a", "sequence": "voc", "stage_a_region": "Song 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Song 1", "stage_c_sequence": "Master", "deliver_set": "Master", "deliver_share": "demo-album", "subsystems": ["mix", "sep", "hall", "prep", "eq", "mono"], "mix_args": []},
-                {"slug": "demo-guitar", "name": "Demo Guitar", "repo": "demo/music-guitar", "project_file": "Guitar.cno", "local_dir": "~/Projects/demo-guitar", "status": "active", "stage": "a", "sequence": "Voice + guitar", "stage_a_region": "Piece 2", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Piece 2", "stage_c_sequence": "Album", "deliver_set": "album", "deliver_share": "demo-guitar", "subsystems": ["mix", "sep", "hall", "prep", "ride", "mono"], "mix_args": []},
-                {"slug": "solaris", "name": "Solaris", "repo": "demo/music-solaris", "project_file": "Solaris Session.cno", "local_dir": "~/Projects/solaris", "status": "active", "stage": "a", "sequence": "Voice + Piano", "stage_a_region": "Track 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Track 1", "stage_c_sequence": "Master", "deliver_set": "Master", "deliver_share": "solaris", "subsystems": ["mix", "sep", "hall", "prep", "eq", "mono"], "mix_args": []},
-                {"slug": "demo-recital", "name": "Demo Recital", "repo": "demo/music-recital", "project_file": "Recital.cno", "local_dir": "~/Projects/demo-recital", "status": "active", "stage": "a", "sequence": "Main", "stage_a_region": "Track 18", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Track 18", "stage_c_sequence": "Master", "subsystems": ["mix", "sep", "hall", "prep", "eq", "mono"], "mix_args": []},
-                {"slug": "silenzio", "name": "Silenzio", "repo": "demo/music-concert-finale", "project_file": "Concert Finale.cno", "local_dir": "~/Projects/concert-finale", "status": "active", "stage": "a", "sequence": "Main", "stage_a_region": "Track 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Track 1", "stage_c_sequence": "Master", "subsystems": ["mix", "sep", "hall", "prep", "eq", "mono"], "mix_args": []},
-                {"slug": "demo-paused", "name": "Demo Paused", "repo": "demo/music-paused", "project_file": "Paused.cno", "local_dir": "~/Projects/demo-paused", "status": "paused", "stage": "a", "sequence": "Main", "stage_a_region": "Track 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Track 1", "stage_c_sequence": "Master", "subsystems": ["mix", "hall", "tune"], "mix_args": []},
+                {"slug": "demo-album", "name": "Demo Album", "repo": "demo/music-album", "project_file": "Album.cno", "local_dir": "~/Projects/demo-album", "status": "active", "stage": "a", "subsystems": ["mix", "sep", "hall", "prep", "eq", "mono"]},
+                {"slug": "demo-guitar", "name": "Demo Guitar", "repo": "demo/music-guitar", "project_file": "Guitar.cno", "local_dir": "~/Projects/demo-guitar", "status": "active", "stage": "a", "subsystems": ["mix", "sep", "hall", "prep", "ride", "mono"]},
+                {"slug": "solaris", "name": "Solaris", "repo": "demo/music-solaris", "project_file": "Solaris Session.cno", "local_dir": "~/Projects/solaris", "status": "active", "stage": "a", "subsystems": ["mix", "sep", "hall", "prep", "eq", "mono"]},
+                {"slug": "demo-recital", "name": "Demo Recital", "repo": "demo/music-recital", "project_file": "Recital.cno", "local_dir": "~/Projects/demo-recital", "status": "active", "stage": "a", "subsystems": ["mix", "sep", "hall", "prep", "eq", "mono"]},
+                {"slug": "silenzio", "name": "Silenzio", "repo": "demo/music-concert-finale", "project_file": "Concert Finale.cno", "local_dir": "~/Projects/concert-finale", "status": "active", "stage": "a", "subsystems": ["mix", "sep", "hall", "prep", "eq", "mono"]},
+                {"slug": "demo-paused", "name": "Demo Paused", "repo": "demo/music-paused", "project_file": "Paused.cno", "local_dir": "~/Projects/demo-paused", "status": "paused", "stage": "a", "subsystems": ["mix", "hall", "tune"]},
             ]
             ci_seed_path.write_text(json.dumps(ci_seed_catalog))
             ci_env = {**env, "BOARD_DB": str(ci_db), "BOARD_CI_CACHE_DIR": str(ci_tmp / "cache"), "BOARD_CI_SEED_FILE": str(ci_seed_path)}
@@ -4232,9 +4235,9 @@ def test_overflow(atmp):
                   json.dumps({"docs": subs_docs, "tune": subs_tune, "ver": subs_ver}))
 
             # 3. Cache key determinism
-            ck1 = mci.compute_run_cache_key(project_sha="abc", media_sig="m1", separator_sha="s1", cno_sha="c1", stage="a", sequence="seq", region="reg", from_s=30.0, to_s=60.0)
-            ck2 = mci.compute_run_cache_key(project_sha="abc", media_sig="m1", separator_sha="s1", cno_sha="c1", stage="a", sequence="seq", region="reg", from_s=30.0, to_s=60.0)
-            ck3 = mci.compute_run_cache_key(project_sha="abc", media_sig="m1", separator_sha="s1", cno_sha="c2", stage="a", sequence="seq", region="reg", from_s=30.0, to_s=60.0)
+            ck1 = mci.compute_run_cache_key(project_sha="abc", media_sig="m1", separator_sha="s1", cno_sha="c1", stage="a", targets=[{"sequence": "seq"}])
+            ck2 = mci.compute_run_cache_key(project_sha="abc", media_sig="m1", separator_sha="s1", cno_sha="c1", stage="a", targets=[{"sequence": "seq"}])
+            ck3 = mci.compute_run_cache_key(project_sha="abc", media_sig="m1", separator_sha="s1", cno_sha="c2", stage="a", targets=[{"sequence": "seq"}])
             sk1 = mci.compute_stem_cache_key("abc", "m1", "s1")
             sk2 = mci.compute_stem_cache_key("abc", "m1", "s2")
             check("Mix CI run and stem cache keys are deterministic and invalidate on SHA changes",
@@ -4244,7 +4247,18 @@ def test_overflow(atmp):
             fake_proj = ci_tmp / "proj_demo_guitar"
             (fake_proj / "Media").mkdir(parents=True)
             (fake_proj / "Media" / "voc.wav").write_bytes(b"RIFF0000WAVE")
-            (fake_proj / "test.cno").write_text('{"name":"test"}\n')
+            fake_steps = {
+                **{slug: {"clip": [CLIP], "song": [("Main", "T1")], "full": [("Main",)], "deliver": ["masters"], "deliver_to": ["continuo"]}
+                   for slug in ("synth_ci", "synth_pending", "auto_prom")},
+                "mm_album": {"clip": [("Voice + Piano", "T1", 0.0, 30.0)], "full": [("MASTER",), ("Piano",)],
+                             "deliver": ["masters", "piano"], "deliver_to": ["continuo"]},
+                "vid_ci": {"clip": [("Encore", "Silenzio", 0.0, 30.0)], "full": [("Encore",)],
+                           "deliver": ["silenzio-youtube", "silenzio-instagram"], "deliver_to": ["continuo"]},
+            }
+            fake_sets = {"masters": [("continuo", "synth-share"), ("dir", "")], "piano": [("continuo", "tours-songs")],
+                         "Sea Slumber": [("continuo", "vlieland-1")], "Where Corals Lie": [("continuo", "vlieland-1")],
+                         "silenzio-youtube": [("continuo", "silenzio")], "silenzio-instagram": [("continuo", "silenzio")]}
+            write_project(fake_proj / "test.cno", fake_sets, **fake_steps)
             fake_cno_bin = ci_tmp / "fake-cno"
             mode_file = ci_tmp / "cno_mode.txt"
             fake_cno_bin.write_text(textwrap.dedent(f"""\
@@ -4314,9 +4328,7 @@ def test_overflow(atmp):
                 mci.register_project(cc, {
                     "slug": "synth-ci", "name": "Synth CI", "repo": "",
                     "project_file": "test.cno", "local_dir": str(fake_proj),
-                    "status": "active", "stage": "a", "sequence": "Main",
-                    "stage_a_region": "T1", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
-                    "deliver_set": "masters", "deliver_share": "synth-share",
+                    "status": "active", "stage": "a",
                     "deliver_auto": True,
                     "subsystems": ["mix", "sep"],
                 })
@@ -4325,11 +4337,7 @@ def test_overflow(atmp):
                 check("register_project partial update preserves omitted fields and updates explicit ones",
                       patched["project_file"] == "renamed.cno"
                       and patched["name"] == "Synth CI"
-                      and patched["sequence"] == "Main"
-                      and patched["stage_a_region"] == "T1"
-                      and patched["stage_a_from_s"] == 0.0
-                      and patched["stage_a_to_s"] == 30.0
-                      and patched["deliver_set"] == "masters"
+                      and patched["stage"] == "a"
                       and patched["deliver_auto"] is True
                       and patched["subsystems"] == ["mix", "sep"],
                       json.dumps(patched))
@@ -4368,8 +4376,7 @@ def test_overflow(atmp):
                 mci.register_project(cc, {
                     "slug": "synth-pending", "name": "Synth Pending", "repo": "demo/synth-pending",
                     "project_file": "test.cno", "local_dir": str(fake_proj),
-                    "status": "pending-remote", "stage": "a", "sequence": "Main",
-                    "stage_a_region": "T1", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
+                    "status": "pending-remote", "stage": "a",
                     "subsystems": ["mix"],
                 })
                 r_pend = mci.run_project_ci(
@@ -4395,8 +4402,7 @@ def test_overflow(atmp):
                     mci.register_project(cr, {
                         "slug": "auto-prom", "name": "Auto Prom", "repo": str(bare_remote),
                         "project_file": "test.cno", "local_dir": str(fake_proj),
-                        "status": "pending-remote", "stage": "a", "sequence": "Main",
-                        "stage_a_region": "T1", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
+                        "status": "pending-remote", "stage": "a",
                         "subsystems": ["mix"],
                     })
                     # Missing remote stays pending-remote and tick runs nothing
@@ -4424,8 +4430,8 @@ def test_overflow(atmp):
                     subprocess.run(["git", "-C", str(src_work), "init", "-q", "-b", "main"], check=True)
                     subprocess.run(["git", "-C", str(src_work), "config", "user.email", "test@local"], check=True)
                     subprocess.run(["git", "-C", str(src_work), "config", "user.name", "Test"], check=True)
-                    (src_work / "test.cno").write_text('{"name":"auto-prom"}\n')
-                    subprocess.run(["git", "-C", str(src_work), "add", "test.cno"], check=True)
+                    write_project(src_work / "test.cno", auto_prom={"clip": [CLIP]})
+                    subprocess.run(["git", "-C", str(src_work), "add", "test.cno", mix_steps.FILE], check=True)
                     subprocess.run(["git", "-C", str(src_work), "commit", "-q", "-m", "init"], check=True)
                     subprocess.run(["git", "-C", str(src_work), "remote", "add", "origin", str(bare_remote)], check=True)
                     subprocess.run(["git", "-C", str(src_work), "push", "-q", "origin", "main"], check=True)
@@ -4440,10 +4446,8 @@ def test_overflow(atmp):
                         mci.SEED_PROJECTS.append({
                             "slug": "auto-prom", "name": "Auto Prom", "repo": str(bare_remote),
                             "project_file": "test.cno", "local_dir": str(fake_proj),
-                            "status": "pending-remote", "stage": "a", "sequence": "Main",
-                            "stage_a_region": "T1", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
-                            "stage_b_region": "T1", "stage_c_sequence": "Main",
-                            "subsystems": ["mix"], "mix_args": [],
+                            "status": "pending-remote", "stage": "a",
+                            "subsystems": ["mix"],
                         })
                         seeded_res = mci.seed_projects(cr, overwrite=False)
                         seeded_entry = next((x for x in seeded_res if x["slug"] == "auto-prom"), None)
@@ -4549,11 +4553,13 @@ def test_overflow(atmp):
                       and bool(proj_after_del["last_delivered_at"]),
                       json.dumps({"pre": pre_del_err, "dry": d_dry, "live": d_live}))
 
-                # Comma-separated multi-set video delivery extracts structured JSON URLs per set
-                prev_del_set = proj_after_del["deliver_set"]
+                # Several render sets: video delivery extracts structured JSON URLs per set
                 prev_del_url = proj_after_del["last_delivered_url"]
-                cc.execute("UPDATE ci_projects SET deliver_set=? WHERE slug=?", ("Sea Slumber,Where Corals Lie", "synth-ci"))
-                cc.commit()
+                mixed = mci._locate_existing_isolated_project(proj_after_del, ci_tmp / "cache", r_c["uid"])
+
+                def deliver_only(sets, to=()):
+                    write_project(mixed, **{**fake_steps, "synth_ci": {**fake_steps["synth_ci"], "deliver": sets, "deliver_to": list(to)}})
+                deliver_only(["Sea Slumber", "Where Corals Lie"], ["continuo"])
                 multi_cno = ci_tmp / "fake_cno_multi_video"
                 multi_cno.write_text(
                     "#!/usr/bin/env python3\n"
@@ -4567,7 +4573,7 @@ def test_overflow(atmp):
                 multi_cno.chmod(0o755)
                 d_multi = mci.deliver_project_ci(cc, "synth-ci", dry_run=False, use_simq=False,
                                                  cache_root=ci_tmp / "cache", cno_bin=str(multi_cno))
-                check("Stage c delivery supports comma-separated multiple render sets and extracts canonical video URLs",
+                check("Stage c delivery supports several render sets and extracts canonical video URLs",
                       d_multi["ok"] and d_multi["deliver_sets"] == ["Sea Slumber", "Where Corals Lie"]
                       and d_multi["delivery_urls"] == [
                           "https://continuo.fm/benkazez/vlieland-1/v/sea-slumber",
@@ -4575,9 +4581,7 @@ def test_overflow(atmp):
                       ]
                       and d_multi["delivery_url"] == "https://continuo.fm/benkazez/vlieland-1/v/sea-slumber",
                       json.dumps(d_multi))
-                cc.execute("UPDATE ci_projects SET deliver_set=?, last_delivered_url=? WHERE slug=?",
-                           (prev_del_set, prev_del_url, "synth-ci"))
-                cc.commit()
+                deliver_only(["masters"], ["dir"])
 
                 # Dir-only and all-destinations Stage c delivery + verified Ben post approval
                 dir_log = ci_tmp / "dir_deliver_calls.jsonl"
@@ -4619,7 +4623,7 @@ def test_overflow(atmp):
                     mci.register_project(cc, {"slug": "synth-ci", "approved_post_id": 9101})
                 except ValueError as exc:
                     bad_post_err = str(exc)
-                mci.register_project(cc, {"slug": "synth-ci", "deliver_only": "dir", "approved_post_id": 9102})
+                mci.register_project(cc, {"slug": "synth-ci", "approved_post_id": 9102})
                 d_dir = mci.deliver_project_ci(cc, "synth-ci", dry_run=False, use_simq=False,
                                                cache_root=ci_tmp / "cache", cno_bin=str(dir_cno))
                 dir_calls = [json.loads(line) for line in dir_log.read_text().splitlines() if line.strip()]
@@ -4633,22 +4637,22 @@ def test_overflow(atmp):
                       and "--approved" in dir_argv and "#9102:" in dir_argv[dir_argv.index("--approved") + 1],
                       json.dumps({"bad_post_err": bad_post_err, "d_dir": d_dir, "argv": dir_argv}))
 
-                mci.register_project(cc, {"slug": "synth-ci", "deliver_only": "all"})
+                deliver_only(["masters"])
                 d_all = mci.deliver_project_ci(cc, "synth-ci", dry_run=False, use_simq=False,
                                                cache_root=ci_tmp / "cache", cno_bin=str(dir_cno))
                 all_argv = json.loads(dir_log.read_text().splitlines()[-1])
-                check("Stage c deliver_only=all omits --only and collects both continuo URLs and dir paths",
+                check("Stage c delivery without deliver_to omits --only and collects both continuo URLs and dir paths",
                       d_all["ok"]
                       and "--only" not in all_argv
                       and d_all["delivery_url"] == "https://continuo.fm/benkazez/synth-share"
                       and d_all["delivered_dirs"] == ["/tmp/dropbox-takes"],
                       json.dumps({"d_all": d_all, "argv": all_argv}))
 
-                cc.execute("UPDATE ci_projects SET deliver_only='continuo', deliver_set=?, last_delivered_url=?, approved_post_id=0 WHERE slug=?",
-                           (prev_del_set, prev_del_url, "synth-ci"))
+                deliver_only(["masters"], ["continuo"])
+                cc.execute("UPDATE ci_projects SET last_delivered_url=?, approved_post_id=0 WHERE slug=?", (prev_del_url, "synth-ci"))
                 cc.commit()
 
-                # Multi-master Stage c (MASTER,Piano + masters,piano): mixes & checks both sequences,
+                # Several pieces in one round (MASTER and Piano): mixes & checks both sequences,
                 # auto-delivers both render sets on full pass, and refuses delivery if ANY sequence fails.
                 mm_log = ci_tmp / "mm_calls.jsonl"
                 mm_fail_seq = ci_tmp / "mm_fail_seq.txt"
@@ -4705,10 +4709,8 @@ def test_overflow(atmp):
                 mci.register_project(cc, {
                     "slug": "mm-album", "name": "Multi Master", "repo": "",
                     "project_file": "test.cno", "local_dir": str(fake_proj),
-                    "status": "active", "stage": "c", "sequence": "Voice + Piano",
-                    "stage_a_region": "T1", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
-                    "stage_c_sequence": "MASTER,Piano", "deliver_set": "masters,piano",
-                    "deliver_share": "tours-songs", "deliver_only": "continuo", "deliver_auto": True,
+                    "status": "active", "stage": "c",
+                    "deliver_auto": True,
                     "subsystems": ["mix"],
                 })
                 # Negative control: Piano fails check -> run fails, deliver_auto MUST NOT fire
@@ -4751,7 +4753,7 @@ def test_overflow(atmp):
                       and r_mm_pass["status"] == "pass" and r_mm_pass["passed_count"] == 4 and r_mm_pass["delivered"]
                       and mm_mix_seqs == ["MASTER", "Piano"] and mm_chk_seqs == ["MASTER", "Piano"]
                       and mm_del_sets == ["masters", "piano"]
-                      and set((r_mm_pass["metrics"].get("sequences") or {}).keys()) == {"MASTER", "Piano"}
+                      and set((r_mm_pass["metrics"].get("pieces") or {}).keys()) == {"MASTER", "Piano"}
                       and mm_assign_free["mm-album"] == "ops-cno-worker"
                       and mm_assign["mm-album"] == "ops-cno-worker" and mm_assign["stage-a-proj"] == "peer-mac",
                       json.dumps({"fail": r_mm_fail["status"], "pass": r_mm_pass["status"], "mix": mm_mix_seqs, "del": mm_del_sets, "assign": mm_assign, "free": mm_assign_free}))
@@ -4760,10 +4762,8 @@ def test_overflow(atmp):
                 mci.register_project(cc, {
                     "slug": "vid-ci", "name": "Video CI", "repo": "",
                     "project_file": "test.cno", "local_dir": str(fake_proj),
-                    "status": "active", "stage": "c", "sequence": "Encore",
-                    "stage_a_region": "Silenzio", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
-                    "stage_c_sequence": "Encore", "deliver_set": "silenzio-youtube,silenzio-instagram",
-                    "deliver_share": "silenzio", "deliver_only": "continuo", "deliver_auto": True,
+                    "status": "active", "stage": "c",
+                    "deliver_auto": True,
                     "subsystems": ["mix", "video"],
                 })
                 mm_fail_del.write_text("silenzio-instagram")
@@ -4781,16 +4781,11 @@ def test_overflow(atmp):
                 # seed_projects(overwrite=False) promotes deliver_auto=1 from seed and never resets 1 -> 0
                 mci.seed_projects(cc, overwrite=False, projects=[
                     {"slug": "demo-album", "name": "Demo Album", "repo": "demo/music-album", "project_file": "Album.cno",
-                     "local_dir": "~/Projects/demo-album", "status": "active", "stage": "a", "sequence": "voc",
-                     "stage_a_region": "Song 1", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0,
-                     "stage_b_region": "Song 1", "stage_c_sequence": "Master",
-                     "deliver_set": "Master", "deliver_share": "demo-album", "deliver_only": "continuo",
-                     "deliver_auto": True, "subsystems": ["mix"], "mix_args": []},
+                     "local_dir": "~/Projects/demo-album", "status": "active", "stage": "a",
+                     "deliver_auto": True, "subsystems": ["mix"]},
                     {"slug": "vid-ci", "name": "Video CI", "repo": "", "project_file": "test.cno",
-                     "local_dir": str(fake_proj), "status": "active", "stage": "a", "sequence": "Encore",
-                     "stage_a_region": "Silenzio", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
-                     "stage_b_region": "Silenzio", "stage_c_sequence": "Encore",
-                     "deliver_set": "", "deliver_share": "", "deliver_auto": False, "subsystems": ["mix"], "mix_args": []},
+                     "local_dir": str(fake_proj), "status": "active", "stage": "a",
+                     "deliver_auto": False, "subsystems": ["mix"]},
                 ])
                 demo_after_seed = mci.get_project(cc, "demo-album")
                 vid_after_seed = mci.get_project(cc, "vid-ci")
@@ -4854,7 +4849,7 @@ def test_overflow(atmp):
             peer_synth = next((p for p in st_peer["projects"] if p["slug"] == "synth-ci"), None)
             check("JSONL export/import round-trips ci_projects, ci_runs, and ci_stage_results cleanly",
                   peer_synth is not None and peer_synth["stage"] == "c" and peer_synth["last_status"] == "pass"
-                  and peer_synth["deliver_set"] == "masters"
+                  and peer_synth["steps"]["deliver"] == ["masters"]
                   and peer_synth["last_delivered_url"] == "https://continuo.fm/synth-share"
                   and len(st_peer["runs"]) >= 5 and len(peer_synth.get("latest_assertions") or []) == 2,
                   json.dumps({"runs": len(st_peer["runs"]), "synth": peer_synth}))
@@ -5199,8 +5194,7 @@ def test_overflow(atmp):
                     mci.register_project(skip_db, {
                         "slug": "skip-fail-proj", "name": "Skip Fail", "repo": "demo/skip-fail",
                         "project_file": "demo.cno", "local_dir": str(atmp),
-                        "status": "active", "stage": "a", "sequence": "Main",
-                        "stage_a_region": "T1", "stage_a_from_s": 0.0, "stage_a_to_s": 30.0,
+                        "status": "active", "stage": "a",
                         "subsystems": ["mix"],
                     })
                     skip_db.execute(
@@ -5523,7 +5517,7 @@ def test_overflow(atmp):
                 # _run_project_on_ops uses slash-qualified renders/ci-sentinel.wav (never a bare name that cno render sends to scratch)
                 ops_mock_dir = ci_tmp / "ops_mock_cache"
                 (ops_mock_dir / "repos" / "demo-ops").mkdir(parents=True, exist_ok=True)
-                (ops_mock_dir / "repos" / "demo-ops" / "demo.cno").write_bytes(b"")
+                write_project(ops_mock_dir / "repos" / "demo-ops" / "demo.cno", demo_ops={"clip": [("Main", "T1", 10.0, 40.0)]})
                 fake_ar = ops_mock_dir / "audio-route"
                 fake_ar.write_text("#!/bin/sh\n")
                 fake_ar.chmod(0o755)
@@ -5543,7 +5537,7 @@ def test_overflow(atmp):
                 mci.shutil.which = lambda name, *a, **kw: str(fake_ar) if name == "audio-route" else orig_shutil_which(name, *a, **kw)
                 try:
                     ops_res = mci._run_project_on_ops(
-                        {"slug": "demo-ops", "project_file": "demo.cno", "sequence": "Main", "stage_a_region": "T1", "stage_a_from_s": 10.0, "stage_a_to_s": 40.0},
+                        {"slug": "demo-ops", "project_file": "demo.cno"},
                         "a",
                         cno_info={"installed_sha": "abc1234", "installed_build": "cno 4190 (abc1234)"},
                         cache_root=ops_mock_dir,
@@ -5570,12 +5564,12 @@ def test_overflow(atmp):
                 subprocess.run(["git", "clone", str(bare_remote), str(seed_work)], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(seed_work), "config", "user.email", "test@example.com"], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(seed_work), "config", "user.name", "Test"], check=True, capture_output=True)
-                (seed_work / "demo.cno").write_bytes(b"v1")
-                subprocess.run(["git", "-C", str(seed_work), "add", "demo.cno"], check=True, capture_output=True)
+                write_project(seed_work / "demo.cno", demo_ops_git={"clip": [("Main", "T1", 10.0, 40.0)]})
+                subprocess.run(["git", "-C", str(seed_work), "add", "demo.cno", mix_steps.FILE], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(seed_work), "commit", "-m", "v1"], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(seed_work), "push", "origin", "HEAD:main"], check=True, capture_output=True)
                 sha_v1 = subprocess.run(["git", "-C", str(seed_work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-                ops_git_proj = {"slug": "demo-ops-git", "repo": str(bare_remote), "local_dir": "", "project_file": "demo.cno", "sequence": "Main", "stage_a_region": "T1", "stage_a_from_s": 10.0, "stage_a_to_s": 40.0}
+                ops_git_proj = {"slug": "demo-ops-git", "repo": str(bare_remote), "local_dir": "", "project_file": "demo.cno"}
                 seen_git_cmds: list[list[str]] = []
                 def _fake_ops_git_job(cmd, **kw):
                     if isinstance(cmd, list) and len(cmd) >= 2 and cmd[1] == "run":
@@ -5590,8 +5584,8 @@ def test_overflow(atmp):
                 mci.shutil.which = lambda name, *a, **kw: str(fake_ar) if name == "audio-route" else orig_shutil_which(name, *a, **kw)
                 try:
                     res_v1 = mci._run_project_on_ops(ops_git_proj, "a", cno_info={"installed_sha": "abc1234", "installed_build": "cno 4190 (abc1234)"}, cache_root=ops_mock_dir)
-                    (seed_work / "demo.cno").write_bytes(b"v2-hall")
-                    subprocess.run(["git", "-C", str(seed_work), "add", "demo.cno"], check=True, capture_output=True)
+                    write_project(seed_work / "demo.cno", demo_ops_git={"clip": [("Main", "T2", 10.0, 40.0)]})
+                    subprocess.run(["git", "-C", str(seed_work), "add", "demo.cno", mix_steps.FILE], check=True, capture_output=True)
                     subprocess.run(["git", "-C", str(seed_work), "commit", "-m", "v2"], check=True, capture_output=True)
                     subprocess.run(["git", "-C", str(seed_work), "push", "origin", "HEAD:main"], check=True, capture_output=True)
                     sha_v2 = subprocess.run(["git", "-C", str(seed_work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
@@ -5620,7 +5614,7 @@ def test_overflow(atmp):
                 sb_proj = sb_tmp / "proj"
                 (sb_proj / "Media").mkdir(parents=True)
                 (sb_proj / "Media" / "voc.wav").write_bytes(b"RIFF0000WAVE")
-                (sb_proj / "demo.cno").write_text('{"name":"demo"}\n')
+                write_project(sb_proj / "demo.cno", sb_demo={"clip": [("Mix", "Song1", 0.0, 30.0)], "song": [("Mix", "Song1")]})
                 sb_seen = sb_tmp / "seen.json"
                 sb_cno = sb_tmp / "fake-cno-sb"
                 sb_cno.write_text(textwrap.dedent(f"""\
@@ -5650,7 +5644,6 @@ def test_overflow(atmp):
                 mci.register_project(sb_conn, {
                     "slug": "sb-demo", "name": "SB Demo", "repo": "", "project_file": "demo.cno",
                     "local_dir": str(sb_proj), "status": "active", "stage": "b",
-                    "sequence": "Mix", "stage_b_region": "Song1",
                 })
                 sb_run = mci.run_project_ci(
                     sb_conn, "sb-demo", stage="b", use_simq=False,
@@ -5953,15 +5946,15 @@ def test_overflow(atmp):
                 clone_dir = ops_cache / "repos" / "ops-refresh"
                 subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_repo)], check=True, capture_output=True)
                 subprocess.run(["git", "init", "-b", "main", str(src_repo)], check=True, capture_output=True)
-                (src_repo / "song.cno").write_text('{"v":1}\n')
-                subprocess.run(["git", "-C", str(src_repo), "add", "song.cno"], check=True, capture_output=True)
+                write_project(src_repo / "song.cno", ops_refresh={"clip": [CLIP]})
+                subprocess.run(["git", "-C", str(src_repo), "add", "."], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(src_repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "v1"], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(src_repo), "remote", "add", "origin", str(bare_repo)], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(src_repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
                 subprocess.run(["git", "clone", str(bare_repo), str(clone_dir)], check=True, capture_output=True)
                 # Push v2 to origin/main while clone_dir still sits on v1
-                (src_repo / "song.cno").write_text('{"v":2}\n')
-                subprocess.run(["git", "-C", str(src_repo), "add", "song.cno"], check=True, capture_output=True)
+                write_project(src_repo / "song.cno", ops_refresh={"clip": [CLIP], "song": [("Main", "T2")]})
+                subprocess.run(["git", "-C", str(src_repo), "add", "."], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(src_repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "v2"], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(src_repo), "push", "origin", "main"], check=True, capture_output=True)
                 v2_sha = subprocess.check_output(["git", "-C", str(src_repo), "rev-parse", "HEAD"], text=True).strip()
@@ -5979,7 +5972,7 @@ def test_overflow(atmp):
                 mci.shutil.which = lambda name, *a, **kw: str(fake_ar) if name == "audio-route" else orig_shutil_which(name, *a, **kw)
                 try:
                     mci._run_project_on_ops(
-                        {"slug": "ops-refresh", "project_file": "song.cno", "sequence": "Main"},
+                        {"slug": "ops-refresh", "project_file": "song.cno"},
                         "a",
                         cno_info={"installed_sha": "abc1234", "installed_build": "cno 4190 (abc1234)"},
                         cache_root=ops_cache,
@@ -6060,9 +6053,9 @@ def test_overflow(atmp):
                     synced_proj = mci.get_project(c_sync2, "fb-proj")
                     synced_run_row = c_sync2.execute("SELECT * FROM ci_runs WHERE uid='ci-fb-1'").fetchone()
                     synced_run = mci._decode_run_row(synced_run_row) if synced_run_row else None
-                    # Regression: older peer omitting approved_post_id & deliver_only must not clobber them
+                    # Regression: a peer that sends no approved_post_id or steps_json must not clobber ours
                     c_sync2.execute(
-                        "UPDATE ci_projects SET approved_post_id = 7106, deliver_only = 'dir', updated_at = '2026-12-30T00:00:00Z' WHERE slug = 'fb-proj'"
+                        "UPDATE ci_projects SET approved_post_id = 7106, steps_json = ?, updated_at = '2026-12-30T00:00:00Z' WHERE slug = 'fb-proj'", (steps_json(),)
                     )
                     c_sync2.commit()
                     legacy_lines = []
@@ -6070,7 +6063,8 @@ def test_overflow(atmp):
                         obj = json.loads(ln)
                         if obj.get("kind") == "ci_project" and obj.get("slug") == "fb-proj":
                             obj.pop("approved_post_id", None)
-                            obj.pop("deliver_only", None)
+                            obj.pop("steps_json", None)
+                            obj["sequence"], obj["deliver_set"] = "Old", "old"
                             obj["updated_at"] = "2099-01-01T00:00:00Z"
                         legacy_lines.append(json.dumps(obj))
                     _b_mod.import_jsonl(c_sync2, "\n".join(legacy_lines) + "\n")
@@ -6091,7 +6085,7 @@ def test_overflow(atmp):
                       and legacy_preserved is not None
                       and legacy_preserved.get("updated_at") == "2099-01-01T00:00:00Z"
                       and int(legacy_preserved.get("approved_post_id") or 0) == 7106
-                      and legacy_preserved.get("deliver_only") == "dir",
+                      and legacy_preserved.get("steps_json") == steps_json(),
                       json.dumps({"proj": synced_proj, "run": synced_run, "legacy_preserved": legacy_preserved}))
                 sb_conn.close()
 
@@ -6203,7 +6197,7 @@ def test_audio(ci_audio_tmp_s):
 
     src_seed_file = ci_audio_tmp / "seed.json"
     src_seed_file.write_text(json.dumps([
-        {"slug": "demo-guitar", "name": "Demo Guitar", "repo": "demo/music-guitar", "project_file": "Guitar.cno", "local_dir": "~/Projects/demo-guitar", "status": "active", "stage": "a", "sequence": "Voice + guitar", "stage_a_region": "Piece 2", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0, "stage_b_region": "Piece 2", "stage_c_sequence": "Album", "deliver_set": "album", "deliver_share": "demo-guitar", "subsystems": ["mix", "sep", "hall", "prep", "ride", "mono"], "mix_args": []},
+        {"slug": "demo-guitar", "name": "Demo Guitar", "repo": "demo/music-guitar", "project_file": "Guitar.cno", "local_dir": "~/Projects/demo-guitar", "status": "active", "stage": "a", "subsystems": ["mix", "sep", "hall", "prep", "ride", "mono"]},
     ]))
     src_env = {**env, "BOARD_DB": str(src_db), "BOARD_SHARE_DIR": str(ci_audio_tmp / "src_share"), "BOARD_CI_CACHE_DIR": str(src_cache), "BOARD_CI_SEED_FILE": str(src_seed_file), "BOARD_HOST": "homebase", "BOARD_NO_OPEN": "1", "BOARD_NO_SYNC": "1", "BOARD_NO_AUTO_CI": "1"}
     run(src_env, "ci", "seed")
@@ -6704,10 +6698,10 @@ def test_audio(ci_audio_tmp_s):
                 _mci_mod.ensure_ci_schema(rc)
                 rc.execute(
                     """INSERT OR REPLACE INTO ci_projects (
-                        slug, name, status, stage, stage_a_region, stage_a_from_s, stage_a_to_s,
+                        slug, name, status, stage, steps_json,
                         last_status, last_run_uid, baseline_run_uid, baseline_wav_path, updated_at
-                    ) VALUES (?, ?, 'active', 'a', ?, 30.0, 60.0, 'pass', ?, ?, ?, '2026-12-28T16:00:00Z')""",
-                    ("dover-beach", "Dover Beach", "Barber Dover Beach", ci_run_uid, ci_run_uid, str(ci_wav)),
+                    ) VALUES (?, ?, 'active', 'a', ?, 'pass', ?, ?, ?, '2026-12-28T16:00:00Z')""",
+                    ("dover-beach", "Dover Beach", steps_json([("7 Aug", "Barber Dover Beach", 30.0, 60.0)]), ci_run_uid, ci_run_uid, str(ci_wav)),
                 )
                 rc.execute(
                     """INSERT OR REPLACE INTO ci_runs (
@@ -6762,17 +6756,8 @@ def test_audio(ci_audio_tmp_s):
             # 7. Multi-mix project sentinel discovery & per-mix sync to continuo.fm > Projects (#6450)
             multi_cno = ci_cache / "repos" / "multi-mix-proj" / "session.cno"
             multi_cno.parent.mkdir(parents=True, exist_ok=True)
-            with contextlib.closing(sqlite3.connect(str(multi_cno))) as mc:
-                mc.executescript("""
-                    CREATE TABLE sequence (id TEXT PRIMARY KEY, ord INTEGER, name TEXT, kind TEXT);
-                    CREATE TABLE region (id TEXT PRIMARY KEY, sequence_id TEXT, ord INTEGER, name TEXT, start REAL, finish REAL);
-                    INSERT INTO sequence VALUES ('s1', 1, 'Voice + guitar', 'mix');
-                    INSERT INTO sequence VALUES ('s2', 2, 'Voice + lute from front', 'mix');
-                    INSERT INTO sequence VALUES ('s3', 3, 'Album', 'master');
-                    INSERT INTO region VALUES ('r1', 's1', 0, 'Dear Guitar T2', 0.0, 120.0);
-                    INSERT INTO region VALUES ('r2', 's2', 0, 'Sometimes T1*', 0.0, 140.0);
-                """)
-                mc.commit()
+            multi_clips = [("Voice + guitar", "Dear Guitar T2", 30.0, 60.0), ("Voice + lute from front", "Sometimes T1*", 30.0, 60.0)]
+            write_project(multi_cno, multi_mix_proj={"clip": multi_clips})
             multi_run_uid = "ci-multi-mix-proj-a-998877"
             multi_wav_1 = ci_renders / f"{multi_run_uid}.wav"
             multi_wav_2 = ci_renders / f"{multi_run_uid}-voice-lute-from-front.wav"
@@ -6783,10 +6768,10 @@ def test_audio(ci_audio_tmp_s):
                 _mci_mod.ensure_ci_schema(rc)
                 rc.execute(
                     """INSERT OR REPLACE INTO ci_projects (
-                        slug, name, project_file, status, stage, sequence, stage_a_region, stage_a_from_s, stage_a_to_s,
+                        slug, name, project_file, status, stage, steps_json,
                         last_status, last_run_uid, baseline_run_uid, baseline_wav_path, updated_at
-                    ) VALUES (?, ?, 'session.cno', 'active', 'a', 'Voice + guitar', 'Dear Guitar T2', 30.0, 60.0, 'pass', ?, ?, ?, '2026-12-28T16:10:00Z')""",
-                    ("multi-mix-proj", "Multi Mix Proj", multi_run_uid, multi_run_uid, str(multi_wav_1)),
+                    ) VALUES (?, ?, 'session.cno', 'active', 'a', ?, 'pass', ?, ?, ?, '2026-12-28T16:10:00Z')""",
+                    ("multi-mix-proj", "Multi Mix Proj", steps_json(multi_clips), multi_run_uid, multi_run_uid, str(multi_wav_1)),
                 )
                 rc.execute(
                     """INSERT OR REPLACE INTO ci_runs (
@@ -6806,12 +6791,6 @@ def test_audio(ci_audio_tmp_s):
                     (str(multi_wav_1), multi_run_uid, str(multi_wav_2), multi_run_uid),
                 )
                 rc.commit()
-            discovered = _mci_mod.discover_project_mixes(multi_cno, {"sequence": "Voice + guitar", "stage_a_region": "Dear Guitar T2", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0})
-            check(
-                "discover_project_mixes discovers one sentinel per kind='mix' sequence (ignoring master)",
-                [m["mix_key"] for m in discovered] == ["voice-guitar", "voice-lute-from-front"],
-                json.dumps(discovered),
-            )
             multi_sync = json.loads(run(ci_sync_env, "review-sync", "--ci-project", "multi-mix-proj", "--json").stdout)
             with stub_lock:
                 synced_s = stub_state["sentinels"].get("multi-mix-proj", {})
@@ -7227,8 +7206,8 @@ def test_watchdog(_wd_tmp_s):
 
         # Seed healthy fast project run + delivered order
         _wc.execute(
-            """INSERT OR REPLACE INTO ci_projects (slug, name, status, stage, stage_a_from_s, stage_a_to_s, last_cno_sha, last_status, updated_at)
-               VALUES ('demo-orch', 'Demo Orch', 'active', 'a', 30.0, 60.0, 'abcdef1', 'pass', '2026-12-28T23:00:00Z')"""
+            """INSERT OR REPLACE INTO ci_projects (slug, name, status, stage, last_cno_sha, last_status, updated_at)
+               VALUES ('demo-orch', 'Demo Orch', 'active', 'a', 'abcdef1', 'pass', '2026-12-28T23:00:00Z')"""
         )
         _wc.execute(
             """INSERT OR REPLACE INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, runner_host, started_at, finished_at, updated_at, profile_json)
@@ -7280,9 +7259,9 @@ def test_watchdog(_wd_tmp_s):
 
         # Now seed degraded conditions: 3.5x CI regression + >120s budget, stalled open order, idle ops with missing media + stale daemon, stale heavy simq >45m, low disk <22GB, cno drift >30m
         _wc.execute(
-            """INSERT OR REPLACE INTO ci_projects (slug, name, status, stage, stage_a_from_s, stage_a_to_s, last_cno_sha, last_status, updated_at)
-               VALUES ('demo-guitar', 'Demo Guitar', 'active', 'a', 30.0, 60.0, '1111111', 'pass', '2026-12-28T20:00:00Z'),
-                      ('demo-recital', 'Demo Recital', 'active', 'a', 30.0, 60.0, '1111111', 'pass', '2026-12-28T20:00:00Z')"""
+            """INSERT OR REPLACE INTO ci_projects (slug, name, status, stage, last_cno_sha, last_status, updated_at)
+               VALUES ('demo-guitar', 'Demo Guitar', 'active', 'a', '1111111', 'pass', '2026-12-28T20:00:00Z'),
+                      ('demo-recital', 'Demo Recital', 'active', 'a', '1111111', 'pass', '2026-12-28T20:00:00Z')"""
         )
         _wc.execute(
             """INSERT OR REPLACE INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, runner_host, started_at, finished_at, updated_at, profile_json)
@@ -7463,8 +7442,8 @@ def test_watchdog(_wd_tmp_s):
             _ac.execute("ALTER TABLE ci_runs ADD COLUMN profile_json TEXT NOT NULL DEFAULT '{}'")
         _ac.execute("DELETE FROM watchdog_runs")
         _ac.execute(
-            """INSERT OR REPLACE INTO ci_projects (slug, name, status, stage, stage_a_from_s, stage_a_to_s, last_cno_sha, last_status, updated_at)
-               VALUES ('demo-guitar', 'Demo Guitar', 'active', 'a', 30.0, 60.0, 'abcdef1', 'pass', '2026-12-28T23:00:00Z')"""
+            """INSERT OR REPLACE INTO ci_projects (slug, name, status, stage, last_cno_sha, last_status, updated_at)
+               VALUES ('demo-guitar', 'Demo Guitar', 'active', 'a', 'abcdef1', 'pass', '2026-12-28T23:00:00Z')"""
         )
         _ac.execute(
             """INSERT OR REPLACE INTO ci_runs (uid, project_slug, stage, status, trigger, cno_sha, runner_host, started_at, finished_at, updated_at, profile_json)
@@ -9522,7 +9501,7 @@ const sharePostId = {share_post_id};
 # 32. Deterministic Mix CI anti-duplication guard in `board order add` (#7086, #7092)
 def test_ci_guard(ci_guard_tmp):
     ci_guard_env = {**os.environ, "BOARD_DB": str(Path(ci_guard_tmp) / "ci-guard.db"), "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1"}
-    # #342: one-off CI sentinels / A/B tests must never create continuo.fm user shares; Stage C delivery still targets deliver_share.
+    # #342: one-off CI sentinels / A/B tests must never create continuo.fm user shares; Stage C delivery still goes to the share of the render set.
     _lib = BOARD.parent.parent / "lib"
     _cr = (_lib / "continuo_review.py").read_text()
     _mc = (_lib / "mix_ci.py").read_text()
@@ -9531,10 +9510,10 @@ def test_ci_guard(ci_guard_tmp):
           and "set_sentinel_continuo_embed" not in _mc)
     check("review items API (/api/v1/review/) is still used for board share / Driving Mode (#342)",
           "/api/v1/review/items" in _cr)
-    check("Stage C album delivery still resolves the project's configured deliver_share (#342)",
-          'share_slug = (proj.get("deliver_share") or "").strip()' in _mc and "deliver_project_ci" in _mc)
+    check("Stage C album delivery still goes to the share of the render set (#342)",
+          'share_slug = steps["share"]' in _mc and "deliver_project_ci" in _mc)
     run(ci_guard_env, "ci", "register", "brian", "--name", "Brian & Ben", "--repo", "bkazez/music-2026-01-11-brian",
-        "--file", "2026-01-11 Brian.cno", "--stage", "a", "--deliver-set", "masters", "--deliver-share", "tours-songs")
+        "--file", "2026-01-11 Brian.cno", "--stage", "a")
     # Must-reject: bespoke Stage C / full-album mix & delivery Order on an active CI project
     r_dup_stage_c = run(
         ci_guard_env, "order", "add",
@@ -9814,30 +9793,9 @@ def test_sentinels(stmp_str):
     s_proj_dir = stmp / "laurens-cd"
     (s_proj_dir / "Media").mkdir(parents=True, exist_ok=True)
     s_cno = s_proj_dir / "Laurens CD.cno"
-    with contextlib.closing(sqlite3.connect(str(s_cno))) as mc:
-        mc.execute("CREATE TABLE sequence (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, ord INTEGER)")
-        mc.execute("CREATE TABLE region (id INTEGER PRIMARY KEY, sequence_id INTEGER, name TEXT, start REAL, finish REAL, ord INTEGER)")
-        mc.executemany(
-            "INSERT INTO sequence VALUES (?, ?, ?, ?)",
-            [
-                (1, "voc", "mix", 0),
-                (2, "solo-org", "mix", 1),
-                (3, "horn", "mix", 2),
-                (4, "vln", "mix", 3),
-                (5, "Master", "master", 4),
-            ],
-        )
-        mc.executemany(
-            "INSERT INTO region VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                (1, 1, "Brahms1 T1", 0.0, 120.0, 0),
-                (2, 2, "Schumann Org 1", 0.0, 95.0, 0),
-                (3, 3, "Kirchner Horn 1", 0.0, 110.0, 0),
-                (4, 4, "Rontgen Vln 1", 0.0, 130.0, 0),
-                (5, 5, "Album Track 1", 0.0, 120.0, 0),
-            ],
-        )
-        mc.commit()
+    s_clips = [("voc", "Brahms1 T1", 30.0, 60.0), ("solo-org", "Schumann Org 1", 30.0, 60.0),
+               ("horn", "Kirchner Horn 1", 30.0, 60.0), ("vln", "Rontgen Vln 1", 30.0, 60.0)]
+    write_project(s_cno, laurens_cd={"clip": s_clips})
 
     # Stub cno binary: renders valid WAV on `render` and writes lead.wav + accomp.wav on `mix --dump-stems` (skipping solo-org to test no-stem mixes)
     stub_bin_dir = stmp / "bin"
@@ -9907,15 +9865,12 @@ sys.exit(0)
         "--name", "Laurens CD",
         "--dir", str(s_proj_dir),
         "--file", "Laurens CD.cno",
-        "--sequence", "voc",
-        "--region-a", "Brahms1 T1",
-        "--from", "30", "--to", "60",
     )
     sync_out = json.loads(
         run(s_env_a, "ci", "sync-sentinels", "--no-simq", "--no-continuo", "--json").stdout
     )
     check(
-        "board ci sync-sentinels backfills ALL 4 mix sequences in laurens-cd with audio & stems (#6620, #6834)",
+        "board ci sync-sentinels backfills all 4 clips that laurens-cd names with audio & stems (#6620, #6834)",
         sync_out.get("ok") is True
         and sync_out.get("sentinel_count") == 4
         and sync_out.get("with_audio") == 4
@@ -10124,8 +10079,8 @@ sys.exit(0)
     lock_conn.row_factory = sqlite3.Row
     _mci_s36.ensure_ci_schema(lock_conn)
     lock_conn.execute(
-        "INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, sequence, stage_a_region, stage_a_from_s, stage_a_to_s, updated_at) VALUES (?, ?, ?, ?, ?, 'active', 'a', ?, ?, 30.0, 60.0, ?)",
-        ("laurens-cd", "Laurens CD", "bkazez/music-laurens", "Laurens CD.cno", str(s_proj_dir), "voc", "Brahms1 T1", "2026-12-29T00:00:00Z"),
+        "INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, steps_json, updated_at) VALUES (?, ?, ?, ?, ?, 'active', 'a', ?, ?)",
+        ("laurens-cd", "Laurens CD", "bkazez/music-laurens", "Laurens CD.cno", str(s_proj_dir), steps_json(s_clips), "2026-12-29T00:00:00Z"),
     )
     lock_conn.commit()
 
@@ -10205,69 +10160,6 @@ sys.exit(0)
         and all(tx is False for _, tx in in_tx_states)
         and all(ok is True for _, ok in concurrent_writes_ok),
         {"in_tx": in_tx_states, "writes": concurrent_writes_ok},
-    )
-
-    # Filter test (#7256): scratch 'cno mix', 'Video (-14 LUFS)', unreferenced subset copies, and sibling-owned mixes are excluded;
-    # genuine disjoint mixes AND master-routed multi-region mixes (e.g. Duet + Piano -> Mother o' Mine) are kept.
-    filt_cno = stmp / "filter-7256.cno"
-    with sqlite3.connect(str(filt_cno)) as fc:
-        fc.execute("CREATE TABLE sequence (id TEXT PRIMARY KEY, name TEXT, kind TEXT, ord INTEGER)")
-        fc.execute("CREATE TABLE track (id TEXT PRIMARY KEY, sequence_id TEXT, name TEXT, ord INTEGER)")
-        fc.execute("CREATE TABLE region (id TEXT PRIMARY KEY, sequence_id TEXT, name TEXT, start REAL, finish REAL, ord INTEGER)")
-        fc.execute("CREATE TABLE item (id TEXT PRIMARY KEY, track_id TEXT, ref_sequence TEXT, ref_region TEXT)")
-        fc.executemany(
-            "INSERT INTO sequence VALUES (?, ?, ?, ?)",
-            [
-                ("s_pri", "Brahms & Fauré", "mix", 1),
-                ("s_scr", "Fauré T22 cno mix", "mix", 2),
-                ("s_lufs", "Video (-14 LUFS)", "mix", 3),
-                ("s_sub", "Unreferenced Subset", "mix", 4),
-                ("s_sib", "REHEARSAL", "mix", 5),
-                ("s_duet", "Duet + Piano", "mix", 6),
-                ("s_solo", "Solo Piano", "mix", 7),
-                ("s_mst", "MASTER", "master", 8),
-            ],
-        )
-        fc.execute("INSERT INTO track VALUES ('t_mst', 's_mst', 'Master', 0)")
-        fc.executemany(
-            "INSERT INTO region VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                ("r1", "s_pri", "Fauré T1", 0.0, 120.0, 0),
-                ("r2", "s_pri", "Fauré T6", 120.0, 240.0, 1),
-                ("r3", "s_pri", "Fauré T22", 240.0, 360.0, 2),
-                ("r4", "s_pri", "Mother o' Mine", 360.0, 500.0, 3),
-                ("r5", "s_scr", "Fauré T22", 0.0, 120.0, 0),
-                ("r6", "s_lufs", "Fauré T1", 0.0, 120.0, 0),
-                ("r7", "s_lufs", "Fauré T6", 120.0, 240.0, 1),
-                ("r8", "s_sub", "Fauré T1", 0.0, 120.0, 0),
-                ("r9", "s_sub", "Fauré T6", 120.0, 240.0, 1),
-                ("r10", "s_sib", "Rehearsal 5213", 0.0, 120.0, 0),
-                ("r11", "s_duet", "Fauré T1", 0.0, 120.0, 0),
-                ("r12", "s_duet", "Mother o' Mine", 120.0, 260.0, 1),
-                ("r13", "s_solo", "Sweet Nell T1", 0.0, 150.0, 0),
-            ],
-        )
-        fc.executemany(
-            "INSERT INTO item VALUES (?, ?, ?, ?)",
-            [
-                ("i1", "t_mst", "Fauré T22 cno mix", "Fauré T22"),
-                ("i2", "t_mst", "Duet + Piano", "Mother o' Mine"),
-            ],
-        )
-        fc.commit()
-
-    filtered = _mci_s36.discover_project_mixes(
-        filt_cno,
-        {"sequence": "Brahms & Fauré", "stage_a_region": "Fauré T6", "stage_a_from_s": 30.0, "stage_a_to_s": 60.0},
-        sibling_sequences={"rehearsal"},
-    )
-    duet_entry = next((m for m in filtered if m["mix_key"] == "duet-piano"), None)
-    check(
-        "discover_project_mixes filters scratch cno-mix, LUFS, unreferenced subset, and sibling sequences while keeping genuine & master-routed mixes (#7256)",
-        [m["mix_key"] for m in filtered] == ["brahms-faure", "duet-piano", "solo-piano"]
-        and duet_entry is not None
-        and duet_entry["region"] == "Mother o' Mine",
-        filtered,
     )
 
     # Verify stale sentinel tombstoning (status='pruned') propagates across export/import and hides pruned rows on peers (#7256).
@@ -10428,12 +10320,12 @@ def test_ci_slots(_copt_tmp_s):
             ruid = f"ci-{slug}-{stage}-r1"
             cc.execute(
                 """INSERT OR REPLACE INTO ci_projects (
-                    slug, name, repo, project_file, local_dir, status, stage, sequence,
-                    stage_a_from_s, stage_a_to_s, last_cno_sha, last_project_sha, last_status,
+                    slug, name, repo, project_file, local_dir, status, stage, steps_json,
+                    last_cno_sha, last_project_sha, last_status,
                     last_run_uid, last_summary, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'active', ?, 'Mix', ?, ?, ?, 'p111111', ?, ?, ?, ?)""",
+                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, 'p111111', ?, ?, ?, ?)""",
                 (slug, name, f"demo/{slug}", f"{slug}.cno", str(copt_tmp / slug), stage,
-                 from_s, to_s, cno_sha, status, ruid, f"FAIL (1): {assertion_id}", finished_at),
+                 steps_json([("Mix", "", from_s, to_s)]), cno_sha, status, ruid, f"FAIL (1): {assertion_id}", finished_at),
             )
             cc.execute(
                 """INSERT OR REPLACE INTO ci_runs (
@@ -10751,28 +10643,6 @@ def test_ci_slots(_copt_tmp_s):
               and mci_opt._stage_phase_timeout("c", "deliver") == mci_opt.STAGE_C_TIMEOUT_S,
               {s: {p: mci_opt._stage_phase_timeout(s, p) for p in ("mix", "check", "deliver")} for s in ("a", "b", "c")})
 
-        # Stage C single-region inference: scopes single-piece sequences inside raw concert timelines, leaves multi-region/empty sequences whole
-        sc_db = copt_tmp / "stage_c_region_test.cno"
-        scc = sqlite3.connect(str(sc_db))
-        scc.execute("CREATE TABLE sequence (id TEXT PRIMARY KEY, name TEXT)")
-        scc.execute("CREATE TABLE region (id TEXT PRIMARY KEY, sequence_id TEXT, ord INTEGER, name TEXT, start REAL)")
-        scc.executemany("INSERT INTO sequence VALUES (?, ?)", [("s1", "Encore"), ("s2", "Final CD"), ("s3", "Empty")])
-        scc.executemany(
-            "INSERT INTO region VALUES (?, ?, ?, ?, ?)",
-            [
-                ("r1", "s1", 0, "Silenzio cantatore", 10065.9),
-                ("r2", "s2", 0, "Track 1", 0.0),
-                ("r3", "s2", 1, "Track 2", 120.0),
-            ],
-        )
-        scc.commit()
-        scc.close()
-        check("_infer_single_region_stage_c scopes 1-region sequences and leaves multi-region/empty sequences whole",
-              mci_opt._infer_single_region_stage_c(sc_db, "Encore") == "Silenzio cantatore"
-              and mci_opt._infer_single_region_stage_c(sc_db, "Final CD") == ""
-              and mci_opt._infer_single_region_stage_c(sc_db, "Empty") == ""
-              and mci_opt._infer_single_region_stage_c(sc_db, "Missing") == "",
-              {k: mci_opt._infer_single_region_stage_c(sc_db, k) for k in ("Encore", "Final CD", "Empty", "Missing")})
 
 
 def test_ab_card(tmp):
@@ -11833,8 +11703,8 @@ def test_ops_dark_sentinels(tmp):
         ts = "2026-12-30T15:00:00Z"
         for slug in ("proj-live", "proj-approved", "proj-failed", "proj-sup"):
             conn.execute(
-                "INSERT INTO ci_projects (slug, name, repo, project_file, sequence, stage, status, updated_at) "
-                "VALUES (?, ?, '', 'a.cno', 'Mix', 'a', 'active', ?)",
+                "INSERT INTO ci_projects (slug, name, repo, project_file, stage, status, updated_at) "
+                "VALUES (?, ?, '', 'a.cno', 'a', 'active', ?)",
                 (slug, slug, ts),
             )
         conn.execute(
@@ -14745,9 +14615,9 @@ def test_usage_auto_tool(tmp):
           json.dumps({"p_low": p_low, "p_high": p_high}))
 
     conn.execute(
-        """INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, sequence, last_cno_sha, last_status, updated_at)
-           VALUES ('laf-mondonville', 'LAF Mondonville', 'bkazez/music-2026-10-07-laf', 'LAF.cno', '/tmp/laf', 'active', 'a', 'CONCERT', 'abcdef1', 'pass', '2026-12-31T16:00:00Z'),
-                  ('fortepiano', 'Fortepiano', 'bkazez/music-2025-11-20-fortepiano', 'FP.cno', '/tmp/fp', 'active', 'a', 'D2', 'abcdef1', 'pass', '2026-12-31T16:00:00Z')"""
+        """INSERT INTO ci_projects (slug, name, repo, project_file, local_dir, status, stage, last_cno_sha, last_status, updated_at)
+           VALUES ('laf-mondonville', 'LAF Mondonville', 'bkazez/music-2026-10-07-laf', 'LAF.cno', '/tmp/laf', 'active', 'a', 'abcdef1', 'pass', '2026-12-31T16:00:00Z'),
+                  ('fortepiano', 'Fortepiano', 'bkazez/music-2025-11-20-fortepiano', 'FP.cno', '/tmp/fp', 'active', 'a', 'abcdef1', 'pass', '2026-12-31T16:00:00Z')"""
     )
     conn.commit()
     ops_alias = {

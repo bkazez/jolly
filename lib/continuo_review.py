@@ -18,6 +18,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import mix_steps
 from jolly_identity import USER
 
 AUDIO_EXTS = {
@@ -774,9 +775,9 @@ def _build_mix_ci_prompt(
 ) -> dict:
     name = str(proj.get("name") or proj.get("slug") or "Mix").strip()
     stage = str(run.get("stage") or proj.get("stage") or "a").lower()
-    region = _clean_region_name(proj.get("stage_a_region") or proj.get("stage_b_region") or "")
-    from_s = proj.get("stage_a_from_s")
-    to_s = proj.get("stage_a_to_s")
+    clip = mix_steps.main_clip(proj)
+    region = _clean_region_name(clip["region"])
+    from_s, to_s = clip["from_s"], clip["to_s"]
     span = ""
     if stage == "a" and from_s is not None and to_s is not None:
         span = f"{_fmt_mmss(float(from_s))}–{_fmt_mmss(float(to_s))}"
@@ -918,7 +919,8 @@ def sync_mix_ci_project(
     row = conn.execute("SELECT * FROM ci_projects WHERE slug = ?", (slug,)).fetchone()
     if not row:
         return {"ok": False, "error": f"unknown CI project {slug}", "slug": slug}
-    proj = dict(row)
+    import mix_ci as _mix_ci
+    proj = _mix_ci._decode_project_row(row)
     if proj.get("status") != "active":
         return {"ok": True, "skipped": f"status:{proj.get('status')}", "slug": slug}
 
@@ -1279,7 +1281,7 @@ def sync_project_sentinels(
     errors: list[dict] = []
 
     for r in rows:
-        proj = dict(r)
+        proj = _mix_ci._decode_project_row(r)
         slug = str(proj["slug"]).lower()
         if want is not None and slug not in want:
             continue
@@ -1291,8 +1293,8 @@ def sync_project_sentinels(
                 create_payload["project_file"] = str(proj["project_file"])
             if proj.get("repo"):
                 create_payload["repo"] = str(proj["repo"])
-            if proj.get("deliver_share"):
-                create_payload["share_slug"] = str(proj["deliver_share"])
+            if share := mix_steps.share(proj):
+                create_payload["share_slug"] = share
             cst, cresp = _http_json(
                 "POST", f"{c['url']}/api/v1/projects", token=c["token"], payload=create_payload, timeout=min(timeout, 20.0),
             )
@@ -1302,17 +1304,9 @@ def sync_project_sentinels(
                 errors.append({"slug": slug, "error": cresp})
                 continue
 
-        # Discover all mixes on this project (1 for single-mix, N for multi-mix).
-        proj_path = _mix_ci._locate_existing_isolated_project(proj, croot)
-        if proj_path is None and proj.get("local_dir") and proj.get("project_file"):
-            cand = Path(str(proj["local_dir"])).expanduser() / str(proj["project_file"])
-            if cand.is_file():
-                proj_path = cand
-        sib_seqs = _mix_ci._sibling_project_sequences(conn, proj)
-        mixes = _mix_ci.discover_project_mixes(proj_path, proj, sibling_sequences=sib_seqs)
+        mixes = _mix_ci.clip_mixes(proj)
 
-        # Read recorded per-mix sentinels from board.db and union with discovered mixes so
-        # multi-mix sentinels sync reliably even on hosts without a local repo clone.
+        # Clips recorded before a project's file was first read still sync.
         stored_rows = _mix_ci.list_mix_sentinels(conn, slug)
         stored_by_key = {s["mix_key"]: s for s in stored_rows}
         seen_keys = {m["mix_key"] for m in mixes}
@@ -1463,7 +1457,7 @@ def sync_project_sentinels(
                         errors.append({"slug": slug, "mix_key": mix_key, "track": track_key, "error": sresp})
 
         # Prune stale remote sentinels removed/filtered locally (e.g. scratch/duplicate sequences, #7256).
-        if (proj_path is not None and proj_path.is_file()) or stored_rows:
+        if mixes:
             valid_remote_keys = {m["mix_key"] for m in mixes}
             for stale_key in sorted(set(remote_sentinels) - valid_remote_keys):
                 dst, _ = _http_json(

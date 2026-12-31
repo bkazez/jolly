@@ -8462,11 +8462,19 @@ function openCi({ push = true, restoreScroll = false } = {}) {
 
 function ciAudioExcerptLabel(p) {
   const audioStage = p.audio_stage || p.stage || 'a';
-  const excerptName = audioStage === 'a' ? p.stage_a_region : (audioStage === 'b' ? p.stage_b_region : p.stage_c_sequence);
-  const excerptRange = audioStage === 'a' && p.stage_a_from_s != null && p.stage_a_to_s != null
-    ? `${Math.round(p.stage_a_from_s)}–${Math.round(p.stage_a_to_s)}s`
-    : '';
-  return [excerptName || p.sequence || `Stage ${audioStage}`, excerptRange].filter(Boolean).join(' · ');
+  const pieces = ciRound(p, audioStage);
+  return [pieces.map((t) => t.region || t.sequence).join(' + ') || `Stage ${audioStage}`, ciClipRange(p, audioStage)].filter(Boolean).join(' · ');
+}
+
+// What a stage mixes, by the project's mix-ci.toml; only the first clip is mixed.
+function ciRound(p, stage) {
+  const s = p.steps || {};
+  return stage === 'a' ? (s.clip || []).slice(0, 1) : (stage === 'b' ? s.song : s.full) || [];
+}
+
+function ciClipRange(p, stage) {
+  const [clip] = stage === 'a' ? ciRound(p, 'a') : [];
+  return clip && clip.from_s != null && clip.to_s != null ? `${Math.round(clip.from_s)}–${Math.round(clip.to_s)}s` : '';
 }
 
 function ensureCiShell(host) {
@@ -8766,7 +8774,7 @@ function renderCi() {
       subTip = 'Running checks…';
       subHtml = esc(subTip);
     } else {
-      subTip = p.last_summary || `${p.stage_a_region || p.sequence || 'Not run yet'}`;
+      subTip = p.last_summary || (ciRound(p, 'a')[0] ? ciAudioExcerptLabel({ steps: p.steps, stage: 'a' }) : 'Not run yet');
       subHtml = esc(subTip);
     }
 
@@ -8821,11 +8829,11 @@ function renderCi() {
       const nextStage = p.stage === 'a' ? 'b' : (p.stage === 'b' ? 'c' : '');
       const canAdvance = !isPending && st === 'pass' && !!nextStage;
       const canFix = !isPending && st === 'fail' && !!p.last_run_uid;
-      const hasDeliver = !!(p.deliver_set || '').trim();
+      const hasDeliver = !!p.steps?.deliver?.length;
       const stageCGreen = p.stage === 'c' && latestRun?.stage === 'c' && latestRun?.status === 'pass';
       const canDeliver = !isPending && stageCGreen && hasDeliver;
-      const spanBits = [p.sequence, p.stage === 'a' ? p.stage_a_region : (p.stage === 'b' ? p.stage_b_region : p.stage_c_sequence)].filter(Boolean).join(' · ');
-      const rangeBit = p.stage === 'a' && p.stage_a_from_s != null && p.stage_a_to_s != null ? `${Math.round(p.stage_a_from_s)}–${Math.round(p.stage_a_to_s)}s` : '';
+      const spanBits = ciRound(p, p.stage).map((t) => [t.sequence, t.region].filter(Boolean).join(' · ')).join(' + ');
+      const rangeBit = ciClipRange(p, p.stage);
       const deltaObj = latestRun?.delta || {};
       const deltaBits = Object.entries(deltaObj)
         .filter(([, v]) => typeof v === 'number' && v !== 0)
@@ -8833,9 +8841,9 @@ function renderCi() {
         .map(([k, v]) => `${k} ${v > 0 ? '+' : ''}${v}`)
         .join(', ');
       const deliverLabel = hasDeliver
-        ? (p.deliver_only === 'dir'
-            ? `folder (${p.deliver_set})`
-            : (p.deliver_share ? `continuo.fm/${p.deliver_share} (${p.deliver_set})` : `set ${p.deliver_set}`))
+        ? (p.steps.deliver_to.length && !p.steps.deliver_to.includes('continuo')
+            ? `folder (${p.steps.deliver.join(', ')})`
+            : (p.steps.share ? `continuo.fm/${p.steps.share} (${p.steps.deliver.join(', ')})` : `set ${p.steps.deliver.join(', ')}`))
         : '';
 
       const fixOrderId = latestRun?.fix_order_id || owner?.order_id || null;

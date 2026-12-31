@@ -102,6 +102,7 @@ import iterm_tab_title
 import mix_ci
 import simq_store
 import mix_showcase
+import mix_steps
 import net_resume
 import node_caps
 import subscription_usage
@@ -264,8 +265,8 @@ TABLE settings: key, value, at
 
 TABLE ci_projects (Mix CI pipeline registry, synced across hosts by slug):
   slug, name, repo, project_file, local_dir, status (active|pending-remote|paused),
-  stage (a|b|c), sequence, stage_a_region, stage_a_from_s, stage_a_to_s, stage_b_region,
-  stage_c_sequence, subsystems_json, mix_args_json, last_cno_sha, last_project_sha,
+  stage (a|b|c), steps_json (last reading of the repository's mix-ci.toml: clip, song, full, deliver),
+  subsystems_json, deliver_auto, last_cno_sha, last_project_sha,
   last_status (never|running|pass|fail|skipped), last_run_uid, last_summary,
   baseline_run_uid, baseline_metrics_json, baseline_wav_path, updated_at
 
@@ -5268,6 +5269,29 @@ def cmd_ci(args) -> int:
                       f"{sum(1 for x in res if x['status']=='pending-remote')} pending-remote)")
             return 0
 
+        if action == "plan":
+            plans, bad = {}, 0
+            for proj in ([mix_ci.get_project(conn, args.slug)] if args.slug else mix_ci.list_projects(conn)):
+                if proj is None:
+                    sys.exit(f"board ci plan: unknown CI project '{args.slug}'")
+                try:
+                    project, steps = mix_ci.read_origin_steps(conn, proj, mix_ci.default_cache_root())
+                    plans[proj["slug"]] = mix_steps.commands("cno", Path(project.name), steps)
+                except mix_steps.StepsError as exc:
+                    plans[proj["slug"]] = {"error": str(exc)}
+                    bad += 1
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            if args.json:
+                print(json.dumps(plans, ensure_ascii=False))
+            else:
+                for slug, plan in plans.items():
+                    print(slug if "error" not in plan else f"{slug}: {plan['error']}")
+                    for step, cmds in plan.items() if "error" not in plan else ():
+                        for cmd in cmds:
+                            print(f"  {step:<8}{cmd}")
+            return 1 if bad else 0
+
         if action == "register":
             raw_spec = {
                 "slug": args.slug,
@@ -5277,15 +5301,6 @@ def cmd_ci(args) -> int:
                 "local_dir": args.dir,
                 "status": args.status,
                 "stage": args.stage,
-                "sequence": args.sequence,
-                "stage_a_region": args.region_a,
-                "stage_a_from_s": args.from_s,
-                "stage_a_to_s": args.to_s,
-                "stage_b_region": args.region_b,
-                "stage_c_sequence": args.sequence_c,
-                "deliver_set": getattr(args, "deliver_set", None),
-                "deliver_share": getattr(args, "deliver_share", None),
-                "deliver_only": getattr(args, "deliver_only", None),
                 "deliver_auto": getattr(args, "deliver_auto", None),
                 "approved_post_id": getattr(args, "approved_post", None),
                 "subsystems": args.subsystems,
@@ -5676,8 +5691,8 @@ def cmd_ci(args) -> int:
             if args.json:
                 print(json.dumps(res))
             else:
-                target = res['delivery_url'] or ", ".join(res.get('delivered_dirs') or []) or res['deliver_only']
-                print(f"deliver {res['slug']}: {res['delivery_status']} ({res['deliver_set']} -> {target})")
+                target = res['delivery_url'] or ", ".join(res.get('delivered_dirs') or []) or res['deliver_to']
+                print(f"deliver {res['slug']}: {res['delivery_status']} ({', '.join(res['deliver_sets'])} -> {target})")
             return 0 if res.get("ok") else 1
 
         if action == "run":
@@ -5827,7 +5842,7 @@ def check_order_duplicates_mix_ci(conn: sqlite3.Connection, title: str, delivera
         return None
     try:
         rows = conn.execute(
-            "SELECT slug, name, repo, stage, deliver_share FROM ci_projects WHERE status = 'active'"
+            "SELECT slug, name, repo, stage, steps_json FROM ci_projects WHERE status = 'active'"
         ).fetchall()
     except sqlite3.OperationalError:
         return None
@@ -5837,7 +5852,7 @@ def check_order_duplicates_mix_ci(conn: sqlite3.Connection, title: str, delivera
         slug = str(row["slug"] or "").strip().lower()
         name = str(row["name"] or "").strip().lower()
         repo = str(row["repo"] or "").strip().lower()
-        share = str(row["deliver_share"] or "").strip().lower()
+        share = str(json.loads(row["steps_json"]).get("share") or "").lower()
         candidates = [c for c in (slug, slug.replace("-", " "), name, repo, repo.split("/")[-1] if repo else "", share) if len(c) >= 4]
         if any(re.search(rf"(?<![a-z0-9]){re.escape(c)}(?![a-z0-9])", low) for c in candidates):
             matched = row
@@ -13920,32 +13935,26 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                     if not slug:
                         continue
                     inc_upd = str(cp.get("updated_at") or now_utc())
-                    deliver_only_in = str(cp.get("deliver_only") or "").strip()
                     conn.execute(
                         """INSERT INTO ci_projects (
-                            slug, name, repo, project_file, local_dir, status, stage, sequence,
-                            stage_a_region, stage_a_from_s, stage_a_to_s, stage_b_region, stage_c_sequence,
-                            subsystems_json, mix_args_json, last_cno_sha, last_project_sha, last_status,
+                            slug, name, repo, project_file, local_dir, status, stage,
+                            steps_json, subsystems_json, last_cno_sha, last_project_sha, last_status,
                             last_run_uid, last_summary, baseline_run_uid, baseline_metrics_json,
-                            baseline_wav_path, deliver_set, deliver_share, deliver_only, deliver_auto,
+                            baseline_wav_path, deliver_auto,
                             last_delivered_at, last_delivered_url,
                             approved_run_uid, approved_stage, approved_cno_sha, approved_at, approved_post_id,
                             node_selector_json, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(slug) DO UPDATE SET
                             name=excluded.name, repo=excluded.repo, project_file=excluded.project_file,
                             local_dir=excluded.local_dir, status=excluded.status, stage=excluded.stage,
-                            sequence=excluded.sequence, stage_a_region=excluded.stage_a_region,
-                            stage_a_from_s=excluded.stage_a_from_s, stage_a_to_s=excluded.stage_a_to_s,
-                            stage_b_region=excluded.stage_b_region, stage_c_sequence=excluded.stage_c_sequence,
-                            subsystems_json=excluded.subsystems_json, mix_args_json=excluded.mix_args_json,
+                            steps_json=CASE WHEN excluded.steps_json NOT IN ('', '{}') THEN excluded.steps_json ELSE ci_projects.steps_json END,
+                            subsystems_json=excluded.subsystems_json,
                             last_cno_sha=excluded.last_cno_sha, last_project_sha=excluded.last_project_sha,
                             last_status=excluded.last_status, last_run_uid=excluded.last_run_uid,
                             last_summary=excluded.last_summary, baseline_run_uid=excluded.baseline_run_uid,
                             baseline_metrics_json=excluded.baseline_metrics_json,
                             baseline_wav_path=excluded.baseline_wav_path,
-                            deliver_set=excluded.deliver_set, deliver_share=excluded.deliver_share,
-                            deliver_only=CASE WHEN ? != '' THEN ? ELSE ci_projects.deliver_only END,
                             deliver_auto=excluded.deliver_auto,
                             last_delivered_at=excluded.last_delivered_at,
                             last_delivered_url=excluded.last_delivered_url,
@@ -13961,23 +13970,18 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             slug, str(cp.get("name") or slug), str(cp.get("repo") or ""),
                             str(cp.get("project_file") or ""), str(cp.get("local_dir") or ""),
                             str(cp.get("status") or "active"), str(cp.get("stage") or "a"),
-                            str(cp.get("sequence") or ""), str(cp.get("stage_a_region") or ""),
-                            cp.get("stage_a_from_s"), cp.get("stage_a_to_s"),
-                            str(cp.get("stage_b_region") or ""), str(cp.get("stage_c_sequence") or ""),
-                            str(cp.get("subsystems_json") or "[]"), str(cp.get("mix_args_json") or "[]"),
+                            str(cp.get("steps_json") or "{}"), str(cp.get("subsystems_json") or "[]"),
                             str(cp.get("last_cno_sha") or ""), str(cp.get("last_project_sha") or ""),
                             str(cp.get("last_status") or "never"), str(cp.get("last_run_uid") or ""),
                             str(cp.get("last_summary") or ""), str(cp.get("baseline_run_uid") or ""),
                             str(cp.get("baseline_metrics_json") or "{}"), str(cp.get("baseline_wav_path") or ""),
-                            str(cp.get("deliver_set") or ""), str(cp.get("deliver_share") or ""),
-                            deliver_only_in or "continuo", int(cp.get("deliver_auto") or 0),
+                            int(cp.get("deliver_auto") or 0),
                             str(cp.get("last_delivered_at") or ""), str(cp.get("last_delivered_url") or ""),
                             str(cp.get("approved_run_uid") or ""), str(cp.get("approved_stage") or ""),
                             str(cp.get("approved_cno_sha") or ""), str(cp.get("approved_at") or ""),
                             int(cp.get("approved_post_id") or 0),
                             str(cp.get("node_selector_json") or "{}"),
                             inc_upd,
-                            deliver_only_in, deliver_only_in,
                         ),
                     )
                 for cr in buckets["ci_run"]:
@@ -16522,8 +16526,8 @@ def cmd_serve(args) -> int:
                         proj = mix_ci.get_project(conn, slug)
                         if not proj:
                             raise KeyError(f"unknown CI project '{slug}'")
-                        if proj["stage"] != "c" or proj["last_status"] != "pass" or not (proj.get("deliver_set") or "").strip():
-                            raise ValueError(f"project '{slug}' requires a green stage 'c' pass and configured deliver_set before delivery")
+                        if proj["stage"] != "c" or proj["last_status"] != "pass" or not mix_steps.deliver_sets(proj):
+                            raise ValueError(f"project '{slug}' requires a green stage 'c' pass and a render set to deliver in {mix_steps.FILE}")
                         def _bg_ci_deliver(s=slug):
                             with contextlib.closing(connect()) as c2:
                                 with contextlib.suppress(Exception):
@@ -17312,7 +17316,10 @@ def build_parser() -> argparse.ArgumentParser:
     ci_sd = cisub.add_parser("seed", help="seed all active recording projects into Mix CI")
     ci_sd.add_argument("--overwrite", action="store_true")
     ci_sd.add_argument("--json", action="store_true")
-    ci_rg = cisub.add_parser("register", help="register or update a Mix CI project")
+    ci_pl = cisub.add_parser("plan", help="what each repository's mix-ci.toml makes Mix CI build, as commands; runs none of them")
+    ci_pl.add_argument("slug", nargs="?", default="")
+    ci_pl.add_argument("--json", action="store_true")
+    ci_rg = cisub.add_parser("register", help="register or update a Mix CI project; its build steps are in mix-ci.toml in its repository")
     ci_rg.add_argument("slug")
     ci_rg.add_argument("--name", default=None)
     ci_rg.add_argument("--repo", default=None)
@@ -17320,15 +17327,6 @@ def build_parser() -> argparse.ArgumentParser:
     ci_rg.add_argument("--dir", default=None)
     ci_rg.add_argument("--status", choices=("active", "pending-remote", "paused"), default=None)
     ci_rg.add_argument("--stage", choices=("a", "b", "c"), default=None)
-    ci_rg.add_argument("--sequence", default=None)
-    ci_rg.add_argument("--region-a", dest="region_a", default=None)
-    ci_rg.add_argument("--from", dest="from_s", type=float, default=None)
-    ci_rg.add_argument("--to", dest="to_s", type=float, default=None)
-    ci_rg.add_argument("--region-b", dest="region_b", default=None)
-    ci_rg.add_argument("--sequence-c", dest="sequence_c", default=None)
-    ci_rg.add_argument("--deliver-set", dest="deliver_set", default=None)
-    ci_rg.add_argument("--deliver-share", dest="deliver_share", default=None)
-    ci_rg.add_argument("--deliver-only", dest="deliver_only", default=None)
     ci_rg.add_argument("--deliver-auto", dest="deliver_auto", action="store_true", default=None)
     ci_rg.add_argument("--approved-post", dest="approved_post", type=int, default=None, help="post id authored by owner authorizing Stage c delivery")
     ci_rg.add_argument("--subsystems", default=None)
