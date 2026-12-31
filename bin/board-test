@@ -13,6 +13,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import gzip
+import fcntl
 import hashlib
 import hmac
 import importlib.machinery
@@ -36,8 +37,16 @@ import zipfile
 from pathlib import Path
 
 BOARD = Path(__file__).resolve().parent / "board"
+
+
+def simq_machine(**fields):
+    """The machine a test's simq sees: a quiet homebase, but for FIELDS."""
+    return json.dumps({"cpus": 10, "ram_gb": 64, "memory_pressure": 1, "disk_free_gb": 100, "load_1m": 1.0, "cpu_busy_pct": 10,
+                       "is_homebase": True, "os": "darwin", **fields})
+
+
 # These fixtures model a Mac host (battery, AC, user presence); the Linux cloud rules have their own checks (#293).
-os.environ.setdefault("SIMQ_TEST_PLATFORM", "darwin")
+os.environ.setdefault("SIMQ_TEST_MACHINE", simq_machine())
 os.environ.setdefault("BOARD_TEST_PLATFORM", "darwin")
 os.environ.setdefault("JOLLY_NO_CONFIG", "1")
 os.environ.setdefault("BOARD_WATCHDOG_NO_SPAWN", "1")
@@ -1442,132 +1451,16 @@ def test_workers(tmp):
         subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
 
 
-def test_simq_budgets(tmp):
-    """#346: persistent k8s-style core/RAM budgets, thread caps, and learned peaks in bin/simq."""
-    sq_dir = Path(tmp) / "simq-budgets"
-    sq_dir.mkdir()
-    os.environ["SIMQ_DIR"] = str(sq_dir)
-    try:
-        ld = importlib.machinery.SourceFileLoader("simq_budget_mod", str(BOARD.parent / "simq"))
-        sq = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
-        ld.exec_module(sq)
-    finally:
-        os.environ.pop("SIMQ_DIR", None)
-    now = time.time()
-    hw = {"cpus": 10, "os": "linux", "cpu_idle_pct": 95.0, "memory_pressure": 1}  # cpu_busy ~5%
-    ram = 32.0
-    os.environ["SIMQ_TEST_RAM_GB"] = str(ram)
-    try:
-        def heavy(i, started):
-            return {"id": i, "kind": "heavy", "state": "running", "started": started, "req_cores": 4, "req_ram_gb": 4.0}
-        old = now - 15 * 60
-        run2 = [heavy(1, old), heavy(2, old)]
-        cand = {"id": 3, "kind": "heavy", "req_cores": 4, "req_ram_gb": 4.0}
-        kw = dict(now=now, load_1m=1.0, disk_free_gb=500.0, hw=hw)
-        ok3, why3 = sq.load_room(run2, job=cand, **kw)
-        check("simq #346: persistent budget blocks a 3rd 4-core heavy job on 10 cores at 5% CPU after 15 minutes",
-              not ok3 and "core budget" in why3, why3)
-        check("simq #346: the same job is admitted once a running job exits",
-              sq.load_room(run2[:1], job=cand, **kw)[0])
-        check("simq #346: allocatable is max(2,cpus-2) cores and 70% of RAM",
-              sq.allocatable(10, 32.0) == (8.0, 22.4) and sq.allocatable(3, 8.0)[0] == 2.0)
-        ram_hog = {"id": 9, "kind": "heavy", "req_cores": 1, "req_ram_gb": 20.0}
-        okr, whyr = sq.load_room(run2[:1], job=ram_hog, **kw)
-        check("simq #346: RAM budget alone refuses a job when cores would fit",
-              not okr and "ram budget" in whyr and sq.load_room(run2[:1], job={**ram_hog, "req_ram_gb": 14.0}, **kw)[0], whyr)
-        check("simq #346: the first job is admitted even when it requests every allocatable core and more RAM",
-              sq.load_room([], job={"id": 4, "req_cores": 8, "req_ram_gb": 40.0}, **kw)[0]
-              and sq.slot_available({"id": 4, "req_cores": 8, "req_ram_gb": 40.0}, [], 0, **kw)[0])
-        check("simq #346: budget line reads cores 8/8, ram 8.0/22.4 GB",
-              sq.budget_line(run2, 10, 32.0) == "cores 8/8, ram 8.0/22.4 GB")
-        # Synthetic hw fixture without total_ram_gb never leaks a small CI runner's host RAM (e.g. 7 GB GitHub VM)
-        prev_ram_env = os.environ.pop("SIMQ_TEST_RAM_GB", None)
-        orig_total_ram = sq.total_ram_gb
-        try:
-            sq.total_ram_gb = lambda: 7.0
-            check("simq #346: synthetic hw without total_ram_gb scales RAM from simulated cores instead of leaking 7 GB runner RAM",
-                  sq.load_room(run2[:1], job=cand, now=now, load_1m=1.0, disk_free_gb=500.0, hw={"cpus": 16, "os": "darwin", "cpu_idle_pct": 90.0, "memory_pressure": 1})[0])
-            check("simq #346: explicit hw total_ram_gb=7 still enforces tight RAM budget",
-                  not sq.load_room(run2[:1], job=cand, now=now, load_1m=1.0, disk_free_gb=500.0, hw={"cpus": 16, "total_ram_gb": 7.0, "os": "darwin", "cpu_idle_pct": 90.0, "memory_pressure": 1})[0])
-        finally:
-            sq.total_ram_gb = orig_total_ram
-            if prev_ram_env is not None:
-                os.environ["SIMQ_TEST_RAM_GB"] = prev_ram_env
-
-        # defaults by class / signature
-        argv_mix = ["bash", "-c", "cd x && cno mix song.yaml"]
-        check("simq #346: defaults — mix/build/pytest 4c/4GB, render 2c, check/sim 1c/1.5GB",
-              all(sq.compute_req(a, history={})[k] == v for a, k, v in (
-                  (argv_mix, "req_cores", 4.0), (["bin/build"], "req_ram_gb", 4.0), (["pytest", "-q"], "req_cores", 4.0),
-                  (["cno", "render", "a"], "req_cores", 2.0), (["cno", "check"], "req_cores", 1.0),
-                  (["xcodebuild"], "req_ram_gb", 1.5)))
-              and sq.compute_req(["sleep"], kind="heavy", history={})["req_cores"] == 4.0
-              and sq.compute_req(["sleep"], cores=3, ram_gb=2.5, history={})["req_ram_gb"] == 2.5)
-
-        # thread caps
-        env = sq.thread_cap_env({"req_cores": 3, "req_ram_gb": 4.0},
-                                {"OMP_NUM_THREADS": "1", "CNO_THREADS": "64", "NINJA_JOBS": "junk"})
-        check("simq #346: thread caps are injected for every knob, clamped to req_cores, never raising a smaller caller cap",
-              env["OMP_NUM_THREADS"] == "1" and env["CNO_THREADS"] == "3" and env["CMAKE_BUILD_PARALLEL_LEVEL"] == "3"
-              and env["NINJA_JOBS"] == "3" and all(env[k] == "3" for k in sq.THREAD_ENV if k != "OMP_NUM_THREADS"))
-        check("simq #346: sub-core requests still cap at 1 thread",
-              sq.thread_cap_env({"req_cores": 0.4, "req_ram_gb": 1}, {})["MKL_NUM_THREADS"] == "1")
-        out_file = Path(tmp) / "child-env.txt"
-        e2e_env = {**os.environ, "SIMQ_DIR": str(Path(tmp) / "simq-e2e"), "SIMQ_NO_CGROUP": "1", "SIMQ_NO_REEXEC": "1",
-                   "OMP_NUM_THREADS": "1", "CNO_THREADS": "99"}
-        for k in ("SIMQ", "SIMQ_JOB"):
-            e2e_env.pop(k, None)
-        r = subprocess.run([sys.executable, str(BOARD.parent / "simq"), "run", "--cores", "3", "--ram", "2", "--",
-                            "bash", "-c", f"echo $OMP_NUM_THREADS $CNO_THREADS $CMAKE_BUILD_PARALLEL_LEVEL > {out_file}"],
-                           env=e2e_env, capture_output=True, text=True, timeout=120)
-        check("simq #346: a real `simq run --cores 3` child sees the caps (OMP stays 1, CNO 99->3, CMake 3)",
-              out_file.exists() and out_file.read_text().split() == ["1", "3", "3"], r.stderr[-400:])
-
-        # learned history
-        for rss, cpu in [(2.0, 2.0)] * 8 + [(9.0, 6.5)] * 2:
-            sq.record_history("cno:mix", rss, cpu)
-        hist = json.loads((sq_dir / "resource_history.json").read_text())
-        learned = sq.compute_req(["cno", "mix", "a.yaml"], cpus=10, ram_total=32.0)
-        explicit = sq.compute_req(["cno", "mix", "a.yaml"], cores=2, ram_gb=1.0, cpus=10, ram_total=32.0)
-        check("simq #346: learned p90 peaks raise reservations for the same signature; explicit flags still win",
-              len(hist["cno:mix"]) == 10 and learned["req_ram_gb"] == 9.0 and learned["req_cores"] == 6.5
-              and explicit["req_cores"] == 2.0 and explicit["req_ram_gb"] == 1.0
-              and sq.compute_req(["cno", "check"])["req_cores"] == 1.0, json.dumps(learned))
-        for _ in range(80):
-            sq.record_history("pytest", 1.0, 1.0)
-        check("simq #346: history is bounded to 50 samples and clamped to allocatable",
-              len(json.loads((sq_dir / "resource_history.json").read_text())["pytest"]) == 50
-              and sq.compute_req(["cno", "mix"], history={"cno:mix": [[99.0, 99.0]]}, cpus=10, ram_total=32.0)["req_cores"] == 8.0)
-        check("simq #351: hard RSS ceiling is min(max(2.5x req, 8 GB), 90% allocatable), fatal at ANY memory pressure",
-              sq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 2.0}) == 8.0
-              and sq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 8.0}) == 20.0
-              and sq.hard_ram_ceiling_gb({"req_cores": 4, "req_ram_gb": 8.0, "max_ram_gb": 5}) == 5.0
-              and sq.PeakSampler({"req_ram_gb": 4.0, "req_cores": 4}, 1).runaway(20.0, pressure=1)
-              and not sq.PeakSampler({"req_ram_gb": 4.0, "req_cores": 4}, 1).runaway(9.0, pressure=4))
-        mkj = lambda i, pr, req: {"id": i, "priority": pr, "req_cores": 1, "req_ram_gb": req}
-        check("simq #351: Borg eviction picks lowest-priority overrun, never urgent while a lower job is over budget",
-              sq.eviction_victim([(mkj(1, "urgent", 2), 30.0), (mkj(2, "low", 2), 3.0), (mkj(3, "normal", 2), 9.0)])["id"] == 2
-              and sq.eviction_victim([(mkj(1, "low", 2), 1.0), (mkj(2, "urgent", 2), 1.0)]) is None)
-        qe = sq.QuotaEnforcer({"req_cores": 1, "req_ram_gb": 1.0}, 999999)
-        qe.step(now=0, cpu=0.0, sleep=lambda x: None)
-        check("simq #351: userspace CPU quota throttles 4x overuse and never leaves the group frozen",
-              qe.step(now=1.0, cpu=4.0, sleep=lambda x: None) > 0 and qe.events == 1 and not qe.stopped)
-    finally:
-        os.environ.pop("SIMQ_TEST_RAM_GB", None)
-
-
 def test_simq(tmp):
-    test_simq_budgets(tmp)
     (Path(tmp) / "p351").mkdir()
     test_worker_pause_351(str(Path(tmp) / "p351"))
     ord_env = board_env(tmp)
     ord_env["BOARD_NO_TMUX"] = "0"
     try:
-        # Interactive simq queue API: priority, due, rm (waiting + running), slots, strict validation, CSRF, and remote SSH routing
+        # Interactive simq queue API: priority, due, rm (waiting + running), strict validation, CSRF, and remote SSH routing
         simq_dir = Path(tmp) / "simq-api"
         simq_jobs_dir = simq_dir / "jobs"
         simq_jobs_dir.mkdir(parents=True)
-        (simq_dir / "slots").write_text("2")
         ssh_log = Path(tmp) / "mock-ssh.jsonl"
         mock_ssh = Path(tmp) / "mock-ssh"
         mock_ssh.write_text(
@@ -1595,9 +1488,7 @@ def test_simq(tmp):
             **ord_env,
             "SIMQ_DIR": str(simq_dir),
             "BOARD_SIMQ_SSH_BIN": str(mock_ssh),
-            "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_P_CORES": "8", "SIMQ_TEST_E_CORES": "2",
-            "SIMQ_TEST_HAS_BATTERY": "0", "SIMQ_TEST_ON_BATTERY": "0",
-            "SIMQ_TEST_MEM_PRESSURE": "1", "SIMQ_TEST_THERMAL_LIMIT": "100", "SIMQ_TEST_LOAD_1M": "9.4",
+            "SIMQ_TEST_MACHINE": simq_machine(cpu_busy_pct=52, load_1m=9.4),
         }
         simq_srv = subprocess.Popen([str(BOARD), "serve", "--port", str(port2), "--no-open"], env=simq_srv_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -1608,7 +1499,7 @@ def test_simq(tmp):
                 headers={"Content-Type": "application/json", "Origin": origin or f"http://127.0.0.1:{port2}"},
             )
             try:
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with urllib.request.urlopen(req, timeout=15) as resp:
                     return resp.status, json.loads(resp.read().decode())
             except urllib.error.HTTPError as err:
                 raw = err.read().decode()
@@ -1628,20 +1519,16 @@ def test_simq(tmp):
                     time.sleep(0.1)
             check("GET /api/simq lists live isolated SIMQ_DIR jobs and automatic hardware host_load status",
                   [j["id"] for j in sq0.get("simq", [])] == [11, 12, 13]
-                  and sq0.get("simq_slots") == 2
-                  and sq0.get("load_cap") == 18.0
+                  and sq0.get("load_cap") == 17.5
                   and sq0.get("host_load", {}).get("mode") == "full"
                   and sq0.get("host_load", {}).get("status") == "Full · 52%"
                   and sq0.get("host_load", {}).get("utilization_pct") == 52
-                  and sq0.get("hosts_load", {}).get(sq0.get("local_host"), {}).get("load_cap") == 18.0
+                  and sq0.get("hosts_load", {}).get(sq0.get("local_host"), {}).get("load_cap") == 17.5
                   and sq0.get("hosts_load", {}).get(sq0.get("local_host"), {}).get("status") == "Full · 52%",
                   json.dumps(sq0))
 
             c_csrf, _ = simq_post("/api/simq/priority", {"id": 13, "priority": "urgent"}, origin="https://evil.example")
             check("POST /api/simq/* rejects cross-origin CSRF with 403", c_csrf == 403, str(c_csrf))
-
-            c_cap404, _ = simq_post("/api/simq/cap", {"load_cap": 56})
-            check("POST /api/simq/cap is removed (404) now that load admission is automatic", c_cap404 == 404, str(c_cap404))
 
             bad_cases = [
                 ("/api/simq/priority", {"id": 13, "priority": "super"}),
@@ -1649,13 +1536,11 @@ def test_simq(tmp):
                 ("/api/simq/priority", {"id": 0, "priority": "high"}),
                 ("/api/simq/due", {"id": 12, "due": "not-a-deadline"}),
                 ("/api/simq/due", {"id": 12, "due": "; rm -rf /"}),
-                ("/api/simq/slots", {"slots": 0}),
-                ("/api/simq/slots", {"slots": 99}),
                 ("/api/simq/priority", {"id": 13, "priority": "high", "host": "-oProxyCommand=evil"}),
                 ("/api/simq/rm", {"id": 13, "host": "homebase;id"}),
             ]
             bad_codes = [simq_post(p, body)[0] for p, body in bad_cases]
-            check("POST /api/simq/* strictly validates id, priority, due, slots, and host (all 400)",
+            check("POST /api/simq/* strictly validates id, priority, due and host (all 400)",
                   all(c == 400 for c in bad_codes), str(bad_codes))
 
             c404, _ = simq_post("/api/simq/priority", {"id": 9999, "priority": "high"})
@@ -1678,11 +1563,6 @@ def test_simq(tmp):
             check("POST /api/simq/due with clear removes deadline",
                   c_clr == 200 and j12_clr.get("due_at") == "" and j12_clr.get("due_label") == "", json.dumps(j12_clr))
 
-            c_sl, d_sl = simq_post("/api/simq/slots", {"slots": 4})
-            check("POST /api/simq/slots updates concurrency and persists slots file",
-                  c_sl == 200 and d_sl.get("active_work", {}).get("simq_slots") == 4
-                  and (simq_dir / "slots").read_text().strip() == "4", json.dumps(d_sl))
-
             c_rmw, d_rmw = simq_post("/api/simq/rm", {"id": 13})
             check("POST /api/simq/rm removes waiting job immediately",
                   c_rmw == 200 and [j["id"] for j in d_rmw.get("active_work", {}).get("simq", [])] == [11, 12], json.dumps(d_rmw))
@@ -1694,15 +1574,14 @@ def test_simq(tmp):
             # Remote host actions enqueue remote_actions cleanly (works even when peer cannot SSH back)
             c_r1, d_r1 = simq_post("/api/simq/priority", {"id": 42, "priority": "high", "host": "homebase"})
             c_r2, d_r2 = simq_post("/api/simq/due", {"id": 42, "due": "+2h", "host": "homebase"})
-            c_r3, d_r3 = simq_post("/api/simq/slots", {"slots": 3, "host": "homebase"})
             c_r5, d_r5 = simq_post("/api/simq/rm", {"id": 42, "host": "homebase"})
             queued_rows = json.loads(run(ord_env, "sql", "--json", "SELECT target_host, kind, done_at FROM remote_actions ORDER BY created_at ASC").stdout)
             check("POST /api/simq/* enqueues remote_actions for remote host and returns queued=true",
-                  [c_r1, c_r2, c_r3, c_r5] == [200, 200, 200, 200]
-                  and all(d.get("ok") is True and d.get("queued") is True and d.get("host") == "homebase" for d in (d_r1, d_r2, d_r3, d_r5))
-                  and [r["kind"] for r in queued_rows[-4:]] == ["simq_priority", "simq_due", "simq_slots", "simq_rm"]
-                  and all(r["target_host"] == "homebase" and r["done_at"] is None for r in queued_rows[-4:]),
-                  json.dumps({"resp": [d_r1, d_r2, d_r3, d_r5], "rows": queued_rows}))
+                  [c_r1, c_r2, c_r5] == [200, 200, 200]
+                  and all(d.get("ok") is True and d.get("queued") is True and d.get("host") == "homebase" for d in (d_r1, d_r2, d_r5))
+                  and [r["kind"] for r in queued_rows[-3:]] == ["simq_priority", "simq_due", "simq_rm"]
+                  and all(r["target_host"] == "homebase" and r["done_at"] is None for r in queued_rows[-3:]),
+                  json.dumps({"resp": [d_r1, d_r2, d_r5], "rows": queued_rows}))
         finally:
             simq_srv.terminate()
             simq_srv.wait(timeout=5)
@@ -1803,8 +1682,6 @@ def test_multihost(tmp):
         mh_hb_simq = Path(tmp) / "mh_hb_simq"
         for d in (mh_lap_tmux, mh_hb_tmux, mh_lap_simq / "jobs", mh_hb_simq / "jobs"):
             d.mkdir(parents=True)
-        (mh_lap_simq / "slots").write_text("3")
-        (mh_hb_simq / "slots").write_text("2")
         p_lap_sq = cleanup.enter_context(subprocess.Popen(["sleep", "60"], start_new_session=True))
         cleanup.callback(p_lap_sq.kill)
         now_mh = time.time()
@@ -1817,20 +1694,16 @@ def test_multihost(tmp):
             {"id": "sub-lap-1", "short_id": "sub-lap-", "kind": "subagent", "role": "Laptop DSP Tuner", "status_line": "Auditing hall tail", "state": "running", "project": "continuo", "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ctx_k": 42},
         ])
         mh_base = {k: v for k, v in env.items() if k not in ("BOARD_NO_TMUX", "TMUX_TMPDIR", "BOARD_SIMQ_JSON", "BOARD_ACTIVE_AGENTS_JSON")}
+        mh_laptop = {"cpus": 16, "is_homebase": False, "has_battery": True, "battery_pct": 100, "hid_idle_sec": 20, "load_1m": 5.6}
         mh_lap_env = {
             **mh_base, "BOARD_DB": str(mh_lap_db), "BOARD_HOST": "peer-laptop", "BOARD_NO_SYNC": "1",
             "TMUX_TMPDIR": str(mh_lap_tmux), "SIMQ_DIR": str(mh_lap_simq), "BOARD_ACTIVE_AGENTS_JSON": lap_sub_fixture,
-            "SIMQ_TEST_CPUS": "16", "SIMQ_TEST_P_CORES": "12", "SIMQ_TEST_E_CORES": "4",
-            "SIMQ_TEST_HAS_BATTERY": "1", "SIMQ_TEST_ON_BATTERY": "0", "SIMQ_TEST_BATTERY_PCT": "100", "SIMQ_TEST_NOT_CHARGING": "0",
-            "SIMQ_TEST_HID_IDLE_SEC": "20",
-            "SIMQ_TEST_MEM_PRESSURE": "1", "SIMQ_TEST_THERMAL_LIMIT": "100", "SIMQ_TEST_LOAD_1M": "5.6",
+            "SIMQ_TEST_MACHINE": simq_machine(**mh_laptop),
         }
         mh_hb_env = {
             **mh_base, "BOARD_DB": str(mh_hb_db), "BOARD_HOST": "homebase", "BOARD_NO_SYNC": "1",
             "TMUX_TMPDIR": str(mh_hb_tmux), "SIMQ_DIR": str(mh_hb_simq),
-            "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_P_CORES": "8", "SIMQ_TEST_E_CORES": "2",
-            "SIMQ_TEST_HAS_BATTERY": "0", "SIMQ_TEST_ON_BATTERY": "0",
-            "SIMQ_TEST_MEM_PRESSURE": "1", "SIMQ_TEST_THERMAL_LIMIT": "100", "SIMQ_TEST_LOAD_1M": "7.2",
+            "SIMQ_TEST_MACHINE": simq_machine(cpu_busy_pct=40, load_1m=7.2),
         }
         try:
             # Both hosts independently create Order #1 (verifying collision-free uid sync)
@@ -1903,26 +1776,24 @@ def test_multihost(tmp):
                       any(w["name"] == "lap-worker" and w["host"] == "peer-laptop" for w in w_mh.get("workers", []))
                       and any(a["role"] == "Laptop DSP Tuner" and a["host"] == "peer-laptop" for a in w_mh.get("active_work", {}).get("subagents", []))
                       and [j["id"] for j in sq_mh.get("simq", [])] == [201, 202]
-                      and sq_mh.get("hosts_simq", {}).get("peer-laptop") == 3
                       and sq_mh.get("hosts_load", {}).get("peer-laptop", {}).get("mode") == "quiet"
                       and sq_mh.get("hosts_load", {}).get("peer-laptop", {}).get("status") == "Quiet (user active)"
-                      and sq_mh.get("hosts_load", {}).get("peer-laptop", {}).get("load_cap") == 14.0
+                      and sq_mh.get("hosts_load", {}).get("peer-laptop", {}).get("load_cap") == 28.0
                       and sq_mh.get("hosts_load", {}).get("peer-laptop", {}).get("cpu_cap_pct") == 50.0
                       and sq_mh.get("hosts_load", {}).get("homebase", {}).get("mode") == "full"
                       and sq_mh.get("hosts_load", {}).get("homebase", {}).get("status") == "Full · 40%"
-                      and sq_mh.get("hosts_load", {}).get("homebase", {}).get("load_cap") == 18.0
+                      and sq_mh.get("hosts_load", {}).get("homebase", {}).get("load_cap") == 17.5
                       and len(w_mh.get("hosts", [])) == 2
                       and tl_mh.get("host") == "peer-laptop" and tl_mh.get("remote") is True and "LAPTOP_READY" in tl_mh.get("tail", ""),
                       json.dumps({"w": w_mh, "sq": sq_mh, "tl": tl_mh}))
 
-                # Enqueue remote worker send + remote simq priority (auto-resolved host by job id!) + remote simq slots
+                # Enqueue remote worker send + remote simq priority (its host found by job id)
                 cs1, ds1 = mh_post("/api/workers/lap-worker/send", {"text": "hello across hosts"})
                 cs2, ds2 = mh_post("/api/simq/priority", {"id": 202, "priority": "urgent"})
-                cs3, ds3 = mh_post("/api/simq/slots", {"slots": 5, "host": "peer-laptop"})
                 check("homebase queues remote worker send and simq actions targeting laptop",
-                      [cs1, cs2, cs3] == [200, 200, 200]
-                      and all(d.get("ok") is True and d.get("queued") is True and d.get("host") == "peer-laptop" for d in (ds1, ds2, ds3)),
-                      json.dumps([ds1, ds2, ds3]))
+                      [cs1, cs2] == [200, 200]
+                      and all(d.get("ok") is True and d.get("queued") is True and d.get("host") == "peer-laptop" for d in (ds1, ds2)),
+                      json.dumps([ds1, ds2]))
 
                 # Laptop syncs with homebase -> executes queued remote_actions -> pushes updated host_state (now on battery!) back
                 ex1 = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_env, "export").stdout).stdout
@@ -1931,18 +1802,21 @@ def test_multihost(tmp):
                     if "ECHO:hello across hosts" in run(mh_lap_env, "worker", "tail", "lap-worker").stdout:
                         break
                     time.sleep(0.1)
-                # Second sync delivers updated tail, urgent priority, slots=5, and low-battery pause state back to homebase
-                mh_lap_batt_env = {**mh_lap_env, "SIMQ_TEST_ON_BATTERY": "0", "SIMQ_TEST_BATTERY_PCT": "7", "SIMQ_TEST_NOT_CHARGING": "1"}
+                # Second sync delivers updated tail, urgent priority and low-battery pause state back to homebase
+                mh_lap_batt_env = {**mh_lap_env, "SIMQ_TEST_MACHINE": simq_machine(**mh_laptop | {"battery_pct": 7, "not_charging": True})}
+                # The laptop's leader started before the battery ran down, and keeps the machine this test gave it.
+                leader_info = mh_lap_simq / "leader.json"
+                with contextlib.suppress(OSError, ValueError):
+                    os.kill(json.loads(leader_info.read_text())["pid"], 9)
+                (mh_lap_simq / "line.json").unlink(missing_ok=True)
                 run(mh_hb_env, "import", stdin=run(mh_lap_batt_env, "export").stdout)
                 _, tl_mh2 = mh_get("/api/workers/lap-worker/tail?n=50")
                 _, sq_mh2 = mh_get("/api/simq")
                 j202 = next((j for j in sq_mh2.get("simq", []) if j["id"] == 202), {})
                 check("remote_actions execute on laptop during import and updated tail/simq/host_load sync back to homebase",
-                      imp_lap_exec.get("executed_actions") == 3
+                      imp_lap_exec.get("executed_actions") == 2
                       and "ECHO:hello across hosts" in tl_mh2.get("tail", "")
                       and j202.get("priority") == "urgent"
-                      and (mh_lap_simq / "slots").read_text().strip() == "5"
-                      and sq_mh2.get("hosts_simq", {}).get("peer-laptop") == 5
                       and sq_mh2.get("hosts_load", {}).get("peer-laptop", {}).get("mode") == "low_battery"
                       and sq_mh2.get("hosts_load", {}).get("peer-laptop", {}).get("status") == "Low battery 7% · paused",
                       json.dumps({"imp": imp_lap_exec, "tl": tl_mh2, "sq": sq_mh2}))
@@ -2262,7 +2136,7 @@ def test_multihost(tmp):
                       w_stale.get("workers") == []
                       and w_stale.get("active_work", {}).get("subagents") == []
                       and sq_stale.get("simq") == []
-                      and "peer-laptop" not in sq_stale.get("hosts_simq", {}),
+                      and "peer-laptop" not in sq_stale.get("hosts_load", {}),
                       json.dumps({"w": w_stale, "sq": sq_stale}))
             finally:
                 mh_srv.terminate()
@@ -5331,7 +5205,7 @@ def test_overflow(atmp):
 
                 # Parallel CI host selection: ops ready (matching SHA), ops lagging SHA, ops unreachable, AC idle peer vs battery peer
                 cno_cur = {"installed_sha": "27be473", "origin_sha": "27be473466", "installed_build": "cno 4174 (27be473)"}
-                hb_busy = {"host": "homebase", "local": True, "simq_slots": 4, "active_workers": 4, "host_load": {"cpus": 10, "utilization_pct": 65, "at_cap": False, "mode": "full"}}
+                hb_busy = {"host": "homebase", "local": True, "active_workers": 4, "host_load": {"cpus": 10, "utilization_pct": 65, "at_cap": False, "mode": "full"}}
                 lap_ac_idle = {"host": "peer-laptop", "local": False, "host_load": {"cpus": 16, "on_battery": False, "not_charging": False, "user_active": False, "local_hour": 2, "at_cap": False, "mode": "full", "headroom_pct": 75}}
                 lap_ac_day = {"host": "peer-laptop", "local": False, "host_load": {"cpus": 16, "on_battery": False, "not_charging": False, "user_active": False, "local_hour": 11, "at_cap": False, "mode": "full", "headroom_pct": 75}}
                 lap_batt = {"host": "peer-laptop", "local": False, "host_load": {"cpus": 16, "on_battery": True, "not_charging": True, "user_active": False, "local_hour": 2, "at_cap": False, "mode": "battery", "headroom_pct": 75}}
@@ -6974,7 +6848,7 @@ def test_watchdog(_wd_tmp_s):
     _rp_lag_sub = _mci29.select_ci_runners(
         cno_info={"installed_sha": _sha_target, "origin_sha": _sha_target, "installed_build": "cno 4210"},
         ops_worker=_ops_lag_w,
-        hosts=[{"host": "homebase", "local": True, "simq_slots": 2, "host_load": {"cpus": 10, "utilization_pct": 50, "at_cap": False}}],
+        hosts=[{"host": "homebase", "local": True, "host_load": {"cpus": 10, "utilization_pct": 50, "at_cap": False}}],
         local_host="homebase",
         continuo_dir=_lag_repo,
         projects=[_proj_unaff, _proj_aff_cur, _proj_empty],
@@ -7016,7 +6890,7 @@ def test_watchdog(_wd_tmp_s):
     _rp_newer = _mci29.select_ci_runners(
         cno_info={"installed_sha": "7fe3b6a", "origin_sha": "f38efdc", "installed_build": "cno 4211 (7fe3b6a)"},
         ops_worker=_ops_newer_w,
-        hosts=[{"host": "homebase", "local": True, "simq_slots": 2, "host_load": {"cpus": 10, "utilization_pct": 60, "at_cap": False}}],
+        hosts=[{"host": "homebase", "local": True, "host_load": {"cpus": 10, "utilization_pct": 60, "at_cap": False}}],
         local_host="homebase",
     )
     _ops_r_newer = {r["id"]: r for r in _rp_newer["runners"]}["ops-cno-worker"]
@@ -7706,13 +7580,12 @@ def test_watchdog(_wd_tmp_s):
             json.dumps({"status": _res_intro_ok["status"], "anomalies": _res_intro_ok["metrics"]["worker_introspection"]["anomalies"]}),
         )
 
-    # (c3) collect_simq_snapshot falls back to SIMQ_DIR/jobs/*.json when simq CLI fails, filtering dead PIDs
+    # (c3) collect_simq_snapshot falls back to SIMQ_DIR/jobs/*.json when simq CLI fails
     _sq_dir = _wd_tmp / "simq-fallback"
     (_sq_dir / "jobs").mkdir(parents=True, exist_ok=True)
     _live_pid = os.getpid()
     (_sq_dir / "jobs" / "101.json").write_text(json.dumps({"id": 101, "pid": _live_pid, "state": "running", "kind": "heavy", "label": "cno mix a"}))
     (_sq_dir / "jobs" / "102.json").write_text(json.dumps({"id": 102, "pid": _live_pid, "state": "waiting", "kind": "heavy", "label": "cno mix b"}))
-    (_sq_dir / "jobs" / "103.json").write_text(json.dumps({"id": 103, "pid": 99999999, "state": "waiting", "kind": "heavy", "label": "dead job"}))
     _fake_simq = _wd_tmp / "fail-simq"
     _fake_simq.write_text("#!/bin/sh\nexit 1\n")
     _fake_simq.chmod(0o755)
@@ -7733,7 +7606,7 @@ def test_watchdog(_wd_tmp_s):
     _fb_states = sorted(j["state"] for j in _fb_snap["jobs"])
     _fb_ids = sorted(j["id"] for j in _fb_snap["jobs"])
     check(
-        "collect_simq_snapshot falls back to SIMQ_DIR/jobs when simq CLI fails and skips dead PIDs",
+        "collect_simq_snapshot falls back to SIMQ_DIR/jobs when simq CLI fails",
         _fb_states == ["running", "waiting"] and _fb_ids == [101, 102],
         json.dumps(_fb_snap),
     )
@@ -11235,7 +11108,7 @@ def test_ops_first(tmp):
 
     # 3. select_spawn_host fills ops FIRST for Linux-eligible work, keeps macOS work on homebase, falls back when ops busy
     dbp = Path(tmp) / "ops-route.db"
-    old_env = {k: os.environ.get(k) for k in ("BOARD_DB", "BOARD_HOST", "BOARD_NO_SYNC", "BOARD_NO_OS_SCAN", "BOARD_NO_TMUX", "BOARD_TEST_DISK_FREE_GB", "SIMQ_TEST_CPU_IDLE_PCT", "SIMQ_TEST_CPUS", "BOARD_SYNC_PEERS", "BOARD_KEEPER_SYNC_PEERS")}
+    old_env = {k: os.environ.get(k) for k in ("BOARD_DB", "BOARD_HOST", "BOARD_NO_SYNC", "BOARD_NO_OS_SCAN", "BOARD_NO_TMUX", "BOARD_TEST_DISK_FREE_GB", "SIMQ_TEST_MACHINE", "BOARD_SYNC_PEERS", "BOARD_KEEPER_SYNC_PEERS")}
     try:
         os.environ["BOARD_DB"] = str(dbp)
         os.environ["BOARD_HOST"] = "homebase"
@@ -11243,8 +11116,7 @@ def test_ops_first(tmp):
         os.environ["BOARD_NO_OS_SCAN"] = "1"
         os.environ["BOARD_NO_TMUX"] = "1"
         os.environ["BOARD_TEST_DISK_FREE_GB"] = "80.0"
-        os.environ["SIMQ_TEST_CPU_IDLE_PCT"] = "60.0"
-        os.environ["SIMQ_TEST_CPUS"] = "10"
+        os.environ["SIMQ_TEST_MACHINE"] = simq_machine(cpu_busy_pct=40)
         conn = bmod.connect()
         try:
             now_iso = bmod.now_utc()
@@ -12923,10 +12795,6 @@ def test_bare_cmd_output_362(tmp):
         **os.environ,
         "SIMQ_DIR": str(sq_dir),
         "SIMQ_NO_CGROUP": "1",
-        "SIMQ_NO_REEXEC": "1",
-        "SIMQ_NO_TASKPOLICY": "1",
-        "SIMQ_TEST_CPUS": "10",
-        "SIMQ_TEST_LOAD_1M": "1.0",
     }
 
     # 1. Real bare command through `simq run`: stdout/stderr stay separated for caller AND both tee into per-job log
@@ -12997,6 +12865,7 @@ def test_bare_cmd_output_362(tmp):
           {"wait": r_wait_log.stdout, "miss": r_miss_log.stdout})
 
     # Live running job fixture (with real log_path pointing to captured log from job `jid`) + legacy running job (no log_path)
+    jid = 887   # a job of its own: the finished one is over, whatever its file says
     running_job = {
         "id": jid, "pid": os.getpid(), "state": "running", "priority": "high", "kind": "heavy",
         "label": "python3 -c print_both_streams", "cwd": str(tmp),
@@ -13056,7 +12925,6 @@ def test_bare_cmd_output_362(tmp):
                     "started_at": now_iso, "enqueued_at": now_iso,
                     "log_path": "/tmp/remote.log", "tail": "remote-out-1\nremote-out-2",
                 }],
-                "simq_slots": 2,
                 "cpus": 8,
             }),
             now_iso,
@@ -13653,50 +13521,27 @@ def test_zero_sec_dead_jobs_363(tmp):
           "j-dead" in busy_ids and "j-live" in busy_ids,
           json.dumps(busy_ids))
 
-    # Dead simq PID reaping vs live PID preservation
-    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead_proc.wait(timeout=5)
-    dead_pid = dead_proc.pid
-    live_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    # The disk fallback, for when simq does not answer: a job is dead once nobody holds its lock.
+    sq_tmp = Path(tmp) / "simq-dead-363"
+    for d in ("jobs", "locks"):
+        (sq_tmp / d).mkdir(parents=True)
+    for n in (9001, 9002):
+        (sq_tmp / f"jobs/{n}.json").write_text(json.dumps({"id": n, "pid": os.getpid(), "state": "running", "label": "job", "cwd": tmp,
+                                                           "started": time.time() - 60, "enqueued": time.time() - 70}))
+        (sq_tmp / f"locks/{n}").touch()
+    old_simq_dir = os.environ.get("SIMQ_DIR")
+    os.environ["SIMQ_DIR"] = str(sq_tmp)
     try:
-        sq_tmp = Path(tmp) / "simq-reap-363"
-        sq_jobs = sq_tmp / "jobs"
-        sq_jobs.mkdir(parents=True)
-        now_s = time.time()
-        (sq_jobs / "9001.json").write_text(json.dumps({
-            "id": 9001, "pid": dead_pid, "state": "running", "kind": "heavy",
-            "label": "dead job", "cwd": tmp, "started": now_s - 120, "enqueued": now_s - 130,
-        }))
-        (sq_jobs / "9002.json").write_text(json.dumps({
-            "id": 9002, "pid": live_proc.pid, "state": "running", "kind": "heavy",
-            "label": "live job", "cwd": tmp, "started": now_s - 60, "enqueued": now_s - 70,
-        }))
-        old_simq_dir = os.environ.get("SIMQ_DIR")
-        os.environ["SIMQ_DIR"] = str(sq_tmp)
-        try:
-            disk_jobs = bmod._read_simq_jobs_from_disk()
-            check("board #363: _read_simq_jobs_from_disk excludes dead PID, unlinks dead job file, and keeps live PID",
-                  [j["id"] for j in disk_jobs] == [9002]
-                  and not (sq_jobs / "9001.json").exists()
-                  and (sq_jobs / "9002.json").exists(),
-                  json.dumps({"ids": [j["id"] for j in disk_jobs], "dead_exists": (sq_jobs / "9001.json").exists()}))
-
-            norm_jobs = bmod._normalize_simq_jobs([
-                {"id": 9003, "pid": dead_pid, "state": "waiting", "label": "dead local", "enqueued": now_s - 90, "host": bmod.local_host()},
-                {"id": 9004, "pid": live_proc.pid, "state": "running", "label": "live local", "started": now_s - 45, "enqueued": now_s - 50, "host": bmod.local_host()},
-                {"id": 9005, "pid": dead_pid, "state": "running", "label": "remote host job", "started": now_s - 30, "enqueued": now_s - 40, "host": "other-peer-host"},
-            ])
-            check("board #363: _normalize_simq_jobs filters dead local PID while keeping live local + remote host jobs",
-                  [j["id"] for j in norm_jobs] == [9004, 9005],
-                  json.dumps([j["id"] for j in norm_jobs]))
-        finally:
-            if old_simq_dir is None:
-                os.environ.pop("SIMQ_DIR", None)
-            else:
-                os.environ["SIMQ_DIR"] = old_simq_dir
+        with open(sq_tmp / "locks/9002") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            shown = [j["id"] for j in bmod._read_simq_jobs_from_disk()]
+        check("board #363: a job nobody holds the lock of is not shown, one held is", shown == [9002], json.dumps(shown))
+        check("board #363: and its file is left to the queue", (sq_tmp / "jobs/9001.json").exists())
     finally:
-        live_proc.terminate()
-        live_proc.wait(timeout=5)
+        if old_simq_dir is None:
+            os.environ.pop("SIMQ_DIR", None)
+        else:
+            os.environ["SIMQ_DIR"] = old_simq_dir
 
     # 3. Mix CI pause guard (pause / resume / --until-new-cno + CLI + run_ci_tick)
     env_ci = board_env(tmp)
@@ -13926,8 +13771,7 @@ def test_order_priority_dnd_361(tmp: str):
     ):
         (jobs_dir / f"{j['id']}.json").write_text(json.dumps(j))
 
-    srv_env = {**env, "SIMQ_DIR": str(simq_dir), "SIMQ_NO_REEXEC": "1", "SIMQ_SKIP_CNO_CHECK": "1",
-               "SIMQ_TEST_CPUS": "10", "SIMQ_TEST_LOAD_1M": "1.0"}
+    srv_env = {**env, "SIMQ_DIR": str(simq_dir), "SIMQ_SKIP_CNO_CHECK": "1"}
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -14624,7 +14468,6 @@ GROUPS = {
     "orders": test_orders,
     "workers": test_workers,
     "simq": test_simq,
-    "simq_budgets": test_simq_budgets,
     "worker_pause": test_worker_pause_351,
     "multihost": test_multihost,
     "compat": test_compat,

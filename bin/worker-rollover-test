@@ -351,6 +351,7 @@ class BoardWorkerRunIntegrationTests(unittest.TestCase):
 
                     with mock.patch.object(bmod, "spawn_tmux_worker", side_effect=fake_spawn), \
                          mock.patch.object(bmod, "send_to_tmux_worker", side_effect=fake_send), \
+                         mock.patch.object(bmod.subscription_usage, "preferred_spawn_tool", return_value="agy"), \
                          mock.patch.object(bmod, "kill_tmux_worker", side_effect=fake_kill), \
                          mock.patch.object(bmod, "trigger_bg_sync"), \
                          mock.patch.object(bmod, "refresh_html_snapshot"):

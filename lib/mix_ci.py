@@ -1744,7 +1744,7 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
     so jobs for different projects started from one folder would wait for each other."""
     full_cmd = list(cmd)
     eff_env = env if env is not None else os.environ
-    wall_timeout = timeout
+    wall_timeout: int | None = timeout
     stamp_path: Path | None = None
     using_simq = False
     if use_simq and not eff_env.get("SIMQ_JOB") and eff_env.get("SIMQ") != "off":
@@ -1773,7 +1773,7 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
             ]
             # cno freshness was gated before the run; a push to continuo hours later must not refuse check/deliver.
             eff_env = {**eff_env, "SIMQ_SKIP_CNO_CHECK": "1"}
-            wall_timeout = max(timeout * 4, 3600)
+            wall_timeout = None   # simq stops it --timeout minutes after it starts; the wait in line has no limit
     t_enqueue = time.time()
     try:
         for _ in range(SIMQ_REQUEUES + 1):
@@ -5728,7 +5728,7 @@ def select_ci_runners(
     local_at_cap = bool(local_hl.get("at_cap"))
     local_active_w = int((local_entry or {}).get("active_workers") or 0)
     local_busy = bool(local_at_cap or (isinstance(local_util, (int, float)) and local_util >= 45) or local_active_w >= 3)
-    local_slots = 1 if local_at_cap else min(2, max(1, int((local_entry or {}).get("simq_slots") or 2) // 2))
+    local_slots = 1 if local_at_cap else 2
     local_reason = (
         f"local primary ({local_cpus} cores"
         + (f", {int(local_util)}% busy" if isinstance(local_util, (int, float)) else "")

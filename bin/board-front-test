@@ -383,7 +383,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 "workers": [{"name": "lap-front", "session": "w-lap-front", "cwd": "/tmp/agent-ops", "host": "peer-laptop", "last_line": "FRONT_TAIL_OK", "tail": "line1\nFRONT_TAIL_OK"}],
                 "active_work": [{"id": "sub-front-1", "short_id": "sub-fron", "kind": "subagent", "role": "Laptop Front Subagent", "status_line": "Working remotely", "state": "running", "project": "agent-ops", "host": "peer-laptop", "updated_at": now_iso}],
                 "simq": [{"id": 505, "state": "waiting", "kind": "heavy", "priority": "normal", "label": "Remote Front Job", "cwd": "/tmp/agent-ops", "enqueued_at": now_iso, "host": "peer-laptop"}],
-                "simq_slots": 4, "load_cap": 14.0, "load_1m": 5.6, "load": [5.6, 4.2, 3.0], "cpus": 16,
+                "load_cap": 14.0, "load_1m": 5.6, "load": [5.6, 4.2, 3.0], "cpus": 16,
                 "host_load": {"cpus": 16, "p_cores": 12, "e_cores": 4, "load_1m": 5.6, "load_cap": 14.0, "base_cap": 28.0, "has_battery": True, "on_battery": False, "user_active": True, "mode": "quiet", "reason": "user active", "utilization_pct": 40, "status": "Quiet (user active)"},
             }),
         ]) + "\n"
@@ -489,7 +489,6 @@ with tempfile.TemporaryDirectory() as tmp:
             "POST /api/simq/priority",
             "POST /api/simq/due",
             "POST /api/simq/rm",
-            "POST /api/simq/slots",
             "POST /api/simq/reorder",
             "POST /api/ci/sentinels/approve",
             "POST /api/ci/sweep",

@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: brew install tmux ffmpeg rsync rsync
+        run: brew install tmux ffmpeg rsync
       - name: Run test suites
         run: |
           ./bin/tab-title-test
@@ -28,3 +28,10 @@ jobs:
           ./bin/ci-embed-test
           ./bin/board-test
           ./bin/board-front-test
+
+  simq-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the queue's tests where ops and burst workers run it
+        run: ./bin/simq-test

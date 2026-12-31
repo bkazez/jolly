@@ -173,7 +173,7 @@ def parse_deadline(spec: str, *, now: float | None = None) -> str:
 
 
 def deadline_metrics(due_at: str | None, *, now: float | None = None, est_sec: float = 0.0) -> dict:
-    """Compute remaining time, slack, urgency band, and simq floor priority for a deadline."""
+    """Compute remaining time, slack and urgency for a deadline."""
     iso = (due_at or "").strip()
     due_ts = parse_iso_ts(iso)
     if due_ts is None:
@@ -184,22 +184,20 @@ def deadline_metrics(due_at: str | None, *, now: float | None = None, est_sec: f
             "due_in_min": None,
             "slack_sec": None,
             "urgency": "none",
-            "simq_band": 0,
-            "simq_floor_priority": None,
         }
     now_ts = time.time() if now is None else float(now)
     due_in = due_ts - now_ts
     slack = due_in - max(0.0, float(est_sec or 0.0))
     if due_in <= 0:
-        urgency, band, floor = "overdue", 2, "urgent"
+        urgency = "overdue"
     elif due_in <= SIMQ_CRITICAL_DUE_SEC or slack <= SIMQ_CRITICAL_SLACK_SEC:
-        urgency, band, floor = "critical", 2, "urgent"
+        urgency = "critical"
     elif due_in <= SIMQ_SOON_DUE_SEC or slack <= SIMQ_SOON_SLACK_SEC:
-        urgency, band, floor = "soon", 1, "high"
+        urgency = "soon"
     elif due_in <= TASK_UPCOMING_DUE_SEC:
-        urgency, band, floor = "upcoming", 0, None
+        urgency = "upcoming"
     else:
-        urgency, band, floor = "scheduled", 0, None
+        urgency = "scheduled"
     return {
         "due_at": iso,
         "due_ts": due_ts,
@@ -207,8 +205,6 @@ def deadline_metrics(due_at: str | None, *, now: float | None = None, est_sec: f
         "due_in_min": int(math.floor(due_in / 60.0)),
         "slack_sec": round(slack, 1),
         "urgency": urgency,
-        "simq_band": band,
-        "simq_floor_priority": floor,
     }
 
 
