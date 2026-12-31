@@ -5083,13 +5083,35 @@ def test_overflow(atmp):
                     {"summary": "FAIL (1): simq: #4741 ran past 30 minutes; stopping it (mix)"},
                     [{"assertion_id": "cno_mix_error", "ok": False, "detail": "cno: separate: waiting for GPU lock (/tmp/cno-separate.lock)...\nsimq: #4741 ran past 30 minutes; stopping it\nsimq: #4741 done: exit 124"}],
                 )
-                check("classify_failure_group separates transient git fetch and GPU-lock contention timeouts (skip_sweep=True) from genuine cno mix timeouts",
+                fg_simq_wait_to = mci.classify_failure_group(
+                    {"slug": "polyphemus"},
+                    {"summary": "FAIL (1): command timed out after 7200s: cno mix /tmp/Polyphemus.cno --sequence"},
+                    [{"assertion_id": "cno_mix_error", "ok": False, "detail": "simq: #5463 waiting, 15 in line, held back: cores 12 of 8\ncommand timed out after 7200s: cno mix /tmp/Polyphemus.cno --sequence"}],
+                )
+                fg_simq_removed = mci.classify_failure_group(
+                    {"slug": "polyphemus"},
+                    {"summary": "FAIL (1): simq: #5336 on homebase done: waited 523s, ran 0s, exit 75"},
+                    [{"assertion_id": "cno_mix_error", "ok": False, "detail": "simq: #5336 was removed from the queue\nsimq: #5336 on homebase done: waited 523s, ran 0s, exit 75"}],
+                )
+                fg_simq_waited_then_ran_past = mci.classify_failure_group(
+                    {"slug": "demo-album"},
+                    {"summary": "FAIL (1): simq: #3024 ran past 30 minutes; exit 124"},
+                    [{"assertion_id": "cno_mix_error", "ok": False, "detail": "simq: #3024 waiting, 4 in line, held back: cores 10 of 8\nsimq: #3024 ran past 30 minutes; stopping it\nsimq: #3024 done: exit 124"}],
+                )
+                check("classify_failure_group separates transient git fetch, GPU-lock, and simq queue-wait timeouts (skip_sweep=True) from genuine cno mix timeouts",
                       fg_git_to["key"] == "infra:git_fetch_error" and fg_git_to.get("skip_sweep") is True
                       and fg_git_clean["key"] == "infra:git_fetch_error" and fg_git_clean.get("skip_sweep") is True
                       and fg_gpu_lock_to["key"] == "infra:gpu_lock_contention" and fg_gpu_lock_to.get("skip_sweep") is True
                       and fg_gpu_lock_to.get("is_upstream") is False
-                      and fg_cno_to["key"] == "upstream:cno_mix_timeout" and not fg_cno_to.get("skip_sweep"),
-                      json.dumps({"git_to": fg_git_to, "git_clean": fg_git_clean, "gpu_lock_to": fg_gpu_lock_to, "cno_to": fg_cno_to}))
+                      and fg_simq_wait_to["key"] == "infra:simq_queue_timeout" and fg_simq_wait_to.get("skip_sweep") is True
+                      and fg_simq_wait_to.get("is_upstream") is False
+                      and fg_simq_removed["key"] == "infra:simq_queue_timeout" and fg_simq_removed.get("skip_sweep") is True
+                      and fg_simq_removed.get("is_upstream") is False
+                      and fg_cno_to["key"] == "upstream:cno_mix_timeout" and not fg_cno_to.get("skip_sweep")
+                      and fg_simq_waited_then_ran_past["key"] == "upstream:cno_mix_timeout" and not fg_simq_waited_then_ran_past.get("skip_sweep"),
+                      json.dumps({"git_to": fg_git_to, "git_clean": fg_git_clean, "gpu_lock_to": fg_gpu_lock_to,
+                                  "simq_wait_to": fg_simq_wait_to, "simq_removed": fg_simq_removed,
+                                  "waited_then_ran_past": fg_simq_waited_then_ran_past, "cno_to": fg_cno_to}))
 
                 fg_sql_lock = mci.classify_failure_group(
                     {"slug": "laf-mondonville", "last_summary": "ERROR: OperationalError: database is locked"},

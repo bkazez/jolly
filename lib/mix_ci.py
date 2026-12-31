@@ -3837,6 +3837,25 @@ def classify_failure_group(
             "concise_error": concise_err,
             "assertions": fail_ids or ["cno_mix_error"],
         }
+    if "ran past " not in combined and (
+        any(tok in combined for tok in ("was removed from the queue", "ran 0s, exit 75", "simq was killed"))
+        or (
+            any(tok in combined for tok in ("timed out", "exit 124"))
+            and (bool(re.search(r"simq:\s*#\d+\s+waiting\b", combined)) or "held back:" in combined)
+        )
+    ):
+        return {
+            "key": "infra:simq_queue_timeout",
+            "kind": "infra_simq_queue",
+            "scope": "infra",
+            "error_class": "infra_simq_queue",
+            "assertion_signature": "+".join(fail_ids) or "cno_mix_error",
+            "is_upstream": False,
+            "skip_sweep": True,
+            "label": "simq queue wait timeout before cno started",
+            "concise_error": concise_err,
+            "assertions": fail_ids or ["cno_mix_error"],
+        }
     if "ci_harness_error" not in fail_ids and any(tok in combined for tok in ("ran past ", "timed out", "exit 124")):
         return {
             "key": "upstream:cno_mix_timeout",
