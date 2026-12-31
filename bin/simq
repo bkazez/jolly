@@ -1825,6 +1825,19 @@ def eviction_victim(rows):
     return over[0][0]
 
 
+def _signal_group(pgid, sig):
+    pids = {p for p, _, _ in group_procs(pgid)} | {pgid}
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+    for p in pids:
+        try:
+            os.kill(p, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
 class QuotaEnforcer:
     """Userspace CPU quota where the kernel has none (macOS, or Linux without cgroups): when the job's process
     tree burns more than 1.15x its reserved cores, freeze the whole tree (SIGSTOP) for a duty-cycle slice, then
@@ -1840,16 +1853,7 @@ class QuotaEnforcer:
         self.last_throttle = 0.0
 
     def _signal(self, sig):
-        pids = {p for p, _, _ in group_procs(self.pgid)} | {self.pgid}
-        try:
-            os.killpg(self.pgid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
-        for p in pids:
-            try:
-                os.kill(p, sig)
-            except (ProcessLookupError, PermissionError):
-                pass
+        _signal_group(self.pgid, sig)
 
     def hot(self):
         """Throttled in the last few seconds: sample faster so the duty cycle converges on the quota."""
@@ -2547,12 +2551,9 @@ def _run_in_slot(job, path, argv, timeout, run_limit):
     print(f"simq: #{job['id']} {containment_text()}; hard RSS ceiling {ram_ceiling:.1f} GB", file=sys.stderr)
 
     def forward(sig, _):
-        try:
-            os.killpg(child.pid, sig)
-            if sig != signal.SIGCONT:
-                os.killpg(child.pid, signal.SIGCONT)  # a frozen group cannot act on SIGTERM
-        except ProcessLookupError:
-            pass
+        _signal_group(child.pid, sig)
+        if sig != signal.SIGCONT:
+            _signal_group(child.pid, signal.SIGCONT)  # a frozen group cannot act on SIGTERM
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, forward)
     with locked():
@@ -2731,10 +2732,7 @@ def rm(ids):
                 (JOBS / f"{j['id']}.json").unlink(missing_ok=True)
                 print(f"simq: removed {describe(j)}")
             else:
-                try:
-                    os.killpg(j.get("pgid", j["pid"]), signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                _signal_group(j.get("pgid", j["pid"]), signal.SIGTERM)
                 print(f"simq: stopped {describe(j)}")
 
 
