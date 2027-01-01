@@ -2847,8 +2847,8 @@ def run_watchdog(
         ops_reach=ops_reach, local_host=local_host,
     )
 
-    # Only Mix CI projects are work for the cloud worker. simq offers a job to it before the job joins the line
-    # (simq_cno.preflight_cno_and_offload), so a job waiting in line can only run on its own machine.
+    # Only Mix CI projects are work for the cloud worker. simq offers a waiting cno job to it after ten seconds in line
+    # (simq_cno.cloud_plan, placed like any other job, order #577), so a job in line may leave its machine.
     ops_idle_flagged = False
     ops_causes: list[str] = []
     if ops_reach and ops_running == 0 and not ops_active_proc and (ops_cpu is None or int(ops_cpu) < DEFAULT_OPS_IDLE_CPU_PCT):

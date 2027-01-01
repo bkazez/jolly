@@ -152,25 +152,9 @@ def refuse_on_red_main(argv):
     return None
 
 
-def preflight_cno_and_offload(argv, *, kind, cwd, ops_slug="", no_auto_offload=False):
-    """For cno jobs: verify latest cno on homebase and auto-offload eligible heavy jobs to ops-cno-worker.
-
-    Returns an exit code (int) if handled (offloaded or refused due to stale cno), or None to run locally.
-    """
-    if os.environ.get("SIMQ_SKIP_CNO_CHECK") == "1":
-        return None
-    if not os.environ.get("SIMQ_FORCE_CNO_CHECK") and any(k.startswith("SIMQ_TEST_") for k in os.environ):
-        return None
-    cno_cmds = extract_cno_commands(argv)
-    if not cno_cmds:
-        return None
-    ar_bin = _audio_route_bin()
-    if not ar_bin:
-        return None
-
-    # 1. Eligible heavy headless cno job -> try ops-cno-worker auto-offload when ops matches latest cno
+def _slug_for(cwd, cno_cmds, ops_slug=""):
+    """(the continuo.fm project slug for CWD, the commit to run at when it was inferred from git)."""
     slug = (ops_slug or os.environ.get("SIMQ_OPS_SLUG") or os.environ.get("CONTINUO_PROJECT_SLUG") or "").strip()
-    inferred_commit = ""
     if not slug:
         for fname in (".continuo-slug", ".cno-slug"):
             p = Path(cwd) / fname
@@ -178,50 +162,67 @@ def preflight_cno_and_offload(argv, *, kind, cwd, ops_slug="", no_auto_offload=F
                 try:
                     slug = p.read_text().strip().splitlines()[0].strip()
                     if slug:
-                        break
+                        return slug, ""
                 except (OSError, IndexError):
                     pass
+        return _infer_ops_slug_for_cwd(cwd, cno_cmds)
+    return slug, ""
+
+
+def _testing():
+    return os.environ.get("SIMQ_SKIP_CNO_CHECK") == "1" or (
+        not os.environ.get("SIMQ_FORCE_CNO_CHECK") and any(k.startswith("SIMQ_TEST_") for k in os.environ))
+
+
+def cloud_plan(argv, *, kind, cwd, ops_slug="", no_auto_offload=False):
+    """The way a heavy headless cno job may run on ops's cno worker instead (simq_place calls it a computer that offers 'cno-cloud'),
+    or None: {'ar': audio-route, 'slug', 'commit', 'script'}. Whether the worker is ready now is `cloud_ready`'s question."""
+    if _testing() or kind != "heavy" or no_auto_offload or os.environ.get("SIMQ_AUTO_OFFLOAD", "1") == "0":
+        return None
+    cno_cmds = extract_cno_commands(argv)
+    ar_bin = _audio_route_bin()
+    if not cno_cmds or not ar_bin:
+        return None
+    slug, commit = _slug_for(cwd, cno_cmds, ops_slug)
     if not slug:
-        slug, inferred_commit = _infer_ops_slug_for_cwd(cwd, cno_cmds)
+        return None
+    script = "\n".join(" ".join(shlex.quote(t) for t in c) for c in cno_cmds)
+    try:
+        if subprocess.run([sys.executable, ar_bin, "check", "--script", script, "--json"], capture_output=True, text=True, timeout=5).returncode:
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {"ar": ar_bin, "slug": slug, "commit": commit, "script": script, "cwd": str(cwd)}
 
-    if kind == "heavy" and not no_auto_offload and os.environ.get("SIMQ_AUTO_OFFLOAD", "1") != "0" and slug:
-        script = "\n".join(" ".join(shlex.quote(t) for t in c) for c in cno_cmds)
-        try:
-            chk = subprocess.run([sys.executable, ar_bin, "check", "--script", script, "--json"], capture_output=True, text=True, timeout=5)
-            fits_ops = chk.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            fits_ops = False
-        if fits_ops:
-            try:
-                st = subprocess.run([sys.executable, ar_bin, "status", "--probe-ops", "--json"], capture_output=True, text=True, timeout=22)
-                st_data = json.loads(st.stdout) if st.returncode == 0 and st.stdout.strip() else {}
-            except (OSError, ValueError, subprocess.SubprocessError):
-                st_data = {}
-            ops_info = st_data.get("ops") if isinstance(st_data, dict) else {}
-            if isinstance(ops_info, dict) and ops_info.get("ready"):
-                print(f"simq: auto-offloading eligible cno job to ops-cno-worker (slug={slug})", file=sys.stderr)
-                run_cmd = [
-                    sys.executable, ar_bin, "run",
-                    "--slug", slug,
-                    "--script", script, "--fallback-homebase",
-                ]
-                if inferred_commit:
-                    run_cmd += ["--commit", inferred_commit]
-                else:
-                    run_cmd += ["--dir", cwd, "--media-only"]
-                rc = subprocess.run(run_cmd).returncode
-                return rc
-            if isinstance(ops_info, dict) and ops_info.get("reachable") and not ops_info.get("current"):
-                try:
-                    subprocess.Popen(
-                        [sys.executable, ar_bin, "ensure-cno", "--target", "ops", "--json"],
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                except OSError:
-                    pass
 
-    # 2. Always verify homebase runs the latest cno before starting a local audio job (#5758)
+def cloud_ready(plan):
+    """Whether ops's cno worker can take the job now; a worker behind in cno versions is sent for, and not ready."""
+    try:
+        st = subprocess.run([sys.executable, plan["ar"], "status", "--probe-ops", "--json"], capture_output=True, text=True, timeout=22)
+        info = (json.loads(st.stdout) if st.returncode == 0 and st.stdout.strip() else {}).get("ops")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if isinstance(info, dict) and info.get("ready"):
+        return True
+    if isinstance(info, dict) and info.get("reachable") and not info.get("current"):
+        with contextlib.suppress(OSError):
+            subprocess.Popen([sys.executable, plan["ar"], "ensure-cno", "--target", "ops", "--json"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return False
+
+
+def cloud_command(plan):
+    cmd = [sys.executable, plan["ar"], "run", "--slug", plan["slug"], "--script", plan["script"]]
+    return cmd + (["--commit", plan["commit"]] if plan["commit"] else ["--dir", plan["cwd"], "--media-only"])
+
+
+def preflight_cno(argv):
+    """Before a cno job is queued here: homebase must run the latest cno (#5758). Returns an exit code to stop with, or None."""
+    if _testing() or not extract_cno_commands(argv):
+        return None
+    ar_bin = _audio_route_bin()
+    if not ar_bin:
+        return None
     try:
         res = subprocess.run([sys.executable, ar_bin, "ensure-cno", "--target", "homebase", "--json"], capture_output=True, text=True)   # an install waits in line; simq limits it once it runs
         if res.returncode != 0:

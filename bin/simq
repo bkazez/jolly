@@ -292,7 +292,7 @@ def tell(job, **fields):
     return store.ask([{"id": job["id"], "set": fields}])
 
 
-def elsewhere_for(job, argv, need):
+def elsewhere_for(job, argv, need, cloud=None):
     """What wait_for_room asks every pass: once the job has waited a while here, it goes to the computer with the most idle
     cores that can take it, if there is one; a job that cannot leave says why in `simq ls`."""
     state = {"next": 0.0, "note": job.get("placement")}
@@ -307,6 +307,16 @@ def elsewhere_for(job, argv, need):
         current = store.read_json(store.job_path(job["id"])) or {}
         if current.get("state") != "waiting":
             return
+        if cloud and now >= state.get("cloud_at", 0):   # a cno job that fits ops's cno worker: one more computer it may go to
+            state["cloud_at"] = now + 30
+            if simq_cno.cloud_ready(cloud):
+                why = "ops-cno-worker is ready; here it waits"
+                if why != state["note"]:
+                    tell(job, placement=why)
+                if store.ask([{"id": job["id"], "place": {"host": "ops-cno-worker", "why": why}}]) and \
+                        (store.read_json(store.job_path(job["id"])) or {}).get("state") == "placed":
+                    say(f"#{job['id']} placed on ops-cno-worker (slug={cloud['slug']}): {why}")
+                    raise Placed(cloud_run(job, cloud), "ops-cno-worker")
         hs = place.hosts()
         if not hs:
             return
@@ -338,6 +348,29 @@ def elsewhere_for(job, argv, need):
         else:
             raise Placed(code, chosen["name"])
     return step
+
+
+def cloud_run(job, plan):
+    """Runs the cno job on ops's cno worker, its output in this job's log and on this terminal; the exit code."""
+    log = simq_log.RollingLogWriter(job["log_path"])
+    child = subprocess.Popen(simq_cno.cloud_command(plan), start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+
+    def forward(sig, _):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(child.pid, signal.SIGTERM)
+        sys.exit(128 + sig)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, forward)
+    tees = [threading.Thread(target=simq_log.tee_pipe, args=(pipe, stream, log), daemon=True)
+            for pipe, stream in ((child.stdout, sys.stdout), (child.stderr, sys.stderr))]
+    for t in tees:
+        t.start()
+    code = child.wait()
+    for t in tees:
+        t.join(timeout=5)
+    log.close()
+    return code
 
 
 def remote_run(host, job, argv):
@@ -554,8 +587,7 @@ def run(args):
     if opts["kind"] == "sim" and machine.read()["on_battery"]:
         sys.exit("simq: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\n"
                  "Push your branch and run it on homebase: ssh homebase '~/bin/simq run -- bash -c \"cd DIR && CMD\"'")
-    handled = simq_cno.preflight_cno_and_offload(argv, kind=opts["kind"], cwd=os.getcwd(), ops_slug=opts["ops_slug"],
-                                                 no_auto_offload=opts["no_auto_offload"])
+    handled = simq_cno.preflight_cno(argv)
     if handled is not None:
         sys.exit(handled)
     label = opts["label"] or " ".join(argv)[:160]
@@ -574,9 +606,10 @@ def run(args):
            **({"calm": True, "calm_minutes": opts["calm"]} if opts["calm"] else {}),
            **({"due_at": opts["due"]} if opts["due"] else {}), **({"max_ram_gb": opts["max_ram"]} if opts["max_ram"] else {})}
     job["needs"] = need
+    cloud = simq_cno.cloud_plan(argv, kind=opts["kind"], cwd=os.getcwd(), ops_slug=opts["ops_slug"], no_auto_offload=opts["no_auto_offload"])
     lock = publish(job)
     try:
-        granted = wait_for_room(job, wait_limit, elsewhere=elsewhere_for(job, argv, need))
+        granted = wait_for_room(job, wait_limit, elsewhere=elsewhere_for(job, argv, need, cloud))
     except Placed as done:
         say(f"#{job['id']} ran on {done.args[1]}, not on {machine.HOST}")
         finish(job, done.args[0], lock)

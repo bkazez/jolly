@@ -1383,6 +1383,33 @@ def case_image(q):
         far.close()
 
 
+def case_cno_cloud(q):
+    """The cno job that used to leave before it queued now leaves through the same door as every other: after a wait, if ops's cno worker is ready."""
+    fake = q.root / "audio-route"
+    fake.write_text("""import json, sys
+a = sys.argv[1:]
+open(%r, "a").write(" ".join(a) + "\\n")
+if a[0] == "status":
+    print(json.dumps({"ops": {"ready": True, "reachable": True, "current": True}}))
+elif a[0] == "run":
+    print("ran on the cno worker"); sys.exit(9)
+""" % str(q.root / "audio-route.log"))
+    q.tool("cno", "echo local cno")
+    q.extra = {"SIMQ_AUDIO_ROUTE_BIN": str(fake), "SIMQ_FORCE_CNO_CHECK": "1", "SIMQ_OPS_SLUG": "demo", "SIMQ_PLACE_AFTER": "1",
+               "SIMQ_PLACE_EVERY": "1", "SIMQ_HOSTS": "[]"}
+    here = repo(q.root / "work")
+    blocker = jam(q)
+    p = q.run("--heavy", "--cores", "1", cwd=here, cmd=["cno", "brief"])
+    code, out = q.end(p)
+    log = (q.root / "audio-route.log").read_text()
+    check("a cno job that waits goes to the cno worker, with its exit code", code == 9 and "ran on the cno worker" in out
+          and "placed on ops-cno-worker" in out, f"{code} {out[-300:]}")
+    check("through audio-route, with the slug and its script", "run --slug demo --script cno brief" in log, log)
+    check("nothing offloads before the job is queued any more", "placed on" in out and "auto-offloading" not in out, out[-300:])
+    (q.root / "go").touch()
+    q.end(blocker)
+
+
 CASES = {n[5:]: f for n, f in list(globals().items()) if n.startswith("case_")}
 CASES.update({f"simulator {how}": simulator_case(how) for how in SIMULATOR_ENDS})
 
