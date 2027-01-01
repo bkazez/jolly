@@ -13954,6 +13954,63 @@ def test_zero_sec_dead_jobs_363(tmp):
         c_ci.close()
 
 
+def ben_ranks_urgent(env: dict) -> list[str]:
+    """Order options for a task that Ben himself put ahead of the rest."""
+    said = "This is high priority."
+    post = json.loads(run(env, "post", "-b", "agent-ops", "--from", "ben", said, "--json").stdout)
+    return ["--from-post", str(post["id"]), "--words", said, "--priority", "urgent"]
+
+
+def test_urgent_needs_ben(tmp: str):
+    """Order #391: only Ben's own words, or his own tap on the page, put a task ahead of the rest."""
+    env = board_env(tmp)
+
+    def says(text: str, who: str = "ben") -> str:
+        return str(json.loads(run(env, "post", "-b", "agent-ops", "--from", who, text, "--json").stdout)["id"])
+
+    def add(*opts: str):
+        res = run(env, "order", "add", "Fix the reverb", "--deliverable", "x", *opts, "--json", expect_ok=False)
+        return json.loads(res.stdout) if res.returncode == 0 else res.stderr
+
+    ranked = {
+        "Make sure the car ride thing is high priority because I'm on the road.": "",
+        "You need to urgently fix this and any other process things.": "",
+        "This and cno fixes are higher priority than actual mix things": "",
+        "I really want those done first.": "",
+        "The reverb is gone. It\u2019s urgent.": "",
+    }
+    unranked = {
+        "Urgent jobs are great to have but that only means they go at the front of the queue.": "",
+        "Also, this is low priority, but make the numbers clickable.": "",
+        "Why did you think this was urgent in our queue?": "this was urgent",
+        "Is this high priority?": "high priority",
+        "Please STOP all large mix jobs and deprioritize .": "",
+        "This isn't high priority.": "high priority",
+        "Fix the reverb. The video is high priority.": "Fix the reverb.",
+    }
+    got = {t: add("--from-post", says(t), "--words", w or t, "--priority", "urgent") for t, w in {**ranked, **unranked}.items()}
+    check("a new task is urgent when Ben's words put it ahead of the rest",
+          all(isinstance(got[t], dict) and got[t]["priority"] == "urgent" for t in ranked), json.dumps({t: got[t] for t in ranked}))
+    check("a new task is refused as urgent when his words only mention urgency, deny it, ask about it or rank something else",
+          all(isinstance(got[t], str) and "--words" in got[t] for t in unranked), json.dumps({t: got[t] for t in unranked}))
+
+    bare, agents = add("--priority", "urgent"), add("--from-post", says("This is high priority.", "dev/x"), "--priority", "urgent")
+    plain = add()
+    check("without his words urgent is refused, and a task given no priority starts as normal",
+          isinstance(bare, str) and "own words" in bare and isinstance(agents, str) and plain["priority"] == "normal",
+          json.dumps([bare, agents, plain]))
+
+    oid = str(plain["id"])
+    later = says("The reverb fix is high priority now.")
+    no = run(env, "order", "priority", oid, "urgent", expect_ok=False)
+    wrong = run(env, "order", "priority", oid, "urgent", "--from-post", says("Why is the reverb urgent?"), "--words", "the reverb urgent", expect_ok=False)
+    still = json.loads(run(env, "sql", "--json", f"SELECT priority FROM orders WHERE id = {oid}").stdout)[0]["priority"]
+    yes = run(env, "order", "priority", oid, "urgent", "--from-post", later, "--words", "The reverb fix is high priority now.", "--json")
+    check("an existing task turns urgent only with his words too",
+          no.returncode != 0 and wrong.returncode != 0 and still == "normal" and json.loads(yes.stdout)["priority"] == "urgent",
+          json.dumps([no.stderr, wrong.stderr, still, yes.stdout]))
+
+
 def test_order_priority_dnd_361(tmp: str):
     """Order #361: order priority tiers (urgent > multiplier > normal > low), auto-enqueue, JSONL sync, simq reorder, and browser desktop+touch DnD."""
     from datetime import datetime, timezone
@@ -13961,7 +14018,8 @@ def test_order_priority_dnd_361(tmp: str):
     # 1. Auto-enqueue ordering: urgent > multiplier (--priority multiplier / --improves-others / --enabler) > normal > low
     n1 = json.loads(run(env, "order", "add", "Individual track mix", "--deliverable", "Track 1", "--json").stdout)
     l1 = json.loads(run(env, "order", "add", "Low cleanup", "--deliverable", "Cleanup", "--priority", "low", "--json").stdout)
-    u1 = json.loads(run(env, "order", "add", "Urgent client delivery", "--deliverable", "Client WAV", "--priority", "urgent", "--json").stdout)
+    urgent_post = ben_ranks_urgent(env)
+    u1 = json.loads(run(env, "order", "add", "Urgent client delivery", "--deliverable", "Client WAV", *urgent_post, "--json").stdout)
     m1 = json.loads(run(env, "order", "add", "Upstream automixer DSP fix", "--deliverable", "DSP", "--priority", "multiplier", "--json").stdout)
     m2 = json.loads(run(env, "order", "add", "CI speedup phase", "--deliverable", "Fast CI", "--improves-others", "--json").stdout)
     m3 = json.loads(run(env, "order", "add", "Scheduler enabler", "--deliverable", "Sched", "--enabler", "--json").stdout)
@@ -14077,6 +14135,8 @@ def test_order_priority_dnd_361(tmp: str):
             with urllib.request.urlopen(req, timeout=5) as resp:
                 return resp.status, json.loads(resp.read())
 
+        st_u, d_u = post_api(f"/api/orders/{n1['id']}/priority", {"priority": "urgent"})
+        check("Ben's own choice of urgent on the page needs no words", st_u == 200 and d_u["order"]["priority"] == "urgent")
         st_p, d_p = post_api(f"/api/orders/{n1['id']}/priority", {"priority": "multiplier"})
         check("POST /api/orders/<id>/priority updates priority and returns refreshed orders",
               st_p == 200 and d_p.get("ok") and d_p["order"]["priority"] == "multiplier")
@@ -14381,7 +14441,7 @@ def test_ui_worker_expand_367(tmp):
     run(env, "order", "assign", str(o_run["id"]), "w-demo-expand")
     o_blk = json.loads(run(env, "order", "add", "Blocked task waiting on approval",
                            "--deliverable", "Ship after thumbs up",
-                           "--room", "agent-ops", "--priority", "urgent", "--json").stdout)
+                           "--room", "agent-ops", *ben_ranks_urgent(env), "--json").stdout)
     run(env, "order", "block", str(o_blk["id"]), "Awaiting Ben's approval before shipping")
     run(env, "order", "add", "Second queued task for reorderable grip alignment",
         "--deliverable", "Second queued deliverable", "--room", "agent-ops")
@@ -14792,6 +14852,7 @@ GROUPS = {
     "jobs_usage_364": test_jobs_usage_364,
     "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,
     "order_priority_dnd_361": test_order_priority_dnd_361,
+    "urgent_needs_ben": test_urgent_needs_ben,
     "ui_worker_expand_367": test_ui_worker_expand_367,
     "usage_auto_tool": test_usage_auto_tool,
 }

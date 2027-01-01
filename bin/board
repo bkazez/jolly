@@ -2163,6 +2163,44 @@ def words_from_post(post: sqlite3.Row | dict, words: str) -> str:
     return m.group(0)
 
 
+_URGENT_RANKING_RE = re.compile(
+    r"\b(?:high|higher|highest|top)[ -]priority\b|\burgently\b|\basap\b|\bbefore anything else\b"
+    r"|\b(?:is|it['\u2019]s|that['\u2019]s|are|more|most|very|really|super|so|as) urgent\b|^\W*urgent\W*(?:$|[:,.!\u2014-])"
+    r"|\b(?:do|fix|finish|done|want|need)\b(?: (?:this|that|it|these|those|them|done))* first\b"
+    r"|\b(?:do|fix|finish)\b (?:this|that|it|these|those|them) (?:immediately|right away|right now|now)\b",
+    re.I,
+)
+_NOT_RANKING_RE = re.compile(r"(?:\b(?:not|never|no|isnt|dont)\b|n['\u2019]t\b)[^,;:]{0,30}$", re.I)
+_ASKS_ABOUT_RE = re.compile(r"^\W*(?:why|what|how|when|who|which|is|are|was|were|did|do|does|should)\b.*\?", re.I | re.S)
+
+
+def ranks_urgent(post: sqlite3.Row | dict | None, words: str) -> bool:
+    """Whether WORDS, read in the whole sentences of POST they come from, put a result ahead of the rest.
+
+    Whole sentences, so that "urgent" cut out of "Why did you think this was urgent?" ranks nothing.
+    """
+    text = "\n".join(x for x in (post["title"], post["body"]) if x) if post else ""
+    m = re.search(r"\s+".join(re.escape(w) for w in words.split()), text) if words.split() else None
+    if not m:
+        text, span = words, (0, len(words))
+    else:
+        span = m.span()
+    start = 0
+    for cut in [*re.finditer(r"(?<=[.!?])\s+|\n+", text), None]:
+        end = cut.start() if cut else len(text)
+        sentence = text[start:end]
+        if start < span[1] and end > span[0] and not _ASKS_ABOUT_RE.search(sentence):
+            if any(not _NOT_RANKING_RE.search(sentence[:hit.start()]) for hit in _URGENT_RANKING_RE.finditer(sentence)):
+                return True
+        start = cut.end() if cut else end
+    return False
+
+
+def urgent_refusal(command: str) -> str:
+    return (f"urgent needs {NAME}'s own words putting this result ahead of the rest (\"this is high priority\", \"fix this first\"). "
+            f"Name them: {command} --from-post <post> --words \"<that exact sentence>\". Without them, leave the priority out")
+
+
 def resolve_order_project_room(
     conn: sqlite3.Connection,
     *,
@@ -4760,11 +4798,16 @@ def _auto_place_order_in_queue(conn: sqlite3.Connection, order_id: int, priority
     return final_ids
 
 
-def set_order_priority(conn: sqlite3.Connection, order_id: int, priority: str) -> dict:
+def set_order_priority(conn: sqlite3.Connection, order_id: int, priority: str, *, by_ben: bool = False) -> dict:
+    """BY_BEN: he chose it himself, on the board page or in words the caller has checked."""
     prio = _norm_order_priority(priority)
     row = conn.execute("SELECT * FROM orders WHERE id = ?", (int(order_id),)).fetchone()
     if not row:
         raise KeyError(f"order #{order_id} not found")
+    if prio == "urgent" and str(row["priority"] or "") != "urgent" and not by_ben:
+        post = conn.execute("SELECT title, body FROM posts WHERE id = ?", (row["post_id"],)).fetchone()
+        if not ranks_urgent(post, str(row["ben_words"] or "")):
+            raise ValueError(urgent_refusal(f"board order priority {order_id} urgent"))
     ts = _next_order_updated_at(str(row["updated_at"] or ""), now_utc())
     with conn:
         conn.execute(
@@ -5993,6 +6036,8 @@ def cmd_order(args) -> int:
                 priority = "multiplier"
             else:
                 priority = "normal"
+            if priority == "urgent" and not ranks_urgent(prow if post_id is not None else None, ben_words):
+                sys.exit(f"board order add: {urgent_refusal('board order add ... --priority urgent')}")
             with conn:
                 cur = conn.execute(
                     """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd, status, host, room, note, priority, eta_at, created_at, updated_at)
@@ -6073,7 +6118,13 @@ def cmd_order(args) -> int:
 
         if action == "priority":
             try:
-                updated_d = set_order_priority(conn, oid, args.tier)
+                ranked = False
+                if args.words.strip():
+                    prow = conn.execute("SELECT id, author, title, body FROM posts WHERE id = ?", (args.from_post or row["post_id"],)).fetchone()
+                    if not prow:
+                        sys.exit(f"board order priority: order #{oid} has no post to take words from; name it with --from-post")
+                    ranked = ranks_urgent(prow, words_from_post(prow, args.words))
+                updated_d = set_order_priority(conn, oid, args.tier, by_ben=ranked)
             except (KeyError, ValueError) as exc:
                 sys.exit(f"board order priority: {exc}")
             print(json.dumps(updated_d) if args.json else f"order #{oid} -> priority {updated_d.get('priority', 'normal')}")
@@ -15969,7 +16020,7 @@ def cmd_serve(args) -> int:
                     raw_prio = data.get("priority") if "priority" in data else (data.get("tier") if "tier" in data else data.get("level", ""))
                     oid = int(m.group(1))
                     with contextlib.closing(connect()) as c:
-                        updated = set_order_priority(c, oid, str(raw_prio or ""))
+                        updated = set_order_priority(c, oid, str(raw_prio or ""), by_ben=True)
                         local_w = list_tmux_workers(c)
                         workers_m = merged_workers(c, local_workers=local_w)
                         payload = {
@@ -17029,7 +17080,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_add.add_argument("--verify", default="", help="shell command that must exit 0 before `order done`")
     o_add.add_argument("--room", "-b", default="")
     o_add.add_argument("--note", default="", help="short inline scheduling or waiting reason (e.g. 'Scheduled: surplus budget only')")
-    o_add.add_argument("--priority", default=None, help="queue priority tier: urgent | multiplier (improves-others/enabler) | normal | low")
+    o_add.add_argument("--priority", default=None, help=f"queue priority tier: urgent (only when --words holds {NAME}'s own ranking of it) | multiplier (improves-others/enabler) | normal | low")
     o_add.add_argument("--improves-others", "--enabler", dest="improves_others", action="store_true", help="shorthand for --priority multiplier (items that improve sound or efficiency of other items; enqueues right below urgent)")
     o_add.add_argument("--eta", default="", help="expected completion time (e.g. '+20m', '14:30 PST')")
     o_add.add_argument("--allow-ci-work", default="", help="explicit non-empty reason permitting an Order on a Mix CI project when non-CI work is genuinely needed")
@@ -17073,6 +17124,8 @@ def build_parser() -> argparse.ArgumentParser:
     o_pri = osub.add_parser("priority", help="set an order's queue priority tier (urgent|multiplier|normal|low; aliases: improves-others, enabler)")
     o_pri.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
     o_pri.add_argument("tier")
+    o_pri.add_argument("--from-post", type=lambda x: int(str(x).lstrip("#")), default=None, help="post holding the words that rank it; the order's own post when left out")
+    o_pri.add_argument("--words", default="", help=f"for urgent: the exact sentence in which {NAME} puts this result ahead of the rest")
     o_pri.add_argument("--json", action="store_true")
     o_ho = osub.add_parser("handoff", help="hand an order back to another host (homebase|ops) as open with continuation note instead of closing partial work (#8388)")
     o_ho.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
