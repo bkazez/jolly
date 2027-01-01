@@ -961,6 +961,16 @@ echo '{"assertions": [], "passed": 1, "failed": 0}'
         with contextlib.closing(self.connect()) as c:
             return mix_ci.pause_ci(c, reason=reason)
 
+    def pause_once_mixing(self, reason="Ben said stop"):
+        """Pause as soon as the fake cno is mixing, however long a busy machine takes to get there."""
+        def wait():
+            calls, end = self.tmp / "cno.calls", time.monotonic() + 120
+            while time.monotonic() < end and "mix" not in (calls.read_text() if calls.exists() else ""):
+                time.sleep(0.05)
+            self.paused_at = time.monotonic()
+            self.pause(reason)
+        threading.Thread(target=wait, daemon=True).start()
+
     def rows(self):
         return [dict(r) for r in self.conn.execute("SELECT * FROM ci_runs ORDER BY rowid")]
 
@@ -997,24 +1007,25 @@ echo '{"assertions": [], "passed": 1, "failed": 0}'
 
     def test_a_pause_ends_a_mix_running_here_without_a_fixer(self):
         fixers = []
-        t0 = time.monotonic()
-        threading.Timer(1.0, self.pause).start()
+        self.pause_once_mixing()
         calls, res = self.run_here(mix=self.LONG, auto_fix=True, order_fn=lambda **kw: fixers.append(kw) or {"id": 1})
         self.assertEqual((calls, res["status"], res["summary"], fixers), (["mix"], "aborted", "stopped, Mix CI is paused: Ben said stop", []))
-        self.assertLess(time.monotonic() - t0, 15)
+        self.assertLess(time.monotonic() - self.paused_at, 15)
         self.assertNotEqual(mix_ci.get_project(self.conn, "x")["last_status"], "running")
 
     def test_a_later_pause_ends_an_overriding_run(self):
         with mock.patch.object(mix_ci, "now_utc", return_value="2026-01-01T00:00:00Z"):
             self.pause("first")
-        threading.Timer(1.0, self.pause, ("second",)).start()
+        self.pause_once_mixing("second")
         _, res = self.run_here(mix=self.LONG, ignore_pause=True)
         self.assertEqual(res["summary"], "stopped, Mix CI is paused: second")
 
     def test_a_pause_that_lands_before_the_mix_starts_nothing(self):
         def pause_and_wait():
             self.pause()
-            time.sleep(1)
+            end = time.monotonic() + 60
+            while time.monotonic() < end and "aborted" not in [r["status"] for r in self.rows()]:
+                time.sleep(0.05)
         calls, res = self.run_here(on_prepare=pause_and_wait)
         self.assertEqual((calls, res["status"]), ([], "aborted"))
 
