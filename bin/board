@@ -5222,9 +5222,13 @@ def cmd_watchdog(args) -> int:
             if seen is None:
                 raise ValueError(f"no hourly check of the last two days found {args.false_alarm}")
             about = watchdog.finding_subjects(seen)
-            chosen = [s for s in about if not args.item or any(i.lower() in s.lower() for i in args.item)]
+            names = {s: s.removeprefix(args.false_alarm).strip() or s for s in about}
+            if len(about) > 1 and not args.item:
+                raise ValueError(f"{args.false_alarm} names {len(about)} things; say which are false, one --item NAME for each: " + "; ".join(names.values()))
+            # Whole names: order 42 is not order 425.
+            chosen = [s for s, name in names.items() if not args.item or any(f" {i.strip().lstrip('#').lower()} " in f" {name.lower()} " for i in args.item)]
             if not chosen:
-                raise ValueError(f"{args.false_alarm} names none of these; it names: " + "; ".join(about))
+                raise ValueError(f"{args.false_alarm} names none of these; it names: " + "; ".join(names.values()))
             post = create_post_record(
                 conn, board="agent-ops", title=f"False alarm: {args.false_alarm}", body=watchdog.false_alarm_body(chosen, args.why.strip()),
                 author=detect_meta(None)[0], to=None, tags=f"watchdog,{watchdog.FALSE_ALARM_TAG}", reply_id=None, project="agent-ops",
@@ -17925,7 +17929,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wd.add_argument("--ben-grace-min", dest="ben_grace_min", type=float, default=watchdog.DEFAULT_BEN_UNANSWERED_MIN, help="minutes before an unanswered @ben post trips the watchdog (default 5)")
     p_wd.add_argument("--act", action="store_true", help="run safe deterministic remediations and post deduplicated @overlord alert if degraded")
     p_wd.add_argument("--false-alarm", dest="false_alarm", default="", metavar="CODE", help="record that a finding of the hourly check is false, so it is left out and starts no worker for 72 hours (needs --why)")
-    p_wd.add_argument("--item", action="append", default=[], help="with --false-alarm: only the run, project, worker or order of this name (repeatable; default: all the finding names)")
+    p_wd.add_argument("--item", action="append", default=[], help="with --false-alarm: only the run, project, worker or order of this name (repeatable; needed when the finding names more than one)")
     p_wd.add_argument("--why", default="", help="with --false-alarm: the proof")
     p_wd.add_argument("--undo", type=lambda x: int(str(x).lstrip("#")), default=None, metavar="POST_ID", help="take a --false-alarm back, on every computer, by the post it wrote")
     p_wd.add_argument("--history", type=int, default=None, help="show the last N recorded watchdog runs")

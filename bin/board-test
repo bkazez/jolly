@@ -13330,7 +13330,7 @@ def test_false_alarm_undo_428(tmp):
     sync = lambda: run(other, "import", stdin=run(env, "export").stdout)
     alarm = lambda *more: int(re.search(r"^#(\d+):", run(env, "watchdog", "--false-alarm", "orders_stalled", "--why", "proof", *more).stdout).group(1))
 
-    both, one = alarm(), alarm("--item", "11")
+    both, one = alarm("--item", "11", "--item", "12"), alarm("--item", "11")
     sync()
     check("a false alarm is left out on every computer", silenced(env) == silenced(other) == {"orders_stalled 11", "orders_stalled 12"}, f"{silenced(env)} {silenced(other)}")
     out = run(env, "watchdog", "--undo", f"#{both}").stdout
@@ -13342,8 +13342,33 @@ def test_false_alarm_undo_428(tmp):
         check(f"--undo refuses {what} and names those that silence", res.returncode != 0 and f"these posts do: #{one}" in res.stderr + res.stdout, res.stderr)
     run(env, "watchdog", "--undo", str(one))
     check("the next hourly check reports the finding whole again", silenced(env) == set())
-    alarm()
-    check("the same finding can be judged false again later", silenced(env) == {"orders_stalled 11", "orders_stalled 12"})
+    alarm("--item", "#12")
+    check("the same finding can be judged false again later", silenced(env) == {"orders_stalled 12"})
+
+
+def test_false_alarm_names_429(tmp):
+    """Order #429: a false alarm silences only what it names, never the whole finding by default."""
+    env = board_env(tmp)
+    run(env, "post", "-b", "team", "--from", "ann", "the board exists")
+    findings = [{"code": "orders_stalled", "summary": "", "details": {"orders": [{"id": 42}, {"id": 425}]}},
+                {"code": "ci_slow", "summary": "", "details": {"runs": [{"slug": "hugo"}]}},
+                {"code": "disk_low", "summary": "", "details": {"free_gb": 3}}]
+    conn = sqlite3.connect(env["BOARD_DB"])
+    with conn:
+        conn.execute("INSERT INTO watchdog_runs (uid, host, status, checked_at, findings_json) VALUES ('r1', 'testhost', 'degraded', '2026-12-31T00:00:00Z', ?)", (json.dumps(findings),))
+    posts = lambda: conn.execute("SELECT COUNT(*) FROM posts WHERE tags LIKE '%false-alarm%'").fetchone()[0]
+    alarm = lambda code, *more, ok=True: run(env, "watchdog", "--false-alarm", code, "--why", "proof", *more, expect_ok=ok)
+
+    res = alarm("orders_stalled", ok=False)
+    check("a finding that names two orders is refused without --item, lists both and writes nothing",
+          res.returncode != 0 and "42; 425" in res.stderr + res.stdout and "--item" in res.stderr + res.stdout and posts() == 0, res.stderr + res.stdout)
+    res = alarm("orders_stalled", "--item", "4", ok=False)
+    check("part of a number names no order", res.returncode != 0 and posts() == 0, res.stderr + res.stdout)
+    out = alarm("orders_stalled", "--item", "#42").stdout
+    check("only the named order is left out", out.strip().endswith("leaves out orders_stalled 42"), out)
+    check("a finding about one thing, or about none by name, needs no --item",
+          "ci_slow hugo" in alarm("ci_slow").stdout and "disk_low" in alarm("disk_low").stdout and posts() == 3)
+    conn.close()
 
 
 def test_bare_cmd_output_362(tmp):
@@ -15469,6 +15494,7 @@ GROUPS = {
     "waiting_status_359": test_waiting_status_359,
     "order_waits_427": test_order_waits_427,
     "false_alarm_undo_428": test_false_alarm_undo_428,
+    "false_alarm_names_429": test_false_alarm_names_429,
     "bare_cmd_output_362": test_bare_cmd_output_362,
     "jobs_usage_364": test_jobs_usage_364,
     "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,

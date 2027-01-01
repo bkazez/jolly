@@ -2551,7 +2551,7 @@ def plan_remediation_spawns(
         tool = subscription_usage.preferred_spawn_tool() if host_arg.lower() == "homebase" else ""
         full_prompt = spec["prompt"] + "".join(
             f"\nIf `{c}` is a false alarm, record it, or the next check starts another worker for it: "
-            f"`board watchdog --false-alarm {c} --why \"<the proof>\"` (`--item NAME` when only part of it is false; `--undo POST_ID` takes it back)."
+            f"`board watchdog --false-alarm {c} --why \"<the proof>\"` (`--item NAME` for each false part when it names more than one; `--undo POST_ID` takes it back)."
             for c in spec["finding_codes"]
         )
         if introspection_brief:
