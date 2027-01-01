@@ -70,7 +70,7 @@ print("== board.html native player")
 html = (ROOT / "lib" / "board.html").read_text(encoding="utf-8")
 check("no continuo.fm iframe/embed in board.html", "ci-sentinel-embed" not in html and "ciEmbedSrc" not in html and "continuo.fm/embed" not in html)
 check("Listen renders Jolly's own mix player over s.audio_url",
-      "tracks.push({ label: 'Mix', url: s.audio_url })" in html and 'class="mix ci-mix"' in html)
+      "tracks.push({ label: 'Mix', url: s.audio_url })" in html and "row.classList.toggle('mix', hasPlayer)" in html)
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

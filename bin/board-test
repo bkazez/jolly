@@ -11984,20 +11984,15 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
             srv.kill()
 
 def test_ui_ci_audio_317(tmp):
-    """#317: CI audio players are hidden by default behind a quiet Listen pill; opening shows the player inside the row (desktop + 375px)."""
+    """#317, #420: a CI mix plays from one quiet Listen button in its own row; no player panel exists (desktop + 375px)."""
     import re
     import shutil
     import socket as _sock
     import urllib.request as _ureq
     html = (BOARD.parent.parent / "lib" / "board.html").read_text()
-    check("CI row has a Listen disclosure that starts closed and hides the player",
-          "data-ci-listen" in html and 'aria-expanded="${isOpen ' in html and ".ci-sentinel-player[hidden] { display: none; }" in html
-          and "playerEl.hidden = hasPlayer && !isOpen;" in html)
     check("CI Listen plays natively in Jolly: no continuo.fm iframe/embed anywhere in board.html (#342)",
           "ci-sentinel-embed" not in html and "ciEmbedSrc" not in html and "continuo_embed_url" not in html
-          and 'class="mix ci-mix"' in html and 'data-media-source="ci"' in html)
-    check("closed rows drop the iframe so nothing loads or plays by default",
-          "if (hasPlayer && !isOpen)" in html and "playerEl.innerHTML = ''" in html)
+          and "row.classList.toggle('mix', hasPlayer)" in html and "mediaSource: 'ci'" in html)
     vtt_root = Path.home() / "Projects/visual-test-tools"
     vtt_chrome = vtt_root / "lib/chrome.mjs"
     vtt_mods = vtt_root / "node_modules"
@@ -12049,12 +12044,9 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
         renderCiSentinelsSlot(slot, proj);
         const rows = () => [...slot.querySelectorAll(".ci-sentinel-row")];
         const snap = () => rows().map((r) => {{
-          const pl = r.querySelector(".ci-sentinel-player"), rr = r.getBoundingClientRect(), pr = pl.getBoundingClientRect();
-          return {{ playerH: Math.round(pr.height), iframes: pl.querySelectorAll("iframe").length,
-                   audios: pl.querySelectorAll("audio").length, bars: pl.querySelectorAll(".mix-bar .mix-play").length, anyIframe: document.querySelectorAll("iframe").length,
-                   inside: pr.height === 0 || (pr.left >= rr.left && pr.right <= rr.right + 0.5 && pr.bottom <= rr.bottom + 0.5),
-                   rowH: Math.round(rr.height), fs: getComputedStyle(r.querySelector(".ci-sentinel-name")).fontSize,
-                   expanded: r.querySelector(".ci-sentinel-listen")?.getAttribute("aria-expanded") }};
+          const pl = r.querySelector(".ci-sentinel-player"), rr = r.getBoundingClientRect();
+          return {{ audios: [...pl.querySelectorAll("audio")].map((a) => `${{a.preload}} ${{a.paused ? "still" : "playing"}}`).join(), anyIframe: document.querySelectorAll("iframe").length,
+                   rowH: Math.round(rr.height * 10) / 10, fs: getComputedStyle(r.querySelector(".ci-sentinel-name")).fontSize }};
         }});
         const closed = snap();
         const btn = slot.querySelector(".ci-sentinel-listen");
@@ -12085,13 +12077,14 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
         d, m = out.get("desktop", {}), out.get("mobile", {})
         detail = {"rc": cp.returncode, "stderr": cp.stderr[:500], "out": out}
         vps = (d, m)
-        check("desktop + 375px: every CI player is hidden by default (no height, no iframe, collapsed)",
-              cp.returncode == 0 and all(len(x.get("closed", [])) == 2 and all(r["playerH"] == 0 and r["audios"] == 0 and r["iframes"] == 0 and r["expanded"] == "false" for r in x["closed"]) for x in vps), detail)
-        check("desktop + 375px: Listen opens only that row's player inside the row, as Jolly's native player (own /api/ci/audio, no iframe)",
-              cp.returncode == 0 and all(x["open"][0]["playerH"] > 0 and x["open"][0]["audios"] == 1 and x["open"][0]["bars"] == 1 and x["open"][0]["anyIframe"] == 0 and x["open"][0]["inside"] and x["open"][0]["expanded"] == "true"
-                                         and x["open"][1]["playerH"] == 0 and x["iframeSrc"].startswith("/api/ci/audio/") and x["overflow"] is False for x in vps), detail)
-        check("desktop + 375px: second click collapses back to the hidden state",
-              cp.returncode == 0 and all(r["playerH"] == 0 and r["iframes"] == 0 and r["expanded"] == "false" for x in vps for r in x["reclosed"]), detail)
+        check("desktop + 375px: no CI mix loads or plays before a press",
+              cp.returncode == 0 and all([r["audios"] for r in x["closed"]] == ["none still"] * 2 for x in vps), detail)
+        check("desktop + 375px: Listen plays only its own mix, in the row, from /api/ci/audio with no iframe, and no row changes height",
+              cp.returncode == 0 and all([r["audios"] for r in x["open"]] == ["none playing", "none still"] and x["open"][0]["anyIframe"] == 0
+                                         and [r["rowH"] for r in x["open"]] == [r["rowH"] for r in x["closed"]]
+                                         and x["iframeSrc"].startswith("/api/ci/audio/") and x["overflow"] is False for x in vps), detail)
+        check("desktop + 375px: a second press stops it",
+              cp.returncode == 0 and all([r["audios"] for r in x["reclosed"]] == ["none still"] * 2 for x in vps), detail)
         check("Listen pill keeps the single CI font size; >=44px tall on 375px, compact on desktop",
               cp.returncode == 0 and all(x["bodyFs"] == x["nameFs"] for x in vps) and m.get("btnH", 0) >= 44 and 0 < d.get("btnH", 99) <= 36, detail)
     finally:

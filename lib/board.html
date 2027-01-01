@@ -2096,46 +2096,6 @@ button.media-ctx-pill:hover { color: var(--fg); }
   flex-wrap: wrap;
   gap: 8px;
 }
-.ci-audio {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  background: var(--bg);
-  min-width: 0;
-  overflow: hidden;
-}
-.ci-audio-head {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  height: 20px;
-  line-height: 20px;
-  color: var(--dim);
-  font-variant-numeric: tabular-nums;
-  min-width: 0;
-  overflow: hidden;
-}
-.ci-audio-label {
-  color: var(--fg);
-  font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-.ci-audio-meta {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ci-audio .mix {
-  border-top: 0;
-  padding: 0;
-  gap: 6px;
-}
 .ci-sentinels {
   display: flex;
   flex-direction: column;
@@ -2144,6 +2104,7 @@ button.media-ctx-pill:hover { color: var(--fg); }
   min-width: 0;
 }
 .ci-sentinel-row {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2212,43 +2173,61 @@ button.media-ctx-pill:hover { color: var(--fg); }
   border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
 }
 .ci-sentinel-approve:disabled { opacity: 0.5; cursor: default; }
-.ci-sentinel-row .mix {
-  border-top: 0;
+/* A mix plays in its own row (#420): everything playing needs keeps its place from the start, so a press moves nothing. */
+.ci-sentinel-row.mix { border-top: 0; }
+.ci-sentinel-when { display: inline-grid; align-items: center; min-width: 5ch; }
+.ci-sentinel-when > * { grid-area: 1 / 1; }
+.ci-sentinel-when .mix-of { display: none; }
+.ci-sentinel-when .mix-time:not(:empty) + .ci-sentinel-age { visibility: hidden; }
+.ci-sentinel-row .mix-seek {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  height: 8px;
+  visibility: hidden;
+}
+.ci-sentinel-row:has(.mix-time:not(:empty)) .mix-seek { visibility: visible; }
+.one-of { display: inline-grid; justify-items: start; }
+.one-of > * { grid-area: 1 / 1; visibility: hidden; }
+.ci-takes-open .one-of { justify-items: end; }
+.ci-sentinel-row:not(.playing) .ci-sentinel-listen .one-of > :nth-child(1),
+.ci-sentinel-row.playing .ci-sentinel-listen .one-of > :nth-child(2),
+.ci-sentinel-row[data-on="0"] .ci-takes-open .one-of > :nth-child(1),
+.ci-sentinel-row[data-on="1"] .ci-takes-open .one-of > :nth-child(2),
+.ci-sentinel-row[data-on="2"] .ci-takes-open .one-of > :nth-child(3),
+.ci-sentinel-row[data-on="3"] .ci-takes-open .one-of > :nth-child(4) { visibility: visible; }
+.ci-takes-open {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
   padding: 0;
-  gap: 6px;
+  border: 0;
+  background: none;
+  color: var(--dim);
+  font: inherit;
+  cursor: pointer;
 }
-.ci-sentinel-row .mix-takes {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 8px;
-  min-height: 28px;
-  overflow-x: auto;
-  scrollbar-width: none;
+.ci-takes-open:hover { color: var(--fg); }
+.ci-takes-open svg { width: 8px; height: 8px; fill: none; stroke: currentColor; stroke-width: 1.5; flex: none; }
+.ci-takes {
+  inset: auto;
+  position-area: bottom span-right;
+  position-try-fallbacks: flip-block, flip-inline;
+  margin: 4px 0;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, .18);
 }
-.ci-sentinel-row .mix-takes::-webkit-scrollbar { display: none; }
-.ci-sentinel-row .mix-take { margin: 0; min-height: 26px; flex: none; }
-.ci-sentinel-row .mix-take span { padding: 3px 9px; white-space: nowrap; }
-.ci-sentinel-row .mix-bar {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) 82px;
-  align-items: center;
-  gap: 8px;
-  height: 32px;
-  min-height: 32px;
-  margin: 0;
-}
-.ci-sentinel-row .mix-play { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
-.ci-sentinel-row .mix-play span { width: 28px; height: 28px; }
-.ci-sentinel-row .mix-time {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
+.ci-takes .mix-take { width: 100%; min-height: 32px; margin: 0; align-items: center; border-radius: 8px; }
+.ci-takes .mix-take:hover { background: var(--hover); }
+.ci-takes .mix-take span { border: 0; }
 .ci-sentinel-pending { color: var(--dim); }
-.ci-sentinel-player { min-width: 0; }
-.ci-sentinel-player[hidden] { display: none; }
-/* #317: the player is hidden until asked for; one quiet pill (same family as Approve) opens it inside the row. */
+.ci-sentinel-player { display: contents; }
 .ci-sentinel-listen {
   appearance: none;
   display: inline-flex;
@@ -2267,39 +2246,8 @@ button.media-ctx-pill:hover { color: var(--fg); }
   white-space: nowrap;
 }
 .ci-sentinel-listen:hover { color: var(--fg); border-color: var(--dim); }
-.ci-sentinel-listen svg { width: 9px; height: 9px; fill: currentColor; flex: none; transition: transform .15s ease; }
-.ci-sentinel-listen[aria-expanded="true"] { color: var(--fg); }
-.ci-sentinel-listen[aria-expanded="true"] svg { transform: rotate(90deg); }
-.ci-sentinel-row.is-open .ci-sentinel-player { padding-top: 2px; }
-.ci-audio .mix-takes {
-  flex-wrap: nowrap;
-  height: 34px;
-  min-height: 34px;
-  max-height: 34px;
-  overflow: hidden;
-}
-.ci-audio .mix-take {
-  min-width: 0;
-}
-.ci-audio .mix-take span {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 100%;
-}
-.ci-audio .mix-bar {
-  grid-template-columns: auto minmax(0, 1fr) 84px;
-  height: 38px;
-  min-height: 38px;
-  max-height: 38px;
-  margin-block: 0;
-}
-.ci-audio .mix-time {
-  text-align: right;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
+.ci-sentinel-listen svg { width: 9px; height: 9px; fill: currentColor; flex: none; }
+.ci-sentinel-row:not(.playing) .ci-sentinel-listen path + path, .ci-sentinel-row.playing .ci-sentinel-listen path:first-child { display: none; }
 .ci-assert-list {
   list-style: none;
   margin: 0;
@@ -3306,24 +3254,6 @@ button.act-row:hover { background: var(--hover); }
   .att-media-ctx { padding: 2px 4px 2px 10px; gap: 12px; }
   .att-media-ctx-dismiss { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .active-view, .ci-view { padding: 12px 16px 24px; gap: 14px; }
-  .ci-audio-head {
-    height: 20px;
-    line-height: 20px;
-  }
-  .ci-audio .mix-takes {
-    height: 44px;
-    min-height: 44px;
-    max-height: 44px;
-    gap: 16px;
-  }
-  .ci-audio .mix-take { margin-top: 0; align-items: center; }
-  .ci-audio .mix-bar {
-    grid-template-columns: auto minmax(0, 1fr) 92px;
-    height: 44px;
-    min-height: 44px;
-    max-height: 44px;
-    margin-block: 0;
-  }
   .ci-sentinels {
     padding: 0 2px 12px 2px;
     gap: 8px;
@@ -3346,28 +3276,8 @@ button.act-row:hover { background: var(--hover); }
     min-height: 44px;
     padding: 0 14px;
   }
-  .ci-sentinel-row .mix-takes {
-    min-height: 44px;
-    gap: 16px;
-  }
-  .ci-sentinel-row .mix-take {
-    min-width: 44px;
-    min-height: 44px;
-    margin-top: 0;
-    align-items: center;
-  }
-  .ci-sentinel-row .mix-bar {
-    grid-template-columns: auto minmax(0, 1fr) 86px;
-    height: 44px;
-    min-height: 44px;
-  }
-  .ci-sentinel-row .mix-play {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
-  }
-  .ci-sentinel-row .mix-play span { width: 34px; height: 34px; }
+  .ci-takes-open, .ci-takes .mix-take { min-height: 44px; }
+  .ci-takes .mix-take { min-width: 120px; }
   .ci-assert-val { margin-left: 15px; }
   .act-top .act-ctx, .act-ctx-tok { display: none; }
   .rooms-scroll {
@@ -3726,7 +3636,7 @@ button.act-row:hover { background: var(--hover); }
 .ci-summary > .ci-col-stage, .ci-summary > .ci-col-state { padding-top: 0; }
 .ci-col-proj { overflow: visible; gap: 1px; }
 .ci-proj-top { height: auto; line-height: 1.4; overflow: visible; align-items: baseline; }
-.ci-proj-name, .ci-col-stage, .ci-col-state, .ci-proj-sub, .ci-audio-label, .ci-audio-meta, .ci-sentinel-name, .ci-sentinel-excerpt {
+.ci-proj-name, .ci-col-stage, .ci-col-state, .ci-proj-sub, .ci-sentinel-name, .ci-sentinel-excerpt {
   overflow: visible;
   text-overflow: clip;
   white-space: normal;
@@ -3735,11 +3645,6 @@ button.act-row:hover { background: var(--hover); }
 .ci-col-stage, .ci-col-state { line-height: 1.4; }
 .ci-proj-sub { height: auto; line-height: 1.4; }
 .ci-detail { background: none; border-radius: 0; margin: 0; padding: 0 6px 14px 21px; gap: 6px; }
-.ci-audio { background: none; padding: 0; overflow: visible; }
-.ci-audio-head { height: auto; line-height: 1.4; overflow: visible; }
-.ci-audio .mix-takes { height: auto; min-height: 0; max-height: none; flex-wrap: wrap; overflow: visible; }
-.ci-audio .mix-take span { white-space: normal; overflow: visible; text-overflow: clip; }
-.ci-audio .mix-time { overflow: visible; text-overflow: clip; }
 .ci-assert-item, .ci-assert-item.fail { background: none; padding: 2px 0; border-radius: 0; }
 .ci-assert-item.fail .ci-assert-id { color: var(--bad); }
 .ci-sentinels { padding: 0 6px 14px 21px; gap: 8px; }
@@ -3748,7 +3653,6 @@ button.act-row:hover { background: var(--hover); }
 .ci-sentinel-labels { flex-wrap: wrap; white-space: normal; overflow: visible; gap: 2px 6px; }
 .ci-sentinel-name { flex-shrink: 0; max-width: 100%; }
 .ci-sentinel-right { flex-wrap: wrap; justify-content: flex-end; }
-.ci-sentinel-row .mix-takes { flex-wrap: wrap; overflow: visible; }
 
 .active-view { gap: 36px; }
 .active-body { gap: 36px; }
@@ -3834,13 +3738,11 @@ button.act-row:hover { background: var(--hover); }
   .ci-summary:hover { background: none; }
   .ci-proj-name { font-weight: 400; }
   .ci-actions { gap: 8px; }
-  .ci-audio-head { height: auto; line-height: 1.4; }
-  .ci-audio .mix-takes { height: auto; min-height: 44px; max-height: none; gap: 12px; }
   .ci-detail, .ci-sentinels { padding-inline: 0; }
   /* Opened: a mix's name has the whole line, its age and buttons the next; what only a computer needs stays on the wide page. */
   .ci-sentinel-head { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .ci-sentinel-right { display: flex; }
-  .ci-sentinel-age { margin-right: auto; }
+  .ci-sentinel-when { margin-right: auto; }
   .ci-build, .ci-actions button:disabled { display: none; }
   .ci-actions:not(:has(> :not(:disabled))) { display: none; }
   .simq-summary-wrap { height: auto; min-height: 44px; max-height: none; padding-left: 2px; }
@@ -5504,7 +5406,10 @@ function renderReplyBanner() {
     syncReplyingHighlight();
     return;
   }
-  const mediaCtx = mediaContextAppliesToCompose(getActiveMediaContext(), state.replyTo) ? getActiveMediaContext() : null;
+  const heardCtx = mediaContextAppliesToCompose(getActiveMediaContext(), state.replyTo) ? getActiveMediaContext() : null;
+  // A clip played outside the chat shows here once the composer is in use, so that playing it moves nothing.
+  const composer = $('msg-input');
+  const mediaCtx = heardCtx && (heardCtx.postId || document.activeElement === composer || composer.value.trim()) ? heardCtx : null;
   if (state.replyTo) {
     const target = state.room === FOR_YOU ? activePosts().find((p) => p.id === state.replyTo.id) : null;
     const where = target ? `<span class="reply-sep" aria-hidden="true">·</span><span class="reply-room">#${esc(target.channel)}</span>` : '';
@@ -8366,7 +8271,6 @@ function openActive({ push = true, order = '' } = {}) {
 
 const ciUi = {
   expanded: new Set(),
-  playerOpen: new Set(), // #317: sentinel rows whose continuo.fm player is shown (hidden by default)
   busy: false,
   notice: '',
   error: '',
@@ -8547,9 +8451,12 @@ function renderCiSentinelsSlot(slot, p) {
     // A mix being listened to stays until it stops, even when a newer run takes its place.
     const isPlaying = [...(existing.get(sKey)?.querySelectorAll('audio') || [])].some((a) => !a.paused);
     const hasPlayer = tracks.length > 0 || isPlaying;
-    const isOpen = ciUi.playerOpen.has(sKey);
+    const takesId = `ci-takes-${sKey}`;
+    const takesBtn = tracks.length > 1
+      ? `<button type="button" class="ci-takes-open" popovertarget="${esc(takesId)}" title="Choose what to hear"><span class="one-of">${tracks.map((t) => `<span>${esc(t.label)}</span>`).join('')}</span><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 3.5 5 7 8.5 3.5"/></svg></button>`
+      : '';
     const listenHtml = hasPlayer
-      ? `<button type="button" class="ci-sentinel-listen" data-ci-listen="${esc(sKey)}" aria-expanded="${isOpen ? 'true' : 'false'}" aria-label="${isOpen ? 'Hide' : 'Listen to'} ${esc(primary)}"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 0.5 L9 5 L2 9.5 Z"/></svg>${isOpen ? 'Hide' : 'Listen'}</button>`
+      ? `${takesBtn}<button type="button" class="ci-sentinel-listen" data-ci-listen="${esc(sKey)}" title="${esc(primary)}"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 0.5 L9 5 L2 9.5 Z"/><path d="M1.5 0.5h2.5v9h-2.5zM6 0.5h2.5v9h-2.5z"/></svg><span class="one-of"><span>Listen</span><span>Pause</span></span></button>`
       : '';
 
     let row = existing.get(sKey);
@@ -8564,31 +8471,28 @@ function renderCiSentinelsSlot(slot, p) {
 
     const headEl = row.querySelector(':scope > .ci-sentinel-head');
     const headHtml = `<span class="ci-sentinel-labels">${statusGem(mixState.gem, mixState.text)}<span class="ci-sentinel-name" title="${esc(primary)}">${esc(primary)}</span>${secondary ? `<span class="ci-sentinel-sep" aria-hidden="true">·</span><span class="ci-sentinel-excerpt" title="${esc(secondary)}">${esc(secondary)}</span>` : ''}</span>`
-      + `<span class="ci-sentinel-right">${ageTxt ? `<span class="ci-sentinel-age" title="${esc(ageTip)}">${esc(ageTxt)}</span>` : ''}${listenHtml}${approveHtml}</span>`;
-    setHtmlIfChanged(headEl, headHtml);
+      + `<span class="ci-sentinel-right"><span class="ci-sentinel-when"><span class="mix-time"></span><span class="ci-sentinel-age" title="${esc(ageTip)}">${esc(ageTxt)}</span></span>${listenHtml}${approveHtml}</span>`;
+    if (!row.querySelector(':popover-open')) setHtmlIfChanged(headEl, headHtml); // the menu hangs from a button in it
 
     const playerEl = row.querySelector(':scope > .ci-sentinel-player');
-    playerEl.hidden = hasPlayer && !isOpen;
-    row.classList.toggle('is-open', Boolean(hasPlayer && isOpen));
-    if (hasPlayer && !isOpen) {
-      // Closed: nothing loads and nothing plays. Drop the native player (and its <audio>) entirely.
-      delete playerEl.dataset.ciAudioSig;
-      if (playerEl.firstElementChild) { playerEl._html = null; playerEl.innerHTML = ''; }
-    } else if (hasPlayer) {
-      // Jolly's own Continuo-style player over Jolly's own audio endpoint (never a continuo.fm share/iframe).
-      if (playerEl.dataset.ciAudioSig !== audioSig && !isPlaying) {
-        const takesHtml = tracks.length > 1
-          ? `<div class="mix-takes">${tracks.map((t, i) => `<button type="button" class="mix-take${i === 0 ? ' on' : ''}" data-take="${i}"><span>${esc(t.label)}</span></button>`).join('')}</div>`
-          : '';
-        const audioEls = tracks.map((t) => `<audio preload="none" src="${esc(t.url)}" data-clip-name="${esc(t.label)}" data-clip-label="${esc(t.label)}"></audio>`).join('');
-        playerEl.dataset.ciAudioSig = audioSig;
-        playerEl._html = null;
-        playerEl.innerHTML = `<div class="mix ci-mix" data-on="0" data-media-source="ci" data-project-slug="${esc(p.slug)}" data-project-name="${esc(p.name || p.slug)}" data-mix-key="${esc(s.mix_key)}" data-sentinel-label="${esc(primary)}">${takesHtml}<div class="mix-bar"><button type="button" class="mix-play" aria-label="Play ${esc(primary)}"><span></span></button><input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Seek ${esc(primary)}"><span class="mix-time">0:00</span></div>${audioEls}</div>`;
-      }
-    } else {
+    row.classList.toggle('mix', hasPlayer);
+    if (!hasPlayer) {
+      row.classList.remove('playing');
       delete playerEl.dataset.ciAudioSig;
       setHtmlIfChanged(playerEl, `<span class="ci-sentinel-pending">${mixState.text}</span>`);
+    } else if (playerEl.dataset.ciAudioSig !== audioSig && !isPlaying) {
+      // Jolly's own Continuo-style player over Jolly's own audio endpoint (never a continuo.fm share/iframe); nothing loads before a press.
+      Object.assign(row.dataset, { on: '0', mediaSource: 'ci', projectSlug: p.slug, projectName: p.name || p.slug, mixKey: s.mix_key, sentinelLabel: primary });
+      row._heard = null;
+      const takesHtml = tracks.length > 1
+        ? `<div class="ci-takes" id="${esc(takesId)}" popover>${tracks.map((t, i) => `<button type="button" class="mix-take${i === 0 ? ' on' : ''}" data-take="${i}"><span>${esc(t.label)}</span></button>`).join('')}</div>`
+        : '';
+      playerEl.dataset.ciAudioSig = audioSig;
+      playerEl._html = null;
+      playerEl.innerHTML = `${takesHtml}<input class="mix-seek" type="range" min="0" max="1000" value="0" aria-label="Seek ${esc(primary)}">${tracks.map((t) => `<audio preload="none" src="${esc(t.url)}" data-clip-name="${esc(t.label)}" data-clip-label="${esc(t.label)}"></audio>`).join('')}`;
+      headEl.querySelector('.mix-time').textContent = '';
     }
+    if (hasPlayer) paintMix(row);
 
     nextEls.push(row);
   }
@@ -9752,17 +9656,6 @@ document.addEventListener('click', async (e) => {
     ciPost('deliver', { slug }, `Started continuo.fm delivery for ${slug}`);
     return;
   }
-  const ciListenBtn = e.target.closest('[data-ci-listen]');
-  if (ciListenBtn) {
-    const k = ciListenBtn.dataset.ciListen;
-    if (ciUi.playerOpen.has(k)) ciUi.playerOpen.delete(k); else ciUi.playerOpen.add(k);
-    const rowEl = ciListenBtn.closest('.ci-sentinel-row');
-    const slotEl = rowEl && rowEl.parentElement;
-    if (slotEl && slotEl._ciProj) renderCiSentinelsSlot(slotEl, slotEl._ciProj);
-    const mix = ciUi.playerOpen.has(k) && rowEl.querySelector('.mix');
-    if (mix) playMix(mix); // now, inside the tap: later an iPhone refuses
-    return;
-  }
   const ciApproveBtn = e.target.closest('[data-ci-approve-slug]');
   if (ciApproveBtn) {
     const slug = ciApproveBtn.dataset.ciApproveSlug;
@@ -10443,7 +10336,7 @@ function paintMix(mix) {
   const seek = mix.querySelector('.mix-seek');
   seek.value = 1000 * a.currentTime / a.duration;
   paintSeek(seek);
-  mix.querySelector('.mix-time').textContent = `${clock(a.currentTime)} / ${clock(a.duration)}`;
+  mix.querySelector('.mix-time').innerHTML = `${clock(a.currentTime)}<span class="mix-of"> / ${clock(a.duration)}</span>`;
 }
 const _audioHeardSent = new Set();
 function reportAudioHeard(mix, audioEl) {
@@ -10607,7 +10500,7 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('mousedown', (e) => {
   // Prevent pointer clicks on Play / A-B take buttons from triggering focus-induced scroll jumps.
-  if (e.target.closest('.mix-play, .mix-take')) e.preventDefault();
+  if (e.target.closest('.mix-play, .ci-sentinel-listen, .mix-take')) e.preventDefault();
 });
 
 async function submitBlindVote(postId, choice) {
@@ -10677,7 +10570,7 @@ async function submitBlindVote(postId, choice) {
 document.addEventListener('click', (e) => {
   const mix = e.target.closest('.mix');
   if (!mix) return;
-  const take = e.target.closest('.mix-take'), playBtn = e.target.closest('.mix-play'), at = e.target.closest('.mix-at'), answer = e.target.closest('[data-answer]'), blindVote = e.target.closest('[data-blind-vote]');
+  const take = e.target.closest('.mix-take'), playBtn = e.target.closest('.mix-play, .ci-sentinel-listen'), at = e.target.closest('.mix-at'), answer = e.target.closest('[data-answer]'), blindVote = e.target.closest('[data-blind-vote]');
   if (blindVote) {
     e.preventDefault();
     e.stopPropagation();
@@ -10690,7 +10583,7 @@ document.addEventListener('click', (e) => {
     const scroller = mix.closest('.ci-view, .stream');
     const savedTop = scroller ? scroller.scrollTop : null;
     const savedWinY = window.scrollY;
-    if (take) openTake(mix, Number(take.dataset.take));
+    if (take) { take.closest('[popover]')?.hidePopover(); openTake(mix, Number(take.dataset.take)); }
     else if (heard(mix).paused) playMix(mix);
     else pauseMix(mix);
     const keepScroll = () => {
@@ -11021,7 +10914,7 @@ if (LIVE) {
       notePlace();
     }
   };
-  $('msg-input').addEventListener('focus', syncPlaceBeforeComposeChange);
+  $('msg-input').addEventListener('focus', () => { syncPlaceBeforeComposeChange(); renderReplyBanner(); });
   $('msg-input').addEventListener('input', () => {
     syncPlaceBeforeComposeChange();
     syncComposeAction();
