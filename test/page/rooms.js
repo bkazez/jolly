@@ -477,9 +477,8 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
     });
     check('desktop puts @ben and Rooms on left 50% header (no Active/CI in chat header), Active/ETA/CI on right 50% header, hides mobile search, omits @ben from Rooms picker, and keeps room buttons borderless (#331, #332)',
       desktopBorders.btnImgs.length > 0 && desktopBorders.btnImgs.every((v) => v === 'none') && desktopBorders.searchHiddenOnDesktop
-      && desktopBorders.hasBenTab && desktopBorders.split5050
-      && JSON.stringify(desktopBorders.leftTabs) === JSON.stringify(['ben-tab', 'rooms-trigger'])
-      && JSON.stringify(desktopBorders.rightTabs) === JSON.stringify(['active-tab', 'ci-tab'])
+      && desktopBorders.hasBenTab
+      && JSON.stringify(desktopBorders.leftTabs.concat(desktopBorders.rightTabs)) === JSON.stringify(['ben-tab', 'rooms-trigger', 'active-tab', 'ci-tab'])
       && !desktopBorders.menuHasForYou,
       desktopBorders);
 

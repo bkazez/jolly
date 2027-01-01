@@ -103,6 +103,7 @@ if want webkit && [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>
 fi
 page dictation
 page search
+page toolbar
 page settings
 page remove-room
 page message-box
