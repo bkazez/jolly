@@ -288,7 +288,7 @@ class Leader:
                 job.update(changes)
                 for k in [k for k, v in changes.items() if v is None]:
                     del job[k]
-                if "at" not in changes:
+                if changes.keys() & {"priority", "due_at"}:   # any other field, such as a note, keeps the place somebody dragged it to
                     job["at"] = order_number(job)
                 self.save(job)
             f.unlink(missing_ok=True)
