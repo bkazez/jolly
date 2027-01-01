@@ -64,7 +64,8 @@ def known_needs(text):
 
 def offers(h):
     return set(h.get("offers") or (MAC_OFFERS if h.get("os") == "macos" else ("linux",)))
-CACHE, CACHE_LOCK = store.DIR / "hosts.json", store.DIR / "hosts.lock"
+# Not hosts.json: jobs already waiting keep the code they started with, and one that could not sign in marked ops down there for all.
+CACHE, CACHE_LOCK = store.DIR / "computers.json", store.DIR / "computers.lock"
 
 # What only a Mac has: the tools, the folders and the plug-ins. Read in the command and in the script it runs.
 MAC_WORDS = re.compile(
@@ -228,13 +229,40 @@ def no_route(h):
     return h.get("os") == "macos" and not h.get("rsh") and machine.HOST.lower().startswith("ops")
 
 
+LOGIN = store.DIR / "gcloud-login.json"
+TUNNEL_SEC = 30   # gcloud takes 4 to 7 s to open its tunnel on a busy Mac, and ssh counts them as connecting
+
+
+def from_outside(h):
+    """True when H is in Google's network and this computer is not: the way in is gcloud's tunnel, key and OS Login user."""
+    return bool(h.get("cloud")) and not machine.HOST.lower().startswith("ops") and bool(shutil.which("gcloud"))
+
+
+def os_login():
+    """The OS Login user gcloud signs in with, asked of gcloud once and kept; '' when gcloud does not say."""
+    if (user := store.read_json(LOGIN, {}).get("user")):
+        return user
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        out = subprocess.run(["gcloud", "compute", "os-login", "describe-profile", f"--project={PROJECT}",
+                              "--format=value(posixAccounts[0].username)"], capture_output=True, text=True, timeout=30,
+                             stdin=subprocess.DEVNULL).stdout.strip()
+        if out:
+            store.make_dirs()
+            store.write_json(LOGIN, {"user": out})
+        return out
+    return ""
+
+
 def rsh(h):
     """The ssh-like command that reaches H, as one string that rsync -e takes too."""
     if h.get("rsh"):
         return h["rsh"]
-    base = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
+    base = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={TUNNEL_SEC if from_outside(h) else 5}", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
             "-o", "StrictHostKeyChecking=no"]
-    if h.get("cloud") and not machine.HOST.lower().startswith("ops") and shutil.which("gcloud"):   # from outside Google's network
+    if from_outside(h):
+        if (user := os_login()):
+            base += ["-l", user]
+        base += ["-i", str(Path.home() / ".ssh/google_compute_engine"), "-o", "IdentitiesOnly=yes"]
         base += ["-o", "ProxyCommand=" + shlex.join(["gcloud", "compute", "start-iap-tunnel", "%h", "22", "--listen-on-stdin",
                                                      f"--project={PROJECT}", f"--zone={ZONE}", "--verbosity=warning"])]
     return shlex.join(base)
@@ -251,14 +279,35 @@ def remote_argv(h, script):
     return [*shlex.split(rsh(h)), h["name"], shlex.join([*wrap(h), "sh", "-c", body])]
 
 
-def probe(h, timeout=15):
-    """`simq status --json` of H, or None."""
+def ssh_trouble(err, code):
+    """Why ssh failed, from what it printed: the cause is often not the last line, which only says that the connection closed."""
+    if code == 255 and "Permission denied" in err:   # 255 is ssh itself, not the command it ran there
+        return "login refused"
+    if re.search(r"\b4047\b|Failed to lookup instance", err):
+        return "switched off"
+    lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
+    return lines[-1][:160] if lines else f"no answer (exit {code})"
+
+
+def probe(h, timeout=TUNNEL_SEC + 10):
+    """`simq status --json` of H, or {"error": why there is none}."""
     try:
         done = subprocess.run(remote_argv(h, "simq status --json"), capture_output=True, text=True, timeout=timeout,
                               stdin=subprocess.DEVNULL)
-        return json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 and done.stdout.strip() else None
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        return None
+    except subprocess.TimeoutExpired:
+        return {"error": f"no answer in {timeout} s"}
+    except OSError as e:
+        return {"error": str(e)}
+    if done.returncode:
+        why = ssh_trouble(done.stderr, done.returncode)
+        if why == "login refused" and from_outside(h):
+            LOGIN.unlink(missing_ok=True)   # the user may have changed: the next probe asks gcloud again
+        return {"error": why}
+    try:
+        status = json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        status = None
+    return status if isinstance(status, dict) else {"error": "its simq gave no status"}
 
 
 @contextlib.contextmanager
@@ -273,20 +322,25 @@ def cache_open():
 
 
 def survey(hs, now=None):
-    """{name: status or None} of HS, each asked at most every PROBE_SEC by whichever job needs it first."""
+    """{name: status, or {"error": why}} of HS, each asked at most every PROBE_SEC by whichever job needs it first."""
     from concurrent.futures import ThreadPoolExecutor
     now = now or time.time()
+    hs = [h for h in hs if not no_route(h)]
     with cache_open() as data:
-        hs = [h for h in hs if not no_route(h)]
         stale = [h for h in hs if now - data.get(h["name"], {}).get("at", 0) >= PROBE_SEC and now >= data.get(h["name"], {}).get("down", 0)]
-        with ThreadPoolExecutor(max(1, len(stale))) as pool:
-            for h, st in zip(stale, pool.map(probe, stale)):
-                entry = data.setdefault(h["name"], {})
-                entry.update(at=now, status=st)
-                if st is None:
-                    entry["down"] = now + DOWN_SEC
-        return {h["name"]: (None if now < data.get(h["name"], {}).get("down", 0) else data.get(h["name"], {}).get("status"))
-                for h in hs}
+        for h in stale:
+            data.setdefault(h["name"], {"status": {"error": "asked just now"}})["at"] = now
+    # Asked with the cache open to all: a job that waits for its lock does not notice that it was started here.
+    with ThreadPoolExecutor(max(1, len(stale))) as pool:
+        answers = list(zip(stale, pool.map(probe, stale)))
+    with cache_open() as data:
+        for h, st in answers:
+            entry = data.setdefault(h["name"], {})
+            entry["status"] = st
+            if st.get("error"):
+                entry.update(down=now + DOWN_SEC, why=st["error"])
+        seen = {h["name"]: data.get(h["name"], {}) for h in hs}
+        return {name: {"error": e.get("why") or "unreachable"} if now < e.get("down", 0) else e.get("status") for name, e in seen.items()}
 
 
 def claim(name, cores, ram_gb, now=None):
@@ -315,6 +369,8 @@ def room(status, job, taken=(0.0, 0.0)):
     simq never saw booked fills a machine the booking calls empty."""
     if not status:
         return "unreachable"
+    if status.get("error"):
+        return status["error"]
     if status.get("on_battery") or status.get("paused"):
         return "on battery"
     if status.get("memory_pressure", 1) >= 3:

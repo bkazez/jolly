@@ -1180,6 +1180,63 @@ def case_route(_):
         machine.HOST = here
 
 
+def case_cloud_login(q):
+    """From outside Google's network ssh signs in as gcloud does, and a computer that gives no status says why."""
+    log = q.root / "gcloud.log"
+    spec = importlib.util.spec_from_file_location("simq_place_login", place.__file__)
+    place_ = importlib.util.module_from_spec(spec)   # a copy of its own to change: the other cases run at the same time
+    spec.loader.exec_module(place_)
+    q.tool("gcloud", f'echo "$*" >> {log}; echo cloud_user')
+    q.tool("ssh", f'printf "%s\\n" "$@" > {q.root}/ssh.args; cat {q.root}/err >&2; cat {q.root}/out; exit $(cat {q.root}/code)')
+
+    def answer(code, out="", err=""):
+        for name, text in (("code", code), ("out", out), ("err", err)):
+            (q.root / name).write_text(str(text))
+
+    def run(argv, **kw):
+        return subprocess.run([str(q.root / "bin" / argv[0]), *argv[1:]], **kw)
+    ops = {"name": "ops", "os": "linux", "cloud": True}
+    place_.LOGIN = q.root / "login.json"
+    place_.from_outside = lambda h: bool(h.get("cloud"))
+    place_.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": run})
+    answer(0, json.dumps(status()))
+    check("the cloud computer's status is read", place_.probe(ops).get("cpus") == 16)
+    args = (q.root / "ssh.args").read_text().splitlines()
+    check("ssh uses gcloud's user and key, and no other key", args[args.index("-l") + 1] == "cloud_user"
+          and args[args.index("-i") + 1].endswith("/.ssh/google_compute_engine") and "IdentitiesOnly=yes" in args, str(args))
+    check("rsync goes the same way", "-l cloud_user" in place_.rsync_opts(ops)[1])
+    check("gcloud is asked for the user once", len(log.read_text().splitlines()) == 1, log.read_text())
+    check("the tunnel gets the time gcloud needs to open it", f"ConnectTimeout={place_.TUNNEL_SEC}" in args and place_.TUNNEL_SEC >= 20, str(args))
+    plain = place_.rsh({"name": "homebase", "os": "macos"})
+    check("a computer outside the cloud gets no cloud login", "google_compute_engine" not in plain and "-l" not in shlex.split(plain), plain)
+    closed = "Connection closed by UNKNOWN port 65535\n"
+    for err, want in (("me@ops: Permission denied (publickey).\n" + closed, "login refused"),
+                      ("ERROR: Error while connecting [4047: 'Failed to lookup instance'].\n" + closed, "switched off"),
+                      (closed, closed.strip()), ("", "no answer (exit 255)")):
+        answer(255, err=err)
+        st = place_.probe(ops)
+        host, why = place_.choose({"req_cores": 0.5, "req_ram_gb": 1}, {"names": [], "stay": ""}, [ops], {"ops": st})
+        check(f"a job says 'ops: {want}'", host is None and why == f"stays here: ops: {want}", why)
+        if want == "login refused":
+            check("a refused login is asked of gcloud again", not place_.LOGIN.exists())
+    answer(0, "not json")
+    check("an answer that is no status is said as such", place_.probe(ops) == {"error": "its simq gave no status"}, str(place_.probe(ops)))
+    place_.CACHE, place_.CACHE_LOCK = q.root / "hosts.json", q.root / "hosts.lock"
+    answer(255, err="Permission denied")
+    place_.survey([ops], now=1000)
+    answer(0, json.dumps(status()))
+    check("the reason stays while the computer is left alone", place_.survey([ops], now=1060)["ops"] == {"error": "login refused"})
+    check("and goes once it answers", place_.survey([ops], now=1000 + place_.DOWN_SEC + 1)["ops"].get("cpus") == 16)
+    asked = []
+
+    def slow_probe(h):
+        asked.append(place_.survey([ops], now=2000)["ops"])   # another job looks while this one still asks: it must not wait for the lock
+        return status(cpus=8)
+    place_.probe = slow_probe
+    check("while one job asks a computer, others use its last answer and do not ask too", place_.survey([ops], now=2000)["ops"]["cpus"] == 8
+          and [a["cpus"] for a in asked] == [16], str(asked))
+
+
 def case_choice(_):
     job_ = {"req_cores": 0.5, "req_ram_gb": 1.5}
     hs = [{"name": "homebase", "os": "macos"}, {"name": "ops", "os": "linux"}, {"name": "ops-burst", "os": "linux"}]
