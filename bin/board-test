@@ -7513,7 +7513,7 @@ def test_watchdog(_wd_tmp_s):
             json.dumps({"codes": sorted(_deg_codes), "alerts": len(_deg_alerts), "dedup": _res_deg2["alert_deduped"]}),
         )
 
-        # (#352) Hourly deterministic hardware/queue wake-up + ops_idle_with_work waiting-count fix + ops_underutilized
+        # (#352) Hourly deterministic hardware/queue wake-up + ops_underutilized
         def _fleet_aw(*, ops_cpu, ops_workers, waiting, ops_cno_idle=True):
             simq = [{"id": 1, "state": "running", "kind": "heavy", "label": "cno mix a", "host": "homebase"}]
             simq += [{"id": 100 + i, "state": "waiting", "kind": "heavy", "label": f"mix {i}", "project": "demo", "host": "homebase"} for i in range(waiting)]
@@ -7567,9 +7567,8 @@ def test_watchdog(_wd_tmp_s):
         _ru = [f for f in _r1["findings"] if f["code"] == "ops_underutilized"]
         _ri = [f for f in _r1["findings"] if f["code"] == "ops_idle_with_work"]
         check(
-            "ops_idle_with_work counts all 11 waiting heavy simq jobs (kind/label, not 'command') and does not fire ops_underutilized when ops is busy",
-            _ru == [] and len(_ri) == 1 and "11 waiting heavy simq job(s)" in _ri[0]["summary"]
-            and _ri[0]["details"]["simq_cloud_waiting"] == 11,
+            "ops_idle_with_work names the stale CI projects and never the 11 jobs in simq's line, and a busy ops is not underutilized",
+            _ru == [] and len(_ri) == 1 and "2 stale CI project(s)" in _ri[0]["summary"] and "simq" not in json.dumps(_ri[0]),
             json.dumps(_r1["findings"]),
         )
         _idle_aw = _fleet_aw(ops_cpu=4.0, ops_workers=0, waiting=11)
@@ -14041,13 +14040,8 @@ def test_zero_sec_dead_jobs_363(tmp):
             spawn_fix_worker_fn=lambda sp: {"spawned": True, "host": "homebase", "error": ""},
         )
         _idle_simq_f = [f for f in wd_paused_simq["findings"] if f.get("code") == "ops_idle_with_work"]
-        check("watchdog while Mix CI paused still flags waiting heavy simq jobs without blaming no_ci_dispatcher",
-              len(_idle_simq_f) == 1
-              and _idle_simq_f[0]["details"]["stale_ci_projects"] == 0
-              and _idle_simq_f[0]["details"]["simq_cloud_waiting"] == 1
-              and _idle_simq_f[0]["details"]["ci_paused"] is True
-              and not any("no_ci_dispatcher" in c for c in _idle_simq_f[0]["details"]["causes"])
-              and not wd_triggers,
+        check("watchdog while Mix CI paused does not call the cloud worker idle over a job waiting in simq's line",
+              not _idle_simq_f and not wd_triggers,
               json.dumps({"findings": _idle_simq_f, "triggers": wd_triggers}))
 
         mci.resume_ci(c_ci)

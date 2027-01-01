@@ -2823,23 +2823,18 @@ def run_watchdog(
     )
     ops_runner = next((r for r in runner_plan["runners"] if r["kind"] == "ops"), {})
 
-    # Count ALL waiting heavy simq jobs across every host. Normalized jobs have `kind`/`label`, not `command`;
-    # the old "cno mix" substring match on command/label counted 0 while 11 heavy jobs waited (#352).
-    simq_cloud_waiting = [
-        j for j in simq_jobs
-        if isinstance(j, dict) and str(j.get("state") or "").lower() == "waiting" and is_heavy_simq_job(j)
-    ]
     hb_queue = simq_counts(simq_jobs, "homebase", default_host=local_host)
     fleet_rows = build_fleet_table(
         conn, hosts=hosts, simq_jobs=simq_jobs, ops_raw=ops_raw, ops_jobs=ops_jobs,
         ops_reach=ops_reach, local_host=local_host,
     )
 
+    # Only Mix CI projects are work for the cloud worker. simq offers a job to it before the job joins the line
+    # (simq_cno.preflight_cno_and_offload), so a job waiting in line can only run on its own machine.
     ops_idle_flagged = False
     ops_causes: list[str] = []
     if ops_reach and ops_running == 0 and not ops_active_proc and (ops_cpu is None or int(ops_cpu) < DEFAULT_OPS_IDLE_CPU_PCT):
-        has_work = bool(actionable_stale_ci or simq_cloud_waiting)
-        if has_work:
+        if actionable_stale_ci:
             ops_idle_flagged = True
             if stale_daemons:
                 ops_causes.append(f"stale_ci_daemon (PIDs {','.join(str(d['pid']) for d in stale_daemons)})")
@@ -2848,7 +2843,7 @@ def run_watchdog(
                 ops_causes.append(f"version_lag (ops {ops_sha[:7]} vs {target_sha[:7]}, waiting {wait_step})")
             if missing_cloud_active:
                 ops_causes.append(f"missing_cloud_media ({len(missing_cloud_active)} projects: {', '.join(missing_cloud_active[:5])})")
-            if actionable_stale_ci and not live_ci_procs:
+            if not live_ci_procs:
                 ops_causes.append(f"no_ci_dispatcher ({len(actionable_stale_ci)} stale CI project(s) waiting)")
             if not ops_causes:
                 ops_causes.append(ops_raw.get("idle_reason") or "no cloud-eligible job dispatched")
@@ -2857,13 +2852,12 @@ def run_watchdog(
                 "severity": "degraded",
                 "summary": (
                     f"ops-cno-worker idle ({ops_cpu if ops_cpu is not None else 0}% CPU, 0 jobs) with "
-                    f"{len(actionable_stale_ci)} stale CI project(s) & {len(simq_cloud_waiting)} waiting heavy simq job(s): "
+                    f"{len(actionable_stale_ci)} stale CI project(s): "
                     + "; ".join(ops_causes)
                 ),
                 "details": {
                     "cpu_pct": ops_cpu,
                     "stale_ci_projects": len(actionable_stale_ci),
-                    "simq_cloud_waiting": len(simq_cloud_waiting),
                     "causes": ops_causes,
                     "missing_cloud_media": missing_cloud_active,
                     "stale_daemons": stale_daemons,
