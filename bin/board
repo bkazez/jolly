@@ -2389,7 +2389,6 @@ def route_mix_feedback(
     created = _ci_create_order(
         conn,
         title=f"Mix feedback ({nm})",
-        ben_words="",
         deliverable=f"Apply {NAME}'s mix feedback (post #{pid}) to {nm} ({slug}), resuming the prior mix session, and verify with `board ci run --project {slug} --json`. {mix_ci.MIX_PREFERENCE_RULE}",
         verify_cmd=f"board ci run --project {slug} --json",
         room="continuo-mix",
@@ -4846,7 +4845,7 @@ def reorder_orders(
     return final_ids
 
 
-def _ci_create_order(conn: sqlite3.Connection, *, title: str, ben_words: str, deliverable: str,
+def _ci_create_order(conn: sqlite3.Connection, *, title: str, ben_words: str = "", deliverable: str,
                      verify_cmd: str = "", room: str = "continuo-mix", note: str = "") -> dict:
     ts = now_utc()
     me = local_host()

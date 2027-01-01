@@ -1955,6 +1955,10 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
     return res
 
 
+# A fix order's deliverable ends with what failed; it never goes in ben_words, which a worker is told are the owner's.
+FAILED_HEADING = "\n\nWhat failed:\n"
+
+
 def dispatch_fix_for_run(
     conn: sqlite3.Connection,
     run_uid: str,
@@ -1994,8 +1998,7 @@ def dispatch_fix_for_run(
     if order_fn is not None:
         created = order_fn(
             title=title,
-            ben_words="\n".join(lines),
-            deliverable=deliverable,
+            deliverable=deliverable + FAILED_HEADING + "\n".join(lines),
             verify_cmd=f"board ci run --project {run['project_slug']} --stage {run['stage']} --json",
             room="continuo-mix",
             note=f"auto-dispatched from ci_run {run_uid}",
@@ -4437,7 +4440,7 @@ def attach_ci_owners(
 
     ranked_orders = sorted(active_orders, key=_order_rank)
 
-    # Pre-index order identity fields vs deliverable text & root-cause keys (never ben_words)
+    # Pre-index order identity fields vs deliverable text & root-cause keys (never ben_words or the failure output, which quotes other projects' commands)
     order_ident_texts: dict[int, str] = {}
     order_deliv_texts: dict[int, str] = {}
     order_rc_keys: dict[int, set[str]] = {}
@@ -4447,7 +4450,7 @@ def attach_ci_owners(
             str(o.get(k) or "")
             for k in ("room", "worker", "worktree", "title", "verify_cmd")
         ).lower()
-        order_deliv_texts[oid] = str(o.get("deliverable") or "").lower()
+        order_deliv_texts[oid] = str(o.get("deliverable") or "").split(FAILED_HEADING)[0].lower()
         order_rc_keys[oid] = _order_root_cause_keys(o)
 
     for p in projects:
@@ -5684,7 +5687,7 @@ def sweep_ci_fixes(
 
         proj_str = ", ".join(g["project_names"][:3]) + (f" +{len(g['project_names']) - 3}" if len(g["project_names"]) > 3 else "")
         title = f"Mix CI red ({proj_str} stage {g['stage']}): {g['label']}"[:120]
-        ben_words = "\n".join([
+        failed = "\n".join([
             f"Auto-swept Mix CI red cluster `{g['key']}` (fastest reproducer: {g['reproducer_slug']}; "
             f"projects: {', '.join(g['project_slugs'])}, stage {g['stage']}):",
             *g["failure_lines"][:10],
@@ -5752,8 +5755,7 @@ def sweep_ci_fixes(
         if order_fn is not None:
             created = order_fn(
                 title=title,
-                ben_words=ben_words,
-                deliverable=deliverable,
+                deliverable=deliverable + FAILED_HEADING + failed,
                 verify_cmd=verify_cmd,
                 room="continuo-mix",
                 note=note + (f" ci-slot:{slot_info['slot_num']}" if slot_info else ""),

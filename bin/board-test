@@ -4391,6 +4391,9 @@ def test_overflow(atmp):
                       and len(created_orders) == 1,
                       json.dumps({"r": r_fail["status"], "err": prom_fail_err, "fix1": fix1, "fix2": fix2}))
 
+                check("a red run's fix order holds its failure lines in the deliverable, never as the owner's words (#408)",
+                      not created_orders[0].get("ben_words") and "- verify_coverage_low:" in created_orders[0]["deliverable"], created_orders)
+
                 # Pending-remote skips cleanly and cannot be promoted
                 mci.register_project(cc, {
                     "slug": "synth-pending", "name": "Synth Pending", "repo": "demo/synth-pending",
@@ -5004,7 +5007,7 @@ def test_overflow(atmp):
                 piano_oid = cp.execute("SELECT id FROM orders WHERE uid='ord-solaris-1'").fetchone()[0]
                 cp.execute(
                     """INSERT INTO orders (uid, title, ben_words, deliverable, status, worker, host, room, note, created_at, updated_at)
-                       VALUES ('ord-infra-1', 'Mix CI infra visibility', 'mentions silenzio and demo-album', 'also kick off fixing unowned red silenzio', 'running', 'w-ci-infra', 'homebase', 'continuo-app', '', ?, ?)""",
+                       VALUES ('ord-infra-1', 'Mix CI infra visibility', 'mentions silenzio and demo-album', 'also kick off fixing unowned red silenzio' || char(10) || char(10) || 'What failed:' || char(10) || 'cno mix repos/demo-recital/a.cno', 'running', 'w-ci-infra', 'homebase', 'continuo-app', '', ?, ?)""",
                     (ts_p, ts_p),
                 )
                 # Newer unrelated non-music order mentioning "Brian" in title (e.g. AO Writer CMS for Brian & Joe) must NOT steal `brian` CI ownership!
@@ -5048,7 +5051,7 @@ def test_overflow(atmp):
                     cp.execute(
                         """INSERT INTO orders (uid, title, ben_words, deliverable, verify_cmd, status, host, room, note, created_at, updated_at)
                            VALUES (?, ?, ?, ?, ?, 'open', 'homebase', ?, ?, ?, ?)""",
-                        (uid_o, kw["title"], kw["ben_words"], kw["deliverable"], kw["verify_cmd"], kw["room"], kw["note"], ts_o, ts_o),
+                        (uid_o, kw["title"], kw.get("ben_words", ""), kw["deliverable"], kw["verify_cmd"], kw["room"], kw["note"], ts_o, ts_o),
                     )
                     cp.commit()
                     oid = cp.execute("SELECT id FROM orders WHERE uid=?", (uid_o,)).fetchone()[0]
@@ -5072,6 +5075,8 @@ def test_overflow(atmp):
                     order_fn=_fake_order_fn, spawn_fn=_fake_spawn_fn,
                 )
                 st_after_sw = mci.build_ci_state(cp)
+                check("a swept red group's fix order holds its failure lines in the deliverable, never as the owner's words (#408)",
+                      created_orders and all(not o.get("ben_words") and "\n- " in o["deliverable"] for o in created_orders), created_orders)
                 pm2 = {p["slug"]: p for p in st_after_sw["projects"]}
                 shared_group = next((d for d in sw1["dispatched"] if d["key"] == "upstream:verify_balance_miss"), None)
                 check("autonomous fixer sweep skips owned projects, deduplicates shared upstream root cause into 1 order, respects concurrency cap & host capacity, and links owners cleanly",
@@ -10620,7 +10625,7 @@ def test_ci_slots(_copt_tmp_s):
             cc.execute(
                 """INSERT INTO orders (uid, title, ben_words, deliverable, verify_cmd, status, host, room, note, created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, 'open', 'homebase', ?, ?, ?, ?)""",
-                (uid_o, kw["title"], kw["ben_words"], kw["deliverable"], kw["verify_cmd"], kw["room"], kw["note"], ts_o, ts_o),
+                (uid_o, kw["title"], kw.get("ben_words", ""), kw["deliverable"], kw["verify_cmd"], kw["room"], kw["note"], ts_o, ts_o),
             )
             cc.commit()
             oid = cc.execute("SELECT id FROM orders WHERE uid=?", (uid_o,)).fetchone()[0]
