@@ -461,8 +461,7 @@ def transfer_agy(sid, transcript_path, cwd, note="", worker=None):
             kill_local_worker_session(worker_sess)
         return session_name, None
 
-    if not is_guarded_repo(rdir) and not is_guarded_repo(cwd):
-        ensure_remote_trusted(rdir)
+    ensure_remote_trusted(rdir)  # trust is not permission mode: guarded repos are Ben's too; only the flags below differ
 
     flags = " ".join(agy_launch_flags(rdir if is_guarded_repo(rdir) else cwd))
     worker_env = f"export BOARD_CAPTURE_CHAT=0 BOARD_WORKER={shlex.quote(worker_sess)}; " if worker_sess else ""

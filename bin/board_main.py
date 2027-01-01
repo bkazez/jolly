@@ -13722,13 +13722,6 @@ def cmd_forward(args) -> int:
     )
     refresh_html_snapshot(conn)
     trigger_bg_sync()
-    has_audio_att = any(
-        f.get("kind") == "audio" or Path(str(f.get("name") or "")).suffix.lower() in AUDIO_EXTS
-        for att in atts
-        for f in (att.get("files") or [])
-    )
-    if has_audio_att and continuo_review.should_sync_share(row["to_agent"], row["tags"]):
-        trigger_bg_continuo_review_sync(row["id"])
     if args.json:
         print(json.dumps({**row_to_dict(posted), "forwarded_ids": [int(r["id"]) for r in rows], "forwarded_chat_ids": [int(m["id"]) for m in chat_msgs if m.get("id")], "forwarded_chat_count": len(chat_msgs)}))
     else:

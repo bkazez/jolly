@@ -621,6 +621,9 @@ def test_handoff(tmp):
     vid_post = json.loads(run(env, "post", "-b", "demo-concert", "--from", "agent-ops/main-1ff2", "--review", "--json", "@ben Video ready").stdout)
     routed_root = json.loads(run(env, "post", "-b", "demo-concert", "--from", "ben", "--json", "@agent-ops Rooms menu looks ugly").stdout)
     kept_reply = json.loads(run(env, "reply", str(vid_post["id"]), "--from", "ben", "--json", "@agent-ops check this video too").stdout)
+    fwd = run(env, "forward", str(vid_post["id"]), "--to", "w-grade", "--from", "agent-ops/main-1ff2", "--note", "measured", "--no-wake", "--json", expect_ok=False)
+    fwd_row = json.loads(fwd.stdout) if fwd.returncode == 0 else {}
+    check("board forward posts once and ends cleanly", fwd_row.get("to_agent") == "w-grade" and fwd_row.get("forwarded_ids") == [vid_post["id"]] and "measured" in fwd_row.get("body", ""), fwd.stderr[-300:])
     check("Ben root post tagging @agent-ops from another room routes to #agent-ops; explicit reply stays in thread room",
           routed_root["channel"] == "agent-ops" and routed_root["parent_id"] is None and routed_root["to_agent"] == "agent-ops"
           and kept_reply["channel"] == "demo-concert" and kept_reply["parent_id"] == vid_post["id"],
@@ -4074,16 +4077,16 @@ def test_overflow(atmp):
             o_warm_peer = json.loads(run(rs_peer_env, "sql", "--json", f"SELECT worker_tool, worker_session_id FROM orders WHERE id = {o_warm}").stdout)[0]
             agy_settings_file = rs_home / ".gemini" / "antigravity-cli" / "settings.json"
             tw_after_spawn = json.loads(agy_settings_file.read_text()).get("trustedWorkspaces", []) if agy_settings_file.is_file() else []
-            # Also verify guarded repo is NOT added to trustedWorkspaces on worker spawn
+            # A guarded own repo is trusted on worker spawn too (only its permission mode differs)
             run({**rs_env, "BOARD_WORKER_CMD": "sh -c 'sleep 10'"}, "worker", "spawn", "guard-check", "--dir", str(rs_guarded), "--json")
             run(rs_env, "worker", "kill", "guard-check")
             tw_after_guard = json.loads(agy_settings_file.read_text()).get("trustedWorkspaces", []) if agy_settings_file.is_file() else []
-            check("hook + done + sync persist worker_tool & worker_session_id on orders and spawn pre-trusts worktree (skipping guarded repos)",
+            check("hook + done + sync persist worker_tool & worker_session_id on orders and spawn pre-trusts worktree (guarded own repos too)",
                   o_warm_after_hook == {"worker_tool": "agy", "worker_session_id": warm_cid}
                   and dpost_1.get("session_id") == warm_cid
                   and o_warm_peer == {"worker_tool": "agy", "worker_session_id": warm_cid}
                   and str(rs_repo.resolve()) in tw_after_spawn
-                  and str(rs_guarded.resolve()) not in tw_after_guard,
+                  and str(rs_guarded.resolve()) in tw_after_guard,
                   json.dumps({"hook": o_warm_after_hook, "post_sid": dpost_1.get("session_id"), "peer": o_warm_peer, "tw": tw_after_guard}))
 
             # 7d) --resume-order on warm delivered order (omitting --dir -> inherits worktree!) RESUMES exact conversation

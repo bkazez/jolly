@@ -490,6 +490,33 @@ class ToHomebaseTests(unittest.TestCase):
             finally:
                 sp.run(["tmux", "kill-server"], env=tmux_env, capture_output=True)
 
+    def test_guarded_repo_is_trusted_on_homebase_but_keeps_its_launch_flags(self):
+        mod = load()
+        import subprocess as sp
+        with tempfile.TemporaryDirectory() as tmp:
+            tmux_env = {**os.environ, "TMUX_TMPDIR": tmp}
+            tmux_env.pop("TMUX", None); tmux_env.pop("TMUX_PANE", None)
+            tr = Path(tmp) / "t.jsonl"; tr.write_text('{"source":"USER_EXPLICIT","content":"mix"}\n')
+            ssh_cmds, trusted = [], []
+            def fake_ssh(cmd, **kw):
+                ssh_cmds.append(cmd)
+                return mock.Mock(returncode=1 if "tmux has-session" in cmd else 0, stdout="", stderr="")
+            gf = Path(tmp) / "guarded-repos"; gf.write_text("money\n")
+            try:
+                with mock.patch.dict(os.environ, {**tmux_env, "JOLLY_GUARDED_REPOS_FILE": str(gf)}, clear=False), \
+                     mock.patch.object(mod, "on_homebase", return_value=False), mock.patch.object(mod, "require_homebase"), \
+                     mock.patch.object(mod, "resolve_remote_dir", return_value="$HOME/Projects/money-x"), \
+                     mock.patch.object(mod, "ensure_remote_trusted", side_effect=trusted.append), \
+                     mock.patch.object(mod, "scp", return_value=mock.Mock(returncode=0, stderr="")), \
+                     mock.patch.object(mod, "wait_for_pane", return_value="ready"), \
+                     mock.patch.object(mod, "board_bin_path", return_value=None), mock.patch.object(mod, "ssh", side_effect=fake_ssh):
+                    mod.transfer_agy("abcdef123456", tr, tmp, "continue", worker=None)
+            finally:
+                sp.run(["tmux", "kill-server"], env=tmux_env, capture_output=True)
+            self.assertEqual(trusted, ["$HOME/Projects/money-x"])
+            new = [c for c in ssh_cmds if "tmux new-session" in c]
+            self.assertTrue(new and "agy --mode auto --add-dir" in new[0] and "--dangerously-skip-permissions" not in new[0], new)
+
     def test_space_in_remote_dir_is_quoted_across_ssh_and_tmux(self):
         import shlex
         import subprocess as sp

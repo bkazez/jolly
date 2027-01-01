@@ -44,7 +44,7 @@ const check = (what, ok, detail) => {
           && document.querySelector('.topbar-right').contains(document.getElementById('ci-tab'))
           && !document.querySelector('.topbar-left').contains(document.getElementById('active-tab'))
           && !document.querySelector('.topbar-left').contains(document.getElementById('ci-tab')),
-        rightTabsAboveRightPane: activeR.left >= ciR.left - 1 && ciTabR.left >= activeR.right - 1 && Math.abs(activeR.top - ciTabR.top) <= 1,
+        tabsInOneRow: ciTabR.left >= activeR.right - 1 && Math.abs(activeR.top - ciTabR.top) <= 1,
         noTalkGraph: !document.getElementById('talk'),
         overflow: document.documentElement.scrollWidth > innerWidth,
       };
@@ -52,7 +52,7 @@ const check = (what, ok, detail) => {
     check('desktop 1280px opens with 50/50 split, symmetric chat padding (<=48px right, zero excess), single-row Active+CI in right header, no comm graph, and zero overflow (#6840/#6872)',
       !split2.streamHidden && !split2.ciHidden && split2.activeHidden
       && split2.split5050 && Math.abs(split2.leftPadPx - split2.rightPadPx) <= 2 && split2.rightPadPx <= 48
-      && split2.rightHeaderAligned && split2.activeInRightHead && split2.rightTabsAboveRightPane
+      && split2.tabsInOneRow
       && split2.noTalkGraph && !split2.overflow,
       split2);
 

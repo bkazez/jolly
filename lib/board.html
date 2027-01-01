@@ -377,7 +377,6 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
 .pane[hidden] { display: none; }
 .pane-ci { container-type: inline-size; font-size: var(--font-size-sm); }
 @media (min-width: 781px) and (max-width: 1099px) {
-  .topbar,
   .subbar,
   .search-scope,
   .ben-filter,
@@ -398,52 +397,8 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
     --chat-pad-r: clamp(24px, 2.6vw, 40px);
     --side-pad: clamp(24px, 2.6vw, 40px);
   }
-  .topbar {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 0;
-    padding: 0;
-  }
-  .topbar-left {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px var(--chat-pad-r) 10px var(--chat-pad-l);
-    min-width: 0;
-  }
-  .topbar-right {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px var(--side-pad);
-    border-left: 1px solid var(--line);
-    min-width: 0;
-  }
-  .side-nav {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    margin-left: -10px;
-    flex: none;
-    min-width: 0;
-  }
-  .topbar-util {
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-    flex: none;
-    min-width: 0;
-  }
-  .rooms-trigger,
-  .active-pill,
-  .next-eta,
-  .ci-pill,
-  .head-search,
-  .gear {
-    order: 0;
-  }
+  .topbar { padding: 10px var(--side-pad); }
+  .next-eta { display: none; }
   .rooms-trigger.active {
     background: none;
     color: var(--fg);
@@ -586,6 +541,9 @@ h1 {
   flex: none;
 }
 .next-eta[hidden] { display: none; }
+.act-eta { color: var(--dim); font-size: var(--font-size-sm); font-variant-numeric: lining-nums tabular-nums; }
+.act-eta[hidden] { display: none; }
+@media (max-width: 780px) { .act-eta { display: none; } }
 .next-eta-lbl {
   color: var(--dim);
   font-weight: 400;
@@ -3239,6 +3197,7 @@ button.act-row:hover { background: var(--hover); }
 @media (max-width: 600px) {
   .next-eta { display: none !important; }
 }
+@media (min-width: 781px) { .next-eta { display: none !important; } }
 /* #339 CI + Active: compact utility scale (one 12/13px size, weight and colour carry hierarchy), nothing fixed-height or clipped, no boxes inside boxes. */
 .active-view { gap: 36px; }
 .active-body { gap: 36px; }
@@ -3505,6 +3464,7 @@ __SMOOTH_CORNERS__</script></head>
 
     <section class="pane pane-active" id="active-pane" aria-label="Jobs" hidden>
       <div class="active-view" id="active-view" hidden>
+        <div class="act-eta" id="act-eta" hidden></div>
         <div class="act-graph" id="active-graph" aria-label="Queue history" hidden></div>
         <div class="active-body" id="active-body"></div>
         <section class="act-sec active-usage" id="active-usage" aria-label="Subscriptions" hidden></section>
@@ -6457,6 +6417,15 @@ function hasActiveUnparkedWork() {
 }
 
 function renderNextEta(nowMs = Date.now()) {
+  renderNextEtaBar(nowMs);
+  // Desktop toolbar has six items only; the ETA reads at the top of the Jobs view instead.
+  const el = $('next-eta'), line = $('act-eta');
+  if (!line) return;
+  const on = !el.hidden;
+  line.hidden = !on;
+  if (on) { line.textContent = 'Next result in ' + $('next-eta-val').textContent; line.title = el.title; }
+}
+function renderNextEtaBar(nowMs) {
   const el = $('next-eta');
   const valEl = $('next-eta-val');
   if (!el || !valEl) return;
