@@ -243,7 +243,8 @@ def wait_for_room(job, wait_limit=math.inf, still_wanted=lambda: True):
             state = place, line["running"], why.split(" ")[0]
             if state != said:
                 said = state
-                running = [j for i in line["running"] if (j := store.read_json(store.job_path(i)))]
+                # The line and the jobs are separate files: one it calls running may be over, and its number another job's.
+                running = [j for i in line["running"] if (j := store.read_json(store.job_path(i))) and j["state"] == "running"]
                 say(f"#{job['id']} waiting, {place} in line" + (f", held back: {why}" if why else "") + "; running: "
                     + "; ".join(f"{describe(j)} (for {span(time.time() - j['started'])})" for j in running))
         waited = time.time() - job["enqueued"]
