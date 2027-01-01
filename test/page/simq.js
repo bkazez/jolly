@@ -34,6 +34,35 @@ const assert = require('assert');
     assert(!/\b(cap|slots)\b/i.test(initial.hostsText) && !/\bload\s+\d/i.test(initial.hostsText), `confusing raw load/cap numbers should not appear: ${initial.hostsText}`);
     assert(!initial.secOverflow && !initial.viewOverflow && !initial.docOverflow, `desktop horizontal overflow: ${JSON.stringify(initial)}`);
 
+    // Whatever waits has the amber gem, in light and in dark: an order, its worker, a job in the queue, the Jobs tab (#9808)
+    for (const value of ['light', 'dark']) {
+      await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value }]);
+      const gems = await page.evaluate(() => {
+        const saved = { orders: DATA.orders, workers: DATA.workers };
+        const look = (el) => el && getComputedStyle(el).backgroundColor + ' ' + getComputedStyle(el).opacity;
+        const now = new Date().toISOString();
+        try {
+          // Two, so that they can be dragged: the gem is then the handle too
+          DATA.orders = [9001, 9002].map((id) => ({ id, title: `Gem ${id}`, status: 'waiting', after_ids: 'ben', room: 'team', worker: '', priority: 'normal', created_at: now }));
+          DATA.workers = [{ name: 'gem-worker', session: 'w-gem-worker', state: 'waiting', waiting: true, created_at: now }];
+          renderWorkers();
+          const tab = document.getElementById('active-dot'), tone = tab.className;
+          tab.className = 'active-badge waiting';
+          const out = {
+            order: look(document.querySelector('#active-tasks [data-order="9001"] .dot')),
+            worker: look(document.querySelector('#active-workers [data-worker="gem-worker"] .dot')),
+            tab: look(tab),
+            ...Object.fromEntries([...document.querySelectorAll('#active-tasks .simq-row[data-simq]')].map((r) => [`job ${r.dataset.simq} ${r.dataset.state}`, look(r.querySelector('.dot'))])),
+          };
+          tab.className = tone;
+          return out;
+        } finally { DATA.orders = saved.orders; DATA.workers = saved.workers; renderWorkers(); }
+      });
+      const waits = Object.entries(gems).filter(([k]) => !/running$/.test(k));
+      assert(waits.length === 5 && waits.every(([, c]) => c === 'rgb(227, 160, 8) 1'), `${value}: what waits is amber: ${JSON.stringify(gems)}`);
+    }
+    await page.emulateMediaFeatures([]);
+
     // Barren 3-column fixed uniform 44px row heights + short ~8-word titles + Running & ETA columns + sortable headers + drag-to-reorder (#5604, #5616, #5618, #5628)
     const collapsed = await page.evaluate(() => {
       const headers = [...document.querySelectorAll('#active-tasks .simq-sort-btn')].map((b) => b.dataset.taskSort);
@@ -449,20 +478,6 @@ const assert = require('assert');
     await backToJobs();
     await page.waitForFunction(() => !document.querySelector('#active-tasks [data-simq="103"]'), { timeout: 3000 });
 
-    // Open running job #101 and stop it
-    await openJobRow('101');
-    await page.waitForSelector('#worker-meta [data-simq-rm="101"]', { timeout: 3000 });
-    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
-    await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
-      press('#worker-meta [data-simq-rm="101"]'),
-    ]);
-    await backToJobs();
-    await page.waitForFunction(() => {
-      const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
-      return ids.join(',') === '102';
-    }, { timeout: 4000 });
-
     // Phone viewport: zero horizontal overflow, exact 44px collapsed row height, clean single-row nav with >=44px touch targets (including gear)
     await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
     await page.waitForSelector('#active-tasks [data-job-id="102"]', { timeout: 5000 });
@@ -471,11 +486,12 @@ const assert = require('assert');
       return {
         rowH: Math.round(row.getBoundingClientRect().height),
         summaryH: Math.round(row.querySelector('.simq-summary').getBoundingClientRect().height),
+        titleH: Math.round(row.querySelector('.simq-summary-title').getBoundingClientRect().height),
         titleClipped: (() => { const t = row.querySelector('.simq-summary-title'); return t.scrollWidth > t.clientWidth + 1 || t.getBoundingClientRect().right > window.innerWidth; })(),
       };
     });
     // #102 has a long unbroken filename: the row is at least a 44px touch target and wraps it (never clips it, #339) with no hidden extra height
-    assert(phoneCollapsed.rowH >= 44 && phoneCollapsed.rowH <= 90 && phoneCollapsed.summaryH === phoneCollapsed.rowH && !phoneCollapsed.titleClipped,
+    assert(phoneCollapsed.rowH >= 44 && phoneCollapsed.rowH <= Math.max(44, phoneCollapsed.titleH + 24) && phoneCollapsed.summaryH === phoneCollapsed.rowH && !phoneCollapsed.titleClipped,
       `phone collapsed row must be a >=44px touch target with wrapped, unclipped title: ${JSON.stringify(phoneCollapsed)}`);
     await openJobRow('102');
     await page.waitForSelector('#worker-meta select[data-simq-priority="102"]', { timeout: 3000 });
@@ -489,6 +505,21 @@ const assert = require('assert');
     assert(!phoneJob.docOverflow && phoneJob.ctrls.length === 4 && phoneJob.ctrls.every((c) => c.h >= 44 && c.right <= 390),
       `a job's controls on a phone must fit and be >=44px tall: ${JSON.stringify(phoneJob)}`);
     await backToJobs();
+
+    // Open running job #101 and stop it: last, for the queue starts #102 once the machine has room
+    await openJobRow('101');
+    await page.waitForSelector('#worker-meta [data-simq-rm="101"]', { timeout: 3000 });
+    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
+    await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
+      press('#worker-meta [data-simq-rm="101"]'),
+    ]);
+    await backToJobs();
+    await page.waitForFunction(() => {
+      const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
+      return ids.join(',') === '102';
+    }, { timeout: 4000 });
+
     const phone = await page.evaluate(() => {
       const saved = structuredClone(DATA.active_work);
       const savedOrders = structuredClone(DATA.orders);

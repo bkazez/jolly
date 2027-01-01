@@ -31,10 +31,10 @@
   --warn: #b45309;
   --bad: #d1242f;
   --comp: #d97300;
-  /* The colors of the status gems; the job graph draws its lanes in the same ones. */
+  /* The colors of the status gems, on rows, tabs, hosts and the lanes of the job graph alike. Amber is its own: --warn is darkened to be read as text on white, and as a gem it is brown. */
   --gem-idle: var(--dim);
   --gem-working: var(--ok);
-  --gem-waiting: var(--warn);
+  --gem-waiting: #e3a008;
   --gem-blocked: var(--bad);
 }
 @media (prefers-color-scheme: dark) {
@@ -171,12 +171,6 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
   border-radius: 999px;
   background: var(--dim);
   opacity: .5;
-}
-.active-badge.working { background: #1a7f37; opacity: 1; }
-.active-badge.waiting { background: #b45309; opacity: 1; }
-.active-badge.blocked { background: var(--bad); opacity: 1; }
-@media (prefers-color-scheme: dark) {
-  .active-badge.working { background: #1f883d; }
 }
 .rooms-trigger { max-width: 220px; }
 .rooms-trigger .room-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -344,20 +338,20 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
   opacity: .5;
   flex: none;
 }
-.dot.working {
+.dot.working, .active-badge.working {
   background: var(--gem-working);
   opacity: 1;
 }
-.dot.waiting {
+.dot.waiting, .active-badge.waiting {
   background: var(--gem-waiting);
   opacity: 1;
 }
-.dot.blocked {
+.dot.blocked, .active-badge.blocked {
   background: var(--gem-blocked);
   opacity: 1;
 }
 .dot.parked {
-  background: var(--dim);
+  background: var(--gem-idle);
   opacity: .45;
 }
 .dot.unread-dot {
@@ -2270,7 +2264,6 @@ button.act-row:hover { background: var(--hover); }
   max-width: 100%;
 }
 .order-summary-row:hover { background: var(--hover); }
-.order-summary-row:hover .simq-grip { opacity: .9; }
 .order-row.is-dragging .simq-grip { cursor: grabbing; }
 .order-summary-lead {
   display: flex;
@@ -2292,7 +2285,6 @@ button.act-row:hover { background: var(--hover); }
   min-width: 0;
 }
 .simq-summary-wrap:hover { background: var(--hover); }
-.simq-summary-wrap:hover .simq-grip { opacity: .9; }
 .simq-summary-wrap > .simq-summary {
   flex: 1 1 auto;
   min-width: 0;
@@ -2542,7 +2534,7 @@ button.act-row:hover { background: var(--hover); }
   min-width: 0;
   overflow: hidden;
 }
-/* Stands in the slot of a row's .dot, as wide as it, so a title starts at one edge with or without a handle. */
+/* Holds the gem of a row that can be dragged: the gem is the handle, so the row keeps its status and its edge. */
 .simq-grip {
   position: relative;
   display: inline-flex;
@@ -2551,18 +2543,14 @@ button.act-row:hover { background: var(--hover); }
   width: 7px;
   height: var(--queue-line-height);
   margin-right: 8px;
-  color: var(--dim);
-  opacity: .62;
   cursor: grab;
   flex: none;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
 }
-.simq-grip svg { flex: none; }
 /* What a finger or mouse can grab reaches past the slot, 44px tall. */
 .simq-grip::before { content: ""; position: absolute; inset: calc((var(--queue-line-height) - 44px) / 2) -8px calc((var(--queue-line-height) - 44px) / 2) -14px; }
-.simq-summary:hover .simq-grip { opacity: .9; }
 .simq-row.is-dragging .simq-grip { cursor: grabbing; }
 .simq-summary-title {
   flex: 1 1 auto;
@@ -6931,7 +6919,6 @@ function renderWorkers() {
   }
 
   // 2. Single unified Tasks list (ops cloud jobs + simq queue jobs + open/queued/blocked/unassigned orders)
-  const gripSvg = '<svg viewBox="0 0 10 14" width="10" height="14" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3" r="1.1"/><circle cx="7" cy="3" r="1.1"/><circle cx="3" cy="7" r="1.1"/><circle cx="7" cy="7" r="1.1"/><circle cx="3" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/></svg>';
   const upArrowSvg = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9.5V2.5M2.75 5.75 6 2.5l3.25 3.25"/></svg>';
   const downArrowSvg = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5v7M2.75 6.25 6 9.5l3.25-3.25"/></svg>';
 
@@ -7065,7 +7052,7 @@ function renderWorkers() {
       }
       if (item.kind === 'simq') {
         const { j, running, sinceIso, sinceMs, etaMs, etaEst } = item;
-        const dotCls = running ? 'working' : '';
+        const dotCls = running ? 'working' : 'waiting';
         const elapsed = Number.isFinite(sinceMs)
           ? fmtElapsed(sinceIso, nowMs)
           : (running ? 'running' : 'queued');
@@ -7083,7 +7070,7 @@ function renderWorkers() {
         const jHostBadge = hostBadge(jobHost);
         const simqSummaryHtml = canDragSimq
           ? `<div class="simq-summary-wrap">
-              <span class="simq-grip" data-drag-handle="simq" title="Drag to reorder queue" aria-hidden="true">${gripSvg}</span>
+              <span class="simq-grip" data-drag-handle="simq" title="Drag to reorder queue" aria-hidden="true">${statusGem(dotCls)}</span>
               <button type="button" class="simq-summary" data-open-job="simq" data-job-id="${esc(j.id)}" data-host="${esc(jobHost)}" title="${esc(`#${j.id} ${j.label || 'simq job'}`)}">
                 <span class="simq-col-job">
                   <span class="simq-summary-title">${esc(titleBrief)}</span>
@@ -7207,7 +7194,7 @@ function renderWorkers() {
       const summaryHtml = reorderable
         ? `<div class="order-summary-row">
             <span class="order-summary-lead">
-              <span class="simq-grip" data-drag-handle="order" title="Drag to reorder queue" aria-hidden="true">${gripSvg}</span>
+              <span class="simq-grip" data-drag-handle="order" title="Drag to reorder queue" aria-hidden="true">${statusGem(dotCls)}</span>
               <button type="button" class="order-summary-main" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
                 <span class="simq-col-job">
                   <span class="simq-summary-title">${esc(oTitleShort)}${oPrioBadge}</span>
