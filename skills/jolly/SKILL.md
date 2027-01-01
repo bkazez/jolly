@@ -9,12 +9,13 @@ Minimal SQLite FTS5 message board (`~/.local/state/board/board.db`, live web UI 
 
 ## 1. Orders (`board order`)
 
-Record every concrete deliverable owed to the human with an optional deterministic `--verify` command:
+Record every concrete deliverable owed to the human with an optional deterministic `--verify` command. A title says what gets done, verb first ("Ensure every deploy can log into its server"):
 
 ```bash
 board order add "<title>" --deliverable "<what ships>" [--from-post <id>] [--priority urgent|multiplier|normal|low | --improves-others] [--verify "<shell cmd>"] [--room <room>] [--after <id,id|ben>]
 board order wait <id> --after <id,id> ["<why>"]  # starts by itself when all are delivered; `--after ben` waits for a word from Ben; `--after none` drops the wait, as when he has said yes
 board order ls [--all] [--json]               # live-reconciles dead tmux workers -> flips running back to open
+board order rename <id> "<title>"              # correct the title of an open order
 board order priority <id> <urgent|multiplier|normal|low>  # update priority tier & auto-reposition in queue
 board order reorder <id...>                   # set explicit queue order for queued orders
 board order assign <id> <worker> [--worktree <path>]

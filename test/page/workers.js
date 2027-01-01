@@ -160,13 +160,13 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     const { execFileSync } = require('child_process');
     const path = require('path');
     const boardBin = path.resolve(__dirname, '../../bin/board');
-    const q1 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued alpha task', '--deliverable', 'Alpha', '--room', 'team', '--note', 'Scheduled: surplus budget only', '--json'], { encoding: 'utf8' })).id;
-    const q2 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued beta task', '--deliverable', 'Beta', '--room', 'team', '--json'], { encoding: 'utf8' })).id;
+    const q1 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Build the queued alpha', '--deliverable', 'Alpha', '--room', 'team', '--note', 'Scheduled: surplus budget only', '--json'], { encoding: 'utf8' })).id;
+    const q2 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Build the queued beta', '--deliverable', 'Beta', '--room', 'team', '--json'], { encoding: 'utf8' })).id;
     // A closed row says only its state; what it waits for, its note and its queue line stand whole in what a tap opens (#463)
-    const q3 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'A queued task with quite a long title that has to give way', '--deliverable', 'Gamma', '--room', 'team', '--note', 'then the vendored part', '--after', `${q1},${q2}`, '--json'], { encoding: 'utf8' })).id;
+    const q3 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Build a queued task with quite a long title that has to give way', '--deliverable', 'Gamma', '--room', 'team', '--note', 'then the vendored part', '--after', `${q1},${q2}`, '--json'], { encoding: 'utf8' })).id;
     const ask = await page.evaluate(async () => (await (await fetch('/api/posts', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ board: 'team', author: 'cy', to: 'ben', tags: 'needs-reply', body: '@ben May the short task begin?' }) })).json()).id);
-    const q4 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'A short task', '--deliverable', 'Delta', '--room', 'team', '--after', `ben:${ask}`, '--json'], { encoding: 'utf8' })).id;
+    const q4 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Build a short task', '--deliverable', 'Delta', '--room', 'team', '--after', `ben:${ask}`, '--json'], { encoding: 'utf8' })).id;
     for (const vp of [{ width: 375, height: 812, hasTouch: true, isMobile: true }, { width: 1280, height: 800, hasTouch: false, isMobile: false }]) {
       await page.setViewport(vp);
       await page.evaluate(() => refreshActive({ force: true }));
