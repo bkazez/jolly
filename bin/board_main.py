@@ -239,7 +239,7 @@ TABLE orders (deliverable ledger; live-reconciled against local tmux workers, sy
   deliverable  TEXT       concrete thing the operator gets when delivered
   verify_cmd   TEXT       optional shell command that must exit 0 before `order done`
   status       TEXT       open | running | waiting | blocked | delivered | cancelled
-  after_ids    TEXT       ids of the undelivered orders it waits for (`371,372`), and `ben` for a word from Ben; never started while any is left
+  after_ids    TEXT       ids of the undelivered orders it waits for (`371,372`), and `ben:9849` for Ben's answer to that post; never started while any is left
   worker       TEXT       assigned tmux worker session (`w-<name>`)
   worker_tool  TEXT       agent CLI (`agy` | `claude`) that ran this order
   worker_session_id TEXT  conversation/session ID for resuming follow-ups (`--resume-order`)
@@ -2393,6 +2393,10 @@ def route_mix_feedback(
         ws = (workers_fn or _mix_route_workers)(conn)
     except Exception:
         ws = []
+    question = attention.question_answered_by(conn, post)
+    asker = _asking_worker(conn, question) if question else ""
+    if asker and any(_worker_session(str(w.get("name") or "")) == asker for w in ws if w.get("name")):
+        return finish("answered", asker)  # carry_answer sent it there already
     for w in ws:
         if _worker_is_parked(w) or w.get("exited"):
             continue
@@ -2524,7 +2528,10 @@ def create_post_record(
             conn.execute("UPDATE posts SET thread_id = ?, thread_uid = ? WHERE id = ?", (post_id, uid, post_id))
         if touch:
             touch_presence(conn, author, project=project, board=channel, host=host, session_id=session_id)
-    return conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+    row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+    if author.lower() == USER and parent_id is not None:
+        carry_answer(conn, row)
+    return row
 
 
 SAID_APPROVED = re.compile(rf"\b(?:you|{OPERATOR_RE})(?:'ve| have| has| had)?(?: already| just| both| once)? approved\b|\b(?:your|{OPERATOR_RE}'s) approved\b|\bapproved by (?:you|{OPERATOR_RE})\b", re.I)
@@ -5020,19 +5027,83 @@ ORDER_PRIORITY_ALIASES = {
 QUEUED_ORDER_STATUSES = ("open", "waiting", "blocked")
 
 
-def settle_order_waits(conn: sqlite3.Connection) -> list[dict]:
-    return order_waits.settle(conn, lambda prev: _next_order_updated_at(prev, now_utc()))
+def settle_order_waits(conn: sqlite3.Connection, answered: list[int] | None = None) -> list[dict]:
+    return order_waits.settle(conn, lambda prev: _next_order_updated_at(prev, now_utc()), answered or ())
 
 
-def announce_freed_orders(conn: sqlite3.Connection, freed: list[dict]) -> list[str]:
+def _asking_worker(conn: sqlite3.Connection, question: sqlite3.Row) -> str:
+    """The worker that wrote QUESTION, or '' for the overlord, who reads every message of Ben's anyway."""
+    held = conn.execute("SELECT worker FROM orders WHERE worker_session_id = ? AND worker != '' ORDER BY id DESC LIMIT 1", (question["session_id"],)).fetchone() if question["session_id"] else None
+    worker = held["worker"] if held else question["author"]
+    return worker if worker.startswith("w-") and not watchdog.is_overlord_name(worker) else ""
+
+
+def carry_answer(conn: sqlite3.Connection, reply: sqlite3.Row) -> None:
+    """Take Ben's answer to the running worker that asked, and open the orders that waited for it.
+
+    Every way he can answer (the page, continuo.fm, the command line) writes its post through create_post_record,
+    which calls this."""
+    question = attention.question_answered_by(conn, reply)
+    if not question:
+        return
+    asker, still_open = _asking_worker(conn, question), attention.open_question_ids(conn) - {question["id"]}
+    waiting = []
+    for o in conn.execute("SELECT * FROM orders WHERE after_ids LIKE '%ben%' AND status NOT IN ('delivered', 'cancelled')").fetchall():
+        asked = order_waits.question_of(o)
+        # A question that closed without his answer was asked again: the worker's newer one stands in for it.
+        if order_waits.waits_for_ben(o) and (asked == question["id"] or (asker and o["worker"] == asker and asked not in still_open)):
+            waiting.append(o)
+    freed = []
+    if waiting and attention.is_decision(conn, question, reply["body"]):
+        with conn:
+            freed = settle_order_waits(conn, [o["id"] for o in waiting])
+        waiting = []
+    said = f"{NAME} answered #{question['id']} (his message #{reply['id']}):\n{reply['body']}"
+    announce_freed_orders(conn, freed, because=said)
+    told = {o["worker"] for o in freed}
+    for worker in dict.fromkeys(w for w in (asker, *(o["worker"] for o in waiting)) if w and w not in told):
+        held = " ".join(f"#{o['id']}" for o in waiting if o["worker"] == worker)
+        rule = (f"\n[BOARD] Order {held} still waits for him. If this is his yes, run `board order wait ID --after none`. "
+                "If not, do what he says and ask him again.") if held else ""
+        try:
+            heard = _deliver_worker_directive(conn, worker, said + rule)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            heard = ""
+        if not heard and held:
+            _tell_overlord(conn, f"{NAME} answered #{question['id']} in #{reply['id']}, and order {held} waits for that, but {worker} could not be told.")
+
+
+def link_question(conn: sqlite3.Connection, ids: list[int | str], *handles: str, session_id: str = "") -> list[int | str]:
+    """Give a bare `ben` in IDS the post that asks him: the newest open question of HANDLES."""
+    for i, item in enumerate(ids):
+        if not order_waits.is_ben(item):
+            continue
+        post = str(item).partition(":")[2]
+        if post:
+            row = conn.execute("SELECT author FROM posts WHERE id = ?", (int(post),)).fetchone()
+            if not row or row["author"].lower() == USER:
+                raise ValueError(f"--after: #{post} is not a post that asks {NAME}")
+            continue
+        who = {h.lower() for h in handles if h}
+        mine = [q for q in sorted(attention.open_question_ids(conn), reverse=True)
+                if (p := conn.execute("SELECT author, session_id FROM posts WHERE id = ?", (q,)).fetchone())
+                and (p["author"].lower() in who or (session_id and p["session_id"] == session_id))]
+        if not mine:
+            raise ValueError(f"--after ben: which question? Ask {NAME} first (`board reply ID --needs-reply \"@{USER} ...\"` or `board share --blind`), then name that post: --after ben:POST")
+        ids = [*ids[:i], f"{order_waits.BEN}:{mine[0]}", *ids[i + 1:]]
+    return ids
+
+
+def announce_freed_orders(conn: sqlite3.Connection, freed: list[dict], because: str = "") -> list[str]:
     """Wake the worker of each freed order that has one; an order whose worker is gone is open for anybody."""
     lines = []
     for o in freed:
         line = f"order #{o['id']} is open: nothing it waits for is left"
         if o["worker"]:
-            why = f"{', '.join(f'#{i}' for i in o['was'])} delivered" if o["was"] else "the wait was dropped"
+            why = f"{', '.join(map(order_waits.name, o['was']))} delivered" if o["was"] else "the wait was dropped"
             try:
-                told = _deliver_worker_directive(conn, o["worker"], f"Order #{o['id']} ({o['title']}) can go on: {why}. It is running again and yours.")
+                told = _deliver_worker_directive(conn, o["worker"], f"{because}\n[BOARD] Order #{o['id']} ({o['title']}) is running again and yours." if because
+                                                 else f"Order #{o['id']} ({o['title']}) can go on: {why}. It is running again and yours.")
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
                 told = "failed"
                 _tell_overlord(conn, f"Order #{o['id']} can go on, but {o['worker']} could not be told: {exc}")
@@ -6443,7 +6514,8 @@ def cmd_order(args) -> int:
             after = []
             if args.after:
                 try:
-                    after = order_waits.check(conn, order_waits.parse_ids(args.after))
+                    asker, _, _, asker_sid = detect_meta(None)
+                    after = link_question(conn, order_waits.check(conn, order_waits.parse_ids(args.after)), asker, session_id=asker_sid)
                 except ValueError as exc:
                     sys.exit(f"board order add: {exc}")
             if priority == "urgent" and not ranks_urgent(prow if post_id is not None else None, ben_words):
@@ -6623,7 +6695,8 @@ def cmd_order(args) -> int:
             if args.after:
                 note = note or str(row["note"] or "")
                 try:
-                    after = order_waits.check(conn, order_waits.parse_ids(args.after), oid)
+                    asker, _, _, asker_sid = detect_meta(None)
+                    after = link_question(conn, order_waits.check(conn, order_waits.parse_ids(args.after), oid), str(row["worker"] or ""), asker, session_id=asker_sid)
                 except ValueError as exc:
                     sys.exit(f"board order wait: {exc}")
                 if not after:
@@ -14263,6 +14336,8 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
                 d["host"] = me
             if ids := order_waits.ids_of(d):
                 d["after_uids"] = {str(x["id"]): x["uid"] for x in conn.execute(f"SELECT id, uid FROM orders WHERE id IN ({','.join('?' * len(ids))})", ids)}
+                if asked := order_waits.question_of(d):
+                    d["after_uids"][f"{order_waits.BEN}:{asked}"] = conn.execute("SELECT uid FROM posts WHERE id = ?", (asked,)).fetchone()["uid"]
             lines.append(json.dumps({"kind": "order", **d}))
     for a in get_online(conn):
         if (not a.get("host")) or a.get("host") == me:
@@ -14583,7 +14658,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
 
                 # Every order is in by now, so an id of the other computer can be turned into ours.
                 for o_uid, (inc_upd, ids, uids) in incoming_waits.items():
-                    here = [conn.execute("SELECT id FROM orders WHERE uid = ?", (uids.get(str(i), ""),)).fetchone() for i in ids]
+                    here = [conn.execute("SELECT 'ben:' || id AS id FROM posts WHERE uid = ?" if order_waits.is_ben(i) else "SELECT id FROM orders WHERE uid = ?",
+                                         (uids.get(str(i), ""),)).fetchone() for i in ids]
                     conn.execute("UPDATE orders SET after_ids = ? WHERE uid = ? AND updated_at = ?",
                                  (",".join(str(h["id"] if h else i) for h, i in zip(here, ids)), o_uid, inc_upd))
                 freed_orders = settle_order_waits(conn)
@@ -17789,7 +17865,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_add.add_argument("--improves-others", "--enabler", dest="improves_others", action="store_true", help="shorthand for --priority multiplier (items that improve sound or efficiency of other items; enqueues right below urgent)")
     o_add.add_argument("--eta", default="", help="expected completion time (e.g. '+20m', '14:30 PST')")
     o_add.add_argument("--allow-ci-work", default="", help="explicit non-empty reason permitting an Order on a Mix CI project when non-CI work is genuinely needed")
-    o_add.add_argument("--after", default="", metavar="IDS", help="orders it waits for (371,372); it starts by itself when all are delivered. ben: waits for a word from Ben")
+    o_add.add_argument("--after", default="", metavar="IDS", help="orders it waits for (371,372); it starts by itself when all are delivered. ben: waits for his answer to your open question, or ben:POST to name it")
     o_add.add_argument("--json", action="store_true")
     o_ls = osub.add_parser("ls", help="list orders (reconciling dead workers -> open)")
     o_ls.add_argument("--all", action="store_true")
@@ -17802,7 +17878,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_wt = osub.add_parser("wait", help="mark an order waiting on a dependency, queue, or resource")
     o_wt.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
     o_wt.add_argument("reason", nargs="*")
-    o_wt.add_argument("--after", default="", metavar="IDS", help="orders it waits for (371,372); it starts by itself when all are delivered. ben: waits for a word from Ben. none: drop the wait, as when Ben has said yes")
+    o_wt.add_argument("--after", default="", metavar="IDS", help="orders it waits for (371,372); it starts by itself when all are delivered. ben: waits for his answer to your open question, or ben:POST to name it. none: drop the wait, as when Ben has said yes")
     o_wt.add_argument("--json", action="store_true")
     for act in ("block", "cancel"):
         o_bc = osub.add_parser(act, help=f"mark an order {act}ed")

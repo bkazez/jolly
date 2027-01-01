@@ -1567,6 +1567,31 @@ def _post_asks_ben(conn: sqlite3.Connection, post: sqlite3.Row | dict, by_id: di
     return False
 
 
+def question_answered_by(conn: sqlite3.Connection, reply: sqlite3.Row | dict) -> sqlite3.Row | None:
+    """The post whose question Ben's REPLY answers: the one he replied to, else the last one in that thread that asked him."""
+    rows = conn.execute("SELECT * FROM posts WHERE thread_id = ? AND id < ? ORDER BY id = ? DESC, id DESC",
+                        (reply["thread_id"], reply["id"], reply["parent_id"] or 0)).fetchall()
+    by_id = {int(r["id"]): dict(r) for r in rows}
+    return next((r for r in rows if _post_asks_ben(conn, r, by_id)), None)
+
+
+def open_question_ids(conn: sqlite3.Connection) -> set[int]:
+    return {linked_post_id(r) for r in conn.execute("SELECT * FROM attention_items WHERE status = 'open'")} - {0}
+
+
+_NOT_A_YES = {"needs changes"}
+
+
+def is_decision(conn: sqlite3.Connection, question: sqlite3.Row | dict, answer: str) -> bool:
+    """Did Ben press one of the answers that QUESTION offers? Words of his own may be a no, so they never count."""
+    choices = {"prefer a", "prefer b", "same"} if "blind" in str(question["tags"] or "").split(",") else set()
+    pid = int(question["id"])
+    for r in conn.execute("SELECT * FROM attention_items WHERE source_ref = ? OR subject_key = ?", (f"post:{pid}", f"board:post:{pid}")):
+        choices |= {str(c).strip().lower() for c in _parse_json_obj(r["payload_json"]).get("choices") or []}
+    text = str(answer or "").strip().lower()
+    return any(re.match(rf"\[{re.escape(c)}\]|{re.escape(c)}\s*(?:$|[\n(—])", text) for c in choices - _NOT_A_YES if c)
+
+
 def open_from_post(
     conn: sqlite3.Connection,
     post: sqlite3.Row | dict,

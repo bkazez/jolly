@@ -6304,7 +6304,7 @@ function simqLine(jobs) {
   return `simq ${counts}: ${jobs.map((j) => j.label || j.project || `#${j.id}`).join(', ')}`;
 }
 
-const orderNeedsBen = (o) => String(o.after_ids || '').split(',').includes('ben');
+const orderNeedsBen = (o) => /(^|,)ben\b/.test(o.after_ids || '');
 
 function simqJobEtaMs(j, nowMs = Date.now()) {
   if (!j) return { ms: NaN, estimated: false, overdue: false };

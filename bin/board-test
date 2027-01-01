@@ -13654,8 +13654,12 @@ def test_order_waits_427(tmp):
 
     # A wait for a word from Ben: no delivery ends it, only `--after none`.
     first = add("Before Ben")
+    res = run(env, "order", "add", "Nothing asked", "--deliverable", "x", "--after", "ben", expect_ok=False)
+    check("an order cannot wait for Ben before he was asked", res.returncode != 0 and "Ask Ben first" in res.stderr and "ben:POST" in res.stderr, res.stderr)
+    ask = json.loads(run(env, "post", "-b", "team", "--needs-reply", "--json", "@ben May it start?").stdout)["id"]
+    ben_ask = f"ben:{ask}"
     held = add("Held for Ben", "--after", f"{first},Ben")
-    check("an order can wait for a word from Ben", (order(held)["after_ids"], order(held)["status"]) == (f"{first},ben", "waiting") and f"waits for #{first}, Ben" in run(env, "order", "ls").stdout)
+    check("an order that waits for Ben names the post that asks him", (order(held)["after_ids"], order(held)["status"]) == (f"{first},{ben_ask}", "waiting") and f"waits for #{first}, Ben (#{ask})" in run(env, "order", "ls").stdout)
     run(env, "order", "done", str(first))
     conn = sqlite3.connect(env["BOARD_DB"])
     conn.execute("UPDATE orders SET status = 'open' WHERE id = ?", (held,))
@@ -13663,7 +13667,7 @@ def test_order_waits_427(tmp):
     conn.close()
     res = run(env, "worker", "spawn", "zed", "--dir", tmp, "--order", str(held), expect_ok=False)
     check("a delivery does not end the wait for Ben, and neither the hourly check nor spawn starts the order",
-          order(held)["after_ids"] == "ben" and held not in startable() and res.returncode != 0 and "waits for Ben. It starts only after Ben's yes" in res.stderr, res.stderr)
+          order(held)["after_ids"] == ben_ask and held not in startable() and res.returncode != 0 and f"waits for Ben (#{ask}). It starts only after Ben's yes" in res.stderr, res.stderr)
 
     e = add("Sixth", "--after", str(d))
     conn = sqlite3.connect(env["BOARD_DB"])
@@ -13676,6 +13680,8 @@ def test_order_waits_427(tmp):
     # The other computer numbers the same orders differently, and delivers the one that is waited for.
     other = board_env(str(Path(tmp, "other").mkdir() or Path(tmp, "other")))
     other["BOARD_HOST"] = "otherbox"
+    for n in range(3):
+        run(other, "post", "-b", "team", f"filler {n}")
     for n in range(8):
         run(other, "order", "add", f"Filler {n}", "--deliverable", "x")
     sent = run(env, "export").stdout
@@ -13684,15 +13690,16 @@ def test_order_waits_427(tmp):
     there = dict(db.execute("SELECT title, id FROM orders").fetchall())
     waits_there = db.execute("SELECT after_ids FROM orders WHERE title = 'Sixth'").fetchone()[0]
     held_there = db.execute("SELECT after_ids, status FROM orders WHERE title = 'Held for Ben'").fetchone()
+    ask_there = db.execute("SELECT id FROM posts WHERE body LIKE '%May it start%'").fetchone()[0]
     db.close()
     check("a wait copied to another computer names the same order there", waits_there == str(there["Fourth"]) and there["Fourth"] != d, f"{waits_there} {there}")
-    check("a wait for Ben is the same on another computer", held_there == ("ben", "waiting"), repr(held_there))
+    check("a wait for Ben names the same question on another computer", held_there == (f"ben:{ask_there}", "waiting") and ask_there != ask, f"{held_there} {ask_there} {ask}")
     # A computer updated after the waits were set: its new column is empty, under the same times as here.
     db = sqlite3.connect(other["BOARD_DB"])
     with db:
         db.execute("UPDATE orders SET after_ids = ''")
     run(env, "import", stdin=run(other, "export").stdout)
-    check("a computer that was just updated does not wipe the waits here", (order(e)["after_ids"], order(held)["after_ids"]) == (str(d), "ben"), f"{order(e)} {order(held)}")
+    check("a computer that was just updated does not wipe the waits here", (order(e)["after_ids"], order(held)["after_ids"]) == (str(d), ben_ask), f"{order(e)} {order(held)}")
     run(other, "import", stdin=run(env, "export").stdout)
     check("and it learns them at the next sync", db.execute("SELECT after_ids FROM orders WHERE title = 'Sixth'").fetchone()[0] == str(there["Fourth"]))
     db.close()
@@ -15921,6 +15928,81 @@ def test_usage_auto_tool(tmp):
     conn.close()
 
 
+def test_answer_carried_535(tmp):
+    """Order #535: Ben's answer goes to the worker that asked, and his vote opens the order that waits for it."""
+    bmod = load_board_module()
+    env = board_env(tmp)
+    run(env, "boards")
+    conn = sqlite3.connect(env["BOARD_DB"])
+    conn.row_factory = sqlite3.Row
+    sent, gone = [], set()
+    bmod._deliver_worker_directive = lambda _c, name, text: "" if name in gone else sent.append((name, text)) or "queued:ops"
+    bmod.trigger_bg_sync = lambda *a, **k: None
+
+    def post(body, author, *, tags="", reply=None, sid=""):
+        row = bmod.create_post_record(conn, board="team", title="", body=body, author=author, to=None, tags=tags, reply_id=reply,
+                                      project="p", host="ops", session_id=sid)
+        if author != "ben":
+            bmod.attention.open_from_post(conn, row)
+        return int(row["id"])
+
+    def held(question, worker):
+        oid = json.loads(run(env, "order", "add", f"Held {question}", "--deliverable", "x", "--json").stdout)["id"]
+        with conn:
+            conn.execute("UPDATE orders SET status = 'waiting', worker = ?, worker_session_id = ?, after_ids = ? WHERE id = ?", (worker, f"sid-{worker}", f"ben:{question}", oid))
+        return oid
+
+    def state(oid):
+        return tuple(conn.execute("SELECT status, after_ids FROM orders WHERE id = ?", (oid,)).fetchone())
+
+    blind = "blind,needs-reply,review,share"
+    first, second = (post(f"@ben Mary {n}. Which sounds better?", "w-voice", tags=blind) for n in (1, 2))
+    a, b = held(first, "w-voice"), held(second, "w-voice")
+    vote = bmod.create_external_reply(conn, post_id=first, body="Prefer A \u2014 2 (B: 1)", external_reply_id="x1")[0]
+    check("a vote goes once to the worker that asked, in Ben's words, and opens only the order that waits for that test",
+          state(a) == ("running", "") and state(b) == ("waiting", f"ben:{second}") and [n for n, _ in sent] == ["w-voice"]
+          and "Prefer A \u2014 2 (B: 1)" in sent[0][1] and f"#{first}" in sent[0][1] and f"#{vote['id']}" in sent[0][1] and f"#{a}" in sent[0][1], f"{state(a)} {state(b)} {sent}")
+    sent.clear()
+    bmod.create_external_reply(conn, post_id=first, body="Prefer A \u2014 2 (B: 1)", external_reply_id="x1")
+    check("the same vote that arrives twice is told once", not sent, repr(sent))
+
+    post("Neither, both are too dry. Why is B so loud?", "ben", reply=second)
+    check("words of his own reach the worker and leave the order shut, with the command for a yes",
+          state(b)[0] == "waiting" and len(sent) == 1 and "too dry" in sent[0][1] and "--after none" in sent[0][1] and f"#{b}" in sent[0][1], f"{state(b)} {sent}")
+
+    with conn:
+        conn.execute("UPDATE attention_items SET status = 'superseded'")
+    again = post("@ben Mary 3. Which sounds better?", "w-voice", tags=blind)
+    sent.clear()
+    post("[Same] no difference", "ben", reply=again)
+    check("a test that closed without a vote and was made again: the vote on the new one opens the order", state(b) == ("running", "") and len(sent) == 1, f"{state(b)} {sent}")
+
+    ask = post("@ben May I open the code?", "overlord", tags="needs-reply")
+    c = held(ask, "w-nessie")
+    sent.clear()
+    post("Yes", "ben", reply=ask)
+    check("the overlord's question: the worker whose order waits for it hears the answer", [n for n, _ in sent] == ["w-nessie"] and state(c)[0] == "waiting", repr(sent))
+
+    by_session = post("@ben Ready to look at?", "jolly-voice/room", tags="needs-reply", sid="sid-w-voice")
+    root = post("@ben Phone or desktop first?", "w-voice", tags="needs-reply")
+    note = post("Built both.", "w-voice", reply=root, tags="fyi")
+    sent.clear()
+    post("Looks good", "ben", reply=by_session)
+    post("Phone", "ben", reply=note)
+    check("a worker is found by its session, and an answer under a later note still counts for the question above it",
+          [n for n, _ in sent] == ["w-voice"] * 2 and f"#{root}" in sent[1][1], repr(sent))
+    sent.clear()
+    lone = post("Pushed.", "w-voice", tags="fyi")
+    post("Thanks", "ben", reply=lone)
+    check("a reply to a post that asked nothing wakes nobody", not sent, repr(sent))
+
+    gone.add("w-nessie")
+    post("No, leave it", "ben", reply=ask)
+    told = conn.execute("SELECT body FROM posts WHERE body LIKE '%could not be told%'").fetchall()
+    check("when the worker is gone and its order still waits, the overlord is told", len(told) == 1 and f"#{c}" in told[0][0] and f"#{ask}" in told[0][0], repr([tuple(t) for t in told]))
+    conn.close()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -15968,6 +16050,7 @@ GROUPS = {
     "mix_feedback_route": test_mix_feedback_route,
     "waiting_status_359": test_waiting_status_359,
     "order_waits_427": test_order_waits_427,
+    "answer_carried_535": test_answer_carried_535,
     "final_message_440": test_final_message_440,
     "own_session_451": test_own_session_451,
     "false_alarm_undo_428": test_false_alarm_undo_428,
