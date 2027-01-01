@@ -17,7 +17,6 @@ from __future__ import annotations
 import contextlib
 import shlex
 import sqlite3
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +72,7 @@ def _open(project: Path) -> sqlite3.Connection:
 
 def read(project: Path, project_file: str, slug: str) -> dict[str, Any]:
     """SLUG's steps, every name in them checked against PROJECT: clip, song, full, deliver, deliver_to, share."""
+    import tomllib  # here, because every board command loads this file and /usr/bin/python3 is 3.9, which has no tomllib
     path = repository_top(project, project_file) / FILE
     try:
         doc = tomllib.loads(path.read_text(encoding="utf-8"))
