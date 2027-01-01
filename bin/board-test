@@ -11507,10 +11507,10 @@ def test_sycophancy(tmp):
     r_ben_stub = run(stub_env, "post", "-b", "ops", "--from", "ben", "STUB_FLATTERY from ben passes")
     check("ben posts bypass sycophancy guard (hermetic)", r_ben_stub.returncode == 0, r_ben_stub.stderr)
     ben_stub_id = re.search(r"#(\d+)", r_ben_stub.stdout).group(1)
-    r_bad_stub = run(stub_env, "reply", ben_stub_id, "--from", "overlord", "STUB_FLATTERY from agent", expect_ok=False)
+    r_bad_stub = run(stub_env, "reply", ben_stub_id, "--from", "mixer", "STUB_FLATTERY from agent", expect_ok=False)
     check("agent sycophancy refused via no-near-miss --check-agreement (hermetic)",
           r_bad_stub.returncode != 0 and "sycophantic filler" in r_bad_stub.stderr, r_bad_stub.stderr)
-    r_ok_stub = run(stub_env, "reply", ben_stub_id, "--from", "overlord", "Substantive update.")
+    r_ok_stub = run(stub_env, "reply", ben_stub_id, "--from", "mixer", "Substantive update.")
     check("substantive agent reply passes (hermetic)", r_ok_stub.returncode == 0, r_ok_stub.stderr)
 
     # Full end-to-end integration test against real agent-ops/bin/no-near-miss when installed
@@ -11536,14 +11536,14 @@ def test_sycophancy(tmp):
         "Good point, updating the code now.",
         "Fixed the bug. You are totally right that it needed a guard.",
     ):
-        r_bad = run(env, "reply", ben_id, "--from", "overlord", bad, expect_ok=False)
+        r_bad = run(env, "reply", ben_id, "--from", "mixer", bad, expect_ok=False)
         check(f"agent sycophancy refused: {bad[:30]}", r_bad.returncode != 0 and "sycophantic filler" in r_bad.stderr, r_bad.stderr)
 
     for ok_msg in (
         "@ben Folded into Order 291. Sending blind A/B pairs before locking weights.",
         '@ben Updated the global prompt so agents never write "love that" or "you\'re right".',
     ):
-        r_ok = run(env, "reply", ben_id, "--from", "overlord", ok_msg)
+        r_ok = run(env, "reply", ben_id, "--from", "mixer", ok_msg)
         check(f"substantive/quoted agent reply passes: {ok_msg[:36]}", r_ok.returncode == 0, r_ok.stderr)
 
 
