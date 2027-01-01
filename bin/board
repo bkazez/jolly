@@ -5831,7 +5831,9 @@ def cmd_ci(args) -> int:
                 if not args.dry_run:
                     with contextlib.suppress(Exception):
                         mix_ci.reap_orphan_running_runs(conn, local_host=local_host())
-                if use_parallel and not args.dry_run and not args.skip_mix and targets:
+                if (args.from_run or args.remix) and (len(targets) != 1 or args.dry_run or args.skip_mix):
+                    sys.exit("board ci run: --from-run and --remix take one --project, without --dry-run or --skip-mix")
+                if use_parallel and not args.dry_run and not args.skip_mix and not args.from_run and not args.remix and targets:
                     runs = mix_ci.run_ci_parallel(
                         connect,
                         targets,
@@ -5869,6 +5871,7 @@ def cmd_ci(args) -> int:
                             order_fn=lambda **kw: _ci_create_order(conn, **kw),
                             for_order=args.for_order,
                             ignore_pause=bool(args.force),
+                            from_run=args.from_run, remix=args.remix,
                         )
                         runs.append(r)
             if reload_sig and _maybe_reexec_ci(conn):
@@ -17555,6 +17558,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="the order this album is made for: a full album waits for every other task that changes its sound")
     ci_rn.add_argument("--dry-run", action="store_true")
     ci_rn.add_argument("--skip-mix", action="store_true")
+    ci_rn.add_argument("--from-run", default="", metavar="UID",
+                       help="go on from the project this finished run mixed, and mix only what --remix names; the whole stage is checked")
+    ci_rn.add_argument("--remix", nargs=2, action="append", default=[], metavar=("SEQUENCE", "REGION"),
+                       help="with --from-run: one song to mix again (repeatable)")
     ci_rn.add_argument("--deliver", action="store_true", help="run cno deliver on green stage c")
     ci_rn.add_argument("--priority", choices=["low", "normal", "high", "urgent"], default="", help="simq priority for every homebase phase of this run")
     ci_rn.add_argument("--no-simq", action="store_true")

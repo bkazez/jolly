@@ -2372,8 +2372,14 @@ def run_project_ci(
     order_fn: Callable[..., dict[str, Any]] | None = None,
     for_order: int | None = None,
     ignore_pause: bool = False,
+    from_run: str = "",
+    remix: Sequence[Sequence[str]] = (),
 ) -> dict[str, Any]:
-    """Execute one deterministic staged Mix CI run for a project and record all SQLite rows."""
+    """Execute one deterministic staged Mix CI run for a project and record all SQLite rows.
+
+    With FROM_RUN it goes on from the project that run mixed: only the (sequence, region) pairs in REMIX are mixed
+    again, and everything the stage names is checked.
+    """
     ensure_ci_schema(conn)
     proj = get_project(conn, slug)
     if not proj:
@@ -2382,6 +2388,11 @@ def run_project_ci(
     eff_stage = (stage or proj["stage"] or "a").strip().lower()
     if eff_stage not in STAGE_ORDER:
         raise ValueError(f"invalid stage '{eff_stage}'")
+
+    if from_run:
+        mixed_run(conn, slug, eff_stage, from_run)
+    elif remix:
+        raise ValueError("a song is mixed again only on top of an earlier run: name it with --from-run")
 
     cdir = continuo_dir or default_continuo_dir()
     croot = cache_root or default_cache_root()
@@ -2512,7 +2523,7 @@ def run_project_ci(
                 conn, proj, slug, eff_stage, run_uid, ts_start, cdir, croot, cno_sha, cno_build,
                 sep_sha, skip_mix=skip_mix, deliver=deliver,
                 dry_run=dry_run, auto_fix=auto_fix, use_simq=use_simq, cno_bin=cno_bin,
-                share_fn=share_fn, order_fn=order_fn,
+                share_fn=share_fn, order_fn=order_fn, from_run=from_run, remix=remix,
             )
         # An album can leave 90 GB of stems, and the runs already waiting pruned before it wrote them.
         # One that broke keeps its stems, so its retry starts warm.
@@ -2545,6 +2556,31 @@ def run_project_ci(
         return _decode_run_row(conn.execute("SELECT * FROM ci_runs WHERE uid = ?", (run_uid,)).fetchone())
 
 
+def mixed_run(conn: sqlite3.Connection, slug: str, stage: str, run_uid: str) -> dict[str, Any]:
+    """The finished run RUN_UID, when its project can be gone on from: every piece of this STAGE was mixed in it."""
+    row = conn.execute("SELECT * FROM ci_runs WHERE uid = ? AND project_slug = ?", (run_uid, slug)).fetchone()
+    if row is None:
+        raise KeyError(f"'{slug}' has no run '{run_uid}'")
+    unmixed = conn.execute("SELECT 1 FROM ci_stage_results WHERE run_uid = ? AND assertion_id IN "
+                           "('cno_mix_error', 'ci_harness_error', 'regions_changed')", (run_uid,)).fetchone()
+    if row["status"] not in ("pass", "fail") or row["stage"] != stage or unmixed:
+        raise ValueError(f"run '{run_uid}' (stage {row['stage']}, {row['status']}) did not finish its stage {stage} mix, "
+                         "so nothing can go on from it")
+    return dict(row)
+
+
+def go_on_from(conn: sqlite3.Connection, proj: dict[str, Any], stage: str, cache_root: Path, run_uid: str,
+               project: Path, project_sha: str) -> None:
+    """Put the project RUN_UID mixed in place of the unmixed PROJECT of a new checkout."""
+    run = mixed_run(conn, proj["slug"], stage, run_uid)
+    if run["project_sha"] != project_sha:
+        raise ValueError(f"the recording is at {project_sha} now and run '{run_uid}' mixed {run['project_sha']}; mix it whole again")
+    mixed = _locate_existing_isolated_project(proj, cache_root, run_uid)
+    if mixed is None:
+        raise ValueError(f"the mix run '{run_uid}' made is no longer on this machine; mix it whole again")
+    shutil.copy2(mixed, project)
+
+
 def region_assertion(before: list[tuple[Any, ...]], project: Path) -> list[dict[str, Any]]:
     """One failed result when PROJECT's regions are not as they were BEFORE; regions are made by a person, never by Mix CI."""
     changed = mix_steps.region_changes(before, mix_steps.regions(project))
@@ -2575,6 +2611,8 @@ def _execute_project_ci_body(
     cno_bin: str,
     share_fn: Callable[..., int | None] | None,
     order_fn: Callable[..., dict[str, Any]] | None,
+    from_run: str = "",
+    remix: Sequence[Sequence[str]] = (),
 ) -> dict[str, Any]:
     # Prepare isolated project clone from origin/main
     proj_path, proj_sha, media_sig, prep_err = prepare_isolated_project(proj, croot, run_uid)
@@ -2605,6 +2643,10 @@ def _execute_project_ci_body(
     if eff_stage == "a":
         chosen = chosen[:1]   # the other clips are rendered from its mix, not mixed
     regions_before = mix_steps.regions(proj_path)
+    again = mix_steps.pieces(proj_path, remix)
+    if from_run:
+        go_on_from(conn, proj, eff_stage, croot, from_run, proj_path, proj_sha)
+        skip_mix = True
 
     stem_key = compute_stem_cache_key(proj_sha, media_sig, sep_sha)
     run_key = compute_run_cache_key(
@@ -2662,6 +2704,21 @@ def _execute_project_ci_body(
     failed_count = 0
     chk_rc = 0
     chk_data: dict[str, Any] = {}
+
+    for n, target in enumerate(again):
+        timing: dict[str, float] = {}
+        t_again = time.monotonic()
+        res = run_step([cno_bin, "mix", str(proj_path), *mix_steps.span_args(target)], timeout=_stage_phase_timeout(eff_stage, "mix"),
+                       ram_gb=measured_ram_gb(conn, slug, eff_stage, "mix"), use_simq=use_simq, heavy=True, timing_out=timing)
+        wall_s = round(time.monotonic() - t_again, 3)
+        wait_s = round(float(timing.get("queue_wait_s", 0.0)), 3)
+        run_s = round(float(timing.get("run_s", wall_s)), 3)
+        total_queue_wait_s += wait_s
+        total_run_s += run_s
+        profile_phases[f"remix-{n}"] = {"piece": mix_steps.span_label(target), "wall_s": wall_s, "queue_wait_s": wait_s,
+                                        "run_s": run_s, "rc": res.returncode}
+        if res.returncode != 0:
+            raise RuntimeError(f"cno mix {mix_steps.span_label(target)}: {(res.stderr or res.stdout or 'failed').strip()[-500:]}")
 
     if len(chosen) > 1:
         mix_by_piece: dict[str, Any] = {}

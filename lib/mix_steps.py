@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import shlex
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -136,6 +137,17 @@ def targets(steps: dict[str, Any], stage: str, slug: str) -> list[Target]:
     if not steps.get(step):
         raise StepsError(f"{FILE} has no [{slug}.{step}], so this round has nothing to build")
     return steps[step]
+
+
+def pieces(project: Path, names: Iterable[Iterable[str]]) -> list[Target]:
+    """Whole regions of PROJECT from (sequence, region) pairs."""
+    there = {(seq, region) for seq, region, *_ in regions(project)}
+    out = []
+    for seq, region in names:
+        if (seq, region) not in there:
+            raise StepsError(f"{project.name}: sequence {seq!r} has no region {region!r}")
+        out.append({"sequence": seq, "region": region, "from_s": None, "to_s": None})
+    return out
 
 
 def round_of(proj: dict[str, Any], stage: str) -> list[Target]:

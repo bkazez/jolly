@@ -1212,8 +1212,8 @@ if a[0] == "deliver":
     def write(self, **steps):
         write_project(self.src / "x.cno", {"Arias": [("continuo", "arias")]}, nphu=steps)
 
-    def run_ci(self, stage="c"):
-        return mix_ci.run_project_ci(self.conn, "nphu", stage=stage, use_simq=False, host="t", continuo_dir=self.tmp / "none",
+    def run_ci(self, stage="c", **kw):
+        return mix_ci.run_project_ci(self.conn, "nphu", stage=stage, use_simq=False, **kw, host="t", continuo_dir=self.tmp / "none",
                                      cache_root=self.tmp / "cache", cno_bin=str(self.cno))
 
     def calls(self, verb):
@@ -1233,6 +1233,46 @@ if a[0] == "deliver":
         for verb in ("mix", "check"):
             self.assertEqual([(c[c.index("--sequence") + 1], c[c.index("--region") + 1]) for c in self.calls(verb)], self.ARIAS)
         self.assertEqual([c[c.index("--set") + 1] for c in self.calls("deliver")], ["Arias"])
+
+    def mixed_file(self, uid):
+        return mix_ci._locate_existing_isolated_project(mix_ci.get_project(self.conn, "nphu"), self.tmp / "cache", uid)
+
+    def test_one_song_is_mixed_again_on_top_of_a_finished_run(self):
+        first = self.run_ci()
+        with contextlib.closing(sqlite3.connect(self.mixed_file(first["uid"]))) as c:
+            c.execute("CREATE TABLE mixed_by_first (x)")
+            c.commit()
+        kept = self.mixed_file(first["uid"]).read_bytes()
+        self.conn.execute("UPDATE ci_runs SET status = 'fail' WHERE uid = ?", (first["uid"],))
+        (self.tmp / "calls.jsonl").unlink()
+        run = self.run_ci(from_run=first["uid"], remix=[self.ARIAS[1]])
+        self.assertEqual(run["status"], "pass", run["summary"])
+        self.assertEqual([c[c.index("--region") + 1] for c in self.calls("mix")], [self.ARIAS[1][1]])
+        self.assertEqual([c[c.index("--region") + 1] for c in self.calls("check")], [r for _, r in self.ARIAS])
+        self.assertEqual(len(self.calls("deliver")), 1)
+        self.assertEqual(self.mixed_file(first["uid"]).read_bytes(), kept)
+        with contextlib.closing(sqlite3.connect(self.mixed_file(run["uid"]))) as c:
+            self.assertTrue(c.execute("SELECT 1 FROM sqlite_master WHERE name = 'mixed_by_first'").fetchone())
+
+    def test_nothing_goes_on_from_a_run_that_cannot_carry_it(self):
+        first = self.run_ci()
+        (self.tmp / "calls.jsonl").unlink()
+        said = self.run_ci(from_run=first["uid"], remix=[("RECORD", "Not there")])
+        self.assertEqual(said["status"], "error")
+        self.assertIn("Not there", said["summary"])
+        for change, words in (("project_sha = 'older'", "mix it whole again"), ("status = 'aborted'", "did not finish"),
+                              ("status = 'fail', stage = 'b'", "did not finish")):
+            self.conn.execute(f"UPDATE ci_runs SET {change} WHERE uid = ?", (first["uid"],))
+            with self.subTest(change):
+                try:
+                    run = self.run_ci(from_run=first["uid"])
+                    self.assertEqual(run["status"], "error")
+                    self.assertIn(words, run["summary"])
+                except ValueError as exc:
+                    self.assertIn(words, str(exc))
+        with self.assertRaisesRegex(ValueError, "--from-run"):
+            self.run_ci(remix=[self.ARIAS[0]])
+        self.assertEqual((self.calls("mix"), self.calls("deliver")), ([], []))
 
     def test_a_missing_file_stops_the_run(self):
         (self.src / mix_steps.FILE).unlink()
