@@ -578,7 +578,7 @@ def carry_worktree(source):
     changed = [f for f in dict.fromkeys(listed.split(b"\0")) if f and (Path(source) / os.fsdecode(f)).is_file()]
     if not changed:
         return f"{rel.name}: carried"
-    sent = subprocess.run(["rsync", "-asI", "--from0", "--files-from=-", f"{source}/", f"{HOST}:{rel}/"],
+    sent = subprocess.run(["rsync", "-aI", "--from0", "--files-from=-", f"{source}/", f"{HOST}:{rel}/"],
                           input=b"\0".join(changed), capture_output=True)
     if sent.returncode != 0:
         return f"{rel.name}: carried, but NOT its uncommitted changes: {sent.stderr.decode()[-200:]}"
@@ -592,7 +592,7 @@ def carry_places(transcript_path):
     if scratch and Path(scratch).is_dir():
         files = notes_in(scratch)
         ssh(f"mkdir -p {shlex.quote(scratch)}")
-        sent = subprocess.run(["rsync", "-as", "--from0", "--files-from=-", f"{scratch}/", f"{HOST}:{scratch}/"],
+        sent = subprocess.run(["rsync", "-a", "--from0", "--files-from=-", f"{scratch}/", f"{HOST}:{scratch}/"],
                               input=b"\0".join(map(os.fsencode, files)), capture_output=True)
         print(f"  {len(files)} scratch files: {'carried' if sent.returncode == 0 else 'NOT all carried: ' + sent.stderr.decode().strip()[-200:]}"
               " (audio, builds and anything over 2 MB stay behind)", flush=True)

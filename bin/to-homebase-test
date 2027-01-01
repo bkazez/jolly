@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+os.environ["JOLLY_NO_CONFIG"] = "1"
+
 BIN = Path(__file__).resolve().parent / "to-homebase"
 
 
