@@ -24,6 +24,7 @@ import wave
 from pathlib import Path
 from unittest import mock
 
+os.environ.setdefault("BOARD_TEST_HOMEBASE", "1")  # tests play homebase on any computer
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "test")]
 os.environ.setdefault("BOARD_NO_CONTINUO", "1")
@@ -816,6 +817,7 @@ echo '{"state": "succeeded", "created_at": "2026-12-31 19:16:56", "started_at": 
         self.assertEqual(self.anomalies("A faster solver, with full-album benchmark mixes"), ["heavy_queue_spec"])
 
     def check_now(self):
+        time.sleep(1.1)  # runs are ordered by the second they were recorded in: two in one second are in no order
         spawned = []
         res = self.wd.run_watchdog(
             self.conn, active_work={"hosts": [{"host": "ops", "host_load": {"cpu_busy_pct": 5.0, "headroom_pct": 95.0, "os": "linux"}}], "workers": []},
@@ -844,7 +846,8 @@ echo '{"state": "succeeded", "created_at": "2026-12-31 19:16:56", "started_at": 
         self.assertEqual([o["slug"] for o in found[0]["details"]["over_budget"]], ["y"])
         self.assertEqual(len(spawned), 1)
 
-        self.assertEqual(self.judge("ci_budget_exceeded", "--why", "cold cache too").returncode, 0)
+        r = self.judge("ci_budget_exceeded", "--why", "cold cache too")
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.check_now(), ([], []))
 
         self.run_row("x-2", 1, 900, worked=900, mix_rc=0)   # a new run is new evidence

@@ -39,6 +39,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+os.environ.setdefault("BOARD_TEST_HOMEBASE", "1")  # tests play homebase on any computer; one test clears it
 os.environ.setdefault("BOARD_HTML_REFRESH", "now")  # tests read the page at once
 BOARD = Path(__file__).resolve().parent / "board"
 BODY = BOARD.with_name("board_main.py")  # the code behind the small `board` script
@@ -1651,6 +1652,70 @@ def test_simq(tmp):
         subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
 
 
+def test_overlord_homebase_only(tmp):
+    """#553: a computer that is not homebase never starts an overlord, whatever name a process gives it, and however the start is asked for."""
+    env, _ = order_fixture(tmp)
+    bin_dir = Path(tmp) / "fakebin"
+    bin_dir.mkdir()
+    asked = Path(tmp) / "asked-to-start"
+    (bin_dir / "board").write_text(f"#!/bin/sh\necho \"$@\" >> {asked}\n")
+    (bin_dir / "board").chmod(0o755)
+    state = Path(env["BOARD_DB"]).parent
+    base = {**env, "BOARD_NO_TMUX": "1", "BOARD_NO_SYNC": "1", "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', os.environ['PATH'])}"}
+    base.pop("BOARD_TEST_HOMEBASE", None)
+    was_homebase = os.environ.pop("BOARD_TEST_HOMEBASE", None)  # this group asks what a computer that is not homebase does
+    real_homebase = os.uname().nodename.split(".")[0].lower().startswith("homebase")
+    results = {}
+    # The command that the watchdog timer runs; no live overlord; the process even says it is homebase.
+    for declared in ("ops", "ops-burst-1", "homebase"):
+        if declared == "homebase" and real_homebase:
+            continue
+        r = run({**base, "BOARD_HOST": declared}, "watchdog", "--overlord", "--act", "--exit-zero", "--json")
+        out = json.loads(r.stdout)
+        results[declared] = [a["action"] for a in out["actions"]]
+    check("`board watchdog --overlord --act` with no overlord starts none on a computer that is not homebase, even one that says it is",
+          all(v == ["overlord_left_to_homebase"] for v in results.values()) and not asked.exists()
+          and not (state / "overlord-watchdog-state.json").exists(),
+          json.dumps({"actions": results, "asked": asked.read_text() if asked.exists() else "", "state": (state / "overlord-watchdog-state.json").exists()}))
+    repo = Path(tmp) / "repo"
+    repo.mkdir()
+    refused = {h: run({**base, "BOARD_HOST": h, "BOARD_WORKER_CMD": "sleep 60"}, "worker", "spawn", "overlord", "--dir", str(repo), "--host", h, expect_ok=False)
+               for h in ("ops", "homebase") if not (h == "homebase" and real_homebase)}
+    check("`board worker spawn overlord` is refused on a computer that is not homebase, and no session is left",
+          all(r.returncode and "homebase only" in r.stderr for r in refused.values())
+          and b"w-overlord" not in subprocess.run(["tmux", "list-sessions"], env=env, capture_output=True).stdout,
+          json.dumps({h: [r.returncode, r.stderr[-200:]] for h, r in refused.items()}))
+    from datetime import datetime, timedelta, timezone
+    # A live overlord elsewhere is not prompted either: unanswered @ben posts and a stale forecast, seen from a computer that is not homebase.
+    sys.path.insert(0, str(BOARD.parent.parent / "lib"))
+    import watchdog as wd
+    with contextlib.closing(sqlite3.connect(env["BOARD_DB"])) as wconn:
+        wconn.row_factory = sqlite3.Row
+        wconn.execute("INSERT INTO posts (id, channel, author, body, status, created_at) VALUES (9001, 'agent-ops', 'ben', 'still waiting', 'open', ?)", ((datetime.now(timezone.utc) - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ"),))
+        wconn.commit()
+        prompts = []
+        seen = wd.check_overlord_health(
+            wconn, local_host="homebase", workers=[{"session": "w-overlord", "name": "overlord", "parked": False, "state": "active"}], act=True,
+            handoff_path=Path(tmp) / "h.md", state_path=Path(tmp) / "s.json",
+            relaunch_fn=lambda p, r, u: (prompts.append("start"), {"ok": True})[1],
+            nudge_fn=lambda u: (prompts.append("nudge"), {"ok": True})[1], eta_nudge_fn=lambda o: (prompts.append("eta"), {"ok": True})[1])
+    check("an overlord on a computer that is not homebase is neither started nor prompted by the watchdog, even when the process says homebase",
+          real_homebase or (prompts == [] and [a["action"] for a in seen["actions"]] == ["overlord_left_to_homebase"]),
+          json.dumps({"prompts": prompts, "actions": seen["actions"], "unanswered": len(seen["unanswered_ben_posts"])}))
+    # An overlord that stands down on another computer must not answer as overlord there (#553).
+    posts = {h: run({**base, "BOARD_HOST": h}, "post", "--from", "overlord", "-b", "agent-ops", "Do it this way.", expect_ok=False)
+             for h in ("ops", "homebase") if not (h == "homebase" and real_homebase)}
+    check("a post --from overlord is refused on a computer that is not homebase, even one that says it is, and nothing is posted",
+          all(r.returncode and "only the overlord on homebase" in r.stderr for r in posts.values())
+          and json.loads(run(base, "sql", "--json", "SELECT count(*) AS n FROM posts WHERE author = 'overlord'").stdout)[0]["n"] == 0,
+          json.dumps({h: [r.returncode, r.stderr[-200:]] for h, r in posts.items()}))
+    homebase_post = run({**base, "BOARD_HOST": "homebase", "BOARD_TEST_HOMEBASE": "1"}, "post", "--from", "overlord", "-b", "agent-ops", "Answered.", expect_ok=False)
+    check("control: the same post on homebase goes through", homebase_post.returncode == 0, homebase_post.stderr[-200:])
+    subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+    if was_homebase is not None:
+        os.environ["BOARD_TEST_HOMEBASE"] = was_homebase
+
+
 def test_overlord_never_builds(tmp):
     from datetime import datetime, timezone
     ord_env, _ = order_fixture(tmp)
@@ -1680,7 +1745,7 @@ def test_overlord_never_builds(tmp):
               and orders() == before,
               json.dumps([{k: [r.returncode, r.stderr[-300:]] for k, r in refused.items()}, orders()]))
         other = json.loads(run(ord_env, "order", "assign", oid, "overlord-pin", "--json").stdout)
-        plain = run(w_env, "worker", "spawn", "overlord", "--dir", str(repo), "--json", expect_ok=False)
+        plain = run({**w_env, "BOARD_HOST": "homebase"}, "worker", "spawn", "overlord", "--dir", str(repo), "--json", expect_ok=False)
         check("a worker with a similar name takes the task, and the overlord itself still starts without one",
               other["status"] == "running" and plain.returncode == 0, plain.stderr)
 
@@ -16015,6 +16080,7 @@ GROUPS = {
     "simq": test_simq,
     "worker_pause": test_worker_pause_351,
     "overlord_never_builds": test_overlord_never_builds,
+    "overlord_homebase_only": test_overlord_homebase_only,
     "multihost": test_multihost,
     "compat": test_compat,
     "dictation": test_dictation,

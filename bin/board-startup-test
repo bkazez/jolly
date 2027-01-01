@@ -19,7 +19,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BOARD = ROOT / "bin" / "board"
-CPU_LIMIT = 0.10  # seconds of processor time for a simple command; it was 0.45 when the whole program was one script
+# A command may cost this many times what Python needs to start and import what every command imports. Processor seconds grow
+# with how busy the machine is (on a full homebase a bare start took twice as long), so the limit is measured in the same
+# run, beside the command. It is about 2 times now, and was about 8 to 14 times when the whole program was one script.
+RATIO = 4
+YARDSTICK = [sys.executable, "-c", "import sqlite3, json, argparse, re, subprocess, socket, shutil, datetime, pathlib, hashlib, secrets, fcntl"]
 SCRIPT_LINES_LIMIT = 60  # a script is compiled again at every start; modules are kept compiled
 HEAVY = ("urllib.request", "http.client", "http.server", "ssl", "mix_ci", "watchdog", "attention", "apns", "continuo_review",
          "mix_showcase", "statistics", "decimal", "uuid", "zipfile", "concurrent.futures", "publish", "front")
@@ -43,6 +47,10 @@ def cpu_of(argv: list[str], env: dict, stdin: str = "") -> float:
 def settled(argv: list[str], env: dict, stdin: str = "", runs: int = 7) -> float:
     cpu_of(argv, env, stdin)  # the first run writes the compiled copies
     return min(cpu_of(argv, env, stdin) for _ in range(runs))
+
+
+def limit_now(env: dict) -> float:
+    return RATIO * min(cpu_of(YARDSTICK, env) for _ in range(5))
 
 
 def loaded_heavy(env: dict, args: list[str]) -> list[str]:
@@ -74,8 +82,9 @@ def main() -> int:
             ("agent hook at each tool call", ["hook"], hook),
         ]
         for name, args, stdin in cases:
-            t = settled([sys.executable, str(BOARD), *args], env, stdin)
-            check(f"`board {name}` takes {t:.3f} s of processor time (at most {CPU_LIMIT})", t <= CPU_LIMIT, "start-up work grew")
+            t, limit = settled([sys.executable, str(BOARD), *args], env, stdin), limit_now(env)
+            check(f"`board {name}` takes {t:.3f} s of processor time (at most {limit:.3f}, {RATIO} times a bare Python start measured just now)",
+                  t <= limit, "start-up work grew")
         for name, args, _ in cases[:4]:
             heavy = loaded_heavy(env, args)
             check(f"`board {name}` loads none of the heavy modules", not heavy, f"loaded: {', '.join(heavy)}")
@@ -90,7 +99,7 @@ def main() -> int:
         env2 = dict(env, XDG_CACHE_HOME=str(cache), HOME=tmp)
         t = settled([sys.executable, str(inst / "bin" / "board"), "sql", "SELECT 1"], env2)
         check(f"a read-only install keeps its compiled copies in the user's cache ({t:.3f} s)",
-              any((cache / "jolly" / "pycache").rglob("board_main*.pyc")) and t <= CPU_LIMIT, "no cache written, or still slow")
+              any((cache / "jolly" / "pycache").rglob("board_main*.pyc")) and t <= limit_now(env2), "no cache written, or still slow")
         for d in (inst / "bin", inst / "lib", inst / "front"):
             d.chmod(0o755)
     print(f"{len(fails)} failed" if fails else "all ok")
