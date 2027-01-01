@@ -68,6 +68,7 @@ import simq_cno
 import simq_lead
 import simq_log
 import simq_machine as machine
+import simq_place as place
 import simq_sched as sched
 import simq_sims
 import simq_store as store
@@ -227,8 +228,13 @@ def publish(job):
     return lock
 
 
-def wait_for_room(job, wait_limit=math.inf, still_wanted=lambda: True):
-    """The job once the leader has started it, or None if it was taken out of line."""
+class Placed(Exception):
+    """The job ran on another computer; its exit code."""
+
+
+def wait_for_room(job, wait_limit=math.inf, still_wanted=lambda: True, elsewhere=lambda: None):
+    """The job once the leader has started it, or None if it was taken out of line. ELSEWHERE is asked every pass: it may
+    run the job on another computer, and then raises Placed."""
     said, warned = None, False
     while True:
         store.ensure_leader()
@@ -247,6 +253,7 @@ def wait_for_room(job, wait_limit=math.inf, still_wanted=lambda: True):
                 running = [j for i in line["running"] if (j := store.read_json(store.job_path(i))) and j["state"] == "running"]
                 say(f"#{job['id']} waiting, {place} in line" + (f", held back: {why}" if why else "") + "; running: "
                     + "; ".join(f"{describe(j)} (for {span(time.time() - j['started'])})" for j in running))
+        elsewhere()
         waited = time.time() - job["enqueued"]
         if waited > wait_limit and not warned:
             warned = True
@@ -273,6 +280,93 @@ def calm_within(minutes, wanted=lambda: True):
             say(f"waiting for calm, {measured}")
             said = time.monotonic()
     return False
+
+
+# ---- elsewhere
+
+PLACE_EVERY_SEC = float(os.environ.get("SIMQ_PLACE_EVERY", "5"))
+
+
+def tell(job, **fields):
+    """Has the leader write FIELDS into JOB; whether it did."""
+    return store.ask([{"id": job["id"], "set": fields}])
+
+
+def elsewhere_for(job, argv, need):
+    """What wait_for_room asks every pass: once the job has waited a while here, it goes to the computer with the most idle
+    cores that can take it, if there is one; a job that cannot leave says why in `simq ls`."""
+    state = {"next": 0.0, "note": job.get("placement")}
+    if os.environ.get("SIMQ_NO_PLACE") == "1" or os.environ.get("SIMQ_PLACE") == "off" or job.get("held"):
+        return lambda: None
+
+    def step():
+        now = time.time()
+        if now - job["enqueued"] < place.PLACE_AFTER_SEC or now < state["next"]:
+            return
+        state["next"] = now + PLACE_EVERY_SEC
+        current = store.read_json(store.job_path(job["id"])) or {}
+        if current.get("state") != "waiting":
+            return
+        hs = place.hosts()
+        if not hs:
+            return
+        taken = {h["name"]: place.claimed(h["name"]) for h in hs}
+        if need.get("stay"):
+            chosen, why = None, f"stays here: {need['stay']}"
+        else:
+            chosen, why = place.choose(current, need, hs, place.survey(hs), taken)
+        if why != state["note"]:
+            state["note"] = why
+            tell(job, placement=why)
+        if chosen is None:
+            return
+        place.claim(chosen["name"], current["req_cores"], current["req_ram_gb"])
+        if not store.ask([{"id": job["id"], "place": {"host": chosen["name"], "why": why}}]) or \
+                (store.read_json(store.job_path(job["id"])) or {}).get("state") != "placed":
+            return   # it started here meanwhile, or was taken out of line
+        say(f"#{job['id']} placed on {chosen['name']}: {why}")
+        try:
+            code = remote_run(chosen, {**current, **job, "refused": current.get("refused")}, argv)
+        except place.Lost as e:
+            say(f"#{job['id']} {chosen['name']} failed ({e}); it waits here again, in its place")
+            place.down(chosen["name"], str(e))
+            store.ask([{"id": job["id"], "unplace": True, "set": {"placement": f"{chosen['name']} failed: {e}"}}])
+        except place.Unfit as e:
+            say(f"#{job['id']} cannot run on {chosen['name']} ({e}); it waits here again, in its place")
+            store.ask([{"id": job["id"], "unplace": True,
+                        "set": {"refused": [*(current.get("refused") or []), chosen["name"]], "placement": f"{chosen['name']}: {e}"}}])
+        else:
+            raise Placed(code, chosen["name"])
+    return step
+
+
+def remote_run(host, job, argv):
+    """Runs JOB on HOST with its output in this job's log and on this terminal; the exit code."""
+    log = simq_log.RollingLogWriter(job["log_path"])
+    children = []
+
+    def spawn(cmd):
+        child = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        children.append(child)
+        tees = [threading.Thread(target=simq_log.tee_pipe, args=(pipe, stream, log), daemon=True)
+                for pipe, stream in ((child.stdout, sys.stdout), (child.stderr, sys.stderr))]
+        for t in tees:
+            t.start()
+        return child, lambda: [t.join(timeout=5) for t in tees]
+
+    def forward(sig, _):
+        for c in children:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(c.pid, signal.SIGTERM)
+        sys.exit(128 + sig)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, forward)
+    try:
+        return place.execute(host, job, argv, spawn=spawn, say=say)
+    finally:
+        log.close()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_DFL)
 
 
 # ---- running
@@ -407,6 +501,7 @@ OPTIONS = {   # flag: (name, how to read its value, what it is) or (name, the va
     "--class": ("class", one_of(CLASSES), f"one of {', '.join(CLASSES)}"),
     "--kind": ("kind", one_of(("sim", "heavy")), "sim or heavy"),
     "--calm-minutes": ("calm", amount, "a number of minutes"), "--ops-slug": ("ops_slug", str, "a slug"),
+    "--needs": ("needs", place.known_needs, "names from: " + ", ".join(place.NEEDS)),
     "--heavy": ("kind", "heavy"), "--calm": ("calm", CALM_MINUTES), "--no-auto-offload": ("no_auto_offload", True),
     "--reads-only": ("reads_only", True)}
 
@@ -414,7 +509,8 @@ OPTIONS = {   # flag: (name, how to read its value, what it is) or (name, the va
 def parse(argv, verb="run"):
     """(options, what follows them)"""
     opts = {"label": None, "timeout": 30.0, "priority": "normal", "due": "", "cores": None, "ram": None, "max_ram": None,
-            "class": None, "kind": "sim", "calm": None, "ops_slug": "", "no_auto_offload": False, "reads_only": False}
+            "class": None, "kind": "sim", "calm": None, "ops_slug": "", "no_auto_offload": False, "reads_only": False,
+            "needs": None}
     argv = list(argv)
     while argv and argv[0].startswith("-"):
         flag = argv.pop(0)
@@ -431,8 +527,10 @@ def parse(argv, verb="run"):
             continue
         try:
             opts[name] = how[0](argv.pop(0))
-        except (ValueError, IndexError):
+        except IndexError:
             sys.exit(f"simq {verb}: {flag} is {how[1]}")
+        except ValueError as e:
+            sys.exit(f"simq {verb}: {flag}: {e}" if how[0] is place.known_needs else f"simq {verb}: {flag} is {how[1]}")
     return opts, argv
 
 
@@ -461,6 +559,8 @@ def run(args):
     if handled is not None:
         sys.exit(handled)
     label = opts["label"] or " ".join(argv)[:160]
+    need = place.needs(argv, os.getcwd(), asked=opts["needs"], calm=bool(opts["calm"]),
+                       program_path=shutil.which(program(argv) or "") or program(argv))
     try:
         wait_limit, run_limit = profiler().simq_limits(label)
     except Exception:
@@ -473,8 +573,13 @@ def run(args):
            **({"reads_only": True} if opts["reads_only"] or reads_only(argv) else {}),
            **({"calm": True, "calm_minutes": opts["calm"]} if opts["calm"] else {}),
            **({"due_at": opts["due"]} if opts["due"] else {}), **({"max_ram_gb": opts["max_ram"]} if opts["max_ram"] else {})}
+    job["needs"] = need
     lock = publish(job)
-    granted = wait_for_room(job, wait_limit)
+    try:
+        granted = wait_for_room(job, wait_limit, elsewhere=elsewhere_for(job, argv, need))
+    except Placed as done:
+        say(f"#{job['id']} ran on {done.args[1]}, not on {machine.HOST}")
+        finish(job, done.args[0], lock)
     if not granted:
         say(f"#{job['id']} was removed from the queue")
         finish(job, REMOVED, lock)
@@ -529,13 +634,24 @@ def ls(args):
         return
     running, waiting, line = everything()
     print(usage_text(running, line))
+    for j in placed_jobs():
+        p = j.get("placed") or {}
+        names = (j.get("needs") or {}).get("names")
+        print(f"{describe(j)}{' {needs ' + ', '.join(names) + '}' if names else ''}  [placed on {p.get('host')} for {span(time.time() - p.get('since', time.time()))}: {p.get('why', '')}]  in {j.get('cwd')}")
     for j in running:
         print(f"{describe(j)}  [running {span(time.time() - j['started'])}, {j['req_cores']:.2g} cores, {j['req_ram_gb']:g} GB]  in {j.get('cwd')}")
     for j in waiting:
         why = line["why"].get(str(j["id"]))
-        print(f"{describe(j)}  [waiting {span(time.time() - j['enqueued'])}{': ' + why if why else ''}]  in {j.get('cwd')}")
-    if not running and not waiting:
+        where = j.get("placement") or (j.get("needs") or {}).get("stay") or ""
+        names = (j.get("needs") or {}).get("names")
+        print(f"{describe(j)}{' {needs ' + ', '.join(names) + '}' if names else ''}  [waiting {span(time.time() - j['enqueued'])}{': ' + why if why else ''}"
+              f"{'; ' + where if where else ''}]  in {j.get('cwd')}")
+    if not running and not waiting and not placed_jobs():
         print("nothing running or waiting")
+
+
+def placed_jobs():
+    return sorted((j for j in store.read_jobs() if j["state"] == "placed" and store.alive(j)), key=lambda j: j["id"])
 
 
 def status(args):

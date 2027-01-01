@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 import simq_lead
 import simq_machine as machine
+import simq_place as place
 import simq_sched as sched
 import simq_sims as sims
 
@@ -294,7 +295,7 @@ class Queue:
     def env(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("SIMQ") and k not in ("BOARD_WORKER", "TMUX")
                and not k.endswith(("_THREADS", "_JOBS", "_PARALLEL_LEVEL"))}   # the simq this may run in sets them
-        return {**env, "SIMQ_DIR": str(self.dir), "HOME": str(self.root), "PATH": f"{self.root}/bin:{env['PATH']}",
+        return {**env, **getattr(self, "extra", {}), "SIMQ_DIR": str(self.dir), "HOME": str(self.root), "PATH": f"{self.root}/bin:{env['PATH']}",
                 "SIMQ_QUIET_SEC": "0.3", "SIMQ_NO_CGROUP": "1", "SIMQ_TEST_MACHINE": json.dumps(self.machine)}
 
     def spawn(self, argv, cwd=None):
@@ -1053,6 +1054,259 @@ def case_soak(q, seconds=15, seed=None):
     groups = {int(f.read_text().split()[0]) for f in ran.iterdir()}
     left = [pid for pid, p in table.items() if p["pgid"] in groups]
     check(f"{name}: and no process of it", not left, str(left))
+
+
+# ---- another computer
+
+def repo(path, files=None):
+    path.mkdir(parents=True, exist_ok=True)
+    for name, text in (files or {"a.txt": "a\n"}).items():
+        (path / name).write_text(text)
+    subprocess.run("git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm x", shell=True, cwd=path, check=True)
+    return path
+
+
+def status(cpus=16, busy=10.0, used=0.0, waiting=0):
+    return {"cpus": cpus, "ram_gb": 64, "memory_pressure": 1, "cpu_busy_pct": busy, "simq_waiting": waiting,
+            "budget": {"cores_used": used, "cores_allocatable": cpus - 2, "ram_gb_used": 0, "ram_gb_allocatable": 48}}
+
+
+def case_needs(q):
+    here = repo(q.root / "suite")
+    (here / "t.sh").write_text("#!/bin/bash\necho hi\n")
+    (here / "x.sh").write_text("#!/bin/bash\nxcodebuild test\n")
+    (here / "m.sh").write_text("#!/bin/bash\n# simq: macos\necho hi\n")
+    for f in ("t.sh", "x.sh", "m.sh"):
+        (here / f).chmod(0o755)
+    got = lambda argv, **kw: place.needs(argv, here, program_path=str(here / argv[1]) if len(argv) > 1 else None, **kw)
+    check("a plain script may run anywhere", got(["bash", "t.sh"])["os"] == "any" and not got(["bash", "t.sh"])["stay"])
+    check("a script that calls xcodebuild needs macOS, and says why", got(["bash", "x.sh"])["os"] == "macos"
+          and "xcodebuild" in got(["bash", "x.sh"])["why"], str(got(["bash", "x.sh"])))
+    check("a script may say it needs macOS itself", got(["bash", "m.sh"])["os"] == "macos")
+    check("--needs macos wins", got(["bash", "t.sh"], asked=["macos"])["os"] == "macos")
+    check("a job that boots a simulator needs macOS", place.needs(["xcrun", "simctl", "boot", "x"], here)["os"] == "macos")
+    check("a recording stays where it is typed", got(["bash", "t.sh"], calm=True)["os"] == "macos")
+    check("outside a git checkout nothing can be copied", place.needs(["bash", "t.sh"], q.root)["stay"])
+    check("Metal is named from the command", place.needs(["cno", "mix", "--device", "mps"], here)["names"] == ["macos", "metal"], str(place.needs(["cno", "mix", "--device", "mps"], here)))
+    check("a script may name what it needs", place.needs(["bash", "t.sh"], here, program_path=str(here / "au.sh"))["names"] == ["au", "macos"]
+          if (here / "au.sh").write_text("#!/bin/bash\n# simq: needs au\n") else False)
+    try:
+        place.known_needs("metall")
+        bad = ""
+    except ValueError as e:
+        bad = str(e)
+    check("an unknown need is refused with the known ones", "metall" in bad and "coreaudio" in bad and "metal (" in bad, bad)
+    code, out = q.ask("run", "--needs", "gpu", "--", "true")
+    check("simq run refuses it too", code != 0 and "known:" in out, out)
+    hosts_ = [{"name": "homebase", "os": "macos", "offers": ["macos", "metal"]}, {"name": "ops", "os": "linux", "offers": ["linux"]}]
+    job_ = {"req_cores": 0.5, "req_ram_gb": 1}
+    host, why = place.choose(job_, {"names": ["metal"], "os": "macos", "why": "asked", "stay": ""}, hosts_, {"homebase": status(), "ops": status()})
+    check("a job that needs Metal goes only to a computer that offers it", host and host["name"] == "homebase", why)
+    host, why = place.choose(job_, {"names": ["au"], "os": "macos", "why": "asked", "stay": ""}, hosts_, {"homebase": status(), "ops": status()})
+    check("and stays when none does, saying which lacks what", host is None and "no au" in why, why)
+    guarded = repo(q.root / "billing")
+    check("a guarded repo never leaves", place.needs(["true"], guarded)["stay"], str(place.needs(["true"], guarded)))
+
+
+def case_choice(_):
+    job_ = {"req_cores": 0.5, "req_ram_gb": 1.5}
+    hs = [{"name": "homebase", "os": "macos"}, {"name": "ops", "os": "linux"}, {"name": "ops-burst", "os": "linux"}]
+    any_ = {"os": "any", "why": "", "stay": ""}
+    full = status(busy=99.0)    # 0.16 cores idle of 16
+    host, why = place.choose(job_, any_, hs, {"homebase": status(busy=100.0), "ops": full, "ops-burst": status(cpus=8, busy=5.0)})
+    check("the computer with idle cores gets the job", host and host["name"] == "ops-burst", str((host, why)))
+    host, why = place.choose(job_, any_, hs, {"homebase": status(busy=100.0), "ops": status(busy=40.0), "ops-burst": status(cpus=8, busy=5.0)})
+    check("the one with the most idle cores, when several have room", host and host["name"] == "ops", str((host, why)))
+    host, why = place.choose(job_, any_, hs, {"homebase": None, "ops": full, "ops-burst": None})
+    check("nobody has room: it stays, and says what keeps each", host is None and "ops:" in why and "idle cores" in why, why)
+    host, why = place.choose(job_, any_, hs, {"ops": status(waiting=3), "ops-burst": None, "homebase": None})
+    check("a computer with a line of its own is not taken", host is None and "already wait" in why, why)
+    host, why = place.choose(job_, {"names": ["macos", "xcode"], "os": "macos", "why": "uses xcodebuild", "stay": ""}, hs, {"ops": status(), "ops-burst": status(), "homebase": None})
+    check("a macOS job goes to no Linux computer, and says so", host is None and "needs macos, xcode (uses xcodebuild)" in why, why)
+    host, why = place.choose({**job_, "req_cores": 4}, any_, hs, {"ops": status(busy=90.0), "ops-burst": None, "homebase": None})
+    check("a job that books more than is idle does not go", host is None, why)
+    host, _ = place.choose({**job_, "refused": ["ops-burst"]}, any_, hs, {"ops": full, "ops-burst": status(), "homebase": None})
+    check("a computer that lacked the command is not asked again for that job", host is None)
+    taken = {"ops-burst": (7.8, 0.0)}
+    host, why = place.choose(job_, any_, hs, {"ops": full, "ops-burst": status(cpus=8, busy=5.0), "homebase": None}, taken)
+    check("what was just sent counts against a computer", host is None, why)
+
+
+class Far:
+    """A second queue standing for another computer, reached through a shell script that acts as ssh."""
+
+    def __init__(self, q, name="far-ops", **machine_):
+        self.q = q
+        (q.root / f"far-{name}").mkdir()
+        self.far = Queue(q.root / f"far-{name}")
+        self.far.machine.update(machine_)
+        self.far.tool("simq", f'exec {sys.executable} {ROOT / "bin/simq"} "$@"')
+        env = self.far.env()
+        exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
+        self.rsh = q.root / f"rsh-{name}"
+        self.rsh.write_text(f"#!/bin/bash\nshift\n{exports}cd \"$HOME\"\nexec sh -c \"$*\"\n")
+        self.rsh.chmod(0o755)
+        self.host = {"name": name, "os": "linux", "rsh": str(self.rsh), "wrap": [], "home": str(self.far.root)}
+
+    def close(self):
+        self.far.close()
+
+
+def placing(q, *fars, **env):
+    q.extra = {"SIMQ_HOSTS": json.dumps([f.host for f in fars]), "SIMQ_PLACE_AFTER": "1", "SIMQ_PLACE_EVERY": "1", **env}
+
+
+def jam(q):
+    """A job that books all of this queue, so that the next waits."""
+    return q.run("--cores", "6", "--label", "jam", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
+
+
+def case_placed(q):
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work", {"in.txt": "from here\n"})
+        (here / "keep.sh").write_text("#!/bin/bash\n")
+        blocker = jam(q)
+        p = q.run("--label", "suite", "--cores", "1", cwd=here, sh="cat in.txt > out.txt; echo ran on $SIMQ_NO_PLACE; "
+                                                                "echo dirty > new.txt; exit 3")
+        until(lambda: q.job(p).get("state") == "placed")
+        job_ = q.job(p)
+        check("a job that waits here goes where there is room", job_.get("state") == "placed" and job_["placed"]["host"] == "far-ops", str(job_))
+        code, out = q.end(p)
+        check("its exit code comes back", code == 3, f"{code} {out[-400:]}")
+        check("its result files come back", (here / "out.txt").read_text() == "from here\n" and (here / "new.txt").exists(), out[-400:])
+        check("it ran under the other computer's own queue", "#1 running with" in out and (far.far.dir / "ended/1.json").exists(), out[-400:])
+        check("its output is in the log here too", "ran on 1" in q.log(f"logs/{p.id}.log"), q.log(f"logs/{p.id}.log")[-300:])
+        check("and nothing stays over there", not any((far.far.root / ".cache/simq-placed").rglob("in.txt")))
+        (q.root / "go").touch()
+        q.end(blocker)
+        check("the queue here is empty again", q.empty(), str(q.ids()))
+    finally:
+        far.close()
+
+
+def case_placed_ls(q):
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        gate = far.far.root / "go"
+        p2 = q.run("--cores", "1", cwd=here, sh=f"until [ -e {gate} ]; do sleep 0.2; done")
+        until(lambda: q.job(p2).get("state") == "placed")
+        out = q.ask("ls")[1]
+        check("ls names the computer and the reason", f"#{p2.id}" in out and "placed on far-ops" in out and "idle cores" in out, out)
+        js = json.loads(q.ask("ls", "--json")[1])["jobs"]
+        check("ls --json lists it as placed", any(j["id"] == p2.id and j["state"] == "placed" for j in js), str(js)[:300])
+        remote_ls = until(lambda: "(from " in far.far.ask("ls")[1] and far.far.ask("ls")[1])
+        check("there, ls shows where the job came from", "(from " in remote_ls and f"#{p2.id}" in remote_ls, remote_ls)
+        gate.touch()
+        check("it ends", q.end(p2)[0] == 0)
+        (q.root / "go").touch()
+        q.end(blocker)
+    finally:
+        far.close()
+
+
+def case_stays(q):
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work", {"x.sh": "#!/bin/bash\nxcodebuild -version\n"})
+        blocker = jam(q)
+        p = q.run("--cores", "1", cwd=here, cmd=["bash", "-c", "true # xcodebuild"])
+        check("a macOS job waits here and says why", until(lambda: "needs macos" in (q.job(p).get("placement") or "")) and
+              q.job(p)["state"] == "waiting", str(q.job(p)))
+        out = q.ask("ls")[1]
+        check("ls shows the reason and the needs", "needs macos, xcode" in out and "uses xcodebuild" in out and "{needs macos, xcode}" in out, out)
+        secret = repo(q.root / "secrets")
+        s = q.run("--cores", "1", cwd=secret, sh="true")
+        check("a guarded repo waits here and says why", until(lambda: "guarded" in (q.job(s).get("placement") or "")), str(q.job(s)))
+        check("and nothing went to the other computer", far.far.ids() == [] and not (far.far.root / ".cache/simq-placed").exists())
+        (q.root / "go").touch()
+        for x in (blocker, p, s):
+            q.end(x)
+    finally:
+        far.close()
+
+
+def case_gone(q):
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        far.rsh.write_text("#!/bin/bash\nexit 255\n")
+        p = q.run("--cores", "1", cwd=here, sh=f"echo local >> {q.root}/ran")
+        until(lambda: "failed" in (q.job(p).get("placement") or ""))
+        check("a computer that cannot be reached gives the job back, in its place", q.job(p).get("state") == "waiting" and q.job(p).get("placement"), str(q.job(p)))
+        (q.root / "go").touch()
+        code, out = q.end(p)
+        check("and it runs here once there is room", code == 0 and (q.root / "ran").read_text() == "local\n", f"{code} {out[-300:]}")
+        q.end(blocker)
+    finally:
+        far.close()
+
+
+def case_not_installed(q):
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        q.tool("only-here", f"echo local >> {q.root}/ran")
+        p = q.run("--cores", "1", cwd=here, cmd=["only-here"])
+        until(lambda: "not installed" in (q.job(p).get("placement") or ""))
+        check("a command the other computer lacks sends the job back, for that computer only",
+              q.job(p).get("refused") == ["far-ops"] and q.job(p)["state"] == "waiting", str(q.job(p)))
+        (q.root / "go").touch()
+        check("and it runs here", q.end(p)[0] == 0 and (q.root / "ran").read_text() == "local\n")
+        q.end(blocker)
+    finally:
+        far.close()
+
+
+def case_rm_placed(q):
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        p = q.run("--cores", "1", cwd=here, sh="sleep 300")
+        until(lambda: q.job(p).get("state") == "placed")
+        q.ask("rm", p.id)
+        code, _ = q.end(p)
+        check("a job removed while it runs elsewhere ends", code not in (None, 0), str(code))
+        check("and is gone from the queue", until(lambda: p.id not in q.ids()))
+        (q.root / "go").touch()
+        q.end(blocker)
+    finally:
+        far.close()
+
+
+def case_image(q):
+    """A job that needs nothing named runs in the image where there is one, and says which; a computer without it runs the job as is."""
+    far = Far(q, cpu_busy_pct=5)
+    far.host["image"] = "img:1"
+    far.far.tool("docker", 'if [ "$1" = image ]; then echo sha256:beef; exit 0; fi\n'
+                           'while [ "$1" != img:1 ]; do shift; done; shift; exec "$@"')
+    try:
+        placing(q, far)
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        p = q.run("--cores", "1", cwd=here, sh="echo in the box > out.txt; exit 4")
+        code, out = q.end(p)
+        check("the job ran in the image, whose id is said", code == 4 and "ran in image img:1 sha256:beef" in out, f"{code} {out[-400:]}")
+        check("and its files came back", (here / "out.txt").read_text() == "in the box\n")
+        far.far.tool("docker", "exit 1")
+        p = q.run("--cores", "1", cwd=here, sh="exit 0")
+        code, out = q.end(p)
+        check("without the image it runs as it is, and says so", code == 0 and "no image img:1 there" in out, f"{code} {out[-400:]}")
+        (q.root / "go").touch()
+        q.end(blocker)
+    finally:
+        far.close()
 
 
 CASES = {n[5:]: f for n, f in list(globals().items()) if n.startswith("case_")}

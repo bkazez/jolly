@@ -46,4 +46,5 @@ def as_json(running, waiting, line):
 def ls_json():
     running, waiting, line = everything()
     placed = [{**j, "queue_pos": i, "sort_order": i, "why": line["why"].get(str(j["id"]), "")} for i, j in enumerate(waiting, 1)]
-    return {"jobs": running + placed, **as_json(running, waiting, line)}
+    away = [j for j in store.read_jobs() if j["state"] == "placed" and store.alive(j)]   # running on another computer
+    return {"jobs": running + away + placed, **as_json(running, waiting, line)}
