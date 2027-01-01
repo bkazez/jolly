@@ -15481,7 +15481,7 @@ def cmd_sync(args) -> int:
 
 
 def maybe_tick_burst_autoscale(*, min_interval_sec: float = 60.0) -> dict | None:
-    """Rate-limited elastic burst autoscaler tick on homebase (0 -> 16-32 vCPU on queue, 20m idle -> 0)."""
+    """Rate-limited elastic burst autoscaler tick on homebase (0 -> 8-32 vCPU on queue, 20m idle -> 0)."""
     if not is_keeper_host() or os.environ.get("BOARD_DB") or os.environ.get("BOARD_NO_BURST") == "1":
         return None
     infra_bin = Path(os.environ.get("BOARD_INFRA_BIN", str(Path.home() / "Projects/infra/bin/infra"))).expanduser()
@@ -15503,7 +15503,12 @@ def maybe_tick_burst_autoscale(*, min_interval_sec: float = 60.0) -> dict | None
                     with contextlib.suppress(OSError):
                         if now_ts - stamp.stat().st_mtime < min_interval_sec:
                             return None
-                r = subprocess.run([str(infra_bin), "burst", "tick", "--json"], capture_output=True, text=True, timeout=45)
+                # This checkout is only ever run, so nothing else brings it up to date.
+                with contextlib.suppress(subprocess.SubprocessError):
+                    subprocess.run(["git", "-C", str(infra_bin.parent.parent), "pull", "-q", "--ff-only"],
+                                   capture_output=True, timeout=30)
+                # A tick that starts a machine waits over a minute for Google to set its disk's speed.
+                r = subprocess.run([str(infra_bin), "burst", "tick", "--json"], capture_output=True, text=True, timeout=300)
                 with contextlib.suppress(OSError):
                     stamp.write_text(f"{now_utc()} rc={r.returncode}\n")
                 if r.returncode == 0 and r.stdout.strip():
