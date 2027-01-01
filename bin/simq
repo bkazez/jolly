@@ -292,6 +292,13 @@ def tell(job, **fields):
     return store.ask([{"id": job["id"], "note": fields}])
 
 
+def placed_on(job, host, why):
+    """Has the leader send JOB to HOST; whether it went. Waits as long as the leader takes: a request left behind is still
+    carried out later, and the job then stood as placed for good while its own simq waited here."""
+    store.ask([{"id": job["id"], "place": {"host": host, "why": why}}], wait=math.inf)
+    return (store.read_json(store.job_path(job["id"])) or {}).get("state") == "placed"
+
+
 def elsewhere_for(job, argv, need, cloud=None):
     """What wait_for_room asks every pass: once the job has waited a while here, it goes to the computer with the most idle
     cores that can take it, if there is one; a job that cannot leave says why in `simq ls`."""
@@ -313,8 +320,7 @@ def elsewhere_for(job, argv, need, cloud=None):
                 why = "ops-cno-worker is ready; here it waits"
                 if why != state["note"]:
                     tell(job, placement=why)
-                if store.ask([{"id": job["id"], "place": {"host": "ops-cno-worker", "why": why}}]) and \
-                        (store.read_json(store.job_path(job["id"])) or {}).get("state") == "placed":
+                if placed_on(job, "ops-cno-worker", why):
                     say(f"#{job['id']} placed on ops-cno-worker (slug={cloud['slug']}): {why}")
                     raise Placed(cloud_run(job, cloud), "ops-cno-worker")
         hs = place.hosts()
@@ -331,8 +337,7 @@ def elsewhere_for(job, argv, need, cloud=None):
         if chosen is None:
             return
         place.claim(chosen["name"], current["req_cores"], current["req_ram_gb"])
-        if not store.ask([{"id": job["id"], "place": {"host": chosen["name"], "why": why}}]) or \
-                (store.read_json(store.job_path(job["id"])) or {}).get("state") != "placed":
+        if not placed_on(job, chosen["name"], why):
             return   # it started here meanwhile, or was taken out of line
         say(f"#{job['id']} placed on {chosen['name']}: {why}")
         try:

@@ -1467,6 +1467,31 @@ def case_own_script_placed(q):
         far.close()
 
 
+def case_placed_late(q):
+    """A leader too busy to answer in time still sends the job away later: its simq must then run it there, not wait here for good."""
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        q.machine["beat_stale_sec"] = 30   # as on a real computer: this leader is slow, not dead
+        placing(q, far, SIMQ_PLACE_EVERY="60")   # asks once: a second request would hide that the first came late
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        p = q.run("--cores", "1", cwd=here, sh="echo there > ran.txt")
+        leader = until(q.leader)
+        os.kill(leader, signal.SIGSTOP)
+        try:
+            asked = until(lambda: any('"place"' in f.read_text() for f in (q.dir / "requests").glob("*.json")))
+            time.sleep(6)   # longer than a request waits by default
+        finally:
+            os.kill(leader, signal.SIGCONT)
+        check("the job asked to go while the leader did not answer", asked)
+        code, out = q.end(p)
+        check("it goes once the leader does", code == 0 and "placed on far-ops" in out and (here / "ran.txt").exists(), f"{code} {out[-300:]}")
+        (q.root / "go").touch()
+        q.end(blocker)
+    finally:
+        far.close()
+
+
 def case_rm_placed(q):
     far = Far(q, cpu_busy_pct=5)
     try:
