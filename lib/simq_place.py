@@ -128,6 +128,35 @@ def marker(text):
     return None
 
 
+TOOL_NEEDS = {"xcodebuild": "xcode", "xcrun": "xcode", "swiftc": "xcode", "xctest": "xcode", "auval": "au", "osascript": "macos",
+              "afplay": "macos", "sips": "macos", "hdiutil": "macos", "launchctl": "macos", "codesign": "macos", "plutil": "macos",
+              "pmset": "macos", "diskutil": "macos", "install-app": "xcode"}
+LEADING = {"sudo", "env", "exec", "time", "nice", "command", "then", "do", "else", "if", "!", "{", "("}
+
+
+def executed_tools(script):
+    """{need: tool} for the Mac tools a shell SCRIPT runs: a tool is run only where a command starts (after ; && || | or $( ), never
+    where a test mentions it in a string, a comment, a heredoc or an argument. Other languages say what they need themselves."""
+    if not re.match(r"#!.*\b(ba|z|da)?sh\b", script):
+        return {}
+    found, here_end = {}, None
+    for line in script.splitlines():
+        if here_end:
+            if line.strip() == here_end:
+                here_end = None
+            continue
+        if (m := re.search(r"<<-?\s*['\"]?(\w+)['\"]?", line)):
+            here_end = m[1]
+        code = re.sub(r"'[^']*'|\"[^\"]*\"", "''", line.split(" #")[0])
+        for seg in re.split(r";|&&|\|\||\||\$\(|`|\n", code):
+            words = [w for w in seg.split() if w not in LEADING and not re.match(r"\w+=", w)]
+            if words and (tool := os.path.basename(words[0])) in TOOL_NEEDS:
+                found[TOOL_NEEDS[tool]] = tool
+                if tool == "xcrun" and "simctl" in words:
+                    found["simulator"] = "simctl"
+    return found
+
+
 def needs(argv, cwd, *, asked=None, calm=False, program_path=None):
     """{'names': what it needs, 'os': 'macos' | 'any', 'why': reason, 'stay': reason it may not leave at all, or ''}. The default is
     what the job is: a Mac tool, a Mac folder or a GPU flag name their needs; a script says so (`# simq: needs au`) or the caller
@@ -141,14 +170,16 @@ def needs(argv, cwd, *, asked=None, calm=False, program_path=None):
     elif mark is not None:
         names, why = set(mark), ("the script says it is portable" if not mark else "the script says it needs " + ", ".join(mark))
     else:
-        for body in (text, script):
-            for pattern, name in WORD_NEEDS:
-                if (m := re.search(pattern, body, re.I)):
-                    names.add(name)
-                    why = why or f"uses {m.group(0).strip()}"
-            if not names and (m := MAC_WORDS.search(body)):
-                names.add("macos")
-                why = f"uses {m.group(0).strip()}"
+        for pattern, name in WORD_NEEDS:   # the command line is what is executed: its words count
+            if (m := re.search(pattern, text, re.I)):
+                names.add(name)
+                why = why or f"uses {m.group(0).strip()}"
+        if not names and (m := MAC_WORDS.search(text)):
+            names.add("macos")
+            why = f"uses {m.group(0).strip()}"
+        for name, tool in executed_tools(script).items():   # a script counts only for the tools it runs
+            names.add(name)
+            why = why or f"runs {tool}"
     if calm:
         names, why = {"macos"}, "a recording runs alone on the machine it is typed on"
     if names & set(MAC_OFFERS) or names == {"macos"}:
