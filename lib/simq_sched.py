@@ -9,6 +9,7 @@ HOUR = 3600.0
 HEAD_START = {"urgent": 7 * 24 * HOUR, "high": 6 * HOUR, "normal": 0.0, "low": -6 * HOUR}
 DEADLINE_MARGIN = 12 * HOUR
 LONG_SEC = HOUR
+SAME_CHECKOUT = "another job is running in this checkout"
 PATIENCE_SEC = 600.0      # a job waits this long for idle CPU, then starts without: a full CPU only slows work
 SHORT_LANE = (4.0, 8.0)   # cores and GB that long jobs together leave to short ones
 
@@ -110,7 +111,7 @@ def plan(waiting, running, budget, now, barred=None, stop="", free=math.inf):
         if not reason and stop and going:
             reason = stop
         if not reason and any(clash(job, j) for j in going):
-            reason = "another job is running in this checkout"
+            reason = SAME_CHECKOUT
         if reason:
             why[job["id"]] = reason
             continue

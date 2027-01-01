@@ -33,6 +33,7 @@ import simq_machine as machine
 import simq_place as place
 import simq_sched as sched
 import simq_sims as sims
+import simq_view
 
 HOUR = 3600.0
 AT_ONCE = 6
@@ -1173,11 +1174,68 @@ def case_route(_):
         machine.HOST = "ops"
         hs = [{"name": "homebase", "os": "macos"}, {"name": "ops-burst", "os": "linux"}]
         host, why = place.choose({"req_cores": 0.5, "req_ram_gb": 1}, {"names": [], "os": "any", "why": "", "stay": ""}, hs,
-                                 place.survey([]) | {"ops-burst": None})
+                                 {"ops-burst": None})
         check("ops says 'no route from here' for homebase, not 'unreachable'", "homebase: no route from here" in why and "homebase: unreachable" not in why, why)
         check("and a burst machine that is down is 'unreachable'", "ops-burst: unreachable" in why, why)
     finally:
         machine.HOST = here
+
+
+def case_cloud_login(q):
+    """From outside Google's network ssh signs in as gcloud does, and a computer that gives no status says why."""
+    log = q.root / "gcloud.log"
+    spec = importlib.util.spec_from_file_location("simq_place_login", place.__file__)
+    place_ = importlib.util.module_from_spec(spec)   # a copy of its own to change: the other cases run at the same time
+    spec.loader.exec_module(place_)
+    q.tool("gcloud", f'echo "$*" >> {log}; echo cloud_user')
+    q.tool("ssh", f'printf "%s\\n" "$@" > {q.root}/ssh.args; cat {q.root}/err >&2; cat {q.root}/out; exit $(cat {q.root}/code)')
+
+    def answer(code, out="", err=""):
+        for name, text in (("code", code), ("out", out), ("err", err)):
+            (q.root / name).write_text(str(text))
+
+    def run(argv, **kw):
+        return subprocess.run([str(q.root / "bin" / argv[0]), *argv[1:]], **kw)
+    ops = {"name": "ops", "os": "linux", "cloud": True}
+    place_.LOGIN = q.root / "login.json"
+    place_.from_outside = lambda h: bool(h.get("cloud"))
+    place_.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": run})
+    answer(0, json.dumps(status()))
+    check("the cloud computer's status is read", place_.probe(ops).get("cpus") == 16)
+    args = (q.root / "ssh.args").read_text().splitlines()
+    check("ssh uses gcloud's user and key, and no other key", args[args.index("-l") + 1] == "cloud_user"
+          and args[args.index("-i") + 1].endswith("/.ssh/google_compute_engine") and "IdentitiesOnly=yes" in args, str(args))
+    check("rsync goes the same way", "-l cloud_user" in place_.rsync_opts(ops)[1])
+    check("gcloud is asked for the user once", len(log.read_text().splitlines()) == 1, log.read_text())
+    check("the tunnel gets the time gcloud needs to open it", f"ConnectTimeout={place_.TUNNEL_SEC}" in args and place_.TUNNEL_SEC >= 20, str(args))
+    plain = place_.rsh({"name": "homebase", "os": "macos"})
+    check("a computer outside the cloud gets no cloud login", "google_compute_engine" not in plain and "-l" not in shlex.split(plain), plain)
+    closed = "Connection closed by UNKNOWN port 65535\n"
+    for err, want in (("me@ops: Permission denied (publickey).\n" + closed, "login refused"),
+                      ("ERROR: Error while connecting [4047: 'Failed to lookup instance'].\n" + closed, "switched off"),
+                      (closed, closed.strip()), ("", "no answer (exit 255)")):
+        answer(255, err=err)
+        st = place_.probe(ops)
+        host, why = place_.choose({"req_cores": 0.5, "req_ram_gb": 1}, {"names": [], "stay": ""}, [ops], {"ops": st})
+        check(f"a job says 'ops: {want}'", host is None and why == f"stays here: ops: {want}", why)
+        if want == "login refused":
+            check("a refused login is asked of gcloud again", not place_.LOGIN.exists())
+    answer(0, "not json")
+    check("an answer that is no status is said as such", place_.probe(ops) == {"error": "its simq gave no status"}, str(place_.probe(ops)))
+    place_.CACHE, place_.CACHE_LOCK = q.root / "hosts.json", q.root / "hosts.lock"
+    answer(255, err="Permission denied")
+    place_.survey([ops], now=1000)
+    answer(0, json.dumps(status()))
+    check("the reason stays while the computer is left alone", place_.survey([ops], now=1060)["ops"] == {"error": "login refused"})
+    check("and goes once it answers", place_.survey([ops], now=1000 + place_.DOWN_SEC + 1)["ops"].get("cpus") == 16)
+    asked = []
+
+    def slow_probe(h):
+        asked.append(place_.survey([ops], now=2000)["ops"])   # another job looks while this one still asks: it must not wait for the lock
+        return status(cpus=8)
+    place_.probe = slow_probe
+    check("while one job asks a computer, others use its last answer and do not ask too", place_.survey([ops], now=2000)["ops"]["cpus"] == 8
+          and [a["cpus"] for a in asked] == [16], str(asked))
 
 
 def case_choice(_):
@@ -1192,7 +1250,15 @@ def case_choice(_):
     host, why = place.choose(job_, any_, hs, {"homebase": None, "ops": full, "ops-burst": None})
     check("nobody has room: it stays, and says what keeps each", host is None and "ops:" in why and "idle cores" in why, why)
     host, why = place.choose(job_, any_, hs, {"ops": status(waiting=3), "ops-burst": None, "homebase": None})
-    check("a computer with a line of its own is not taken", host is None and "already wait" in why, why)
+    check("a computer with a line of its own is not taken", host is None and "3 jobs already wait there for room" in why, why)
+    line = {"why": {"1": sched.SAME_CHECKOUT, "2": "cores 15 of 14"}, "machine": {"cpus": 16, "ram_gb": 64}, "cpu_busy_pct": 10.0, "mode": "full",
+            "reason": "", "stop": "", "budget": [14, 48]}
+    waits = [{"id": i, "enqueued": time.time()} for i in (1, 2)]
+    own, both = simq_view.as_json([], waits[:1], line), simq_view.as_json([], waits, line)
+    check("status tells a wait for room from a wait for the same checkout", (own["simq_waiting"], own["simq_waiting_for_room"]) == (1, 0)
+          and both["simq_waiting_for_room"] == 1, str((own, both)))
+    host, why = place.choose(job_, any_, hs, {"ops": {**status(), **own, "cpus": 16}, "ops-burst": None, "homebase": None})
+    check("a job that only waits for its own checkout there keeps nobody out", host and host["name"] == "ops", why)
     host, why = place.choose(job_, {"names": ["macos", "xcode"], "os": "macos", "why": "uses xcodebuild", "stay": ""}, hs, {"ops": status(), "ops-burst": status(), "homebase": None})
     check("a macOS job goes to no Linux computer, and says so", host is None and "needs macos, xcode (uses xcodebuild)" in why, why)
     host, why = place.choose({**job_, "req_cores": 4}, any_, hs, {"ops": status(busy=90.0), "ops-burst": None, "homebase": None})
@@ -1383,7 +1449,8 @@ def case_image(q):
     """A job that needs nothing named runs in the image where there is one, and says which; a computer without it runs the job as is."""
     far = Far(q, cpu_busy_pct=5)
     far.host["image"] = "img:1"
-    far.far.tool("docker", 'if [ "$1" = image ]; then echo sha256:beef; exit 0; fi\n'
+    far.far.tool("docker", f'echo "$*" >> {q.root}/docker.log\n'
+                           'if [ "$1" = image ]; then echo sha256:beef; exit 0; fi\n'
                            'while [ "$1" != img:1 ]; do shift; done; shift; exec "$@"')
     try:
         placing(q, far)
@@ -1393,6 +1460,7 @@ def case_image(q):
         code, out = q.end(p)
         check("the job ran in the image, whose id is said", code == 4 and "ran in image img:1 sha256:beef" in out, f"{code} {out[-400:]}")
         check("and its files came back", (here / "out.txt").read_text() == "in the box\n")
+        check("with a home it can write to", "-e HOME=/tmp" in (q.root / "docker.log").read_text(), (q.root / "docker.log").read_text())
         far.far.tool("docker", "exit 1")
         p = q.run("--cores", "1", cwd=here, sh="exit 0")
         code, out = q.end(p)
