@@ -887,6 +887,35 @@ def case_replaced(q):
     check("jobs in line then still run", q.end(after)[0] == 0)
 
 
+def case_handover(q):
+    """Restarting the leader, as a deploy does: the job goes on, its room stays booked, and the line keeps its order."""
+    q.extra = {"SIMQ_PLACE": "off"}   # a placement note would go through the leader too, and that is another case's business
+    hold = q.run("--cores", "4", "--label", "running", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done; exit 7")
+    waits = [q.run("--cores", "4", "--label", n, sh=f"echo {n} >> {q.root}/order") for n in "abc"]
+    q.is_running(hold)
+    q.ask("reorder", waits[2].id, waits[0].id)   # c, a, b: an order nobody could guess from the ids
+
+    def view():
+        js = json.loads(q.ask("ls", "--json")[1])
+        return {"running": [(j["id"], j["req_cores"], j.get("pgid")) for j in js["jobs"] if j["state"] == "running"],
+                "line": [j["id"] for j in js["jobs"] if j["state"] == "waiting"], "cores": js["budget"]["cores_used"]}
+    before, old = view(), until(q.leader)
+    for how in (signal.SIGTERM, signal.SIGKILL):
+        old = until(q.leader)
+        os.kill(old, how)
+        check(f"a new leader takes over from one that got {how.name}", until(lambda: q.leader() not in (0, old)))
+        time.sleep(1.5)   # a few passes of its own: whatever it got wrong it would have done by now
+        after = view()
+        check(f"after {how.name}: the job runs on, its cores stay booked, the line keeps its order", after == before, f"{before} -> {after}")
+        check(f"after {how.name}: the job's process is the same one", running(q.job(hold)["pgid"]))
+    (q.root / "go").touch()
+    check("the job ends with its own exit code", q.end(hold)[0] == 7)
+    for p in waits:
+        q.end(p)
+    check("and the waiting jobs ran in the order the line had", (q.root / "order").read_text().split() == ["c", "a", "b"],
+          (q.root / "order").read_text())
+
+
 GREEDY = [sys.executable, "-c", "import time; held = bytearray(b'x') * (500 << 20); time.sleep(300)"]
 
 
