@@ -13361,7 +13361,7 @@ def test_false_alarm_names_429(tmp):
 
     res = alarm("orders_stalled", ok=False)
     check("a finding that names two orders is refused without --item, lists both and writes nothing",
-          res.returncode != 0 and "42; 425" in res.stderr + res.stdout and "--item" in res.stderr + res.stdout and posts() == 0, res.stderr + res.stdout)
+          res.returncode != 0 and "Traceback" not in res.stderr and "42; 425" in res.stderr + res.stdout and "--item" in res.stderr + res.stdout and posts() == 0, res.stderr + res.stdout)
     res = alarm("orders_stalled", "--item", "4", ok=False)
     check("part of a number names no order", res.returncode != 0 and posts() == 0, res.stderr + res.stdout)
     out = alarm("orders_stalled", "--item", "#42").stdout
