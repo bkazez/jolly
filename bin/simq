@@ -19,7 +19,8 @@
       --ops-slug SLUG --no-auto-offload   where a cno job may run instead
   simq hold PID [OPTIONS]             wait for room and keep it until process PID exits (a CI job's runner), with the
                                       --label, --priority, --heavy, --class, --cores and --ram of `run`; a `simq run`
-                                      under PID runs inside it at once, its thread counts within the room held
+                                      under PID runs inside it at once, its thread counts within the room held.
+                                      After three minutes it books the cores PID and all under it use
   simq ls [--json]                    what runs, what waits and why
   simq status [--json]                how much of the machine is in use
   simq log ID [--tail N | --all]      a job's output
@@ -502,7 +503,7 @@ def hold(args):
     os.setsid()
     room = reservation([], opts)
     job = {"pid": pid, "holder": os.getpid(), "held": True, "priority": opts["priority"], "kind": opts["kind"], "session": "", "cwd": None,
-           "label": opts["label"] or f"pid {pid}", **room, "req_cores": room["cores"]}   # what runs in it is not measured
+           "label": opts["label"] or f"pid {pid}", **room, "req_cores": room["cores"]}   # all of it, until what runs in it has been measured
     lock = publish(job)
     if not wait_for_room(job, still_wanted=lambda: not machine.gone(pid, start)):
         os._exit(0)

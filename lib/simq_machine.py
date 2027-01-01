@@ -271,7 +271,7 @@ class CpuMeter:
             self.counted[ppid] = self.counted.get(ppid, 0.0) + own + kids + self.counted.pop(pid, 0.0)
         for pid, (_, own, kids) in now.items():
             _, own_before, kids_before = self.seen.get(pid, (0, 0.0, 0.0))
-            if own < own_before:   # the number belongs to another process now
+            if own < own_before or kids < kids_before:   # the number belongs to another process now
                 own_before = kids_before = 0.0
             new = kids - kids_before
             known = min(new, self.counted.get(pid, 0.0))

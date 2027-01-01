@@ -386,6 +386,15 @@ def case_meter(_):
         check(f"the CPU of {name} is counted once", 0.85 * true < total < 1.1 * true + 0.1, f"{total:.2f} s read, {true:.2f} s used")
 
 
+    readings = iter([(0.1, 5.0), (0.2, 1.0), (0.5, 1.0)])   # the second is a new process under the number of the first
+    spec = importlib.util.spec_from_file_location("simq_machine_of_its_own", machine.__file__)   # other cases read the real one
+    own = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(own)
+    own.cpu_seconds, meter = lambda _: next(readings), own.CpuMeter()
+    totals = [round(meter.read({9}, {9: {"ppid": 1}}), 2) for _ in range(3)]
+    check("a process number used again starts a new count", totals == [5.1, 6.3, 6.6], str(totals))
+
+
 def lead_after(uses, **more):
     """(the leader, the job) after the job used USES cores in each ten seconds of its run."""
     lead, one = simq_lead.Leader(), {"id": 1, "cores": 4.0, "req_cores": 4.0, "known_cores": None, **more}
@@ -757,6 +766,58 @@ def case_hold(q):
         code, out = q.end(p)
         check(f"runs nested under the {name} end, within its cores", code == 0 and "jobs=4 cargo=4 in=" in out
               and not out.rstrip().endswith("in="), out)
+
+
+def held_after(uses, root=50):
+    """What a slot of 4 cores held for process 50 books each ten seconds, process ROOT of its tree using USES cores in them."""
+    lead, one = simq_lead.Leader(), {"id": 1, "pid": 50, "held": True, "cores": 4.0, "req_cores": 4.0, "known_cores": None}
+    lead.save = lambda _: None
+    used = {50: 0.0, 60: 0.0, 70: 0.0, 99: 0.0}
+    table = {50: {"ppid": 9, "pgid": 7}, 60: {"ppid": 50, "pgid": 7}, 70: {"ppid": 60, "pgid": 70}, 99: {"ppid": 9, "pgid": 7}}
+    lead.meters[1] = type("Meter", (), {"read": lambda _, pids, table: sum(used[p] for p in pids)})()
+    books = []
+    for i, cores in enumerate([0, *uses]):
+        used[root] += cores * 10
+        one["ran"] = i * 10.0
+        lead.measure_held(one, table)
+        books.append(one["req_cores"])
+    return books
+
+
+def case_held_cores(_):
+    minutes = lambda *cores: [c for c in cores for _ in range(6)]
+    check("an idle slot books all it asked for, then gives its cores back",
+          held_after(minutes(0, 0, 0))[-2:] == [4, simq_lead.LEAST_CORES])
+    check("a busy one keeps them", set(held_after(minutes(*[4] * 6))) == {4})
+    check("never more than it asked for", max(held_after(minutes(*[9] * 6))) == 4)
+    check("work in a grandchild with a process group of its own counts", set(held_after(minutes(*[4] * 6), root=70)) == {4})
+    check("another process in the group of its runner does not", held_after(minutes(*[4] * 6), root=99)[-1] == simq_lead.LEAST_CORES)
+    swings = held_after(minutes(*[0.5] * 10, *[4] * 5))
+    check("a parallel build after a serial step has its cores back in three minutes", swings[60] == 0.5 and swings[78] == 4, str(swings[60:]))
+    quick = held_after(minutes(*[0, 4] * 15))[60:]
+    check("steps of a minute each do not make it flap", max(quick) - min(quick) < 1, str(quick))
+
+
+def case_hold_booking(q):
+    """The same through a real queue: who waits gets the cores, and what runs in the slot loses none."""
+    q.machine.update(settled_sec=3)
+    simq = f"{sys.executable} {q.script}"
+    q.tool("caps", "echo jobs=$CMAKE_BUILD_PARALLEL_LEVEL")
+    (q.root / "apart.py").write_text("import subprocess, sys\nsubprocess.run(sys.argv[1:], start_new_session=True)\n")
+    ci = q.spawn(["bash", "-c", f"{simq} hold $$ --cores 4 --label ci; until [ -e {q.root}/work ]; do sleep 0.2; done; "
+                                f"{simq} run --cores 4 -- caps; {sys.executable} {q.root}/apart.py {shlex.join(burn(3))}; "
+                                f"until [ -e {q.root}/go ]; do sleep 0.2; done"])
+    slot = lambda: next((j for i in q.ids() if (j := q.read(f"jobs/{i}.json")).get("held")), {})
+    check("a slot is held", until(lambda: slot().get("state") == "running"))
+    after = q.run("--cores", "3", sh="exit 0")
+    check("an idle slot gives its cores to who waits for them", q.end(after)[0] == 0 and ci.poll() is None, q.read("line.json").get("why"))
+    check("and is listed with what it books", until(lambda: slot().get("req_cores", 4) < 2) and slot()["cores"] == 4, str(slot()))
+    quiet = slot().get("cpu_sec", math.inf)
+    (q.root / "work").touch()
+    check("what a grandchild in a session of its own uses is counted", until(lambda: slot().get("cpu_sec", 0) > quiet + 2.5), str(slot()))
+    (q.root / "go").touch()
+    code, out = q.end(ci)
+    check("a run in it may still use all the slot was given", code == 0 and "jobs=4" in out, f"{code} {out}")
 
 
 def case_urgent(q):

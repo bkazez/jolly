@@ -195,6 +195,7 @@ class Leader:
                 return
             self.stop(job, "orphan", "what it left running was stopped")
         elif job.get("held"):
+            self.measure_held(job, table)
             return
         elif not run:
             if self.tick(job, "unlaunched") > UNLAUNCHED_SEC + (float(job.get("calm_minutes") or 0) * 60 if job.get("calm") else 0):
@@ -204,6 +205,13 @@ class Leader:
             self.limit(job, pids, table)
         if job.get("stop") and pids:
             self.press(job, pids)
+
+    def measure_held(self, job, table):
+        """Room somebody holds books what its process and everything under that use. Nothing here may stop them."""
+        self.book(job, job["ran"], machine.family(job["pid"], None, table), table)   # its simq sees to it that PID is still the same
+        if self.tick(job, "unsaved") >= SAVE_RAN_SEC:
+            self.save(job)
+            self.clocks[(job["id"], "unsaved")] = 0.0
 
     def limit(self, job, pids, table):
         if not pids:
