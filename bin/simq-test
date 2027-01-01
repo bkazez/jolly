@@ -264,7 +264,15 @@ def case_machine(_):
     laptop = {**base, "has_battery": True, "battery_pct": 15, "on_battery": True}
     check("a nearly empty battery runs urgent work only", machine.policy(laptop)["floor"] == "urgent")
     check("a full disk starts nothing more", "disk" in machine.policy({**base, "disk_free_gb": 1})["stop"])
-    me = machine.footprint_gb(os.getpid(), machine.processes())
+    listed = lambda: {tuple(map(int, f[:3])) for l in machine.output("ps", "-axo", "pid=,ppid=,pgid=,stat=", timeout=WAIT_SEC).splitlines()
+                      if not (f := l.split())[3].startswith("Z")}
+    before, table, after, mine = listed(), machine.processes(), listed(), os.getpid()
+    wrong = [x for x in before & after if (table.get(x[0], {}).get("ppid"), table.get(x[0], {}).get("pgid")) != x[1:]]
+    check("every process ps lists before and after is in the table, as ps has it", mine in {x[0] for x in before & after} and not wrong, str(wrong[:5]))
+    check("with its start", machine.same_start(table[mine]["start"], machine.started(mine)) and 0 <= time.time() - machine.started(mine) < HOUR,
+          str(table[mine]))
+    check("a process that is gone has no start", machine.started(2 ** 22 + 1) == 0.0)
+    me = machine.footprint_gb(os.getpid(), table)
     check("this process has a memory footprint", 0.003 < me < 2, str(me))
 
     over = lambda start, end=None, **k: {"started": start, **({"ended": end} if end else {}), **k}
@@ -660,6 +668,14 @@ def case_rm(q):
     code, out = q.end(p)
     check("a running one is stopped, and says so", code == 143 and "somebody took it out" in out, f"{code} {out}")
     check("removing nothing says so", "no job #999" in q.ask("rm", 999)[1])
+
+
+def case_time_zone(q):
+    """A session in a time zone of its own: the leader does not have its TZ, and must still know its jobs' processes."""
+    q.extra = {"TZ": "Pacific/Kiritimati"}
+    p = q.run("--timeout", "0.05", sh="sleep 300")
+    code, out = q.end(p)
+    check("a job queued in another time zone is stopped at its limit", code == 124 and "ran past" in out, f"{code} {out}")
 
 
 def case_stuck_reap(q):
@@ -1316,7 +1332,7 @@ def case_placed(q):
         code, out = q.end(p)
         check("its exit code comes back", code == 3, f"{code} {out[-400:]}")
         check("its result files come back", (here / "out.txt").read_text() == "from here\n" and (here / "new.txt").exists(), out[-400:])
-        check("it ran under the other computer's own queue", "#1 running with" in out and (far.far.dir / "ended/1.json").exists(), out[-400:])
+        check("it ran under the other computer's own queue", "#1 running with" in out and (far.far.dir / "leader.log").exists(), out[-400:])   # not ended/1.json: a reap clears that once no simulator needs it
         check("its output is in the log here too", "ran on 1" in q.log(f"logs/{p.id}.log"), q.log(f"logs/{p.id}.log")[-300:])
         check("and nothing stays over there", not any((far.far.root / ".cache/simq-placed").rglob("in.txt")))
         (q.root / "go").touch()
@@ -1489,6 +1505,24 @@ def case_placed_late(q):
         check("it goes once the leader does", code == 0 and "placed on far-ops" in out and (here / "ran.txt").exists(), f"{code} {out[-300:]}")
         (q.root / "go").touch()
         q.end(blocker)
+    finally:
+        far.close()
+
+
+def case_no_offload(q):
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        p = q.run("--cores", "1", "--no-auto-offload", cwd=here, sh="echo $SIMQ_NO_PLACE > out.txt")
+        check("a job with --no-auto-offload says why it stays", until(lambda: "--no-auto-offload" in (q.job(p).get("placement") or "")),
+              str(q.job(p).get("placement")))
+        (q.root / "go").touch()
+        q.end(blocker)
+        code, out = q.end(p)
+        check("and runs here, though another computer has room", code == 0 and "placed on" not in out
+              and (here / "out.txt").read_text() == "\n", f"{code} {out[-300:]}")
     finally:
         far.close()
 

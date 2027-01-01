@@ -16,7 +16,8 @@
                           it for itself with a line "# simq: reads-only" among its first hundred
       --calm              a recording: runs alone, once half the CPU is idle over a minute; exit 76 if it
                           never is within --calm-minutes MIN (60)
-      --ops-slug SLUG --no-auto-offload   where a cno job may run instead
+      --ops-slug SLUG     where a cno job may run instead
+      --no-auto-offload   CMD runs on this computer, whichever has room
   simq hold PID [OPTIONS]             wait for room and keep it until process PID exits (a CI job's runner), with the
                                       --label, --priority, --heavy, --class, --cores and --ram of `run`; a `simq run`
                                       under PID runs inside it at once, its thread counts within the room held.
@@ -598,6 +599,8 @@ def run(args):
     label = opts["label"] or " ".join(argv)[:160]
     need = place.needs(argv, os.getcwd(), asked=opts["needs"], calm=bool(opts["calm"]),
                        program_path=shutil.which(program(argv) or "") or program(argv))
+    if opts["no_auto_offload"]:
+        need["stay"] = "asked for with --no-auto-offload"
     try:
         wait_limit, run_limit = profiler().simq_limits(label)
     except Exception:
