@@ -16667,7 +16667,82 @@ def test_questions_close_517(tmp):
     conn.close()
 
 
+def test_peer_processes_end(tmp):
+    """gcloud starts an ssh that outlives it when gcloud alone is killed: 37 of them stood on homebase after the time limit."""
+    import signal
+    env = board_env(tmp)
+    env.pop("BOARD_PEER_DIRECT_SSH", None)
+    kids = []
+
+    def gcloud(name, then):
+        """A gcloud whose child sleeps on, and that then does THEN; (its path, the file with the child's pid)."""
+        stub, pid = Path(tmp) / f"gcloud-{name}", Path(tmp) / f"{name}.pid"
+        stub.write_text(f"#!/bin/bash\nsleep 300 <&- >&- 2>&- &\necho $! > {pid}.new; mv {pid}.new {pid}\n{then}\n")
+        stub.chmod(0o755)
+        return stub, pid
+
+    def child(pid, within=60):
+        until = time.time() + within
+        while not pid.exists() and time.time() < until:
+            time.sleep(0.05)
+        kids.append(int(pid.read_text()))
+        return kids[-1]
+
+    def gone(pid, within=5):
+        until = time.time() + within
+        while time.time() < until:
+            stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            if not stat or stat.startswith("Z"):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def sync(stub):
+        return subprocess.Popen([str(BOARD), "sync", "ops", "--timeout", "5"], env={**env, "BOARD_GCLOUD_BIN": str(stub)}, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    try:
+        slow, slow_pid = gcloud("slow", "wait")
+        failed, failed_pid = gcloud("failed", "exit 1")
+        stopped, stopped_pid = gcloud("stopped", "wait")
+        pull, pull_pid = gcloud("pull", "exit 1")
+        p_slow, p_failed, p_stopped = sync(slow), sync(failed), sync(stopped)   # side by side: the time limit alone is 25 s
+
+        kid = child(stopped_pid)
+        p_stopped.send_signal(signal.SIGTERM)
+        p_stopped.communicate(timeout=60)
+        check("a sync that is told to stop leaves no child of gcloud", gone(kid), str(kid))
+
+        kid = child(failed_pid)
+        out = p_failed.communicate(timeout=60)[0]
+        check("a sync whose gcloud fails leaves no child of it", p_failed.returncode != 0 and gone(kid), f"{p_failed.returncode} {out[-300:]}")
+
+        bmod = load_board_module()
+        before = {k: os.environ.get(k) for k in ("BOARD_DB", "BOARD_GCLOUD_BIN", "BOARD_PEER_DIRECT_SSH")}
+        os.environ.update(BOARD_DB=env["BOARD_DB"], BOARD_GCLOUD_BIN=str(pull))
+        os.environ.pop("BOARD_PEER_DIRECT_SSH", None)
+        try:
+            shared = Path(tmp) / "pulled"
+            shared.mkdir()
+            conn = bmod.connect()
+            bmod._pull_cloud_peer_shares(conn, "ops", shared, ["some-share"], timeout=5)
+            conn.close()
+        finally:
+            for k, v in before.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        check("fetching shared files leaves no child of gcloud", gone(child(pull_pid)))
+
+        kid = child(slow_pid)
+        out = p_slow.communicate(timeout=120)[0]
+        check("a sync that reaches its time limit leaves no child of gcloud", "timed out" in out and gone(kid), out[-300:])
+    finally:
+        for kid in kids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(kid, signal.SIGKILL)
+
+
 GROUPS = {
+    "peer_processes_end": test_peer_processes_end,
     "ben_writing_536": test_ben_writing_536,
     "agents_write_538": test_agents_write_538,
     "tmux_unknown_534": test_tmux_unknown_534,
