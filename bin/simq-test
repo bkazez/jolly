@@ -6,11 +6,14 @@ a queue of its own, many at once. It signals only processes it started.
 import concurrent.futures
 import contextlib
 import fcntl
+import importlib.machinery
+import importlib.util
 import itertools
 import json
 import math
 import os
 import random
+import shlex
 import shutil
 import signal
 import subprocess
@@ -324,6 +327,119 @@ class Queue:
             if machine.same_start(machine.started(pid), start):
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(pid, signal.SIGKILL)
+
+
+def burn(sec, forks=False):
+    """A command that uses SEC seconds of CPU on one core; with FORKS, all of it in children that live 50 ms."""
+    spin = lambda s: f"import time\nwhile time.process_time() < {s}: pass"
+    if not forks:
+        return [sys.executable, "-c", spin(sec)]
+    return [sys.executable, "-c", f"import os, time\nfor _ in range({round(sec / 0.05)}):\n if not (p := os.fork()):\n"
+            "  end = time.process_time() + .05\n  while time.process_time() < end: pass\n  os._exit(0)\n os.waitpid(p, 0)"]
+
+
+def case_meter(_):
+    for name, forks in (("one long process", False), ("children too short to be seen", True)):
+        p = subprocess.Popen(["bash", "-c", '"$@"; "$@"; read', "x", *burn(1.0, forks)], stdin=subprocess.PIPE, start_new_session=True)
+        meter, start, last, still = machine.CpuMeter(), machine.started(p.pid), -1.0, 0
+        end = time.monotonic() + WAIT_SEC
+        while still < 4 and time.monotonic() < end:   # until it has used nothing for a while
+            table = machine.processes()
+            total = meter.read(machine.family(p.pid, start, table), table)
+            still, last = still + 1 if total > 1.5 and total - last < 0.01 else 0, total
+            time.sleep(0.2)
+        p.stdin.close()
+        _, _, used = os.wait4(p.pid, 0)
+        p.returncode, true = 0, used.ru_utime + used.ru_stime
+        check(f"the CPU of {name} is counted once", 0.85 * true < total < 1.1 * true + 0.1, f"{total:.2f} s read, {true:.2f} s used")
+
+
+def case_booking(_):
+    def after(uses, **more):
+        """What a job books after using USES cores in each minute of its run."""
+        lead, one = simq_lead.Leader(), {"id": 1, "cores": 4.0, "req_cores": 4.0, "known_cores": None, **more}
+        total = iter(itertools.accumulate((u * 10 for u in uses for _ in range(6)), initial=0.0))
+        lead.meters[1] = type("Meter", (), {"read": lambda *_: next(total)})()
+        for sec in range(0, 60 * len(uses) + 1, 10):
+            lead.book(one := {**one, "busiest_cores": None}, float(sec), set(), {})   # a pass reads the job anew
+        return one["req_cores"]
+    check("a job just started keeps its booking", after([0, 0]) == 4)
+    check("one that waits gives its cores back", after([0, 0, 0]) == simq_lead.LEAST_CORES)
+    check("one thread books one core", after([1] * 5) == 1)
+    check("a quiet job that bursts books them again", after([0] * 5 + [4] * 3) == 4)
+    check("and keeps them when it goes quiet", after([0] * 5 + [4] * 3 + [0] * 9) == 4)
+    check("never more than it was given", after([9] * 5) == 4)
+    check("a kind known to burst is not trusted to stay quiet", after([0] * 5, known_cores=3.0, req_cores=3.0) == 3)
+
+
+def case_learned_cores(q):
+    """Seven jobs of one thread, each given 2 cores, on a machine with 4."""
+    q.machine["taught_sec"] = 0.1
+    q.tool("onethread", f"echo threads=$OMP_NUM_THREADS; until [ -e {q.root}/go ]; do sleep 0.2; done")
+    q.dir.mkdir()
+    (q.dir / "learned_cores.json").write_text(json.dumps({"onethread": [0.5] * 2}))
+    (q.root / "go").touch()
+    first = q.run("--cores", "2", cmd=["onethread"])
+    check("a kind seen twice books what it asks for", "(2 booked)" in (said := q.end(first)[1]), said)
+    (q.root / "go").unlink()
+    (q.dir / "learned_cores.json").write_text(json.dumps({"onethread": [0.5] * 3}))
+    jobs = [q.run("--cores", "2", "--ram", "1", cmd=["bash", f"{q.root}/bin/onethread"]) for _ in range(7)]
+    check("a kind known to use half a core runs seven at once, not two", all(q.is_running(p) for p in jobs),
+          str([q.job(p).get("state") for p in jobs]))
+    (q.root / "go").touch()
+    ends = [q.end(p) for p in jobs]
+    check("and each keeps the threads of the cores it was given", all(c == 0 and "threads=2" in out for c, out in ends), str(ends[0]))
+
+
+def case_idle_booking(q):
+    """A kind never seen books what it is given, until it has shown what it uses."""
+    q.machine["busiest_sec"] = 3
+    quiet = q.run("--heavy", "--cores", "4", sh=f"until [ -e {q.root}/go ]; do sleep 0.5; done")
+    q.is_running(quiet)
+    after = q.run("--heavy", "--cores", "3", sh="exit 0")
+    check("a job beside one that only waits need not wait for its end", q.end(after)[0] == 0 and quiet.poll() is None)
+    (q.root / "go").touch()
+    q.end(quiet)
+    q.tool("burner", shlex.join(burn(7)))
+    q.end(q.run(cmd=["bash", f"{q.root}/bin/burner"]))
+    q.empty()
+    learned = q.read("learned_cores.json").get("burner", [0])
+    check("a run teaches the cores of its kind", 0.3 < learned[-1] < 1.3, str(learned))
+
+
+def case_crowded(q):
+    q.machine["cpu_busy_pct"] = 95
+    first = q.run("--cores", "1", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
+    check("a job alone runs on a busy machine", bool(q.is_running(first)))
+    after = q.run("--cores", "1", sh="exit 0")
+    check("nothing starts beside it while the CPU has no room", "95% busy" in q.why(after), q.why(after))
+    (q.root / "go").touch()
+    check("it runs once the other is done", [q.end(p)[0] for p in (first, after)] == [0, 0])
+
+
+def case_processes(q):
+    used, limit = machine.process_count()
+    check("this machine's processes and their limit are known", 10 < used < limit, f"{used} of {limit}")
+    q.machine.update(processes=600, process_limit=1000)
+    first = q.run("--cores", "1", sh="sleep 4")
+    q.is_running(first)
+    after = q.run("--cores", "1", sh="exit 0")
+    check("nothing starts beside work once half the processes are used", "600 processes" in q.why(after), q.why(after))
+    check("both end well", [q.end(p)[0] for p in (first, after)] == [0, 0])
+    q.empty()   # the leader that goes on would not read the new numbers
+    q.machine.update(processes=40, process_limit=50)
+    code, out = q.end(q.run(sh="for i in $(seq 30); do sleep 300 & done; wait"))
+    check("a job that takes most of them is stopped before the machine runs out", code == 137 and "of the 50 processes" in out, out)
+
+
+def case_kinds(_):
+    loader = importlib.machinery.SourceFileLoader("simq_cli", str(ROOT / "bin/simq"))
+    simq = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(simq)
+    for argv, kind in ((["bin/board-test", "orders"], "board-test"), (["bash", "/tmp/x/run2.sh"], "run2.sh"), (["python3", "-u", "t/a.py"], "a.py"),
+                       (["env", "A=1", "nice", "-n", "10", "bin/simq-test"], "simq-test"), (["bash", "-c", "true"], None), (["sleep", "5"], None),
+                       (["bash", "-c", "cd x && cmake ."], "cmake"), (["python3", "-m", "pytest"], "pytest")):
+        check(f"the kind of `{' '.join(argv)}` is {kind}", simq.signature(argv) == kind, str(simq.signature(argv)))
 
 
 def case_exits(q):

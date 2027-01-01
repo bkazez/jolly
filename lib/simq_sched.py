@@ -66,7 +66,7 @@ def misfit(jobs, budget):
         return "a calm job runs alone"
     cores, ram = used(jobs)
     if cores > budget[0] + 1e-9:
-        return f"cores {cores:g} of {budget[0]:g}"
+        return f"cores {round(cores, 1):g} of {budget[0]:g}"
     if ram > budget[1] + 1e-9:
         return f"memory {ram:.1f} of {budget[1]:.1f} GB"
     long = [j for j in jobs if limit_sec(j) > LONG_SEC]

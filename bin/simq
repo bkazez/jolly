@@ -7,7 +7,9 @@
       --priority LEVEL    low, normal, high or urgent: a head start in line of -6 h, 0, 6 h or 7 days
       --due SPEC          a deadline ("22:00 CET", "+90m", ISO-8601) the place in line allows for
       --heavy             CPU work (a build, tests, a mix): runs under `nice`, is allowed on battery
-      --cores N --ram GB  what CMD gets for its whole run (heavy 4 and 4, else 1 and 1.5; memory is learned)
+      --cores N --ram GB  what CMD gets for its whole run (heavy 4 and 4, else 1 and 1.5; memory is learned). Its thread
+                          counts follow N. It books fewer cores in the queue when its kind is known to use fewer, or
+                          once it has run three minutes and used fewer
       --max-ram GB        stop CMD above this
       --class NAME        heavy, mix, build or light: the default cores and memory
       --calm              a recording: runs alone, once half the CPU is idle over a minute; exit 76 if it
@@ -68,14 +70,15 @@ import simq_store as store
 HOME = Path.home()
 PROFILE = HOME / "Projects/agent-ops/lib/session_profile.py"
 REMOVED, NOT_CALM = 75, 76
-STOPPED = {"timeout": 124, "memory": 137, "pressure": 137}
+STOPPED = {"timeout": 124, "memory": 137, "pressure": 137, "processes": 137}
 CALM_MINUTES, CALM_IDLE_PCT = 60.0, 50.0
 QUIET_SEC = float(os.environ.get("SIMQ_QUIET_SEC", "60"))
 POLL_SEC = 0.5
 HEAVY, RENDER, LIGHT = (4.0, 4.0), (2.0, 1.5), (1.0, 1.5)   # cores, GB
 CLASSES = {"heavy": HEAVY, "mix": HEAVY, "build": HEAVY, "light": LIGHT}
 SIGNATURES = {"cno:mix": HEAVY, "cno:render": RENDER, "cno:check": LIGHT, "bin/build": HEAVY, "cmake": HEAVY, "pytest": HEAVY}
-WRAPPERS = ("bash", "sh", "zsh", "env", "nice", "python", "python3", "time", "sleep")   # say nothing of what they run
+WRAPPERS = re.compile(r"bash|sh|zsh|env|nice|python[\d.]*|time|sleep", re.I)   # say nothing of what they run
+KNOWN_RUNS = 3   # fewer say too little about the cores a kind uses
 THREAD_ENV = ("CNO_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
               "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS", "CMAKE_BUILD_PARALLEL_LEVEL", "NINJA_JOBS", "CARGO_BUILD_JOBS")
 # Holds the command back until its process group is on disk: a simq killed in between would leave a command nobody knows.
@@ -128,30 +131,47 @@ def profiler():
 
 
 def signature(argv):
-    """The kind of command ARGV is, for the memory it is known to use, or None."""
+    """The kind of command ARGV is, for the memory and cores it is known to use, or None."""
     text = " ".join(argv)
     if found := re.search(r"\bcno\s+(?:\S+\s+)*?(mix|render|check)\b", text):
         return f"cno:{found[1]}"
     for name, pattern in (("bin/build", r"(^|[\s/])bin/build\b"), ("cmake", r"\b(cmake|ninja)\b"), ("pytest", r"\bpytest\b")):
         if re.search(pattern, text):
             return name
-    base = os.path.basename(argv[0])
-    return None if base in WRAPPERS else base
+    for word in argv:
+        if word in ("-c", "-m", "-e"):
+            return None
+        base = os.path.basename(word)
+        if not (WRAPPERS.fullmatch(base) or re.match(r"-|[\d.]+$|\w+=", word)):
+            return base
+    return None
+
+
+def usual(path, sig, least=1):
+    """What nine in ten runs of the kind SIG stayed within, by the record at PATH, or None after fewer than LEAST runs."""
+    runs = sorted(store.read_json(path, {}).get(sig, []))
+    return runs[math.ceil(0.9 * len(runs)) - 1] if len(runs) >= least else None
 
 
 def reservation(argv, opts):
-    """What the job holds for its whole run: asked for, or the default and the memory its kind has needed before."""
+    """What the job gets for its whole run: asked for, or the default and the memory its kind has needed before. It books
+    only the cores its kind has used, and keeps the thread counts of what it gets: a smaller booking slows no build."""
     sig = signature(argv)
     cores, ram = CLASSES.get(opts["class"]) or SIGNATURES.get(sig) or (HEAVY if opts["kind"] == "heavy" else LIGHT)
-    peaks = sorted(store.read_json(store.LEARNED, {}).get(sig, []))
-    if peaks:
-        ram = max(ram, peaks[math.ceil(0.9 * len(peaks)) - 1])
+    ram = max(ram, usual(store.LEARNED, sig) or 0.0)
     asked = opts["cores"] or cores, opts["ram"] or ram
     most = machine.full_budget(machine.read())
     held = tuple(min(a, m) for a, m in zip(asked, most))
     if (opts["cores"] or opts["ram"]) and held != asked:
         say(f"asked for {asked[0]:g} cores and {asked[1]:.1f} GB; this machine gives {held[0]:g} and {held[1]:.1f}")
-    return {"sig": sig, "req_cores": held[0], "req_ram_gb": round(held[1], 2)}
+    known = usual(store.LEARNED_CORES, sig, KNOWN_RUNS)
+    booked = held[0] if known is None else min(held[0], max(known, simq_lead.LEAST_CORES))
+    return {"sig": sig, "cores": held[0], "known_cores": known, "req_cores": booked, "req_ram_gb": round(held[1], 2)}
+
+
+def given(job):
+    """The cores JOB may use; one queued by an older simq has only those it booked."""
+    return job.get("cores") or job["req_cores"]
 
 
 def session_name(pid, table):
@@ -243,7 +263,7 @@ def cgroup_wrap(job, argv):
             return argv
     except (OSError, subprocess.SubprocessError):
         return argv
-    cores, ram = job["req_cores"], job["req_ram_gb"]
+    cores, ram = given(job), job["req_ram_gb"]
     most = float(job.get("max_ram_gb") or max(2.0 * ram, 8.0))
     limits = {"CPUQuota": f"{int(cores * 100)}%", "MemoryHigh": f"{int(min(1.5 * ram, most) * 1024)}M",
               "MemoryMax": f"{int(most * 1024)}M", "TasksMax": max(64, int(cores * 32))}
@@ -259,8 +279,8 @@ def contained(job, argv):
 
 
 def job_env(job):
-    """The environment for CMD, every thread count in it at most the cores the job holds."""
-    env, most = {**os.environ, "SIMQ_JOB": str(job["id"])}, max(1, round(job["req_cores"]))
+    """The environment for CMD, every thread count in it at most the cores the job was given."""
+    env, most = {**os.environ, "SIMQ_JOB": str(job["id"])}, max(1, round(given(job)))
     for key in THREAD_ENV:
         asked = env.get(key, "").strip()
         env[key] = str(min(int(asked), most) if asked.isdigit() and int(asked) else most)
@@ -281,7 +301,7 @@ def execute(job, argv, run_limit):
         simq_lead.signal_all([-child.pid], sig)
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, forward)
-    say(f"#{job['id']} running with {job['req_cores']:g} cores and {job['req_ram_gb']:.1f} GB, stopped above "
+    say(f"#{job['id']} running with {given(job):g} cores ({job['req_cores']:g} booked) and {job['req_ram_gb']:.1f} GB, stopped above "
         f"{simq_lead.ceiling_gb(job):.1f} GB or {job['timeout_min']:g} minutes")
     log = simq_log.RollingLogWriter(job["log_path"])
     wait_end, go_end = os.pipe()
@@ -497,7 +517,7 @@ def usage_text(running, line):
     cores, ram = sched.used(running)
     busy = "" if line["cpu_busy_pct"] is None else f"; CPU {line['cpu_busy_pct']:.0f}% busy"
     why = " and ".join(t for t in (line["reason"], line["stop"]) if t)
-    return f"cores {cores:g}/{line['budget'][0]:g}, ram {ram:.1f}/{line['budget'][1]:.1f} GB{busy}" + (f"; {why}" if why else "")
+    return f"cores {round(cores, 1):g}/{line['budget'][0]:g}, ram {ram:.1f}/{line['budget'][1]:.1f} GB{busy}" + (f"; {why}" if why else "")
 
 
 def as_json(running, waiting, line):
@@ -519,7 +539,7 @@ def ls(args):
         return
     print(usage_text(running, line))
     for j in running:
-        print(f"{describe(j)}  [running {span(time.time() - j['started'])}, {j['req_cores']:g} cores, {j['req_ram_gb']:g} GB]  in {j.get('cwd')}")
+        print(f"{describe(j)}  [running {span(time.time() - j['started'])}, {j['req_cores']:.2g} cores, {j['req_ram_gb']:g} GB]  in {j.get('cwd')}")
     for j in waiting:
         why = line["why"].get(str(j["id"]))
         print(f"{describe(j)}  [waiting {span(time.time() - j['enqueued'])}{': ' + why if why else ''}]  in {j.get('cwd')}")

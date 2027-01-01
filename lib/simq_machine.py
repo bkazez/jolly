@@ -1,8 +1,10 @@
 """What simq knows about this machine: its size, its battery, its memory, its processes."""
 import ctypes
+import functools
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -15,6 +17,8 @@ RAM_SHARE = 0.70
 DISK_FLOOR_GB = 10 if LINUX else 20
 LOW_BATTERY_PCT = 20
 IN_USE_SEC = 300
+CROWDED_PCT = 90           # a machine this busy over the last minute has no CPU for one more job, whatever is booked
+PROCESS_SHARE = 0.5        # of the processes one user may have: past it nothing starts, for at the limit nothing on the machine can
 CRITICAL = 3   # kern.memorystatus_vm_pressure_level is 1, 2 or 4; homebase sits at 2 for hours with 44% free
 
 
@@ -72,6 +76,19 @@ def laptop_power():
             "hid_idle_sec": min(idle, default=None)}
 
 
+def process_count():
+    """(processes alive, how many one user may have)"""
+    if LINUX:
+        most = resource.getrlimit(resource.RLIMIT_NPROC)[0]
+        pids = int(Path("/proc/sys/kernel/pid_max").read_text())
+        count, most = sum(n.isdigit() for n in os.listdir("/proc")), pids if most < 0 else min(most, pids)
+    else:
+        size, limit = ctypes.c_size_t(4), ctypes.c_int(0)
+        ctypes.CDLL("/usr/lib/libSystem.B.dylib").sysctlbyname(b"kern.maxprocperuid", ctypes.byref(limit), ctypes.byref(size), None, ctypes.c_size_t(0))
+        count, most = ctypes.CDLL("/usr/lib/libproc.dylib").proc_listallpids(None, 0), limit.value
+    return forced().get("processes", count), forced().get("process_limit", most)
+
+
 def read():
     """The machine now."""
     m = {"cpus": os.cpu_count() or 4, "ram_gb": round(ram_gb(), 2), "memory_pressure": memory_pressure(),
@@ -106,6 +123,10 @@ def policy(m):
         stop = "the machine is out of memory"
     elif m["disk_free_gb"] < DISK_FLOOR_GB:
         stop = f"disk has {m['disk_free_gb']:g} GB free, under {DISK_FLOOR_GB} GB"
+    elif m.get("process_limit") and m["processes"] > PROCESS_SHARE * m["process_limit"]:
+        stop = f"{m['processes']} processes run, of the {m['process_limit']} allowed"
+    elif (m.get("busy_minute_pct") or 0) >= CROWDED_PCT:
+        stop = f"the CPU was {m['busy_minute_pct']:.0f}% busy over the last minute"
     cores, ram = full_budget(m)
     return {"mode": mode, "reason": reason, "budget": (max(1.0, cores * share), ram * share), "floor": floor, "stop": stop}
 
@@ -202,3 +223,57 @@ def footprint_gb(pid, table):
         if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 0, ctypes.byref(usage)) == 0:
             return usage[2 + 7] / 1024 ** 3
     return table[pid]["rss_gb"]
+
+
+@functools.cache
+def second_ticks():
+    """How many units of the kernel's process times make a second."""
+    if LINUX:
+        return float(os.sysconf("SC_CLK_TCK"))
+    base = (ctypes.c_uint32 * 2)()
+    ctypes.CDLL("/usr/lib/libSystem.B.dylib").mach_timebase_info(ctypes.byref(base))
+    return 1e9 * base[1] / base[0]
+
+
+def cpu_seconds(pid):
+    """(CPU seconds PID has used, those of its children that ended and were waited for), or None once it is gone."""
+    if LINUX:
+        try:
+            f = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+        except (OSError, ValueError):
+            return None
+        own, kids = int(f[11]) + int(f[12]), int(f[13]) + int(f[14])
+    else:
+        usage = (ctypes.c_uint64 * 18)()   # rusage_info_v1: v0, then the same counters of ended children
+        if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 1, ctypes.byref(usage)):
+            return None
+        own, kids = usage[2] + usage[3], usage[12] + usage[13]
+    return own / second_ticks(), kids / second_ticks()
+
+
+class CpuMeter:
+    """The CPU seconds of a job, with the processes too short-lived for any pass to see: those arrive in their parent's
+    count of ended children, less what was already counted while they were seen alive."""
+    def __init__(self):
+        self.seen = {}      # pid -> (ppid, own, kids)
+        self.counted = {}   # pid -> seconds of its vanished children that are in the total already
+        self.total = 0.0
+
+    def read(self, pids, table):
+        now = {p: (table[p]["ppid"], *t) for p in pids if (t := cpu_seconds(p))}
+        for pid in self.seen.keys() - now.keys():
+            ppid, own, kids = self.seen[pid]
+            while ppid in self.seen and ppid not in now:   # its parent went too: whoever is left above waits for both
+                ppid = self.seen[ppid][0]
+            self.counted[ppid] = self.counted.get(ppid, 0.0) + own + kids + self.counted.pop(pid, 0.0)
+        for pid, (_, own, kids) in now.items():
+            _, own_before, kids_before = self.seen.get(pid, (0, 0.0, 0.0))
+            if own < own_before:   # the number belongs to another process now
+                own_before = kids_before = 0.0
+            new = kids - kids_before
+            known = min(new, self.counted.get(pid, 0.0))
+            if known:
+                self.counted[pid] -= known
+            self.total += own - own_before + new - known
+        self.seen = now
+        return self.total

@@ -1,5 +1,6 @@
 """The leader: the one process that starts, limits and clears jobs. It owns no job, so killing it at any moment loses
 nothing: every simq checks once a second that there is one, and the next one reads the same files."""
+import collections
 import contextlib
 import fcntl
 import os
@@ -25,6 +26,11 @@ READ_MACHINE_SEC = 15.0
 TIDY_SEC = 600.0
 KEEP_LOCKS = 200
 KEEP_PEAKS = 50
+BUSIEST_SEC = machine.forced().get("busiest_sec", 180.0)   # a job books what it used over its busiest stretch this long
+TAUGHT_SEC = machine.forced().get("taught_sec", 10.0)      # a run shorter than this says nothing about its kind
+LEAST_CORES = 0.5
+MINUTE = 60.0
+RUNAWAY_SHARE = 0.75       # of the processes one user may have
 RANK = ("low", "normal", "high", "urgent")
 SOURCES = [store.SCRIPT, *sorted(Path(__file__).resolve().parent.glob("simq_*.py"))]
 
@@ -63,11 +69,15 @@ class Leader:
     def __init__(self):
         self.clocks = {}      # (id, what) -> seconds counted
         self.peaks = {}       # id -> most memory seen, GB
+        self.meters = {}      # id -> the CPU seconds it has used
+        self.used = {}        # id -> [(seconds run, CPU seconds used)] over the last BUSIEST_SEC
+        self.busiest = {}     # id -> the cores it used over its busiest stretch
         self.unsaved = {}     # id -> a job the full disk would not take
         self.last = time.monotonic()
         self.gap = 0.0
         self.machine, self.machine_at = None, -READ_MACHINE_SEC
         self.ticks = None
+        self.minute = collections.deque()   # (time, CPU ticks) over the last minute
         self.busy = None
         self.tidied = -TIDY_SEC
         self.table = None
@@ -98,15 +108,37 @@ class Leader:
         store.job_path(jid).unlink(missing_ok=True)
         (store.RUNS / f"{jid}.json").unlink(missing_ok=True)
         self.clocks = {k: v for k, v in self.clocks.items() if k[0] != jid}
-        self.peaks.pop(jid, None)
+        for kept in (self.peaks, self.meters, self.used, self.busiest):
+            kept.pop(jid, None)
         self.unsaved.pop(jid, None)
 
     def learn(self, job):
+        if not job.get("sig"):
+            return
+        cores, used = self.busiest.get(job["id"], job.get("busiest_cores")), self.used.get(job["id"])
+        if cores is None and used and used[-1][0] >= TAUGHT_SEC:
+            cores = used[-1][1] / used[-1][0]
         peak = max(self.peaks.get(job["id"], 0.0), float(job.get("peak_gb") or 0.0))
-        if job.get("sig") and peak > 0:
-            learned = store.read_json(store.LEARNED, {})
-            learned[job["sig"]] = [*learned.get(job["sig"], []), round(peak, 2)][-KEEP_PEAKS:]
-            store.write_json(store.LEARNED, learned)
+        for path, seen in ((store.LEARNED, peak or None), (store.LEARNED_CORES, cores)):
+            if seen is not None:
+                learned = store.read_json(path, {})
+                learned[job["sig"]] = [*learned.get(job["sig"], []), round(seen, 2)][-KEEP_PEAKS:]
+                store.write_json(path, learned)
+
+    def book(self, job, ran, pids, table):
+        """Once JOB has run for BUSIEST_SEC it books the cores it used over its busiest stretch, never less than its kind
+        is known to use nor more than it was given. Until then it may only be starting, and keeps what it booked."""
+        used = self.used.setdefault(job["id"], collections.deque())
+        used.append((ran, self.meters.setdefault(job["id"], machine.CpuMeter()).read(pids, table)))
+        while len(used) > 1 and ran - used[1][0] >= BUSIEST_SEC:
+            used.popleft()
+        sec = ran - used[0][0]
+        busiest = self.busiest.get(job["id"], job.get("busiest_cores"))
+        if sec >= BUSIEST_SEC:
+            busiest = max(round((used[-1][1] - used[0][1]) / sec, 2), busiest or 0.0)
+        if busiest is not None and job.get("cores"):
+            self.busiest[job["id"]] = job["busiest_cores"] = busiest
+            job["req_cores"] = min(job["cores"], max(busiest, job.get("known_cores") or 0.0, LEAST_CORES))
 
     def stop(self, job, why, text):
         """Marks JOB to be stopped. The mark is on disk before any signal, so its simq always knows why it ended."""
@@ -160,6 +192,7 @@ class Leader:
         self.clocks.pop((job["id"], "empty"), None)
         ran = float(job.get("ran") or 0.0) + self.tick(job, "unsaved")
         gb = sum(machine.footprint_gb(p, table) for p in pids)
+        self.book(job, ran, pids, table)
         self.peaks[job["id"]] = max(gb, self.peaks.get(job["id"], float(job.get("peak_gb") or 0.0)))
         if ran > sched.limit_sec(job):
             self.stop(job, "timeout", f"ran past {job['timeout_min']:g} minutes; stopping it")
@@ -169,7 +202,7 @@ class Leader:
             job.update(ran=round(ran, 1), peak_gb=round(self.peaks[job["id"]], 2))
             self.save(job)
             self.clocks[(job["id"], "unsaved")] = 0.0
-        job["ran"], job["now_gb"] = ran, gb
+        job["ran"], job["now_gb"], job["now_processes"] = ran, gb, len(pids)
 
     def kill_runner(self, job):
         """JOB's simq holds its lock but does nothing: with it gone the job clears like any other."""
@@ -180,8 +213,16 @@ class Leader:
             signal_all([pid], signal.SIGKILL)
 
     def relieve(self, running):
-        """Only when the machine is out of memory: stops the job furthest over what it reserved."""
-        if self.machine["memory_pressure"] <= machine.CRITICAL or any(j.get("stop") for j in running):
+        """Only when the machine is out of memory, or nearly out of processes: stops the job furthest over what it
+        reserved, or the one that holds most of the processes."""
+        if any(j.get("stop") for j in running):
+            return
+        count, limit = self.machine["processes"], self.machine["process_limit"]
+        most = max(running, key=lambda j: j.get("now_processes", 0), default=None)
+        if limit and count > RUNAWAY_SHARE * limit and most and most.get("now_processes", 0) > count / 2:
+            self.stop(most, "processes", f"stopped: it held {most['now_processes']} of the {limit} processes this machine allows")
+            return
+        if self.machine["memory_pressure"] <= machine.CRITICAL:
             return
         over = max(running, key=lambda j: j.get("now_gb", 0) - j["req_ram_gb"], default=None)
         if over and over.get("now_gb", 0) > over["req_ram_gb"]:
@@ -221,6 +262,12 @@ class Leader:
             self.machine["memory_pressure"] = machine.forced().get("memory_pressure") or machine.memory_pressure()
         ticks = machine.cpu_ticks()
         self.busy, self.ticks = machine.busy_pct(self.ticks, ticks) or self.busy, ticks
+        self.minute.append((now, ticks))
+        while len(self.minute) > 1 and now - self.minute[1][0] >= MINUTE:
+            self.minute.popleft()
+        whole = now - self.minute[0][0] >= MINUTE or "cpu_busy_pct" in machine.forced()
+        self.machine["busy_minute_pct"] = machine.busy_pct(self.minute[0][1], ticks) if whole else None
+        self.machine["processes"], self.machine["process_limit"] = machine.process_count()
 
         jobs = {j["id"]: self.unsaved.get(j["id"], j) for j in store.read_jobs()}
         unread = [i for i in store.job_ids() if i not in jobs]

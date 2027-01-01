@@ -9,7 +9,8 @@
   runs/ID.json      {pgid, start}: the process group the job's command runs in, written by its simq
   requests/*.json   what people ask of a job: {id, set: {...}} or {id, rm: true}. The leader applies and deletes them
   ended/ID.json     {started, ended, pgid, code}: kept until the simulators of its time are down
-  learned.json      the most memory each kind of command has used"""
+  learned.json      the most memory each kind of command has used
+  learned_cores.json  the cores each kind of command has used in the busiest minutes of a run"""
 import contextlib
 import fcntl
 import json
@@ -25,7 +26,8 @@ import simq_machine as machine
 HOME = Path.home()
 DIR = Path(os.environ.get("SIMQ_DIR") or HOME / ".cache/simq").expanduser()
 LOCKS, JOBS, RUNS, REQUESTS, ENDED = (DIR / n for n in ("locks", "jobs", "runs", "requests", "ended"))
-LEADER, LEADER_INFO, LINE, LEARNED = DIR / "leader", DIR / "leader.json", DIR / "line.json", DIR / "learned.json"
+LEADER, LEADER_INFO, LINE = DIR / "leader", DIR / "leader.json", DIR / "line.json"
+LEARNED, LEARNED_CORES = DIR / "learned.json", DIR / "learned_cores.json"
 SCRIPT = Path(__file__).resolve().parent.parent / "bin/simq"
 BEAT_STALE_SEC = machine.forced().get("beat_stale_sec", 30.0)
 BEAT_FRESH_SEC = 3.0
