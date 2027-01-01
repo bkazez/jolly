@@ -636,6 +636,7 @@ def sync_share_post(
     reply_context: dict = {
         "kind": "chat",
         "post_id": int(post["id"]),
+        "post_uid": post["uid"] or "",
         "thread_id": int(post["thread_id"] or post["id"]),
         "channel": post["channel"],
         "author": post["author"],
@@ -1587,11 +1588,27 @@ def is_post_still_pending(conn: sqlite3.Connection, post_id: int) -> bool:
     return True
 
 
+def _source_here(conn: sqlite3.Connection, item: dict) -> str | None:
+    """The item's source_id as this computer knows it, or None when its post has not arrived here.
+
+    A post's number belongs to one computer, its uid to all. A computer that did not have the post yet once took
+    that for an answer, and closed a blind test 40 seconds after it was filed."""
+    sid = str(item.get("source_id") or "").strip()
+    if not sid.startswith("board:post:"):
+        return sid
+    uid = str((item.get("reply_context") or {}).get("post_uid") or "")
+    row = (conn.execute("SELECT id FROM posts WHERE uid = ?", (uid,)).fetchone() if uid
+           else conn.execute("SELECT id FROM posts WHERE id = ?", (sid.split(":")[-1],)).fetchone())
+    return f"board:post:{row['id']}" if row else None
+
+
 def _is_remote_review_item_closed_locally(conn: sqlite3.Connection, item: dict) -> bool:
     """True when a pending continuo.fm review item (board:post:*, mix-ci:*, or cnt-rv-<id>)
     has already been answered, dismissed, approved, or heard on the board."""
     item_id = item.get("id")
-    sid = str(item.get("source_id") or "").strip()
+    sid = _source_here(conn, item)
+    if sid is None:
+        return False
 
     # 1. Check board attention_items for cnt-rv-<id> or matching subject_key.
     try:

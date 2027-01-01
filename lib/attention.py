@@ -28,9 +28,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import order_waits
 from jolly_identity import USER, NAME
 
 from cli_defaults import VALID_KINDS
@@ -593,6 +594,9 @@ def withdraw_item(
         allow_same_source=allow_same_source,
         action="withdraw",
     )
+    if (is_human_actor(actor) or actor == "continuo.fm") and linked_post_id(row) in waited_on(conn):
+        mark_item_read(conn, decode_row(row), source="board")  # Driving Mode does not read it out again
+        return get_item(conn, row["uid"])
     ts = now_utc()
     res = {"reason": str(reason or "withdrawn").strip()[:500]}
     with conn:
@@ -673,6 +677,7 @@ def list_items(
     include_fyi: bool = False,
     exclude_read: bool = False,
 ) -> list[dict]:
+    settled = settle_questions(conn) if not status or status == "open" else set()
     clauses: list[str] = []
     params: list = []
     if status and status != "all":
@@ -741,8 +746,7 @@ def list_items(
     _enrich_jolly_full_bodies(conn, items)
     if not status or status == "open":
         items = _filter_superseded_mix_sentinels(conn, items)
-        items = _filter_stale_jolly_thread_items(conn, items)
-        items = _filter_items_that_ask_nothing(conn, items)
+        items = [it for it in items if it["uid"] not in settled]
         if exclude_read:
             items = _filter_read_jolly_items(conn, items)
     if include_fyi and (not status or status == "open") and (not source_system or _norm_source(source_system) == "jolly") and not kind and not subject_key:
@@ -1111,77 +1115,141 @@ def _filter_superseded_mix_sentinels(conn: sqlite3.Connection, items: list[dict]
     return [it for it in items if str(it.get("uid") or "") not in dismissed]
 
 
-def _filter_stale_jolly_thread_items(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
-    """Drop older open `jolly` items when a newer post by the same author (or Ben)
-    already exists in the same thread (#8014, #8016)."""
-    jolly_pids = [linked_post_id(it) for it in items if it.get("source_system") == "jolly" and linked_post_id(it) > 0]
-    if not jolly_pids:
-        return items
+_LISTENING_KINDS = ("audio_review", "share_review", "mix_sentinel")
+
+
+def _is_listening(item: dict) -> bool:
+    """Something to hear or look at. Several often share one thread, so a later post never replaces one."""
+    return item.get("kind") in _LISTENING_KINDS or bool((item.get("payload") or {}).get("has_audio"))
+
+
+def waited_on(conn: sqlite3.Connection) -> set[int]:
+    """The posts that ask Ben what an unfinished order waits for. Only his answer or a newer ask closes one."""
+    with contextlib.suppress(sqlite3.OperationalError):
+        rows = conn.execute(f"SELECT after_ids FROM orders WHERE after_ids LIKE '%ben:%' AND status IN ({','.join('?' * len(order_waits.ACTIVE))})", order_waits.ACTIVE)
+        return {int(str(i).partition(":")[2]) for r in rows for i in order_waits.ids_of(r) if order_waits.is_ben(i) and ":" in str(i)}
+    return set()
+
+
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*"
+_DAY = r"(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day|nesday|rsday|urday|sday)?"
+# What changes in a reminder that is sent again: when, how long, how much.
+_SUBJECT_NOISE_RE = re.compile(
+    rf"""\([^)]*\)?
+    | \b{_MONTH}\s+\d{{1,2}}\b | \b\d{{1,2}}\s+{_MONTH}\b | \b{_DAY}\b | \b{_MONTH}\b
+    | \b\d+\s*-?\s*(?:days?|hours?|h|min|minutes?|weeks?)\b | \b(?:today|tomorrow|yesterday|tonight)\b
+    | [+-]?(?:\b(?:usd|eur|gbp)|[$\u20ac\u00a3])\s*[\d.,]*\d""",
+    re.I | re.X,
+)
+_SUBJECT_STOP = frozenset("the and are was were for from with that this your you our due left now not has have had will can its into out per".split())
+
+
+def _subject_of(title: str) -> tuple[frozenset[str], tuple[str, ...]]:
+    """The words and the numbers that say what a question is about."""
+    text = _SUBJECT_NOISE_RE.sub(" ", str(title or "").lower())
+    words = frozenset(w for w in re.findall(r"[^\W\d_]+", text) if len(w) > 2 and w not in _SUBJECT_STOP)
+    return words, tuple(sorted(re.findall(r"\d+", text)))
+
+
+def same_subject(a: str, b: str) -> bool:
+    """Do two titles ask the same thing? Other numbers make another question: track 3 is not track 4."""
+    (wa, na), (wb, nb) = _subject_of(a), _subject_of(b)
+    return min(len(wa), len(wb)) >= 3 and na == nb and len(wa & wb) >= 0.75 * len(wa | wb)
+
+
+def settle_questions(conn: sqlite3.Connection) -> set[str]:
+    """Close for good every board question that is over, and return the uids that are not to be shown.
+
+    Over means: Ben answered it, its author wrote again in the thread (#8014, #8016) or asked the same again
+    elsewhere, or it asked nothing and is a day old. A younger one that asks nothing is only hidden: its
+    attachments may not be on this computer yet."""
     try:
-        placeholders = ",".join("?" for _ in jolly_pids)
-        post_rows = conn.execute(
-            f"SELECT id, COALESCE(thread_id, id) AS tid, LOWER(author) AS author FROM posts WHERE id IN ({placeholders})",
-            jolly_pids,
-        ).fetchall()
-        thread_by_pid = {int(r["id"]): (int(r["tid"]), str(r["author"])) for r in post_rows}
-        tids = sorted({tid for tid, _ in thread_by_pid.values()})
-        if not tids:
-            return items
-        t_ph = ",".join("?" for _ in tids)
-        latest_by_thread_author: dict[tuple[int, str], int] = {}
+        rows = conn.execute("SELECT * FROM attention_items WHERE status = 'open' AND source_system = 'jolly'").fetchall()
+        items = {pid: it for it in map(decode_row, rows) if (pid := linked_post_id(it)) > 0}
+        if not items:
+            return set()
+        marks = ",".join("?" * len(items))
+        posts = {int(r["id"]): r for r in conn.execute(f"SELECT *, COALESCE(thread_id, id) AS tid FROM posts WHERE id IN ({marks})", list(items))}
+        later: dict[int, list[sqlite3.Row]] = {}
         for r in conn.execute(
-            f"""SELECT COALESCE(thread_id, id) AS tid, LOWER(author) AS author, MAX(id) AS max_id
-                FROM posts
-                WHERE COALESCE(thread_id, id) IN ({t_ph})
-                  AND status != 'archived'
-                  AND ',' || COALESCE(tags, '') || ',' NOT LIKE '%,withdrawn,%'
-                GROUP BY COALESCE(thread_id, id), LOWER(author)""",
-            tids,
-        ).fetchall():
-            latest_by_thread_author[(int(r["tid"]), str(r["author"]))] = int(r["max_id"])
+            f"""SELECT *, COALESCE(thread_id, id) AS tid FROM posts
+                WHERE COALESCE(thread_id, id) IN (SELECT COALESCE(thread_id, id) FROM posts WHERE id IN ({marks}))
+                  AND status != 'archived' AND ',' || COALESCE(tags, '') || ',' NOT LIKE '%,withdrawn,%' ORDER BY id""", list(items)):
+            later.setdefault(int(r["tid"]), []).append(r)
+        held = waited_on(conn)
+        day_old = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        over: dict[str, tuple[str, str, str]] = {}
+        hidden: set[str] = set()
+        for pid, it in items.items():
+            post, uid = posts.get(pid), str(it["uid"])
+            if post is None:
+                continue
+            after = [r for r in later.get(int(post["tid"]), []) if int(r["id"]) > pid]
+            his = [r for r in after if r["author"].lower() == USER]
+            own = [r for r in after if r["author"].lower() == post["author"].lower()]
+            firm = pid in held
+            if firm or (it["payload"] or {}).get("blind"):
+                answer = next((r for r in his if (q := question_answered_by(conn, r)) and int(q["id"]) == pid), None)
+                if answer:
+                    over[uid] = ("answered", "", f"{NAME} answered in #{answer['id']}")
+                    continue
+                own = [r for r in own if _post_asks_ben(conn, r)]
+            elif his and not _is_listening(it):
+                over[uid] = ("answered", "", f"{NAME} wrote in the thread in #{his[-1]['id']}")
+                continue
+            if _is_listening(it):
+                newer = None
+            elif own:
+                newer = own[-1]["id"]
+            else:
+                newer = max((n for n, other in items.items() if n > pid and other["owner"].lower() == it["owner"].lower()
+                             and not _is_listening(other) and same_subject(it["title"], other["title"])), default=None)
+            if newer:
+                by = items[newer]["uid"] if newer in items else f"fyi-post-{newer}"
+                over[uid] = ("superseded", by, f"#{newer} replaces it")
+            elif not firm and not (it["payload"] or {}).get("has_audio") and str(it["source_ref"]).startswith("post:") and not post_needs_answer(conn, post):
+                if str(it["created_at"]) < day_old:
+                    over[uid] = ("expired", "", "asks nothing")
+                else:
+                    hidden.add(uid)
     except sqlite3.OperationalError:
-        return items
+        return set()
+    if over:
+        _close(conn, over)
+    return hidden | set(over)
 
-    kept: list[dict] = []
-    for it in items:
-        if it.get("source_system") != "jolly":
-            kept.append(it)
-            continue
-        # Multi-pair listening tests / audio shares often share one thread; never hide
-        # an earlier audio share just because another pair or follow-up was posted later.
-        if it.get("kind") in ("audio_review", "share_review", "mix_sentinel") or bool((it.get("payload") or {}).get("has_audio")):
-            kept.append(it)
-            continue
+
+def _close(conn: sqlite3.Connection, over: dict[str, tuple[str, str, str]]) -> None:
+    """Write {uid: (status, superseded_by, reason)}. A read-only connection leaves the writing to the next caller."""
+    ts = now_utc()
+    with contextlib.suppress(sqlite3.OperationalError), conn:
+        conn.executemany(
+            """UPDATE attention_items SET status = ?, superseded_by = ?, resolution_json = ?, resolved_by = 'board', resolved_at = ?, updated_at = ?
+               WHERE uid = ? AND status = 'open'""",
+            [(status, by, json.dumps({"reason": why, **({"superseded_by": by} if by else {})}, ensure_ascii=False), ts, ts, uid)
+             for uid, (status, by, why) in over.items()],
+        )
+
+
+def close_for_order(conn: sqlite3.Connection, order: sqlite3.Row | dict) -> None:
+    """ORDER, as it was while it ran, is delivered or cancelled: the questions asked for it are over."""
+    worker, sid = str(order["worker"] or "").strip(), str(order["worker_session_id"] or "").strip()
+    busy = worker and conn.execute(f"SELECT 1 FROM orders WHERE worker = ? AND id != ? AND status IN ({','.join('?' * len(order_waits.ACTIVE))})",
+                                   (worker, order["id"], *order_waits.ACTIVE)).fetchone()
+    mine = {int(str(i).partition(":")[2]) for i in order_waits.ids_of(order) if order_waits.is_ben(i) and ":" in str(i)}
+    began = str(order["started_at"] or order["created_at"] or "")
+    held, over = waited_on(conn), {}
+    for it in map(decode_row, conn.execute("SELECT * FROM attention_items WHERE status = 'open' AND source_system = 'jolly'").fetchall()):
         pid = linked_post_id(it)
-        if pid <= 0 or pid not in thread_by_pid:
-            kept.append(it)
+        post = conn.execute("SELECT author, session_id, created_at FROM posts WHERE id = ?", (pid,)).fetchone() if pid else None
+        if not post or pid in held:
             continue
-        tid, author = thread_by_pid[pid]
-        if latest_by_thread_author.get((tid, USER), 0) > pid:
-            continue
-        if latest_by_thread_author.get((tid, author), 0) > pid:
-            continue
-        kept.append(it)
-    return kept
-
-
-def _filter_items_that_ask_nothing(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
-    """Drop board posts that were filed as asks but only report (older rows, or peers on older code).
-
-    An item's own `has_audio` counts: its attachment rows may not be on this host."""
-    pids = [
-        linked_post_id(it) for it in items
-        if it.get("source_system") == "jolly" and str(it.get("source_ref") or "").startswith("post:")
-        and not (it.get("payload") or {}).get("has_audio")
-    ]
-    if not pids:
-        return items
-    try:
-        rows = conn.execute(f"SELECT id, tags, title, body FROM posts WHERE id IN ({','.join('?' * len(pids))})", pids).fetchall()
-        reports = {int(r["id"]) for r in rows if not post_needs_answer(conn, r)}
-    except sqlite3.OperationalError:
-        return items
-    return [it for it in items if not (it.get("source_system") == "jolly" and linked_post_id(it) in reports)]
+        asked_for_it = (worker and not busy and not _is_listening(it) and post["created_at"] >= began
+                        and (post["author"] == worker or (sid and post["session_id"] == sid)))
+        if pid in mine or asked_for_it:
+            over[str(it["uid"])] = ("expired", "", f"order #{order['id']} is finished")
+    if over:
+        _close(conn, over)
 
 
 def _enrich_jolly_full_bodies(conn: sqlite3.Connection, items: list[dict]) -> None:
@@ -1576,7 +1644,20 @@ def question_answered_by(conn: sqlite3.Connection, reply: sqlite3.Row | dict) ->
 
 
 def open_question_ids(conn: sqlite3.Connection) -> set[int]:
-    return {linked_post_id(r) for r in conn.execute("SELECT * FROM attention_items WHERE status = 'open'")} - {0}
+    """The posts that wait for Ben's answer: what his list holds, and nothing else. Every row, list and count asks here."""
+    return {linked_post_id(it) for it in list_items(conn, status="open", limit=1000)} - {0}
+
+
+def question_now(conn: sqlite3.Connection, post_id: int | None, open_ids: set[int]) -> int:
+    """The open question that stands where POST_ID asked: itself, or the newer ask that replaced it. 0 when none is open."""
+    seen: set[int] = set()
+    pid = int(post_id or 0)
+    while pid and pid not in open_ids and pid not in seen:
+        seen.add(pid)
+        row = conn.execute("SELECT superseded_by FROM attention_items WHERE superseded_by != '' AND (source_ref = ? OR subject_key = ?) ORDER BY updated_at DESC LIMIT 1",
+                           (f"post:{pid}", f"board:post:{pid}")).fetchone()
+        pid = linked_post_id(get_item(conn, row["superseded_by"])) if row else 0
+    return pid if pid in open_ids else 0
 
 
 _NOT_A_YES = {"needs changes"}
@@ -1617,7 +1698,9 @@ def open_from_post(
     if tags & {"fyi", "no-reply", "withdrawn", "chat", "forward"}:
         # Even a `--no-reply` / `fyi` follow-up by the same author in the same thread supersedes
         # any older open ask from that author so Driving Mode never re-reads stale thread messages (#8014, #8016).
-        if not (tags & {"withdrawn", "chat", "forward"}):
+        # A question that an order waits for stays: an update does not answer it.
+        asked = {linked_post_id(r) for r in conn.execute("SELECT * FROM attention_items WHERE status = 'open' AND subject_key = ?", (f"thread:{tid}:{author.lower()}",))}
+        if not (tags & {"withdrawn", "chat", "forward"}) and not asked & waited_on(conn):
             with contextlib.suppress(PermissionError, ValueError, sqlite3.OperationalError):
                 with conn:
                     _supersede_open_by_subject(
@@ -1772,11 +1855,16 @@ def resolve_for_ben_reply(
 ) -> list[dict]:
     """When Ben replies on the board, resolve the directly answered item AND any
     earlier open `jolly` items in the same thread so old thread prompts never
-    linger as zombies.
+    linger as zombies. A blind test, and a question that an order waits for, closes only by its own answer.
+    An item elsewhere whose post cites the answered one (`board:post:ID`) closes with it.
     """
     ts = now_utc()
     targets: list[sqlite3.Row] = []
     seen_uids: set[str] = set()
+    reply = conn.execute("SELECT * FROM posts WHERE id = ?", (int(reply_post_id),)).fetchone() if reply_post_id else None
+    question = question_answered_by(conn, reply) if reply else None
+    answered = {int(i) for i in (parent_id, question["id"] if question else None) if i}
+    held = waited_on(conn)
     if parent_id:
         for r in conn.execute(
             "SELECT * FROM attention_items WHERE status = 'open' AND (source_ref = ? OR subject_key = ?)",
@@ -1794,7 +1882,14 @@ def resolve_for_ben_reply(
                 continue
             p = _parse_json_obj(r["payload_json"])
             p_pid = linked_post_id(r)
-            if parent_id and p_pid == int(parent_id):
+            if p_pid in answered:
+                seen_uids.add(r["uid"])
+                targets.append(r)
+                continue
+            if p_pid in held or p.get("blind"):
+                continue
+            body_row = conn.execute("SELECT body FROM posts WHERE id = ?", (p_pid,)).fetchone() if p_pid else None
+            if body_row and answered & {int(n) for n in re.findall(r"board:post:(\d+)", body_row["body"] or "")}:
                 seen_uids.add(r["uid"])
                 targets.append(r)
                 continue
@@ -1850,10 +1945,11 @@ def resolve_for_thread(conn: sqlite3.Connection, thread_id: int, *, actor: str =
     out: list[dict] = []
     ts = now_utc()
     res_obj = {"reason": str(reason or "thread resolved").strip()[:500]}
+    held = waited_on(conn)
     with conn:
         for r in rows:
             p = _parse_json_obj(r["payload_json"])
-            if p.get("thread_id") == int(thread_id):
+            if p.get("thread_id") == int(thread_id) and linked_post_id(r) not in held:
                 conn.execute(
                     """UPDATE attention_items
                        SET status = 'answered', resolution_json = ?, resolved_by = ?,

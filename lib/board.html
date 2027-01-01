@@ -2578,7 +2578,9 @@ button.act-row:hover { background: var(--hover); }
 }
 .simq-col-elapsed.running { color: var(--ok); font-weight: 500; }
 .simq-col-elapsed.waiting { color: var(--warn); font-weight: 500; }
-.simq-col-elapsed.needs-ben { color: var(--acc); font-weight: 600; }
+.needs-ben { color: var(--acc); font-weight: 500; text-decoration: none; }
+.order-status-col.needs-ben { padding-block: 12px; margin-block: -12px; }
+.worker-meta .needs-ben { display: inline-flex; align-items: center; min-height: 44px; margin-block: -12px; }
 .simq-col-elapsed.blocked { color: var(--bad); font-weight: 500; }
 .order-num { color: var(--dim); font-variant-numeric: tabular-nums; }
 .order-link { white-space: nowrap; }
@@ -2960,7 +2962,15 @@ button.act-row:hover { background: var(--hover); }
   .order-row[data-status="open"] .order-status-col { display: none; }
   .order-summary-row .order-status-col { grid-area: 2 / 1; align-self: end; padding-left: 15px; text-align: left; pointer-events: none; }
   .order-row:not([data-status="open"]) .order-summary-lead { grid-area: 1 / 1 / 3 / 2; }
-  .order-summary-row .order-reorder { grid-area: 1 / 2; }
+  .order-summary-row .order-reorder, .order-summary-row .simq-col-eta { grid-area: 1 / 2; }
+  /* Two things to tap in one row: the title above, its question below, 44px each, the words close together. */
+  #active-tasks .order-summary-row:has(> .needs-ben) { padding-block: 0; }
+  #active-tasks .order-summary-row:has(> .needs-ben) .order-summary-lead { grid-area: 1 / 1; padding-top: 20px; align-items: flex-start; }
+  #active-tasks .order-row .order-summary-row:has(> .needs-ben) .order-summary-main { margin-block: -20px 0; padding-block: 20px 4px; }
+  #active-tasks .order-summary-row:has(> .needs-ben) .simq-col-eta { margin-block: 0; }
+  #active-tasks .order-summary-row:has(> .needs-ben) .order-reorder { margin-block: 8px 0; align-self: start; }
+  #active-tasks .order-summary-row:has(> .needs-ben) .simq-col-eta { padding-top: 20px; }
+  .order-row .order-summary-row .needs-ben { display: block; align-self: start; pointer-events: auto; margin: 0; padding-block: 2px 22px; }
   #active-tasks .order-reorder,
   .order-reorder { gap: 16px; margin-block: -12px; }
   .order-move-btn {
@@ -5331,7 +5341,7 @@ function roomMessages(posts, room, person, latest = Infinity) {
 }
 
 // Plans and finished work he has not answered: the server says which, and what he answers leaves at once.
-const waits = (p) => (DATA.waiting || []).includes(p.id)
+const waits = (p) => findOpenAttentionForPost(p.id)
   && !(DATA.posts || []).some((b) => b.parent_id === p.id && (b.author || '').toLowerCase() === ME_LOWER);
 // Drawing all of a room's thousand messages again for each new one took a Mac two seconds, and a phone longer.
 const SHOWN = 60;
@@ -6299,7 +6309,8 @@ function simqLine(jobs) {
   return `simq ${counts}: ${jobs.map((j) => j.label || j.project || `#${j.id}`).join(', ')}`;
 }
 
-const orderNeedsBen = (o) => /(^|,)ben\b/.test(o.after_ids || '');
+// The server names the open question an order waits for, and the words that say so open it.
+const needsReplyLink = (o, cls) => `<a href="#${Number(o.question)}" data-go="${Number(o.question)}" class="${cls} needs-ben">needs reply</a>`;
 
 function simqJobEtaMs(j, nowMs = Date.now()) {
   if (!j) return { ms: NaN, estimated: false, overdue: false };
@@ -7118,8 +7129,8 @@ function renderWorkers() {
       const noteDetailCls = effStatus === 'blocked' ? 'blocked' : (oWaiting ? 'waiting' : '');
       // What it waits for, then its note where the reason does not already say it.
       const detailReasons = [oWaitReason || o.waits_for || '', o.note || ''].filter((t, i, all) => t && !(i && all[0].includes(t)));
-      const needsBen = orderNeedsBen(o);
-      const oAge = needsBen ? 'needs you' : oWaiting ? 'waiting' : (isStarted && oRef ? fmtElapsed(oRef, nowMs) : (['blocked', 'delivered', 'cancelled'].includes(effStatus) ? effStatus : 'queued'));
+      const needsBen = o.question > 0;
+      const oAge = needsBen ? 'needs reply' : oWaiting ? 'waiting' : (isStarted && oRef ? fmtElapsed(oRef, nowMs) : (['blocked', 'delivered', 'cancelled'].includes(effStatus) ? effStatus : 'queued'));
       const oAgeCls = needsBen ? 'needs-ben' : oWaiting ? 'waiting' : (isStarted && !oParked ? 'running' : (effStatus === 'blocked' ? 'blocked' : ''));
       const oSinceAttr = isStarted && !oParked && !oWaiting && oRef ? ` data-elapsed-since="${esc(oRef)}"` : '';
       let oEtaCell = '—';
@@ -7189,10 +7200,12 @@ function renderWorkers() {
         : `<div class="order-detail" id="order-detail-${esc(o.id)}" hidden></div>`;
       const qIdx = QUEUED_ORDER_STATUSES.has(o.status) ? queuedOrderIds.indexOf(o.id) : -1;
       const reorderable = canReorderQueue && qIdx >= 0;
-      const summaryHtml = reorderable
+      const etaCellHtml = `<span class="simq-col-eta"${oEtaAttr} title="${esc(oEtaTip)}">${esc(oEtaCell)}</span>`;
+      // A link cannot stand inside a button, so a row that links to its question is no button as a whole.
+      const summaryHtml = reorderable || needsBen
         ? `<div class="order-summary-row">
             <span class="order-summary-lead">
-              <span class="simq-grip" data-drag-handle="order" title="Drag to reorder queue" aria-hidden="true">${statusGem(dotCls)}</span>
+              ${reorderable ? `<span class="simq-grip" data-drag-handle="order" title="Drag to reorder queue" aria-hidden="true">${statusGem(dotCls)}</span>` : statusGem(dotCls)}
               <button type="button" class="order-summary-main" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
                 <span class="simq-col-job">
                   <span class="simq-summary-title">${esc(oTitleShort)}${oPrioBadge}</span>
@@ -7200,11 +7213,11 @@ function renderWorkers() {
                 </span>
               </button>
             </span>
-            <span class="simq-col-elapsed order-status-col ${oAgeCls}">${esc(oAge)}</span>
-            <span class="order-reorder">
+            ${needsBen ? needsReplyLink(o, 'simq-col-elapsed order-status-col') : `<span class="simq-col-elapsed order-status-col ${oAgeCls}">${esc(oAge)}</span>`}
+            ${reorderable ? `<span class="order-reorder">
               <button type="button" class="order-move-btn" data-order-move="${esc(o.id)}" data-dir="up" title="Move up in queue" aria-label="Move order #${esc(o.id)} up"${qIdx === 0 ? ' disabled' : ''}>${upArrowSvg}</button>
               <button type="button" class="order-move-btn" data-order-move="${esc(o.id)}" data-dir="down" title="Move down in queue" aria-label="Move order #${esc(o.id)} down"${qIdx === queuedOrderIds.length - 1 ? ' disabled' : ''}>${downArrowSvg}</button>
-            </span>
+            </span>` : etaCellHtml}
           </div>`
         : `<button type="button" class="order-summary" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
             <span class="simq-col-job">
@@ -7213,7 +7226,7 @@ function renderWorkers() {
               ${oMigBadge}
             </span>
             <span class="simq-col-elapsed ${oAgeCls}"${oSinceAttr}>${esc(oAge)}</span>
-            <span class="simq-col-eta"${oEtaAttr} title="${esc(oEtaTip)}">${esc(oEtaCell)}</span>
+            ${etaCellHtml}
           </button>`;
       return `<li class="act-item"><div class="act-row order-row${isExpanded ? ' is-expanded' : ''}" data-order="${esc(o.id)}" data-status="${esc(o.status)}" data-effective-status="${esc(effStatus)}" data-priority="${esc(oPrio)}" data-host="${esc(o.host || '')}"${reorderable ? ' data-queue-reorderable="1" draggable="true"' : ''}>
         ${summaryHtml}
@@ -7555,10 +7568,10 @@ function renderWorkerMeta(nowMs = Date.now()) {
       ? `<span class="worker-meta-eta" data-eta-ms="${timing.wEta.ms}" data-eta-est="${timing.wEta.estimated ? '1' : '0'}" data-eta-prefix="ETA " title="${esc(timing.wEtaTip)}">ETA ${esc(timing.wEtaCell)}</span>`
       : '');
   const metaDotCls = timing.isParked ? 'parked' : (timing.isWaiting ? 'waiting' : 'working');
-  const waitMetaPart = timing.isWaiting
+  const waitMetaPart = ord?.question > 0 ? needsReplyLink(ord, 'act-status') : timing.isWaiting
     ? `<span class="act-status waiting" title="${esc(w?.waiting_reason || 'Waiting')}">${esc(w?.waiting_reason ? `waiting · ${w.waiting_reason}` : 'waiting')}</span>`
     : '';
-  const statusFact = timing.isWaiting
+  const statusFact = timing.isWaiting || ord?.question > 0
     ? waitMetaPart
     : (timing.startIso ? `<span class="worker-meta-elapsed${timing.isParked ? '' : ' running'}"${elSinceAttr} title="${timing.isParked ? esc(w?.parked_reason || 'Parked') : 'Elapsed'}">${esc(timing.age)}</span>` : '');
   const simqTxt = simqLine(w ? partitionActiveWork(workers).ownedByWorker.get(w)?.simq || [] : []);
@@ -9034,6 +9047,12 @@ document.addEventListener('click', async (e) => {
     openActive({ order: orderLink.dataset.orderLink });
     return;
   }
+  const asks = e.target.closest('#active-view [data-go], #worker-meta [data-go]');
+  if (asks) {
+    e.preventDefault();
+    goTo(Number(asks.dataset.go));
+    return;
+  }
   const orderToggle = e.target.closest('[data-order-toggle]');
   if (orderToggle) {
     const id = String(orderToggle.dataset.orderToggle || '');
@@ -9790,6 +9809,8 @@ function goTo(id) {
   state.job = null;
   state.room = post.channel;
   state.person = '';
+  state.roomQuery = '';
+  syncRoomSearch();
   syncHash(post.channel);
   endSearch();
   shown = Math.max(shown, posts.filter((p) => p.channel === post.channel && p.id >= id).length + 10);
