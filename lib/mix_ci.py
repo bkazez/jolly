@@ -7362,6 +7362,9 @@ def build_ci_state(
         primary_run = runs_by_uid.get(primary_uid) if primary_uid else None
         p["audio_run_uid"] = primary_uid
         p["audio_url"] = f"/api/ci/audio/{primary_uid}" if primary_uid else ""
+        # Ben hears, reviews and approves only a project's newest run, once it has passed.
+        newest_passed = p.get("last_status") == "pass" and bool(uid)
+        p["audio_playable"] = newest_passed and primary_uid == uid
         p["audio_cno_build"] = str((primary_run or {}).get("cno_build") or "")
         p["audio_finished_at"] = str((primary_run or {}).get("finished_at") or "")
         p["audio_stage"] = str((primary_run or {}).get("stage") or p.get("stage") or "")
@@ -7432,6 +7435,7 @@ def build_ci_state(
                 "approved": bool(approved_at),
                 "is_primary": is_primary,
                 "has_audio": bool(audio_u),
+                "playable": newest_passed and s_uid == uid and s.get("status") == "pass" and bool(audio_u),
                 "audio_url": audio_u,
                 "has_lead_stem": has_lead,
                 "stem_lead_url": lead_u,
@@ -7463,6 +7467,7 @@ def build_ci_state(
                 "approved": bool(p.get("approved_at")),
                 "is_primary": True,
                 "has_audio": bool(p["audio_url"]),
+                "playable": p["audio_playable"],
                 "audio_url": p["audio_url"],
                 "has_lead_stem": False,
                 "stem_lead_url": "",
@@ -7481,7 +7486,7 @@ def build_ci_state(
         else:
             sents = proj.get("sentinels") or []
             needs_approval = any(
-                s.get("has_audio") and not s.get("approved") and s.get("status") not in ("running", "fail")
+                s.get("playable") and not s.get("approved")
                 for s in sents
             ) or (proj.get("last_status") == "pass" and not proj.get("approved_at") and not any(s.get("approved") for s in sents))
             if needs_approval:

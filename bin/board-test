@@ -10066,9 +10066,14 @@ sys.exit(0)
         # Headless Chrome verification (desktop 1440x900 + mobile 390x844) if pageeval is installed
         pageeval_bin = Path.home() / "Projects/visual-test-tools/bin/pageeval"
         if pageeval_bin.is_file():
+            # A mix can be heard only from the project's newest run, once it has passed (#400)
+            with sqlite3.connect(s_env_a["BOARD_DB"]) as _c_run:
+                _c_run.execute("UPDATE ci_projects SET last_status='pass', last_run_uid='ci-laurens-cd-a-newest' WHERE slug='laurens-cd'")
+                _c_run.execute("UPDATE ci_mix_sentinels SET run_uid='ci-laurens-cd-a-newest', status='pass' WHERE project_slug='laurens-cd'")
             for vp_name, vp_size, is_mob in (("desktop", "1440x900", False), ("mobile", "390x844", True)):
                 js_probe = """(async () => {
                   await new Promise(r => setTimeout(r, 350));
+                  ciUi.expanded.add('laurens-cd'); renderCi(); // a phone shows a project's mixes once it is opened
                   const rows = [...document.querySelectorAll('.ci-sentinel-row[data-ci-project-slug="laurens-cd"]')];
                   const keys = rows.map(r => r.dataset.ciMixKey);
                   const voc = rows.find(r => r.dataset.ciMixKey === 'voc');
@@ -10088,11 +10093,11 @@ sys.exit(0)
                 if isinstance(probe, str):
                     probe = json.loads(probe)
                 check(
-                    f"board.html/#ci renders all 4 laurens-cd sentinels inline + native Listen/pending slot on {vp_name} ({vp_size})",
+                    f"board.html/#ci renders all 4 laurens-cd sentinels inline, each with its Listen button, on {vp_name} ({vp_size})",
                     probe.get("count") == 4
                     and probe.get("keys") == ["voc", "solo-org", "horn", "vln"]
-                    and bool(probe.get("vocPlayer"))
-                    and bool(probe.get("orgPlayer"))
+                    and probe.get("vocPlayer") == "listen"
+                    and probe.get("orgPlayer") == "listen"
                     and all(b == "0px" for b in (probe.get("leftBorders") or []))
                     and probe.get("overflow") is False
                     and (not is_mob or (probe.get("minTouch") or 0) >= 44),
@@ -12069,8 +12074,8 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
         slot.className = "ci-sentinels";
         host.appendChild(slot);
         const proj = {{ slug: "t317", status: "active", sentinels: [
-          {{ mix_key: "a", mix_label: "Mix A", status: "pass", has_audio: true, audio_url: "/api/ci/audio/x-a" }},
-          {{ mix_key: "b", mix_label: "Mix B", status: "pass", has_audio: true, audio_url: "/api/ci/audio/x-b" }} ] }};
+          {{ mix_key: "a", mix_label: "Mix A", status: "pass", has_audio: true, playable: true, audio_url: "/api/ci/audio/x-a" }},
+          {{ mix_key: "b", mix_label: "Mix B", status: "pass", has_audio: true, playable: true, audio_url: "/api/ci/audio/x-b" }} ] }};
         renderCiSentinelsSlot(slot, proj);
         const rows = () => [...slot.querySelectorAll(".ci-sentinel-row")];
         const snap = () => rows().map((r) => {{

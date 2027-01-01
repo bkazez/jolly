@@ -1,4 +1,5 @@
 const puppeteer = require('puppeteer');
+const { execFileSync } = require('child_process');
 let failed = 0;
 const check = (what, ok, detail) => {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${ok ? '' : ` (${JSON.stringify(detail)})`}`);
@@ -334,61 +335,20 @@ const check = (what, ok, detail) => {
         hasFix: !!fix && !fix.disabled,
         failText,
         listen: row.querySelector('.ci-sentinel-row [data-ci-listen]')?.textContent.trim() || '',
+        approve: row.querySelectorAll('[data-ci-approve-slug]').length,
+        line: row.querySelector('.ci-sentinel-pending')?.textContent.trim() || '',
         status: row.querySelector('.ci-sentinel-status')?.textContent.trim() || '',
         frames: document.querySelectorAll('iframe').length,
         localAudio: row.querySelectorAll('audio').length,
         syncingText: /continuo\.fm/i.test(row.querySelector('.ci-sentinels')?.innerText || ''),
       };
     });
-    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and its failed render is a plain Fail row with a Listen pill (no iframe, no "Syncing to continuo.fm", no audio loaded while closed) (#6036, #342)',
+    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and its failed render is a plain line with no Listen or Approve pill (no iframe, no "Syncing to continuo.fm", no audio loaded while closed) (#6036, #342)',
       brianBefore.advDisabled && brianBefore.hasFix
       && brianBefore.failText.includes('verify_coverage_low') && brianBefore.failText.includes('cno mix')
-      && brianBefore.listen === 'Listen' && brianBefore.status === 'Fail'
+      && brianBefore.listen === '' && brianBefore.approve === 0 && brianBefore.line === 'The newest run failed' && brianBefore.status === 'Fail'
       && brianBefore.frames === 0 && brianBefore.localAudio === 0 && !brianBefore.syncingText,
       brianBefore);
-
-    // Red project with audio: Listen offers Mix + Previous takes natively; a red project WITHOUT audio shows a plain "Pending" line, no iframe and no broken player
-    await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] [data-ci-listen]').click());
-    await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-piano"] .ci-sentinel-player audio');
-    const redOpen = await page.evaluate(() => {
-      const pl = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] .ci-sentinel-player');
-      return {
-        takes: [...pl.querySelectorAll('.mix-take')].map((b) => b.textContent.trim()),
-        srcs: [...pl.querySelectorAll('audio')].map((a) => a.getAttribute('src')),
-        iframes: document.querySelectorAll('iframe').length,
-      };
-    });
-    await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] [data-ci-listen]').click());
-    const redNoAudio = await page.evaluate(() => {
-      const proj = DATA.ci.projects.find((p) => p.slug === 'demo-piano');
-      const saved = JSON.parse(JSON.stringify(proj.sentinels));
-      try {
-        for (const s of proj.sentinels) { s.has_audio = false; s.audio_url = ''; s.baseline_audio_url = ''; s.stem_lead_url = ''; s.stem_residual_url = ''; }
-        renderCi();
-        const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"]');
-        const sRow = row.querySelector('.ci-sentinel-row');
-        const pl = sRow.querySelector('.ci-sentinel-player');
-        const r = sRow.getBoundingClientRect();
-        return {
-          pending: pl.querySelector('.ci-sentinel-pending')?.textContent.trim() || '',
-          playerHidden: pl.hidden,
-          audioEls: row.querySelectorAll('audio').length,
-          playBtns: row.querySelectorAll('.mix-play, [data-ci-listen]').length,
-          iframes: document.querySelectorAll('iframe').length,
-          overflow: sRow.scrollWidth > sRow.clientWidth + 1,
-          h: Math.round(r.height),
-          status: sRow.querySelector('.ci-sentinel-status')?.textContent.trim() || '',
-        };
-      } finally {
-        proj.sentinels = saved;
-        renderCi();
-      }
-    });
-    check('red project: with audio Listen offers native Mix + Previous takes over /api/ci; without audio only a plain Pending line (no iframe, no player, no Listen, no overflow) (#342)',
-      redOpen.takes.join(',') === 'Mix,Previous' && redOpen.srcs.length === 2 && redOpen.srcs.every((u) => u.startsWith('/api/ci/')) && redOpen.iframes === 0
-      && redNoAudio.pending === 'Pending' && !redNoAudio.playerHidden && redNoAudio.audioEls === 0 && redNoAudio.playBtns === 0
-      && redNoAudio.iframes === 0 && !redNoAudio.overflow && redNoAudio.status === 'Fail',
-      { redOpen, redNoAudio });
 
     await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] [data-ci-fix]')?.click());
     await page.waitForFunction(() => {
@@ -403,6 +363,47 @@ const check = (what, ok, detail) => {
     check('Dispatch fix opens bugfix Order, links Fix Order #N in drawer, and flips red project from Unowned to clickable owner pill',
       brianOwnedAfter.hasOwnerPill && !brianOwnedAfter.hasUnownedPill && !brianOwnedAfter.hasSweepBtn,
       brianOwnedAfter);
+
+    // 3b. Listen, Approve and Review are offered only for a project's newest run, and only once it has passed (#400)
+    const setRuns = (status, newest, mixRun) => execFileSync('python3', ['-c', `
+import os, sqlite3, sys
+c = sqlite3.connect(os.environ["BOARD_DB"], timeout=20)
+c.execute("UPDATE ci_projects SET last_status=?, last_run_uid=? WHERE slug='demo-guitar'", sys.argv[1:3])
+c.execute("UPDATE ci_mix_sentinels SET run_uid=? WHERE project_slug='demo-guitar'", sys.argv[3:4])
+c.commit()`, status, newest, mixRun]);
+    const guitar = () => page.evaluate(async () => {
+      DATA.continuo_review_url = 'https://review.test/';
+      await refreshCi();
+      const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]');
+      return {
+        shown: ['[data-ci-listen]', 'audio', '[data-ci-approve-slug]', '.ci-actions a'].filter((q) => row.querySelector(q)).join(' '),
+        line: row.querySelector('.ci-sentinel-pending')?.textContent.trim() || '',
+      };
+    });
+    const pass1 = 'ci-demo-guitar-a-pass1', newer = 'ci-demo-guitar-a-newer';
+    const cases = {};
+    for (const [name, ...runs] of [
+      ['failed', 'fail', newer, pass1], ['stopped', 'never', '', pass1], ['skipped', 'skipped', newer, pass1],
+      ['running', 'running', newer, pass1], ['older', 'pass', newer, pass1], ['newest', 'pass', pass1, pass1],
+    ]) { setRuns(...runs); cases[name] = await guitar(); }
+    const none = (c, line) => c.shown === '' && c.line === line;
+    check('a failed, stopped, skipped, running or older run offers no Listen, Approve or Review and says why; the newest passing run offers all three (#400)',
+      none(cases.failed, 'The newest run failed') && none(cases.stopped, 'Not run yet') && none(cases.skipped, 'The newest run was skipped')
+      && none(cases.running, 'Rendering…') && none(cases.older, 'Not in the newest run')
+      && cases.newest.shown === '[data-ci-listen] audio [data-ci-approve-slug] .ci-actions a' && cases.newest.line === '',
+      cases);
+
+    // A mix being listened to is not cut off by a newer run; it goes once it stops
+    const guitarAudio = (act) => page.evaluate((act) => { const a = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] audio'); a.loop = true; return a[act](); }, act);
+    await guitarAudio('play');
+    setRuns('fail', newer, pass1);
+    const whilePlaying = await guitar();
+    await guitarAudio('pause');
+    const afterStop = await guitar();
+    setRuns('pass', pass1, pass1);
+    await guitar();
+    check('a mix that is playing when a newer run fails plays on, and its player goes once it stops (#400)',
+      whilePlaying.shown === '[data-ci-listen] audio' && none(afterStop, 'The newest run failed'), { whilePlaying, afterStop });
 
     // 4. Mobile 390x844: closed rows are a name and one status; touch targets >= 44px, zero horizontal overflow (#376)
     await page.setViewport({ width: 390, height: 844, hasTouch: true, isMobile: true });

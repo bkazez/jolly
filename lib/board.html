@@ -8507,6 +8507,14 @@ function ciSentinelLabelParts(s, isMultiMix) {
   return { primary, secondary };
 }
 
+function ciNoPlayerText(p, s) {
+  if (p.last_status === 'running' || s.status === 'running') return 'Rendering…';
+  if (p.last_status === 'fail' || s.status === 'fail') return 'The newest run failed';
+  if (p.last_status === 'skipped') return 'The newest run was skipped';
+  if (p.last_status === 'pass') return s.run_uid && s.run_uid !== p.last_run_uid ? 'Not in the newest run' : 'No audio';
+  return 'Not run yet';
+}
+
 function renderCiSentinelsSlot(slot, p) {
   slot._ciProj = p;
   const sentinels = Array.isArray(p.sentinels) ? p.sentinels : [];
@@ -8530,19 +8538,21 @@ function renderCiSentinelsSlot(slot, p) {
       ? '<span class="ci-sentinel-status fail">Fail</span>'
       : (sStatus === 'running' ? '<span class="ci-sentinel-status running">Running</span>' : '');
     const approved = Boolean(s.approved);
-    const approveHtml = LIVE && s.has_audio
+    const approveHtml = LIVE && s.playable
       ? `<button type="button" class="ci-sentinel-approve${approved ? ' is-approved' : ''}" data-ci-approve-slug="${esc(p.slug)}" data-ci-approve-mix="${esc(s.mix_key)}" data-ci-approved="${approved ? '1' : '0'}" aria-pressed="${approved ? 'true' : 'false'}"${ciUi.busy ? ' disabled' : ''}>${approved ? '✓ Approved' : 'Approve'}</button>`
       : '';
 
     const tracks = [];
-    if (s.audio_url) {
+    if (s.playable) {
       tracks.push({ label: 'Mix', url: s.audio_url });
       if (s.stem_lead_url) tracks.push({ label: 'Solo', url: s.stem_lead_url });
       if (s.stem_residual_url) tracks.push({ label: 'Residual', url: s.stem_residual_url });
       if (s.baseline_audio_url && s.baseline_audio_url !== s.audio_url) tracks.push({ label: 'Previous', url: s.baseline_audio_url });
     }
     const audioSig = tracks.map((t) => `${t.label}=${t.url}`).join('|');
-    const hasPlayer = tracks.length > 0;
+    // A mix being listened to stays until it stops, even when a newer run takes its place.
+    const isPlaying = [...(existing.get(sKey)?.querySelectorAll('audio') || [])].some((a) => !a.paused);
+    const hasPlayer = tracks.length > 0 || isPlaying;
     const isOpen = ciUi.playerOpen.has(sKey);
     const listenHtml = hasPlayer
       ? `<button type="button" class="ci-sentinel-listen" data-ci-listen="${esc(sKey)}" aria-expanded="${isOpen ? 'true' : 'false'}" aria-label="${isOpen ? 'Hide' : 'Listen to'} ${esc(primary)}"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 0.5 L9 5 L2 9.5 Z"/></svg>${isOpen ? 'Hide' : 'Listen'}</button>`
@@ -8572,7 +8582,6 @@ function renderCiSentinelsSlot(slot, p) {
       if (playerEl.firstElementChild) { playerEl._html = null; playerEl.innerHTML = ''; }
     } else if (hasPlayer) {
       // Jolly's own Continuo-style player over Jolly's own audio endpoint (never a continuo.fm share/iframe).
-      const isPlaying = [...playerEl.querySelectorAll('audio')].some((a) => !a.paused);
       if (playerEl.dataset.ciAudioSig !== audioSig && !isPlaying) {
         const takesHtml = tracks.length > 1
           ? `<div class="mix-takes">${tracks.map((t, i) => `<button type="button" class="mix-take${i === 0 ? ' on' : ''}" data-take="${i}"><span>${esc(t.label)}</span></button>`).join('')}</div>`
@@ -8584,7 +8593,7 @@ function renderCiSentinelsSlot(slot, p) {
       }
     } else {
       delete playerEl.dataset.ciAudioSig;
-      setHtmlIfChanged(playerEl, `<span class="ci-sentinel-pending">${sStatus === 'running' ? 'Rendering…' : 'Pending'}</span>`);
+      setHtmlIfChanged(playerEl, `<span class="ci-sentinel-pending">${ciNoPlayerText(p, s)}</span>`);
     }
 
     nextEls.push(row);
@@ -8602,7 +8611,7 @@ function renderCiSentinelsSlot(slot, p) {
 function ciProjectNeedsApproval(p) {
   if (!p || p.status === 'pending-remote') return false;
   const sents = Array.isArray(p.sentinels) ? p.sentinels : [];
-  if (sents.some((s) => s && s.has_audio && !s.approved && s.status !== 'running' && s.status !== 'fail')) {
+  if (sents.some((s) => s && s.playable && !s.approved)) {
     return true;
   }
   return p.last_status === 'pass' && !p.approved_at && !sents.some((s) => s && s.approved);
@@ -8843,8 +8852,6 @@ function renderCi() {
       ].filter(Boolean).join('');
       setHtmlIfChanged(metaSlot, metaBits);
 
-      const audioUrl = p.audio_url || '';
-
       if (LIVE) {
         actionsSlot.hidden = false;
         const ownerBtnHtml = (!isPending && st === 'fail' && owner && owner.worker_short)
@@ -8853,7 +8860,7 @@ function renderCi() {
             ? `<button type="button" class="simq-btn" data-ci-owner="${esc(slug)}" data-ci-open-order="${esc(owner.order_id)}">Order #${esc(owner.order_id)} →</button>`
             : '');
         const reviewBase = String(DATA.continuo_review_url || '').trim();
-        const reviewCiBtn = (reviewBase && audioUrl)
+        const reviewCiBtn = (reviewBase && p.audio_playable)
           ? `<a class="simq-btn aud-btn is-main" href="${esc(`${reviewBase}?source=${encodeURIComponent(`mix-ci:${slug}`)}`)}" target="_blank" rel="noopener noreferrer">Review on Continuo</a>`
           : '';
         const actionsInner = `<button type="button" class="simq-btn" data-ci-run="${esc(slug)}" data-ci-stage="${esc(p.stage)}"${ciUi.busy || isPending || st === 'running' ? ' disabled' : ''}>Run stage ${esc(p.stage)}</button>`
