@@ -832,6 +832,11 @@ def test_workers(tmp):
             expected = f"2\n--\n{prompt}\n" if prompt else "0\n"
             check(f"interactive Codex worker preserves argv (prompt={bool(prompt)})",
                   info["tool"] == "codex" and args_file.read_text().split("\nWorker board etiquette:")[0] == expected)
+            if prompt:
+                told = args_file.read_text()
+                check("a worker is told to say what it changed, where and with what effect, in its own words (#413)",
+                      all(t in told for t in ("the mix goal, a project setting or the code", "the effect you measured", "your own concrete words"))
+                      and "short plain-English sentences" not in told, told[-900:])
         finally:
             run(codex_env, "worker", "kill", "cx", expect_ok=False)
             args_file.unlink(missing_ok=True)

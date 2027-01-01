@@ -2303,7 +2303,7 @@ def plan_remediation_spawns(
                     f"Room: {picked_order.get('room') or 'agent-ops'}\n"
                     f"Deliverable: {picked_order.get('deliverable') or picked_order.get('ben_words') or picked_order['title']}\n"
                     + (f"Verify command: `{picked_order['verify_cmd']}`\n" if picked_order.get("verify_cmd") else "")
-                    + "\nExecute Order #" + str(oid) + " end-to-end, verify cleanly, post your plain-English result, "
+                    + "\nExecute Order #" + str(oid) + " end-to-end, verify cleanly, post your result, "
                     f"and mark it done (`board order done {oid} --post <POST_ID>`).\n"
                     "Guardrail: NEVER kill or touch w-nessie-archive (Order #202)."
                 ),
