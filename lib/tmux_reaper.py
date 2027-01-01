@@ -15,6 +15,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import ben_writing
+
 DEFAULT_STALE_TTL_SEC = 12 * 3600       # 12h idle & unattached for board-* / rs-*
 DEFAULT_EXITED_GRACE_SEC = 300          # 5m grace for exited w-* sessions
 DEFAULT_FINISHED_TTL_SEC = 1800         # 30m after a w-* delivered its order or pushed: long enough for CI on main to turn red and wake it
@@ -273,7 +275,7 @@ def find_stale_tmux_sessions(
             finished_order_ts=finished_order_ts,
             pushed_since=pushed_since,
         )
-        if reason:
+        if reason and not ben_writing.reason(s["session"], db_path=db_path, info=s):
             last_ts = max(float(s.get("created") or 0), float(s.get("activity") or 0))
             stale.append({
                 "session": s["session"],
@@ -283,6 +285,17 @@ def find_stale_tmux_sessions(
             })
     stale.sort(key=lambda item: item["session"])
     return stale
+
+
+def end_session(session: str, db_path: Path | str | None = None) -> str:
+    """Kill one session found stale, unless Ben has begun to write to it since. Returns '' or why it still lives."""
+    if why := ben_writing.reason(session, db_path=db_path):
+        return why
+    try:
+        res = subprocess.run([_tmux_bin(), "kill-session", "-t", f"={session}"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    return "" if res.returncode == 0 else res.stderr.strip() or f"exit {res.returncode}"
 
 
 def reap_stale_tmux_sessions(
@@ -313,17 +326,11 @@ def reap_stale_tmux_sessions(
     killed: list[dict] = []
     failed: list[dict] = []
     if not dry_run:
-        tbin = _tmux_bin()
         for item in candidates:
-            sess = item["session"]
-            try:
-                res = subprocess.run([tbin, "kill-session", "-t", f"={sess}"], capture_output=True, text=True, timeout=10)
-                if res.returncode == 0:
-                    killed.append(item)
-                else:
-                    failed.append({**item, "error": res.stderr.strip() or f"exit {res.returncode}"})
-            except (OSError, subprocess.SubprocessError) as exc:
-                failed.append({**item, "error": str(exc)})
+            if error := end_session(item["session"], db_path):
+                failed.append({**item, "error": error})
+            else:
+                killed.append(item)
     return {
         "ok": not failed,
         "dry_run": bool(dry_run),

@@ -429,6 +429,9 @@ with tempfile.TemporaryDirectory(prefix="close-tab-test-") as tmp:
           and ct._is_session_idle(s_sr_wrap, p_sr_wrap)[0] is True,
           (ct._is_protected(s_sr_wrap, p_sr_wrap), ct._is_session_idle(s_sr_wrap, p_sr_wrap)))
 
+    unsent = {**s_sr_wrap, "screen_tail": s_sr_wrap["screen_tail"].replace("\n>\n", "\n> wait, one more thing\n")}
+    check("a tab whose agent has unsent text in its prompt is kept, whatever says that it is finished",
+          ct.classify_session(unsent, p_sr_wrap, pending_close_ids={"S-SR-WRAP"}) == ("keep", "unsent text in its prompt"))
     verdict_pc, reason_pc = ct.classify_session(s_sr_wrap, p_sr_wrap, pending_close_ids={"S-SR-WRAP"})
     verdict_pc_prot, _ = ct.classify_session(s_prot, [], pending_close_ids={"W3"})
     verdict_ot, _ = ct.classify_session(

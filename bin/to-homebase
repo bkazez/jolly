@@ -8,6 +8,7 @@ Usage:
   to-homebase --attach [NOTE...]   transfer and attach in this terminal (default when TTY)
   to-homebase --agy [ID] [NOTE...] transfer a specific (or latest for $PWD) agy session
   to-homebase --claude [ID]        transfer a specific (or latest for $PWD) claude session
+  to-homebase --ben-asked          go ahead although he has just written to the agent: he asked for this
   to-homebase --worker NAME        preserve board worker name `w-NAME` on homebase & clean up local pane
   to-homebase ls                   list live transferred sessions on homebase
   to-homebase attach [NAME]        attach to a homebase session (auto-reconnects on wifi drops)
@@ -41,6 +42,7 @@ if str(LIB_DIR) not in sys.path:
 
 import jolly_config  # noqa: E402
 jolly_config.load_local_env()
+import ben_writing  # noqa: E402
 import iterm_tab_title  # noqa: E402
 from rsync_bin import rsync_bin  # noqa: E402
 OPEN_TAB = Path(os.environ.get("JOLLY_OPEN_TAB", str(HOME / "bin" / "open-tab"))).expanduser()
@@ -168,24 +170,6 @@ def normalize_worker_name(raw):
     return f"w-{clean}"
 
 
-def current_tmux_session(env=None):
-    env = os.environ if env is None else env
-    if not env.get("TMUX"):
-        return None
-    cmd = ["tmux", "display-message", "-p"]
-    if env.get("TMUX_PANE"):
-        cmd.extend(["-t", env["TMUX_PANE"]])
-    cmd.append("#S")
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
-        if res.returncode == 0:
-            sess = res.stdout.strip()
-            return sess or None
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return None
-
-
 def detect_worker_session(explicit_worker=None, env=None):
     """Return canonical `w-<name>` if migrating a board worker, else None."""
     env = os.environ if env is None else env
@@ -194,7 +178,7 @@ def detect_worker_session(explicit_worker=None, env=None):
     bw = (env.get("BOARD_WORKER") or "").strip()
     if bw:
         return normalize_worker_name(bw)
-    sess = current_tmux_session(env)
+    sess = iterm_tab_title.tmux_session(env)
     if sess and sess.startswith("w-"):
         return normalize_worker_name(sess)
     return None
@@ -262,24 +246,13 @@ def kill_local_worker_session(worker_sess, env=None):
     if has.returncode != 0:
         return False
     board_bin = board_bin_path()
-    inside_self = current_tmux_session(env) == worker_sess
-    if inside_self:
-        delay = max(0.0, float(env.get("TO_HOMEBASE_KILL_DELAY", "2")))
-        code = (
-            "import subprocess, sys, time\n"
-            "time.sleep(float(sys.argv[1]))\n"
-            "subprocess.run(['tmux', 'kill-session', '-t', '=' + sys.argv[2]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-            "if sys.argv[3]:\n"
-            "    subprocess.run([sys.argv[3], 'sync', '--quiet'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        )
-        subprocess.Popen(
-            [sys.executable, "-c", code, str(delay), worker_sess, str(board_bin or "")],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        close_worker_tabs(worker_sess)
+    inside_self = iterm_tab_title.tmux_session(env) == worker_sess
+    unsent = ben_writing.unsent_text(worker_sess)
+    if inside_self or unsent:
+        delay = float(env.get("TO_HOMEBASE_KILL_DELAY", "2")) if inside_self else 0
+        ben_writing.close_later(worker_sess, delay, then=(str(board_bin), "sync", "--quiet") if board_bin else ())
+        if not unsent:
+            close_worker_tabs(worker_sess)
         return True
     killed = subprocess.run(["tmux", "kill-session", "-t", f"={worker_sess}"], capture_output=True, text=True).returncode == 0
     if killed:
@@ -733,28 +706,7 @@ def close_tab_bin():
 
 def schedule_local_tmux_pane_close(pane_id, delay=3.0):
     """Double-fork a PID-1-reparented closer for a local tmux pane after transfer succeeds."""
-    code = (
-        "import os, subprocess, sys, time\n"
-        "if os.fork() > 0:\n"
-        "    os._exit(0)\n"
-        "os.setsid()\n"
-        "if os.fork() > 0:\n"
-        "    os._exit(0)\n"
-        "devnull = os.open(os.devnull, os.O_RDWR)\n"
-        "for fd in (0, 1, 2):\n"
-        "    os.dup2(devnull, fd)\n"
-        "if devnull > 2:\n"
-        "    os.close(devnull)\n"
-        "time.sleep(float(sys.argv[2]))\n"
-        "subprocess.run(['tmux', 'kill-pane', '-t', sys.argv[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-    )
-    subprocess.run(
-        [sys.executable, "-c", code, pane_id, str(max(0.0, float(delay)))],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+    ben_writing.close_later(pane_id, delay)
 
 
 def close_current_tab(delay=3.0, env=None):
@@ -827,8 +779,12 @@ def cmd_attach(query=None, no_close=False):
             return 130
 
 
-def cmd_stop(name):
+def cmd_stop(name, ben_asked=False):
     target = resolve_session_name(name)
+    if not ben_asked:
+        writing = ssh(f"~/bin/board worker writing {shlex.quote(target)}")
+        if writing.returncode == 1:
+            sys.exit(f"to-homebase: {target} stays: {writing.stdout.strip()}. --ben-asked stops it all the same, when he has asked for that")
     res = ssh(f"tmux kill-session -t {tmux_target(target)}")
     if res.returncode != 0:
         sys.exit(f"to-homebase: failed to stop {target}: {res.stderr.strip()}")
@@ -869,11 +825,12 @@ def parse_args(argv):
         pos = [x for x in rest if x not in ("--no-close", "--keep-tab")]
         return ("attach", {"name": pos[0] if pos else None, "no_close": no_close})
     if argv[:1] == ["stop"]:
-        if len(argv) < 2:
-            sys.exit("Usage: to-homebase stop NAME")
-        return ("stop", {"name": argv[1]})
+        names = [a for a in argv[1:] if a != "--ben-asked"]
+        if len(names) != 1:
+            sys.exit("Usage: to-homebase stop NAME [--ben-asked]")
+        return ("stop", {"name": names[0], "ben_asked": "--ben-asked" in argv})
 
-    opts = {"kind": None, "id": None, "mode": None, "note": [], "no_close": False, "worker": None}
+    opts = {"kind": None, "id": None, "mode": None, "note": [], "no_close": False, "worker": None, "ben_asked": False}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -882,6 +839,9 @@ def parse_args(argv):
             i += 1
         elif a in ("--no-close", "--keep-tab"):
             opts["no_close"] = True
+            i += 1
+        elif a == "--ben-asked":
+            opts["ben_asked"] = True
             i += 1
         elif a == "--worker":
             if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
@@ -912,7 +872,7 @@ def main(argv=None):
     if cmd == "attach":
         return cmd_attach(opts["name"], no_close=opts.get("no_close", False))
     if cmd == "stop":
-        return cmd_stop(opts["name"])
+        return cmd_stop(opts["name"], ben_asked=opts["ben_asked"])
 
     if on_homebase():
         sys.exit("to-homebase: already on homebase.")
@@ -924,6 +884,10 @@ def main(argv=None):
         sys.exit("to-homebase: no local agy or claude session found for this directory.")
 
     worker_sess = detect_worker_session(opts.get("worker"))
+    ends = worker_sess or ("" if opts["no_close"] else iterm_tab_title.tmux_session())
+    if ends and (why := ben_writing.reason(ends, sent=not opts["ben_asked"])):
+        sys.exit(f"to-homebase: {ends} stays: {why}. Read and answer his message, then run this again; "
+                 "`board worker writing --wait` returns when he is done.")
     if kind == "agy":
         session_name, url = transfer_agy(sid, path, cwd, opts["note"], worker=worker_sess)
     else:

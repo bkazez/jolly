@@ -41,6 +41,7 @@ if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
 import agy_tokens  # noqa: E402
+import ben_writing  # noqa: E402
 import iterm_tab_title  # noqa: E402
 import trust  # noqa: E402
 import watchdog  # noqa: E402
@@ -691,18 +692,8 @@ def _current_worker_session(env: dict[str, str] | None = None) -> str:
     bw = (env.get("BOARD_WORKER") or "").strip()
     if bw:
         return bw if bw.startswith("w-") else f"w-{bw}"
-    if env.get("TMUX") and env.get("TMUX_PANE"):
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            res = subprocess.run(
-                ["tmux", "display-message", "-p", "-t", env["TMUX_PANE"], "#S"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
-            sess = (res.stdout or "").strip()
-            if sess.startswith("w-"):
-                return sess
-    return ""
+    sess = iterm_tab_title.tmux_session(env)
+    return sess if sess.startswith("w-") else ""
 
 
 def _read_marker_file(path: Path) -> str:
@@ -875,28 +866,7 @@ def clear_migration_state(
 
 def schedule_tmux_pane_close(pane_id: str, delay: float = 3.0) -> None:
     """Double-fork a PID-1-reparented closer for `pane_id` so tool runners cannot kill the timer."""
-    code = (
-        "import os, subprocess, sys, time\n"
-        "if os.fork() > 0:\n"
-        "    os._exit(0)\n"
-        "os.setsid()\n"
-        "if os.fork() > 0:\n"
-        "    os._exit(0)\n"
-        "devnull = os.open(os.devnull, os.O_RDWR)\n"
-        "for fd in (0, 1, 2):\n"
-        "    os.dup2(devnull, fd)\n"
-        "if devnull > 2:\n"
-        "    os.close(devnull)\n"
-        "time.sleep(float(sys.argv[2]))\n"
-        "subprocess.run(['tmux', 'kill-pane', '-t', sys.argv[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-    )
-    subprocess.run(
-        [sys.executable, "-c", code, pane_id, str(max(0.0, float(delay)))],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+    ben_writing.close_later(pane_id, delay)
 
 
 def close_old_tab(session_id: str, reason: str) -> None:
@@ -927,6 +897,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-close", action="store_true", help="Keep the current tab open after starting the new one")
     ap.add_argument("--local", action="store_true", help="Keep resumed session on this machine even if marked for migration or on battery")
     ap.add_argument("--force", action="store_true", help="Proceed even if subagents or sibling tasks are running")
+    ap.add_argument("--ben-asked", action="store_true", help="He asked for this handoff: a message he has already sent does not stop it")
     ap.add_argument("--dry-run", action="store_true", help="Print the resume plan without opening or closing tabs")
     args = ap.parse_args(argv)
 
@@ -945,6 +916,13 @@ def main(argv: list[str] | None = None) -> int:
     tool = detect_tool(args.tool)
     cwd = os.path.abspath(os.path.expanduser(args.cwd or os.getcwd()))
     expect = args.expect.strip() or derive_expect(prompt)
+
+    own_session = iterm_tab_title.tmux_session()
+    if own_session and not args.no_close and not args.dry_run:
+        if why := ben_writing.reason(own_session, sent=not args.ben_asked):
+            print(f"self-resume: {own_session} stays: {why}. Read and answer his message, then run this again; "
+                  "`board worker writing --wait` returns when he is done.", file=sys.stderr)
+            return 2
 
     ps_table = _read_ps_table()
     if not args.force and not args.no_close:
@@ -1012,7 +990,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             to_hb = Path(os.environ.get("SELF_RESUME_TO_HOMEBASE") or (BIN_DIR / "to-homebase"))
-            hb_cmd = [str(to_hb), "--detach", "--no-close"]
+            hb_cmd = [str(to_hb), "--detach", "--no-close", *(["--ben-asked"] if args.ben_asked else [])]
             if tool == "agy":
                 hb_cmd.append("--agy")
                 cid = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()

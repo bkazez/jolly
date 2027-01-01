@@ -41,6 +41,7 @@ LIB_DIR = BIN_DIR.parent / "lib"
 if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
+import ben_writing  # noqa: E402
 import iterm_tab_title  # noqa: E402
 
 DEFAULT_SELF_DELAY = 3.0
@@ -611,6 +612,18 @@ def _live_remote_tmux(env: dict[str, str] | None = None) -> set[str] | None:
     return {ln.strip() for ln in res.stdout.splitlines() if ln.strip()}
 
 
+def _unsent(sess: dict, procs: list[dict]) -> str:
+    """Why a tab must stay although it could close: an agent's prompt in it holds text nobody has sent yet, or ''."""
+    if any(_is_agent_process(str(p.get("cmd") or "")) for p in procs) and ben_writing.typed_text(str(sess.get("screen_tail") or "")):
+        return "unsent text in its prompt"
+    return ""
+
+
+def _unsent_in_tab(sid: str, env: dict[str, str]) -> str:
+    sess = next((s for s in list_iterm_sessions(env) if norm_session_id(s.get("session_id")) == sid), None)
+    return _unsent(sess, read_tty_processes(str(sess.get("tty") or ""))) if sess else ""
+
+
 def classify_session(
     sess: dict,
     procs: list[dict],
@@ -635,6 +648,9 @@ def classify_session(
     prot = _is_protected(sess, procs, extra_protected=extra_protected)
     if prot:
         return "keep", f"protected ({prot})"
+
+    if why := _unsent(sess, procs):
+        return "keep", why
 
     if sid and pending_close_ids and sid in pending_close_ids:
         return "retired", "pending handoff close marker"
@@ -1425,6 +1441,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(match.get("name") or cur_sid)
             return 0
+        if args.exec_after <= 0 and (why := _unsent(match, read_tty_processes(str(match.get("tty") or "")))):
+            sys.stderr.write(f"close-tab: this tab stays open: {why}\n")
+            return 1
         delay = DEFAULT_SELF_DELAY if args.delay is None else max(0.0, args.delay)
         if delay > 0:
             schedule_delayed_close([match], delay, env)
@@ -1468,6 +1487,9 @@ def main(argv: list[str] | None = None) -> int:
         targets = [{"session_id": sid, "name": "", "title": "", "tty": "", "reason": f"matched --session {sid}"} for sid in want_ids]
         self_targets = [t for t in targets if t["session_id"] == cur_sid]
         other_targets = [t for t in targets if t["session_id"] != cur_sid]
+        if self_targets and args.exec_after <= 0 and (why := _unsent_in_tab(cur_sid, env)):
+            sys.stderr.write(f"close-tab: this tab stays open: {why}\n")
+            return 1
         closed_ids: list[str] = []
         failed_ids: list[str] = []
         scheduled_ids: list[str] = []
@@ -1604,6 +1626,8 @@ def main(argv: list[str] | None = None) -> int:
                     reason = mreason
                 elif mreason:
                     skipped_reason = mreason
+        if reason and not (sid in want_sids or tty_n in want_ttys) and (why := _unsent(s, sprocs)):
+            reason, skipped_reason = "", why
         if reason and args.idle_only:
             idle, idle_reason = _is_session_idle(s, sprocs)
             if not idle:

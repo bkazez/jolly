@@ -38,7 +38,7 @@ class ToHomebaseTests(unittest.TestCase):
         self.assertEqual(mod.parse_args(["ls"]), ("ls", {}))
         self.assertEqual(mod.parse_args(["attach", "hb-tournee"]), ("attach", {"name": "hb-tournee", "no_close": False}))
         self.assertEqual(mod.parse_args(["attach", "--no-close", "hb-tournee"]), ("attach", {"name": "hb-tournee", "no_close": True}))
-        self.assertEqual(mod.parse_args(["stop", "hb-tournee"]), ("stop", {"name": "hb-tournee"}))
+        self.assertEqual(mod.parse_args(["stop", "hb-tournee"]), ("stop", {"name": "hb-tournee", "ben_asked": False}))
         cmd, opts = mod.parse_args(["--open", "finish", "Rimini", "search"])
         self.assertEqual(cmd, "transfer")
         self.assertEqual(opts["mode"], "open")
@@ -346,6 +346,40 @@ class ToHomebaseTests(unittest.TestCase):
                 self.assertEqual([mod.json.loads(l) for l in log.read_text().splitlines()],
                                  [["--worker", "hb-demo-deadbe", "--delay", "0"]])
 
+    def test_an_agent_ben_is_writing_to_is_not_moved_or_stopped(self):
+        mod = load()
+        why = "Ben has an unsent message for it on the board"
+        asked = []
+
+        def reason(session, *, sent=True, **kw):
+            asked.append((session, sent))
+            return why if sent else ""
+
+        with mock.patch.object(mod, "on_homebase", return_value=False), mock.patch.object(mod, "require_homebase"), \
+             mock.patch.object(mod, "detect_session", return_value=("agy", "abc123", "/x")), \
+             mock.patch.object(mod.ben_writing, "reason", side_effect=reason), \
+             mock.patch.object(mod, "transfer_agy", return_value=("w-demo", None)) as moved:
+            with self.assertRaises(SystemExit) as no:
+                mod.main(["--detach", "--no-close", "--worker", "demo"])
+            self.assertIn(why, str(no.exception))
+            moved.assert_not_called()
+            self.assertEqual(mod.main(["--detach", "--no-close", "--ben-asked", "--worker", "demo"]), 0)
+            moved.assert_called_once()
+        self.assertEqual(asked, [("w-demo", True), ("w-demo", False)])
+
+        calls = []
+
+        def ssh(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(returncode=1 if "writing" in cmd else 0, stdout=why, stderr="")
+        with mock.patch.object(mod, "resolve_session_name", side_effect=lambda n: n), mock.patch.object(mod, "ssh", side_effect=ssh), \
+             mock.patch.object(mod, "close_worker_tabs"):
+            with self.assertRaises(SystemExit):
+                mod.cmd_stop("w-demo")
+            self.assertFalse(any("kill-session" in c for c in calls), calls)
+            self.assertEqual(mod.cmd_stop("w-demo", ben_asked=True), 0)
+            self.assertTrue(any("kill-session" in c for c in calls), calls)
+
     def test_worker_flag_detection_and_list_sessions_includes_workers(self):
         mod = load()
         cmd, opts = mod.parse_args(["--detach", "--worker", "demo-album-4mixes", "keep", "mixing"])
@@ -358,9 +392,9 @@ class ToHomebaseTests(unittest.TestCase):
         # Auto-detection: explicit > BOARD_WORKER > TMUX w-* > None for non-worker tmux
         self.assertEqual(mod.detect_worker_session("demo", env={}), "w-demo")
         self.assertEqual(mod.detect_worker_session(None, env={"BOARD_WORKER": "w-env-wrk"}), "w-env-wrk")
-        with mock.patch.object(mod, "current_tmux_session", return_value="w-tmux-wrk"):
+        with mock.patch.object(mod.iterm_tab_title, "tmux_session", return_value="w-tmux-wrk"):
             self.assertEqual(mod.detect_worker_session(None, env={}), "w-tmux-wrk")
-        with mock.patch.object(mod, "current_tmux_session", return_value="regular-shell"):
+        with mock.patch.object(mod.iterm_tab_title, "tmux_session", return_value="regular-shell"):
             self.assertIsNone(mod.detect_worker_session(None, env={}))
 
         # list_sessions includes migrated w-* workers

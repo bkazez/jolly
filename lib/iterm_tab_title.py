@@ -131,6 +131,18 @@ def in_tmux(env=None):
     return bool((env.get("TMUX") or "").strip() and (env.get("TMUX_PANE") or "").strip())
 
 
+def tmux_session(env=None):
+    """Name of the tmux session this process runs in, or ''."""
+    env = env if env is not None else os.environ
+    if not in_tmux(env):
+        return ""
+    try:
+        res = subprocess.run(["tmux", "display-message", "-p", "-t", env["TMUX_PANE"], "#S"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
 def norm_tty(raw):
     s = (raw or "").strip()
     if not s or s in ("?", "??", "-"):

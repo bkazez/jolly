@@ -157,6 +157,14 @@ WHEN old.status = 'running' AND old.worker != '' AND (new.status != 'running' OR
     INSERT OR REPLACE INTO worker_last_ran(worker, at) VALUES (old.worker, CAST(strftime('%s', 'now') AS REAL));
 END;
 
+-- Ben is writing to an agent: one row for each open page whose field holds a draft, and one with an empty page for his last sent message.
+CREATE TABLE IF NOT EXISTS ben_writing (
+    worker    TEXT NOT NULL,
+    page      TEXT NOT NULL,
+    at        REAL NOT NULL,
+    PRIMARY KEY (worker, page)
+);
+
 CREATE TABLE IF NOT EXISTS active_metrics (
     ts            INTEGER PRIMARY KEY,
     running       INTEGER NOT NULL,
@@ -340,7 +348,7 @@ def connect(
     readonly: bool = False,
 ) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "missing_workers", "worker_last_ran", "active_metrics", "host_state", "remote_actions", "external_replies", "mix_feedback_routes", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "missing_workers", "worker_last_ran", "ben_writing", "active_metrics", "host_state", "remote_actions", "external_replies", "mix_feedback_routes", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"}
     if readonly:
         if not path.exists():
             connect(path, local_host=local_host, has_mention=has_mention).close()

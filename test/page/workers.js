@@ -1044,6 +1044,25 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       page.click('#compose-bar [type=submit]'),
     ]);
     await page.waitForFunction(() => document.getElementById('worker-tail').textContent.includes('ECHO:hello loose worker'), { timeout: 5000 });
+
+    // A draft to an agent is told to the board (never its words), and taken back when it is sent, cleared or left behind.
+    const drafts = [];
+    page.on('request', (r) => { if (r.url().endsWith('/draft')) drafts.push([r.url().split('/').at(-2), JSON.parse(r.postData())]); });
+    const told = async (n) => {
+      await page.waitForFunction(() => draftCalls.then(() => true));
+      assert(drafts.length === n, `expected ${n} draft calls: ${JSON.stringify(drafts)}`);
+      return drafts.at(-1);
+    };
+    await page.type('#msg-input', 'a secret');
+    const [who, first] = await told(1);
+    assert(who === 'loose' && first.draft === true && first.page && !JSON.stringify(first).includes('secret'), JSON.stringify(first));
+    await page.click('#worker-back');
+    assert((await told(2))[1].draft === false, 'leaving the agent takes the draft back');
+    await openWorker('loose');
+    assert((await told(3))[1].draft === true, 'the text still stands in the field: coming back tells it again');
+    await Promise.all([page.waitForResponse((r) => r.url().endsWith('/loose/send')), page.click('#compose-bar [type=submit]')]);
+    await page.waitForFunction(() => !draftHeld);
+    assert((await told(4))[1].draft === false, 'once sent, it is no draft');
     await page.click('#worker-back');
     await page.waitForSelector('#active-workers .worker-btn[data-worker="loose"]', { timeout: 5000 });
 

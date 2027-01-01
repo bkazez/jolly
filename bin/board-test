@@ -1380,7 +1380,7 @@ def test_workers(tmp):
             srv_proc.wait(timeout=5)
 
         # worker kill kills tmux session and automatically reopens running order -> open
-        kres = json.loads(run(ord_env, "worker", "kill", "ui-fix", "--json").stdout)
+        kres = json.loads(run(ord_env, "worker", "kill", "ui-fix", "--ben-asked", "--json").stdout)
         ols_after_kill = json.loads(run(ord_env, "order", "ls", "--json").stdout)
         check("worker kill stops tmux session and flips running order back to open",
               kres["killed"] is True and o3["id"] in kres["reopened_orders"]
@@ -16257,6 +16257,164 @@ def test_answer_carried_535(tmp):
     conn.close()
 
 
+def test_ben_writing_536(tmp):
+    """Nothing but Ben ends an agent while he is writing to it: in its prompt, in its page's field, or a moment ago."""
+    import pty
+    tmux_dir = Path(tmp) / "tmux"
+    tmux_dir.mkdir()
+    db = Path(tmp) / "writing.db"
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE", "BOARD_WORKER", "BOARD_NO_TMUX")}
+    env.update(BOARD_DB=str(db), BOARD_HOST="testbox", BOARD_NO_SYNC="1", TMUX_TMPDIR=str(tmux_dir), TERM="xterm-256color",
+               SIMQ_DIR=str(Path(tmp) / "simq"), BOARD_ACTIVE_AGENTS_JSON="[]")
+    saved = dict(os.environ)
+    os.environ.clear()
+    os.environ.update(env)
+    agent = Path(tmp) / "agent.py"
+    agent.write_text(
+        "import os, sys, tty\n"
+        "tty.setcbreak(0)\n"
+        "typed = ''\n"
+        "while True:\n"
+        "    sys.stdout.write('\\x1b[2J\\x1b[HDone.\\r\\n' + '─' * 40 + '\\r\\n\\x1b[38;5;248m❯\\xa0\\x1b[39m' + typed + '\\r\\n' + '─' * 40 + '\\r\\n  auto mode on\\r\\n')\n"
+        "    sys.stdout.flush()\n"
+        "    typed = (typed + os.read(0, 1000).decode()).split('\\n')[-1]\n")
+    tmux = lambda *a: subprocess.run(["tmux", *a], capture_output=True, text=True)
+    alive = lambda s: tmux("has-session", "-t", f"={s}").returncode == 0
+    start = lambda s: tmux("new-session", "-d", "-x", "100", "-y", "20", "-s", s, sys.executable, str(agent))
+
+    def until(what, sec=15.0):
+        end = time.time() + sec
+        while not (got := what()) and time.time() < end:
+            time.sleep(0.1)
+        return got
+
+    def by_hand(session, keys):
+        """Type `keys` in a real terminal attached to the session, then close that terminal."""
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvp("tmux", ["tmux", "attach", "-t", f"={session}"])
+        until(lambda: tmux("list-clients", "-t", session).stdout.strip())
+        time.sleep(1.1)  # tmux counts activity in whole seconds
+        os.write(fd, keys.encode())
+        until(lambda: keys in tmux("capture-pane", "-p", "-t", session).stdout)
+        tmux("detach-client", "-s", session)
+        os.close(fd)
+        os.waitpid(pid, 0)
+
+    try:
+        import ben_writing
+        import tmux_reaper
+        bmod = load_board_module()
+        rule = "─" * 40
+        gray = "\x1b[38;5;248m"
+        for what, screen, want in (
+                ("an empty prompt", f"{rule}\n{gray}❯\xa0\n{rule}\n  auto mode on", ""),
+                ("typed words on two lines", f"{rule}\n{gray}❯\xa0\x1b[39mhello there\n  line two\n{rule}\n  auto mode on", "hello there\n  line two"),
+                ("a suggestion the agent drew dim", f"{rule}\n❯ \x1b[2mcommit this\x1b[0m\n{rule}", ""),
+                ("agy's empty prompt", f"{rule}\n\x1b[94m>\x1b[39m   \n{rule}\n\x1b[90mAuto mode: on\x1b[39m", ""),
+                ("agy's gray hint", f"{rule}\n\x1b[94m>\x1b[39m \x1b[90mAuto mode: asks first\x1b[39m\n{rule}", ""),
+                ("a question with a choice", "Do you trust this folder?\n❯ No, exit\n  Yes", ""),
+                ("his sent message higher up", f"❯ an older message\nDone.\n{rule}\n{gray}❯\xa0\n{rule}", "")):
+            check(f"the prompt reader: {what}", ben_writing.typed_text(screen) == want, repr(ben_writing.typed_text(screen)))
+
+        for s in ("w-typed", "w-board", "w-draft", "w-sent", "w-quiet"):
+            start(s)
+        until(lambda: all("❯" in tmux("capture-pane", "-p", "-t", s).stdout for s in ("w-typed", "w-board", "w-draft", "w-sent", "w-quiet")))
+        time.sleep(1.1)
+        by_hand("w-typed", "wait, one more")
+        tmux("send-keys", "-t", "=w-board:", "-l", "typed by the board")
+        until(lambda: "typed by the board" in tmux("capture-pane", "-p", "-t", "w-board").stdout)
+        with contextlib.closing(bmod.connect()) as conn:
+            ben_writing.note(conn, "w-draft", "page-1")
+            ben_writing.note(conn, "w-sent")
+            names = ("w-typed", "w-board", "w-draft", "w-sent", "w-quiet")
+            why = {s: ben_writing.reason(s) for s in names}
+            check("text typed by hand, a draft on the board and a message just sent each hold the agent; text the board typed in does not",
+                  [bool(why[s]) for s in names] == [True, False, True, True, False], why)
+            stale = lambda: {c["session"] for c in tmux_reaper.find_stale_tmux_sessions(
+                now=time.time() + 3 * 3600, finished_order_ts={s: time.time() + 1 for s in names}, active_order_workers=set(), db_path=db)}
+            check("the reaper ends only the agents he is not writing to", stale() == {"w-board", "w-quiet"}, stale())
+            pids = {s: int(tmux("list-panes", "-t", f"={s}", "-F", "#{pane_pid}").stdout) for s in names}
+            check("the same answer is found from the agent's process", {s: ben_writing.reason_for_pid(p) for s, p in pids.items()} == why)
+            late = tmux_reaper.end_session("w-draft", db)
+            check("the reaper asks again right before it ends one", "unsent message" in late and alive("w-draft"), late)
+
+            tries = {s: run(env, "worker", "kill", s, expect_ok=False) for s in ("w-typed", "w-draft", "w-sent")}
+            check("`board worker kill` refuses, and says why", all(r.returncode != 0 and "stays: Ben" in r.stderr and alive(s) for s, r in tries.items()),
+                  {s: r.stderr for s, r in tries.items()})
+            asks = run(env, "worker", "writing", "w-draft", expect_ok=False), run(env, "worker", "writing", "w-quiet", expect_ok=False)
+            check("an agent can ask whether he is writing", [r.returncode for r in asks] == [1, 0], [r.stdout for r in asks])
+
+            def resume(session, *flags):
+                pane = tmux("list-panes", "-t", f"={session}", "-F", "#{pane_id}").stdout.strip()
+                return subprocess.run([str(BOARD.parent / "self-resume"), "--force", "--local", "--tool", "claude", "--cwd", f"{tmp}/none", *flags, "go on"],
+                                      env={**env, "TMUX": f"{tmux_dir}/tmux-{os.getuid()}/default,1,0", "TMUX_PANE": pane}, capture_output=True, text=True)
+            no, asked, still = resume("w-sent"), resume("w-sent", "--ben-asked"), resume("w-draft", "--ben-asked")
+            check("self-resume stops before it opens anything; when he asked for it, only what he has not sent yet stops it",
+                  no.returncode == 2 and "w-sent stays" in no.stderr and "directory does not exist" in asked.stderr and still.returncode == 2, (no.stderr, asked.stderr, still.stderr))
+
+            uid = bmod.enqueue_remote_action(conn, "testbox", "worker_kill", {"name": "draft"})["uid"]
+            bmod.execute_pending_remote_actions(conn)
+            said = conn.execute("SELECT result_json FROM remote_actions WHERE uid = ?", (uid,)).fetchone()[0]
+            check("a kill asked for on another computer is refused too, and the agent stays on the list",
+                  alive("w-draft") and "unsent message" in said and "draft" in {w["name"] for w in bmod.merged_workers(conn)}, said)
+            relaunch = __import__("watchdog")._default_relaunch_overlord
+            start("w-overlord")
+            ben_writing.note(conn, "w-overlord", "page-1")
+            check("the watchdog does not replace the overlord while he writes to it", relaunch("x")["ok"] is False and alive("w-overlord"))
+            check("the handoff he asked for himself ignores what he has sent, never what he has not",
+                  not ben_writing.reason("w-sent", sent=False) and bool(ben_writing.reason("w-draft", sent=False)))
+            conn.execute("UPDATE ben_writing SET at = at - 301 WHERE worker = 'w-sent'")
+            conn.execute("UPDATE ben_writing SET at = at - 301 WHERE worker = 'w-draft'")
+            conn.commit()
+            check("after five minutes a sent message no longer holds the agent; a draft still does",
+                  not ben_writing.reason("w-sent") and bool(ben_writing.reason("w-draft")))
+
+        # The page's own calls.
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        web = subprocess.Popen([str(BOARD), "serve", "--port", str(port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            def call(path, body):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/workers/{path}", json.dumps(body).encode(), {"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return json.loads(r.read())
+
+            def up():
+                with contextlib.suppress(OSError):
+                    return urllib.request.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=5).status == 200
+            until(up, 30)
+            call("quiet/draft", {"page": "p1", "draft": True})
+            held = ben_writing.reason("w-quiet")
+            call("quiet/draft", {"page": "p1", "draft": False})
+            check("the page says that a draft is there, then that it is gone", bool(held) and not ben_writing.reason("w-quiet"), held)
+            call("quiet/send", {"text": "hello"})
+            check("a message sent from the page holds the agent", "just now" in ben_writing.reason("w-quiet"), ben_writing.reason("w-quiet"))
+            call("quiet/draft", {"page": "p1", "draft": True})
+            call("quiet/kill", {})
+            check("his own delete on the page ends it at once", not alive("w-quiet"))
+            call("far/draft", {"page": "p1", "draft": True, "host": "otherbox"})
+            with contextlib.closing(sqlite3.connect(db)) as c:
+                sent = c.execute("SELECT target_host, payload_json FROM remote_actions WHERE kind = 'worker_draft'").fetchall()
+            check("a draft for an agent on another computer is told to that computer", len(sent) == 1 and sent[0][0] == "otherbox" and '"page": "p1"' in sent[0][1], sent)
+        finally:
+            web.terminate()
+            web.wait(timeout=10)
+
+        ben_writing.close_later("w-typed", 0)
+        ben_writing.close_later("w-board", 0, then=("touch", f"{tmp}/then"))
+        time.sleep(2.5)
+        check("a closer waits while text stands in the prompt", alive("w-typed") and alive("w-board"))
+        for s in ("w-typed", "w-board"):
+            tmux("respawn-pane", "-k", "-t", f"={s}:", sys.executable, str(agent))
+        check("and closes once it is gone, then does what follows", until(lambda: not alive("w-typed") and not alive("w-board") and Path(tmp, "then").exists()))
+    finally:
+        tmux("kill-server")
+        os.environ.clear()
+        os.environ.update(saved)
+
+
 def test_questions_close_517(tmp):
     """Order #517: one function says which questions are open, and an answered or replaced one closes by itself."""
     import datetime as _dt
@@ -16404,6 +16562,7 @@ def test_questions_close_517(tmp):
 
 
 GROUPS = {
+    "ben_writing_536": test_ben_writing_536,
     "tmux_unknown_534": test_tmux_unknown_534,
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,

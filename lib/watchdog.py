@@ -27,6 +27,7 @@ import disk_hygiene
 import mix_ci
 import mix_steps
 import net_resume
+import ben_writing
 import order_waits
 import subscription_usage
 
@@ -1222,6 +1223,8 @@ def check_overlord_health(
 
 
 def _default_relaunch_overlord(prompt: str) -> dict[str, Any]:
+    if why := ben_writing.reason("w-overlord"):
+        return {"ok": False, "detail": f"not now: {why}"}
     board_bin = shutil.which("board") or str(Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board")
     projects_dir = str(Path.home() / "Projects")
     tmp_path = ""
