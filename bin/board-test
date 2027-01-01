@@ -10198,7 +10198,7 @@ sys.exit(0)
                   const orgPlayer = org ? (org.querySelector('.ci-sentinel-listen') ? 'listen' : (org.querySelector('.ci-sentinel-player')?.textContent || '').trim()) : '';
                   const leftBorders = rows.map(r => getComputedStyle(r).borderLeftWidth);
                   const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
-                  const minTouch = rows.length ? Math.min(...[...rows[0].querySelectorAll('button')].map(b => b.getBoundingClientRect().height)) : 0;
+                  const minTouch = rows.length ? Math.min(...[...rows[0].querySelectorAll('button')].filter(b => b.checkVisibility()).map(b => b.getBoundingClientRect().height)) : 0;
                   return JSON.stringify({ count: rows.length, keys, vocPlayer, orgPlayer, leftBorders, overflow, minTouch: Math.round(minTouch) });
                 })()"""
                 pe = subprocess.run(
