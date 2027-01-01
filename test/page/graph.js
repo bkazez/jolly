@@ -30,10 +30,21 @@ const measure = () => {
     viewOverflow: view.scrollWidth > view.clientWidth + 1,
     graphOverflow: g.scrollWidth > g.clientWidth + 1,
     ids: [...document.querySelectorAll('#active-tasks [data-simq]')].map((e) => e.dataset.simq),
-    orderSimq: [...document.querySelectorAll('#active-tasks .order-simq-inline')].map((e) => e.textContent.trim()),
-    orderSimqClipped: [...document.querySelectorAll('#active-tasks .order-simq-inline')].some((e) => e.scrollWidth > e.clientWidth + 1),
+    orderSimq: [...document.querySelectorAll('#active-tasks .order-detail-simq')].map((e) => e.textContent.trim()),
+    orderSimqClipped: [...document.querySelectorAll('#active-tasks .order-detail-simq')].some((e) => e.scrollWidth > e.clientWidth + 1),
+    closedSimq: [...document.querySelectorAll('#active-tasks [data-order] [data-order-toggle]')].some((e) => /simq \d/.test(e.outerHTML)),
   };
 };
+
+// The order's queue line stands in what a tap opens
+async function openGraphOrder(page) {
+  await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('#active-tasks [data-order]')].find((r) => r.textContent.includes('Graph demo order'));
+    if (!row) return false;
+    if (!simqUi.expandedOrders.has(row.dataset.order)) { simqUi.expandedOrders.add(row.dataset.order); renderWorkers(); }
+    return !!document.querySelector('#active-tasks .order-detail-simq');
+  }, { timeout: 8000 });
+}
 
 (async () => {
   const browser = await launch();
@@ -46,7 +57,7 @@ const measure = () => {
     await page.goto(process.argv[2], { waitUntil: 'load' });
     await page.click('#active-tab');
     await page.waitForSelector('#active-graph:not([hidden]) .ag-line', { timeout: 8000 });
-    await page.waitForSelector('#active-tasks [data-order] .order-simq-inline', { timeout: 8000 });
+    await openGraphOrder(page);
 
     const ranges = await page.$$eval('[data-ag-range]', (bs) => bs.map((b) => `${b.textContent}${b.getAttribute('aria-pressed') === 'true' ? '*' : ''}`).join(' '));
     assert(ranges === '15m 1h 6h* 24h', `opens on 6h, with 15m, 1h and 24h to choose: ${ranges}`);
@@ -56,9 +67,9 @@ const measure = () => {
     assert(d.plotH >= 96 && d.plotH <= 112 && d.plotW >= d.graphW - 1, `plot ~104px tall and as wide as the Active column: ${d.plotW}x${d.plotH}`);
     assert(!d.docOverflow && !d.viewOverflow && !d.graphOverflow && !d.clipped.length, `desktop overflow/clipping: ${JSON.stringify(d)}`);
     assert(d.sizes.length <= 2, `at most 2 font sizes on Active: ${d.sizes}`);
-    // Child simq jobs that belong to a running Order are inline status on it, not extra rows
+    // Child simq jobs that belong to a running Order are its own queue line, not extra rows
     assert(!d.ids.includes('104') && !d.ids.includes('105') && d.ids.includes('106'), `owned simq jobs must not be top-level rows: ${d.ids}`);
-    assert(d.orderSimq.length === 1 && /simq 2 queued/.test(d.orderSimq[0]) && !d.orderSimqClipped, `order row carries its simq status: ${JSON.stringify(d.orderSimq)}`);
+    assert(d.orderSimq.length === 1 && !d.closedSimq && /simq 2 queued/.test(d.orderSimq[0]) && !d.orderSimqClipped, `order row carries its simq status: ${JSON.stringify(d.orderSimq)}`);
     // Blocked work is the one line that needs somebody: on top, thickest, and the only one in color.
     const ink = await page.$$eval('.ag-line', (ls) => ls.map((l) => {
       const c = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
@@ -121,12 +132,12 @@ const measure = () => {
       await page.goto(process.argv[2], { waitUntil: 'load' });
       await page.click('#active-tab');
       await page.waitForSelector('#active-graph:not([hidden]) .ag-line', { timeout: 8000 });
-      await page.waitForSelector('#active-tasks [data-order] .order-simq-inline', { timeout: 8000 });
+      await openGraphOrder(page);
       const m = await page.evaluate(measure);
       assert(!m.docOverflow && !m.viewOverflow && !m.graphOverflow && !m.clipped.length, `${w}px overflow/clipping: ${JSON.stringify(m)}`);
       assert(m.sizes.length <= 2, `${w}px font sizes: ${m.sizes}`);
       assert(m.small.length === 8 && m.small.every((b) => b.h >= 44 && b.w >= 44), `${w}px touch targets >= 44: ${JSON.stringify(m.small)}`);
-      assert(!m.ids.includes('104') && !m.ids.includes('105') && m.orderSimq.length === 1 && !m.orderSimqClipped, `${w}px dedup/clip: ${JSON.stringify(m)}`);
+      assert(!m.ids.includes('104') && !m.ids.includes('105') && m.orderSimq.length === 1 && !m.closedSimq && !m.orderSimqClipped, `${w}px dedup/clip: ${JSON.stringify(m)}`);
       if (shots) await page.screenshot({ path: `${shots}/phone-${w}-active.png` });
     }
     console.log('graph ok');

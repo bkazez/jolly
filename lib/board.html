@@ -2623,35 +2623,6 @@ button.act-row:hover { background: var(--hover); }
 .order-move-btn svg { width: 12px; height: 12px; display: block; }
 .order-move-btn:hover:not(:disabled) { background: var(--line); color: var(--fg); }
 .order-move-btn:disabled { opacity: .24; cursor: default; }
-.order-note-inline {
-  flex: 0 0 auto;
-  max-width: none;
-  overflow: visible;
-  text-overflow: clip;
-  white-space: nowrap;
-  font-size: var(--font-size-sm);
-  font-weight: 400;
-  line-height: 1.4;
-  color: var(--dim);
-  background: var(--hover);
-  padding: 0 7px;
-  border-radius: 10px;
-}
-.order-note-inline.is-waiting {
-  color: var(--warn);
-  background: color-mix(in srgb, var(--warn) 11%, transparent);
-  font-weight: 500;
-}
-.worker-wait-reason {
-  padding-left: 15px;
-  font-size: var(--font-size-sm);
-  line-height: 1.3;
-  color: var(--warn);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
 .order-prio-badge {
   display: inline-flex;
   align-items: center;
@@ -2758,29 +2729,6 @@ button.act-row:hover { background: var(--hover); }
 }
 .worker-col-sub.mono {
   font-family: var(--font-mono);
-}
-.worker-col-simq {
-  padding-left: 15px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--font-size-sm);
-  line-height: 1.3;
-  color: var(--dim);
-  min-width: 0;
-  overflow: hidden;
-}
-.worker-simq-tag {
-  flex: none;
-  font-weight: 500;
-  color: var(--ok);
-}
-.worker-col-simq[data-state="waiting"] .worker-simq-tag { color: var(--warn); }
-.worker-simq-lbl {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .worker-sub-count {
   display: inline-flex;
@@ -2920,6 +2868,7 @@ button.act-row:hover { background: var(--hover); }
 }
 .simq-col-elapsed.running, .ci-col-state.running { color: var(--ok); font-weight: 500; }
 .simq-col-elapsed.waiting { color: var(--warn); font-weight: 500; }
+.simq-col-elapsed.needs-ben { color: var(--acc); font-weight: 600; }
 .simq-col-elapsed.blocked, .ci-col-state.fail { color: var(--bad); font-weight: 500; }
 .order-num { color: var(--dim); font-variant-numeric: tabular-nums; }
 .order-link { white-space: nowrap; }
@@ -2997,6 +2946,7 @@ button.act-row:hover { background: var(--hover); }
   font-weight: 500;
   overflow-wrap: anywhere;
 }
+.order-detail-simq { color: var(--dim); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .order-detail-note {
   line-height: 1.45;
   color: var(--body);
@@ -3306,9 +3256,6 @@ button.act-row:hover { background: var(--hover); }
   #active-tasks .simq-summary > .simq-col-elapsed { grid-row: 1; grid-column: 2; align-self: start; }
   #active-tasks .order-summary > .simq-col-eta,
   #active-tasks .simq-summary > .simq-col-eta { grid-row: 2; grid-column: 2; align-self: start; }
-  #active-tasks .order-note-inline:not([data-order-after]) { display: none; }
-  #active-tasks .simq-col-job:has(> [data-order-after]) { flex-wrap: wrap; }
-  #active-tasks .simq-col-job:has(> [data-order-after]) > .simq-summary-title { flex: 1 0 100%; }
   #active-tasks .simq-col-head { grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; }
   .order-reply-input { min-height: 44px; }
   .order-reply-form .att-icon-btn { min-width: 44px; min-height: 44px; }
@@ -3322,7 +3269,11 @@ button.act-row:hover { background: var(--hover); }
     row-gap: 0;
     padding-inline: 2px;
   }
-  .order-summary-row .order-status-col { display: none; }
+  /* The arrows take the right side, so a state other than queued stands under the title, inside the title's button. */
+  .order-row[data-status="open"] .order-status-col { display: none; }
+  .order-summary-row .order-status-col { grid-area: 2 / 1; align-self: end; padding-left: 15px; text-align: left; pointer-events: none; }
+  .order-row:not([data-status="open"]) .order-summary-lead { grid-area: 1 / 1 / 3 / 2; }
+  .order-summary-row .order-reorder { grid-area: 1 / 2; }
   #active-tasks .order-reorder,
   .order-reorder { gap: 16px; margin-block: -12px; }
   .order-move-btn {
@@ -3678,12 +3629,8 @@ button.act-row:hover { background: var(--hover); }
 .simq-col-elapsed,
 .simq-col-eta,
 .simq-sort-btn,
-.order-note-inline,
-.order-simq-inline,
 .worker-col-sub,
 .worker-col-sep,
-.worker-col-simq,
-.worker-wait-reason,
 .worker-col-sub-row .host-badge,
 .worker-sub-count,
 #active-tasks .host-badge {
@@ -3700,11 +3647,11 @@ button.act-row:hover { background: var(--hover); }
 .simq-col-head { padding-top: 0; }
 .act-item:last-child { border-bottom: 0; }
 .worker-col-main { gap: 2px; }
-.worker-col-main, .worker-col-top, .worker-col-sub-row, .worker-col-simq { overflow: visible; }
+.worker-col-main, .worker-col-top, .worker-col-sub-row { overflow: visible; }
 .worker-col-top { align-items: flex-start; flex-wrap: wrap; }
 .worker-col-sub-row { align-items: baseline; flex-wrap: nowrap; }
 .worker-col-sep { margin-inline: 3px; }
-.worker-col-sub, .worker-simq-lbl, .worker-col-sub-row .worker-col-sub {
+.worker-col-sub, .worker-col-sub-row .worker-col-sub {
   flex: 1 1 0;
   white-space: normal;
   overflow: visible;
@@ -3742,6 +3689,7 @@ button.act-row:hover { background: var(--hover); }
   .simq-sort-btn.num { min-width: 44px; }
   #active-tasks .order-summary-main { min-height: 44px; margin-block: -12px; padding-block: 12px; }
   #active-tasks .order-summary-lead { min-height: 0; }
+  #active-tasks .order-row:not([data-status="open"]) .order-summary-main { padding-bottom: calc(12px + var(--queue-line-height)); }
   .act-sec-head, .simq-col-head { padding-inline: 2px; }
   .worker-summary { padding-block: 12px; min-height: 44px; }
   #active-workers .simq-col-head, .worker-summary, button.act-row.worker-summary { grid-template-columns: minmax(0, 1fr) 62px 64px; gap: 16px; }
@@ -3753,15 +3701,6 @@ button.act-row:hover { background: var(--hover); }
   .host-item { padding: 10px 2px; min-height: 44px; }
 }
 
-.order-simq-inline {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  font-weight: 400;
-  line-height: 1.4;
-  color: var(--dim);
-  font-variant-numeric: tabular-nums;
-}
 /* Active graph: sampled queue / running / blocked history */
 .act-graph { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "stats range" "plot plot" "xaxis xaxis"; align-items: start; gap: 4px 16px; min-width: 0; font-variant-numeric: lining-nums tabular-nums; }
 .act-graph[hidden] { display: none; }
@@ -3789,7 +3728,6 @@ button.act-row:hover { background: var(--hover); }
 .ag-ytick { position: absolute; right: 0; color: var(--dim); line-height: 1; pointer-events: none; transform: translateY(-50%); }
 .ag-tip { position: absolute; top: -18px; padding: 0 4px; background: var(--bg); color: var(--fg); white-space: nowrap; pointer-events: none; transform: translateX(-50%); line-height: 1.35; }
 .ag-xaxis { grid-area: xaxis; display: flex; justify-content: space-between; padding-right: 24px; color: var(--dim); line-height: 1.35; }
-#active-tasks .simq-col-job:has(.order-simq-inline) .simq-summary-title { flex: 0 1 auto; }
 @media (max-width: 780px), (pointer: coarse) {
   .act-graph { grid-template-columns: minmax(0, 1fr); grid-template-areas: "stats" "plot" "xaxis" "range"; gap: 4px; }
   .ag-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
@@ -6740,6 +6678,17 @@ function orderWaitingReason(o, workers = null) {
   return isOrderWaiting(o, workers) ? 'waiting' : '';
 }
 
+// The queue line of an order or an agent. It stands in what a tap opens, never in the closed row.
+function simqLine(jobs) {
+  if (!jobs.length) return '';
+  const running = jobs.filter((j) => j.state === 'running').length;
+  const queued = jobs.length - running;
+  const counts = [running ? `${running} running` : '', queued ? `${queued} queued` : ''].filter(Boolean).join(' · ');
+  return `simq ${counts}: ${jobs.map((j) => j.label || j.project || `#${j.id}`).join(', ')}`;
+}
+
+const orderNeedsBen = (o) => String(o.after_ids || '').split(',').includes('ben');
+
 function simqJobEtaMs(j, nowMs = Date.now()) {
   if (!j) return { ms: NaN, estimated: false, overdue: false };
   let ts = j.eta_at ? parseUtcMs(j.eta_at) : NaN;
@@ -6942,7 +6891,7 @@ function workerTiming(w, linkedOrd, workers, nowMs = Date.now()) {
   const elapsedSec = Number.isFinite(startMs) ? Math.max(0, (nowMs - startMs) / 1000) : -1;
   const age = startIso ? fmtElapsed(startIso, nowMs) : '—';
   let wEtaCell = '—';
-  let wEtaTip = isWaiting ? (w?.waiting_reason || 'Waiting') : 'No ETA';
+  let wEtaTip = isWaiting ? 'Waiting' : 'No ETA';
   if (isParked) {
     wEtaCell = 'parked';
     wEtaTip = w?.parked_reason || 'Worker parked';
@@ -7290,18 +7239,10 @@ function renderWorkers() {
       }
       const { w, ord, owned, isParked, isWaiting, wEta, startIso, age, wEtaCell, wEtaTip } = item;
       const ordLine = ord ? `#${ord.id} ${shortTitle(ord.title, 9)}` : '';
-      // The overlord's screen prints other agents' jobs, so its last line says nothing about itself.
-      const lastLine = isOverlord(w.name) ? '' : (w.last_line || '');
-      const subText = ordLine || (owned.simq.length ? '' : lastLine);
-      const subIsMono = !ordLine && !owned.simq.length && !!lastLine;
-      const simqInline = owned.simq.map((j) => {
-        const jLbl = shortTitle(j.label || j.project || 'job', 7);
-        const jTag = j.state === 'running' ? 'running' : 'queued';
-        return `<span class="worker-col-simq" data-worker-simq="${esc(j.id)}" data-state="${esc(j.state)}" title="#${esc(j.id)} ${esc(j.label || '')}"><span class="worker-simq-tag">${esc(jTag)}</span><span class="worker-simq-lbl">${esc(jLbl)}</span></span>`;
-      }).join('');
-      const waitReasonHtml = isWaiting && w.waiting_reason && !owned.simq.length
-        ? `<span class="worker-wait-reason" title="${esc(w.waiting_reason)}">${esc(w.waiting_reason)}</span>`
-        : '';
+      // The overlord's screen prints other agents' jobs, and that of an agent in the queue prints the queue.
+      const lastLine = isOverlord(w.name) || isWaiting || owned.simq.length ? '' : (w.last_line || '');
+      const subText = ordLine || lastLine;
+      const subIsMono = !ordLine && !!lastLine;
       const subCountBadge = owned.subs.length
         ? `<span class="worker-sub-count" data-worker-subs="${owned.subs.length}" title="${esc(owned.subs.map((s) => s.role || s.short_id).join(', '))}">+${owned.subs.length} agent${owned.subs.length === 1 ? '' : 's'}</span>`
         : '';
@@ -7312,7 +7253,7 @@ function renderWorkers() {
         : '';
       const mig = w.migrate_to || ord?.migrate_to || '';
       const migBadge = mig ? `<span class="migrate-badge" data-migrate-badge="worker:${esc(w.name)}">→ ${esc(mig)}</span>` : '';
-      const tipTitle = [w.cwd || w.session, isWaiting && w.waiting_reason ? `Waiting: ${w.waiting_reason}` : '', ord ? `Order #${ord.id}: ${ord.title}` : '', lastLine].filter(Boolean).join(' · ');
+      const tipTitle = [w.cwd || w.session, ord ? `Order #${ord.id}: ${ord.title}` : '', lastLine].filter(Boolean).join(' · ');
       const elSinceAttr = !isParked && !isWaiting && startIso ? ` data-elapsed-since="${esc(startIso)}"` : '';
       const etaLiveAttr = !isParked && Number.isFinite(wEta.ms) && wEta.ms > nowMs
         ? ` data-eta-ms="${wEta.ms}" data-eta-est="${wEta.estimated ? '1' : '0'}"`
@@ -7320,7 +7261,7 @@ function renderWorkers() {
       const wDotCls = isParked ? 'parked' : (isWaiting ? 'waiting' : 'working');
       const wElapsedCls = isParked ? '' : (isWaiting ? 'waiting' : 'running');
       const wElapsedTxt = isWaiting ? 'waiting' : age;
-      const wElapsedTip = isParked ? (w.parked_reason || 'Parked') : (isWaiting ? (w.waiting_reason || 'Waiting') : 'Elapsed');
+      const wElapsedTip = isParked ? (w.parked_reason || 'Parked') : (isWaiting ? 'Waiting' : 'Elapsed');
       const wStateAttr = w.state || (isParked ? 'parked' : (isWaiting ? 'waiting' : 'active'));
       const canDel = canDeleteWorker(w.name);
       return `<li class="act-item${canDel ? ' has-del' : ''}"><button type="button" class="act-row worker-btn worker-summary" data-worker="${esc(w.name)}" data-host="${esc(wHost)}" data-state="${esc(wStateAttr)}" data-parked="${isParked ? '1' : '0'}" data-waiting="${isWaiting ? '1' : '0'}" title="${esc(tipTitle)}">
@@ -7332,8 +7273,6 @@ function renderWorkers() {
             ${migBadge}
           </span>
           ${wSubRow}
-          ${simqInline}
-          ${waitReasonHtml}
         </span>
         <span class="simq-col-elapsed ${wElapsedCls}"${elSinceAttr} title="${esc(wElapsedTip)}">${esc(wElapsedTxt)}</span>
         <span class="simq-col-eta"${etaLiveAttr} title="${esc(wEtaTip)}">${esc(wEtaCell)}</span>
@@ -7553,21 +7492,15 @@ function renderWorkers() {
       const oPrioSelect = LIVE && o.status !== 'delivered' && o.status !== 'cancelled'
         ? `<select class="simq-prio order-prio-select" data-order-priority="${esc(o.id)}" data-prio="${esc(oPrio)}" aria-label="Priority for order #${esc(o.id)}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${ORDER_PRIOS.map((lvl) => `<option value="${lvl}"${lvl === oPrio ? ' selected' : ''}>${esc(ORDER_PRIO_LABEL[lvl])}</option>`).join('')}</select>`
         : (oPrio !== 'normal' ? `<span class="order-prio-badge is-${oPrio}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${esc(ORDER_PRIO_LABEL[oPrio])}</span>` : '');
-      const oNoteInline = o.waits_for
-        ? `<span class="order-note-inline is-waiting" data-order-after="${esc(o.id)}" title="${esc(oWaitReason || o.waits_for)}">${esc(o.waits_for)}</span>`
-        : o.note
-        ? `<span class="order-note-inline${oWaiting ? ' is-waiting' : ''}" data-order-note="${esc(o.id)}" title="${esc(o.note)}">${esc(shortTitle(o.note, 5))}</span>`
-        : (oWaiting && !oSimq.length && oWaitReason
-          ? `<span class="order-note-inline is-waiting" data-order-waiting-reason="${esc(o.id)}" title="${esc(oWaitReason)}">${esc(shortTitle(oWaitReason, 5))}</span>`
-          : '');
       const noteDetailCls = effStatus === 'blocked' ? 'blocked' : (oWaiting ? 'waiting' : '');
-      const detailReason = oWaiting ? (oWaitReason || o.note || '') : (o.note || '');
-      const oAge = oWaiting ? 'waiting' : (isStarted && oRef ? fmtElapsed(oRef, nowMs) : (['blocked', 'delivered', 'cancelled'].includes(effStatus) ? effStatus : 'queued'));
-      const oAgeCls = oWaiting ? 'waiting' : (isStarted && !oParked ? 'running' : (effStatus === 'blocked' ? 'blocked' : ''));
-      const oAgeTip = oWaiting ? ` title="${esc(oWaitReason || 'Waiting')}"` : '';
+      // What it waits for, then its note where the reason does not already say it.
+      const detailReasons = [oWaitReason || o.waits_for || '', o.note || ''].filter((t, i, all) => t && !(i && all[0].includes(t)));
+      const needsBen = orderNeedsBen(o);
+      const oAge = needsBen ? 'needs you' : oWaiting ? 'waiting' : (isStarted && oRef ? fmtElapsed(oRef, nowMs) : (['blocked', 'delivered', 'cancelled'].includes(effStatus) ? effStatus : 'queued'));
+      const oAgeCls = needsBen ? 'needs-ben' : oWaiting ? 'waiting' : (isStarted && !oParked ? 'running' : (effStatus === 'blocked' ? 'blocked' : ''));
       const oSinceAttr = isStarted && !oParked && !oWaiting && oRef ? ` data-elapsed-since="${esc(oRef)}"` : '';
       let oEtaCell = '—';
-      let oEtaTip = oWaiting ? (oWaitReason || 'Waiting') : 'No ETA';
+      let oEtaTip = oWaiting ? 'Waiting' : 'No ETA';
       let oEtaAttr = '';
       if (isStarted && oParked) {
         oEtaCell = 'parked';
@@ -7578,26 +7511,19 @@ function renderWorkers() {
         oEtaAttr = ` data-eta-ms="${oEta.ms}" data-eta-est="${oEta.estimated ? '1' : '0'}"`;
       }
       const oTitleShort = shortTitle(o.title, 40);
-      const oSimqRun = oSimq.filter((j) => j.state === 'running').length;
-      const oSimqWait = oSimq.length - oSimqRun;
-      const oSimqTxt = [oSimqRun ? `${oSimqRun} running` : '', oSimqWait ? `${oSimqWait} queued` : ''].filter(Boolean).join(' · ');
-      const oSimqInline = oSimq.length
-        ? `<span class="order-simq-inline" data-order-simq="${oSimq.length}" title="${esc(oSimq.map((j) => `#${j.id} ${j.label || j.project || 'job'}`).join('\n'))}">simq ${esc(oSimqTxt)}</span>`
-        : '';
+      const oSimqLine = simqLine([...new Set([...oSimq, ...assigned.flatMap((w) => ownedByWorker.get(w)?.simq || [])])]);
       const metaSep = '<span class="order-meta-sep" aria-hidden="true">·</span>';
       const detailMetaHost = hostBadge((assigned[0]?.host) || o.host);
       const quietTailParts = [detailMetaHost, `<span class="order-num">#${esc(o.id)}</span>`].filter(Boolean);
       const quietTail = quietTailParts.length ? `<span class="order-meta-quiet">${quietTailParts.join(metaSep)}</span>` : '';
       const sharedMetaBits = [roomPart, quietTail].filter(Boolean);
       const renderWorkerInline = (w, includeShared) => {
-        const wo = ownedByWorker.get(w) || { simq: [], subs: [] };
-        const jobs = wo.simq.map((j) => `<span class="worker-simq-lbl">${esc(j.state === 'running' ? 'running' : 'queued')} ${esc(shortTitle(j.label || j.project || 'job', 7))}</span>`).join(metaSep);
         const tm = workerTiming(w, o, workers, nowMs);
-        const waitBit = tm.isWaiting && !wo.simq.length && w.waiting_reason && w.waiting_reason !== detailReason
+        const waitBit = tm.isWaiting && w.waiting_reason && !detailReasons.includes(w.waiting_reason)
           ? `<span class="act-status waiting" title="${esc(w.waiting_reason)}">${esc(w.waiting_reason)}</span>`
           : '';
         const wLink = `<button type="button" class="act-link order-worker-link" data-worker="${esc(w.name)}" data-host="${esc(w.host || '')}"><span>${esc(w.session || `w-${w.name}`)}</span><span aria-hidden="true">→</span></button>`;
-        const parts = [wLink, jobs, waitBit];
+        const parts = [wLink, waitBit];
         if (includeShared) {
           parts.push(...sharedMetaBits);
         } else {
@@ -7620,8 +7546,8 @@ function renderWorkers() {
       }
       const rawBen = String(o.ben_words || '').trim();
       const rawDeliv = String(o.deliverable || '').trim();
-      const briefText = (rawBen || rawDeliv) === detailReason ? '' : (rawBen || rawDeliv);
-      const briefIsDim = Boolean(detailReason || (!rawBen && rawDeliv));
+      const briefText = detailReasons.includes(rawBen || rawDeliv) ? '' : (rawBen || rawDeliv);
+      const briefIsDim = Boolean(detailReasons.length || (!rawBen && rawDeliv));
       const orderReplyHtml = LIVE
         ? `<form class="order-reply-form" data-order-reply-form="${esc(o.id)}" data-order-room="${esc(o.room || '')}" data-order-post="${esc(o.post_id || '')}">
             <textarea class="order-reply-input" rows="1" placeholder="Reply…" aria-label="Reply about order ${esc(oTitleShort)}">${esc(simqUi.orderReplyDrafts[idStr] || '')}</textarea>
@@ -7632,7 +7558,8 @@ function renderWorkers() {
         ? `<div class="order-detail" id="order-detail-${esc(o.id)}">
             ${oTitleShort.endsWith('…') ? `<div class="order-detail-title">${esc(o.title)}</div>` : ''}
             ${briefText ? `<div class="order-detail-brief${briefIsDim ? ' is-dim' : ''}" title="${esc(briefText)}">${esc(briefText)}</div>` : ''}
-            ${detailReason ? `<div class="order-detail-note${noteDetailCls ? ` ${noteDetailCls}` : ''}">${esc(detailReason)}</div>` : ''}
+            ${detailReasons.map((t, i) => `<div class="order-detail-note${noteDetailCls && !i ? ` ${noteDetailCls}` : ''}">${esc(t)}</div>`).join('')}
+            ${oSimqLine ? `<div class="order-detail-simq">${esc(oSimqLine)}</div>` : ''}
             ${workersHtml}
             ${orderReplyHtml}
           </div>`
@@ -7646,13 +7573,11 @@ function renderWorkers() {
               <button type="button" class="order-summary-main" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
                 <span class="simq-col-job">
                   <span class="simq-summary-title">${esc(oTitleShort)}${oPrioBadge}</span>
-                  ${oSimqInline}
-                  ${oNoteInline}
                   ${oMigBadge}
                 </span>
               </button>
             </span>
-            <span class="simq-col-elapsed order-status-col ${oAgeCls}"${oAgeTip}>${esc(oAge)}</span>
+            <span class="simq-col-elapsed order-status-col ${oAgeCls}">${esc(oAge)}</span>
             <span class="order-reorder">
               <button type="button" class="order-move-btn" data-order-move="${esc(o.id)}" data-dir="up" title="Move up in queue" aria-label="Move order #${esc(o.id)} up"${qIdx === 0 ? ' disabled' : ''}>${upArrowSvg}</button>
               <button type="button" class="order-move-btn" data-order-move="${esc(o.id)}" data-dir="down" title="Move down in queue" aria-label="Move order #${esc(o.id)} down"${qIdx === queuedOrderIds.length - 1 ? ' disabled' : ''}>${downArrowSvg}</button>
@@ -7662,11 +7587,9 @@ function renderWorkers() {
             <span class="simq-col-job">
               ${statusGem(dotCls)}
               <span class="simq-summary-title">${esc(oTitleShort)}${oPrioBadge}</span>
-              ${oSimqInline}
-              ${oNoteInline}
               ${oMigBadge}
             </span>
-            <span class="simq-col-elapsed ${oAgeCls}"${oSinceAttr}${oAgeTip}>${esc(oAge)}</span>
+            <span class="simq-col-elapsed ${oAgeCls}"${oSinceAttr}>${esc(oAge)}</span>
             <span class="simq-col-eta"${oEtaAttr} title="${esc(oEtaTip)}">${esc(oEtaCell)}</span>
           </button>`;
       return `<li class="act-item"><div class="act-row order-row${isExpanded ? ' is-expanded' : ''}" data-order="${esc(o.id)}" data-status="${esc(o.status)}" data-effective-status="${esc(effStatus)}" data-priority="${esc(oPrio)}" data-host="${esc(o.host || '')}"${reorderable ? ' data-queue-reorderable="1" draggable="true"' : ''}>
@@ -8015,9 +7938,11 @@ function renderWorkerMeta(nowMs = Date.now()) {
   const statusFact = timing.isWaiting
     ? waitMetaPart
     : (timing.startIso ? `<span class="worker-meta-elapsed${timing.isParked ? '' : ' running'}"${elSinceAttr} title="${timing.isParked ? esc(w?.parked_reason || 'Parked') : 'Elapsed'}">${esc(timing.age)}</span>` : '');
+  const simqTxt = simqLine(w ? partitionActiveWork(workers).ownedByWorker.get(w)?.simq || [] : []);
   const showRepo = repo && !ord && !repo.toLowerCase().includes(String(state.worker || '').toLowerCase());
   const factItems = [
     statusFact,
+    simqTxt ? `<span>${esc(simqTxt)}</span>` : '',
     etaPart,
     wHost ? `<span class="host-badge" title="${esc(wHost)}">${esc(hostLabel(wHost))}</span>` : '',
     w?.migrate_to ? `<span class="migrate-badge">→ ${esc(w.migrate_to)}</span>` : '',

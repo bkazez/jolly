@@ -13158,10 +13158,9 @@ def test_waiting_status_359(tmp):
     check("board.html defines distinct waiting & parked dots/badges, orderEffectiveStatus, and data-effective-status without left-border accent bars (#359)",
           ".dot.parked" in html
           and ".simq-col-elapsed.waiting" in html
-          and ".order-note-inline.is-waiting" in html
           and "function orderEffectiveStatus(" in html
           and 'data-effective-status="${esc(effStatus)}"' in html
-          and "border-left" not in html.split(".order-note-inline.is-waiting", 1)[1].split("}", 1)[0],
+          and "border-left" not in html.split(".order-detail-note.waiting", 1)[1].split("}", 1)[0],
           "missing waiting UI rules in lib/board.html")
 
 

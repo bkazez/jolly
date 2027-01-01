@@ -68,7 +68,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     // Attached workers are reached through their Order: expand it to see the worker, its age and (for a synced worker) its host
     for (const id of ['1', '88']) await page.click(`#active-tasks [data-order="${id}"] [data-order-toggle]`);
     const attached = await page.evaluate(() => ({
-      demo: document.querySelector('#active-tasks [data-order="1"] .order-worker')?.innerText.replace(/\s+/g, ' ').trim() || '',
+      demo: document.querySelector('#active-tasks [data-order="1"] .order-workers')?.parentElement.innerText.replace(/\s+/g, ' ').trim() || '',
       lap: document.querySelector('#active-tasks [data-order="88"] .order-worker')?.innerText.replace(/\s+/g, ' ').trim() || '',
       demoLink: document.querySelectorAll('#active-tasks [data-order="1"] .act-link[data-worker="demo"]').length,
       lapLink: document.querySelectorAll('#active-tasks [data-order="88"] .act-link[data-worker="lap-demo"]').length,
@@ -168,24 +168,68 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     const boardBin = path.resolve(__dirname, '../../bin/board');
     const q1 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued alpha task', '--deliverable', 'Alpha', '--room', 'team', '--note', 'Scheduled: surplus budget only', '--json'], { encoding: 'utf8' })).id;
     const q2 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued beta task', '--deliverable', 'Beta', '--room', 'team', '--json'], { encoding: 'utf8' })).id;
-    // An order that waits for others says for which, in full, on a computer and on a phone (#427)
-    const q3 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'A queued task with quite a long title that has to give way', '--deliverable', 'Gamma', '--room', 'team', '--after', `${q1},${q2}`, '--json'], { encoding: 'utf8' })).id;
+    // A closed row says only its state; what it waits for, its note and its queue line stand whole in what a tap opens (#463)
+    const q3 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'A queued task with quite a long title that has to give way', '--deliverable', 'Gamma', '--room', 'team', '--note', 'then the vendored part', '--after', `${q1},${q2}`, '--json'], { encoding: 'utf8' })).id;
+    const q4 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'A short task', '--deliverable', 'Delta', '--room', 'team', '--after', 'ben', '--json'], { encoding: 'utf8' })).id;
     for (const vp of [{ width: 375, height: 812, hasTouch: true, isMobile: true }, { width: 1280, height: 800, hasTouch: false, isMobile: false }]) {
       await page.setViewport(vp);
       await page.evaluate(() => refreshActive({ force: true }));
-      await page.waitForSelector(`#active-tasks [data-order-after="${q3}"]`, { visible: true, timeout: 5000 });
-      const wait = await page.evaluate((id) => {
-        const pill = document.querySelector(`#active-tasks [data-order-after="${id}"]`);
-        const row = pill.closest('[data-order]').getBoundingClientRect();
-        const r = pill.getBoundingClientRect();
-        return { text: pill.textContent, cut: pill.scrollWidth > pill.clientWidth + 1, inRow: r.left >= row.left && r.right <= row.right && r.top >= row.top && r.bottom <= row.bottom,
-          onScreen: document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === pill || r.top > innerHeight, pill: [r.left, r.top, r.width, r.height].map(Math.round),
-          titleWidth: Math.round(pill.parentElement.querySelector('.simq-summary-title').getBoundingClientRect().width), rowBox: [row.width, row.height].map(Math.round), wide: document.documentElement.scrollWidth > innerWidth };
-      }, q3);
-      console.log(`waits pill at ${vp.width}: ${JSON.stringify(wait)}`);
-      assert(wait.text === `waits for #${q1}, #${q2}` && !wait.cut && wait.inRow && wait.onScreen && !wait.wide && wait.titleWidth >= 200, JSON.stringify(wait));
-      if (process.env.SHOT_DIR) { const el = await page.$(`#active-tasks [data-order="${q3}"]`); await el.screenshot({ path: `${process.env.SHOT_DIR}/wait-${vp.width}.png` }); }
+      for (const [id, state, reason] of [[q3, 'waiting', `waits for #${q1}, #${q2}: then the vendored part`], [q4, 'needs you', 'waits for Ben']]) {
+        const toggle = `#active-tasks [data-order="${id}"] [data-order-toggle]`;
+        await page.waitForSelector(toggle, { visible: true, timeout: 5000 });
+        const closed = await page.evaluate((oid) => {
+          const row = document.querySelector(`#active-tasks [data-order="${oid}"]`);
+          const box = (e) => { const r = e.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom }; };
+          const st = row.querySelector('.order-status-col'), title = row.querySelector('.simq-summary-title');
+          const words = document.createRange(); words.selectNodeContents(st);
+          row.scrollIntoView({ block: 'center' });
+          const r = words.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return { text: row.innerText, html: row.outerHTML, state: st.innerText.trim(), st: box(words), title: box(title), row: box(row),
+            taps: !!hit?.closest('[data-order-toggle], .order-summary-row'), onToggle: !!hit?.closest('[data-order-toggle]'), wide: document.documentElement.scrollWidth > innerWidth };
+        }, id);
+        assert(closed.state === state && !/waits for|vendored|simq \d/.test(closed.html) && !closed.wide
+          && closed.st.t >= closed.row.t && closed.st.b <= closed.row.b, JSON.stringify(closed));
+        if (vp.width === 375) assert(closed.onToggle && closed.st.t >= closed.title.b - 1 && Math.abs(closed.st.l - closed.title.l) <= 1, `the state stands under the title, in its button: ${JSON.stringify(closed)}`);
+        if (process.env.SHOT_DIR) { const el = await page.$(`#active-tasks [data-order="${id}"]`); await el.screenshot({ path: `${process.env.SHOT_DIR}/closed-${id}-${vp.width}.png` }); }
+        await page.click(toggle);
+        await page.waitForSelector(`#order-detail-${id}:not([hidden])`, { timeout: 3000 });
+        const notes = await page.$$eval(`#order-detail-${id} .order-detail-note`, (els) => els.map((e) => e.textContent));
+        assert.deepStrictEqual(notes, [reason]);
+        if (process.env.SHOT_DIR) { const el = await page.$(`#active-tasks [data-order="${id}"]`); await el.screenshot({ path: `${process.env.SHOT_DIR}/open-${id}-${vp.width}.png` }); }
+        await page.click(toggle);
+      }
     }
+    // The same for an agent's row, and for a running order whose note says what it waits for
+    const quiet = await page.evaluate(() => {
+      const saved = { orders: DATA.orders, workers: DATA.workers, work: DATA.active_work, worker: state.worker, busy: simqUi.busy }, at = new Date().toISOString();
+      simqUi.busy = true;
+      try {
+        const agent = (name, more) => ({ name, session: `w-${name}`, host: 'homebase', cwd: `/tmp/${name}`, created_at: at, state: 'waiting', waiting: true, waiting_reason: 'simq #801 (waiting for slot)', last_line: 'simq: #801 waits for cores', order: null, ...more });
+        DATA.workers = [agent('idle463'), agent('busy463')];
+        DATA.orders = [{ id: 963, title: 'Runs', status: 'running', note: 'Waits for the other fix', worker: 'w-busy463', host: 'homebase', deliverable: 'x', created_at: at, updated_at: at, started_at: at }];
+        const job = (id, st, worker) => ({ id, state: st, label: `Suite ${id}`, worker, host: 'homebase', enqueued_at: at, started_at: at });
+        DATA.active_work = { ...DATA.active_work, subagents: [], simq: [job('801', 'waiting', 'idle463'), job('802', 'running', 'busy463'), job('803', 'waiting', 'busy463')] };
+        renderWorkers();
+        const row = document.querySelector('#active-workers [data-worker="idle463"]');
+        const closed = [row.outerHTML, document.querySelector('#active-tasks [data-order="963"]').outerHTML];
+        const states = [row.querySelector('.simq-col-elapsed').textContent, document.querySelector('#active-tasks [data-order="963"] .simq-col-elapsed').textContent];
+        simqUi.expandedOrders.add('963');
+        renderWorkers();
+        const order = [...document.querySelectorAll('#order-detail-963 :is(.order-detail-note, .order-detail-simq)')].map((e) => e.textContent);
+        state.worker = 'idle463';
+        renderWorkerMeta();
+        return { closed, states, order, agent: document.getElementById('worker-meta').textContent };
+      } finally {
+        simqUi.expandedOrders.delete('963');
+        DATA.orders = saved.orders; DATA.workers = saved.workers; DATA.active_work = saved.work; state.worker = saved.worker; simqUi.busy = saved.busy;
+        renderWorkers();
+      }
+    });
+    assert(quiet.closed.every((h) => !/simq #?\d|waits for|waiting for slot|Suite 80/i.test(h)) && quiet.states.join() === 'waiting,waiting', JSON.stringify(quiet));
+    assert.deepStrictEqual(quiet.order, ['simq #801 (waiting for slot)', 'Waits for the other fix', 'simq 1 running · 1 queued: Suite 802, Suite 803']);
+    assert(quiet.agent.includes('waiting · simq #801 (waiting for slot)') && quiet.agent.includes('simq 1 queued: Suite 801'), quiet.agent);
+    execFileSync(boardBin, ['order', 'cancel', String(q4)]);
     execFileSync(boardBin, ['order', 'cancel', String(q3)]);
     try {
       // Forced: for 4 s after a tap, such as the sort above, an ordinary refresh leaves the rows alone.
@@ -193,14 +237,13 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       await page.waitForSelector(`#active-tasks [data-order="${q2}"] [data-order-move="${q2}"][data-dir="up"]`, { timeout: 5000 });
       const beforeReorder = await page.evaluate((ids) => {
         const rows = [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')];
-        const noteEl = document.querySelector(`#active-tasks [data-order-note="${ids[0]}"]`);
         return {
           order: rows.map((r) => Number(r.dataset.order)),
           heights: rows.map((r) => Math.round(r.getBoundingClientRect().height)),
           draggables: rows.map((r) => r.getAttribute('draggable')),
           firstUpDisabled: !!rows[0]?.querySelector('[data-order-move][data-dir="up"]')?.disabled,
           lastDownDisabled: !!rows[rows.length - 1]?.querySelector('[data-order-move][data-dir="down"]')?.disabled,
-          noteText: noteEl?.textContent.trim() || '',
+          noteShown: /Scheduled: surplus/.test(document.querySelector(`#active-tasks [data-order="${ids[0]}"]`).outerHTML),
           targetIds: ids,
         };
       }, [q1, q2]);
@@ -208,8 +251,8 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         && beforeReorder.heights.every((h) => h === 44)
         && beforeReorder.draggables.every((d) => d === 'true')
         && beforeReorder.firstUpDisabled && beforeReorder.lastDownDisabled
-        && /Scheduled: surplus budget/.test(beforeReorder.noteText),
-        `open queue rows must be exact 44px height with drag, up/down controls, and inline scheduled note: ${JSON.stringify(beforeReorder)}`);
+        && !beforeReorder.noteShown,
+        `open queue rows must be exact 44px height with drag and up/down controls, and no note: ${JSON.stringify(beforeReorder)}`);
 
       // Click 'up' on the bottom open order -> moves up 1 slot via POST /api/orders/reorder without expanding row
       const bottomId = beforeReorder.order[beforeReorder.order.length - 1];
@@ -390,7 +433,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         };
         simqUi.expandedOrders.add('1');
         renderWorkers();
-        const attachedJob = document.querySelector('#active-tasks [data-order="1"] .order-worker')?.innerText.replace(/\s+/g, ' ') || '';
+        const attachedJob = document.querySelector('#active-tasks [data-order="1"] .order-workers')?.parentElement.innerText.replace(/\s+/g, ' ') || '';
         simqUi.expandedOrders.delete('1');
         renderWorkers();
         const stateA = {
@@ -400,7 +443,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
           hasWorkersHeading: !!document.querySelector('#active-workers .act-sec-head'),
           hasTasksHeading: !!document.querySelector('#active-tasks .act-sec-head'),
           hasTalk: !!document.querySelector('#talk, .talk-map, .talk-dot'),
-          ownedSimqOnWorker: !!document.querySelector('#active-workers [data-worker="loose"] [data-worker-simq="701"]'),
+          closedRowNamesJob: !!document.querySelector('#active-workers [data-worker="loose"]')?.outerHTML.includes('simq #'),
           ownedSubBadge: document.querySelector('#active-workers [data-worker="loose"] [data-worker-subs]')?.textContent.trim() || '',
           queueIds: [...document.querySelectorAll('#active-tasks [data-simq]')].map((e) => e.dataset.simq),
           subTitles: [...document.querySelectorAll('#active-workers [data-subagent] .act-title')].map((e) => e.textContent.trim()),
@@ -461,7 +504,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         renderWorkers();
       }
     });
-    assert(opsAndConsolidation.stateA.ownedSimqOnWorker
+    assert(opsAndConsolidation.stateA.closedRowNamesJob === false
       && JSON.stringify(opsAndConsolidation.stateA.sectionIds) === JSON.stringify(['active-tasks', 'active-hosts', 'active-workers'])
       && !opsAndConsolidation.stateA.hasSummaryClutter
       && !opsAndConsolidation.stateA.hasWorkersHeading
@@ -470,7 +513,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       && opsAndConsolidation.stateA.ownedSubBadge === '+1 agent'
       && opsAndConsolidation.stateA.queueIds.join(',') === '702'
       && opsAndConsolidation.stateA.subTitles.join(',') === 'Standalone Agent'
-      && opsAndConsolidation.stateA.attachedJob.includes('w-demo') && /queued.*attached/.test(opsAndConsolidation.stateA.attachedJob)
+      && opsAndConsolidation.stateA.attachedJob.includes('w-demo') && /simq 1 queued: .*attached/.test(opsAndConsolidation.stateA.attachedJob)
       && [...opsAndConsolidation.stateA.openOrderIds].sort().join(',') === '1,88,901'
       && opsAndConsolidation.stateA.opsJobInTasks && !opsAndConsolidation.stateA.opsJobInHosts
       && opsAndConsolidation.stateA.hostsText.includes('ops-cno-worker')
