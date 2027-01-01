@@ -263,8 +263,20 @@ class Leader:
         for f in sorted(store.REQUESTS.glob("*.json")):
             r = store.read_json(f, {})
             job = jobs.get(r.get("id"))
-            if job and r.get("rm"):
+            if job and r.get("place"):   # its own simq found room elsewhere: only a job still waiting may go
                 if job["state"] == "waiting":
+                    job.update(state="placed", placed={**r["place"], "since": time.time()})
+                    self.save(job)
+            elif job and r.get("unplace"):   # that computer went away: back in line, in the same place
+                if job["state"] == "placed":
+                    job.update(state="waiting")
+                    job.pop("placed", None)
+                    job.update(r.get("set") or {})
+                    self.save(job)
+            elif job and r.get("rm"):
+                if job["state"] == "placed":
+                    signal_all([job["pid"]], signal.SIGTERM)   # its simq stops the command there, then is over
+                elif job["state"] == "waiting":
                     store.job_path(job["id"]).unlink(missing_ok=True)
                     del jobs[job["id"]]
                 elif job.get("held"):
@@ -317,6 +329,9 @@ class Leader:
                 waiting.append(j)
             else:
                 self.drop(j)
+        for j in jobs.values():
+            if j["state"] == "placed" and not store.alive(j):
+                self.drop(j)   # the simq that sent it is gone, and with it the command there
         running = [j for j in running if store.job_path(j["id"]).exists()]
         rules = machine.policy(self.machine)
         barred = {j["id"]: rules["reason"] for j in waiting if RANK.index(j["priority"]) < RANK.index(rules["floor"])}
