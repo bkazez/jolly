@@ -13371,6 +13371,24 @@ def test_false_alarm_names_429(tmp):
     conn.close()
 
 
+def test_delivery_post_of_its_own_429(tmp):
+    """Two orders from one thread: the second is not filed under the post that delivered the first."""
+    env = board_env(tmp)
+    post = lambda *a: int(re.search(r"#(\d+)", run(env, *a).stdout).group(1))
+    source = post("post", "-b", "team", "--from", "ann", "--no-reply", "two defects")
+    for what in ("the first", "the second"):
+        run(env, "order", "add", what, "--deliverable", what, "--from-post", str(source))
+    conn = sqlite3.connect(env["BOARD_DB"])
+    first, second = (r[0] for r in conn.execute("SELECT id FROM orders ORDER BY id"))
+    delivery = lambda oid: conn.execute("SELECT delivery_post_id FROM orders WHERE id = ?", (oid,)).fetchone()[0]
+    one = post("reply", str(source), "--from", "bob", "--no-reply", "--tags", "delivered", "the first is live")
+    run(env, "order", "done", str(first))
+    two = post("reply", str(source), "--from", "bob", "--no-reply", "the second is live")
+    run(env, "order", "done", str(second))
+    check("each order is filed under its own delivery post", (delivery(first), delivery(second)) == (one, two), f"{delivery(first)} {delivery(second)}, want {one} {two}")
+    conn.close()
+
+
 def test_serve_by_address_443(tmp):
     """Order #443: a page opened by the computer's bare address can send; a stranger's name still cannot."""
     import http.client
@@ -15531,6 +15549,7 @@ GROUPS = {
     "order_waits_427": test_order_waits_427,
     "false_alarm_undo_428": test_false_alarm_undo_428,
     "false_alarm_names_429": test_false_alarm_names_429,
+    "delivery_post_of_its_own_429": test_delivery_post_of_its_own_429,
     "serve_by_address_443": test_serve_by_address_443,
     "bare_cmd_output_362": test_bare_cmd_output_362,
     "jobs_usage_364": test_jobs_usage_364,

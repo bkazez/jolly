@@ -4465,6 +4465,8 @@ def set_worker_eta(conn: sqlite3.Connection, name: str, spec: str, *, clear: boo
 def _find_delivery_post(conn: sqlite3.Connection, order_row: sqlite3.Row) -> sqlite3.Row | None:
     """Auto-detect the worker's final delivery post for an order when --post was omitted."""
     oid = int(order_row["id"])
+    # A post that delivered another order delivers this one only where it names it.
+    used = {int(r[0]) for r in conn.execute("SELECT delivery_post_id FROM orders WHERE delivery_post_id IS NOT NULL AND id != ?", (oid,))}
     created_at = str(order_row["created_at"] or "")
     started_at = str(order_row["started_at"] or "") or created_at
     room = str(order_row["room"] or "").strip()
@@ -4482,6 +4484,7 @@ def _find_delivery_post(conn: sqlite3.Connection, order_row: sqlite3.Row) -> sql
             for c in cands:
                 if ord_pat.search(str(c["body"] or "")):
                     return c
+            cands = [c for c in cands if int(c["id"]) not in used]
             for c in cands:
                 tags = {t.strip().lower() for t in str(c["tags"] or "").split(",") if t.strip()}
                 if tags & {"delivered", "review", "share"}:
@@ -4497,7 +4500,7 @@ def _find_delivery_post(conn: sqlite3.Connection, order_row: sqlite3.Row) -> sql
         if ord_pat.search(str(c["body"] or "")):
             return c
     if room:
-        room_cands = [c for c in recent if str(c["channel"] or "") == room and str(c["created_at"] or "") >= started_at]
+        room_cands = [c for c in recent if str(c["channel"] or "") == room and str(c["created_at"] or "") >= started_at and int(c["id"]) not in used]
         if worker_short:
             for c in room_cands:
                 if worker_short in str(c["author"] or "").lower() or worker_short in str(c["body"] or "").lower():
