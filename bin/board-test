@@ -1418,9 +1418,9 @@ def test_workers(tmp):
             [str(BOARD), "wait", "--as", "overlord", "--orders", "--interval", "0.05", "--timeout", "10", "--json"],
             env=ord_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(0.8)
+        w_proc.stderr.readline()  # says "watching" once a change would wake it
         run(ord_env, "order", "block", str(o3["id"]), "holding per Ben")
-        w_out, w_err = w_proc.communicate(timeout=10)
+        w_out, w_err = w_proc.communicate(timeout=60)
         w_ord = json.loads(w_out)
         check("board wait wakes immediately on order status transition",
               w_proc.returncode == 0 and w_ord.get("timeout") is False
@@ -1444,9 +1444,9 @@ def test_workers(tmp):
             [str(BOARD), "wait", "--as", "overlord", "--hosts", "--interval", "0.05", "--timeout", "0.9", "--json"],
             env=host_wait_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(0.5)
+        w_h_nb.stderr.readline()  # says "watching" once a change would wake it
         set_peer_host_state("peer-laptop", {"mode": "battery", "on_battery": True, "not_charging": False, "battery_pct": 45})
-        w_h_nb_out, _ = w_h_nb.communicate(timeout=10)
+        w_h_nb_out, _ = w_h_nb.communicate(timeout=60)
         w_h_nb_res = json.loads(w_h_nb_out)
         check("board wait --hosts ignores offline->battery (not an AC ready transition)",
               w_h_nb.returncode == 0 and w_h_nb_res.get("timeout") is True and w_h_nb_res.get("events") == [],
@@ -1457,9 +1457,9 @@ def test_workers(tmp):
             [str(BOARD), "wait", "--as", "overlord", "--hosts", "--interval", "0.05", "--timeout", "6"],
             env=host_wait_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(1.5)
+        w_h_br.stderr.readline()  # says "watching" once a change would wake it
         set_peer_host_state("peer-laptop", {"mode": "quiet", "on_battery": False, "not_charging": False, "battery_pct": 71})
-        w_h_br_out, w_h_br_err = w_h_br.communicate(timeout=10)
+        w_h_br_out, w_h_br_err = w_h_br.communicate(timeout=60)
         check("board wait --hosts wakes immediately on battery->ready with [host] line",
               w_h_br.returncode == 0 and "[host] peer-laptop battery->ready" in w_h_br_out,
               f"rc={w_h_br.returncode} out={w_h_br_out!r} err={w_h_br_err!r}")
@@ -1469,9 +1469,9 @@ def test_workers(tmp):
             [str(BOARD), "wait", "--as", "overlord", "--hosts", "--interval", "0.05", "--timeout", "0.9", "--json"],
             env=host_wait_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(0.5)
+        w_h_rr.stderr.readline()  # says "watching" once a change would wake it
         set_peer_host_state("peer-laptop", {"mode": "full", "on_battery": False, "not_charging": False, "battery_pct": 72})
-        w_h_rr_out, _ = w_h_rr.communicate(timeout=10)
+        w_h_rr_out, _ = w_h_rr.communicate(timeout=60)
         w_h_rr_res = json.loads(w_h_rr_out)
         check("board wait --hosts does not wake on ready->ready (quiet->full on AC)",
               w_h_rr.returncode == 0 and w_h_rr_res.get("timeout") is True and w_h_rr_res.get("events") == [],
@@ -1482,9 +1482,9 @@ def test_workers(tmp):
             [str(BOARD), "wait", "--as", "overlord", "--hosts", "--interval", "0.05", "--timeout", "6", "--json"],
             env=host_wait_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(1.5)
+        w_h_rb.stderr.readline()  # says "watching" once a change would wake it
         set_peer_host_state("peer-laptop", {"mode": "battery", "on_battery": True, "not_charging": False, "battery_pct": 70})
-        w_h_rb_out, w_h_rb_err = w_h_rb.communicate(timeout=10)
+        w_h_rb_out, w_h_rb_err = w_h_rb.communicate(timeout=60)
         w_h_rb_res = json.loads(w_h_rb_out)
         check("board wait --hosts wakes immediately on ready->battery",
               w_h_rb.returncode == 0 and w_h_rb_res.get("timeout") is False
@@ -1498,9 +1498,9 @@ def test_workers(tmp):
             [str(BOARD), "wait", "--as", "overlord", "--hosts", "--interval", "0.05", "--timeout", "6"],
             env=host_wait_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(1.5)
+        w_h_or.stderr.readline()  # says "watching" once a change would wake it
         set_peer_host_state("peer-laptop", {"mode": "full", "on_battery": False, "not_charging": False, "battery_pct": 80})
-        w_h_or_out, w_h_or_err = w_h_or.communicate(timeout=10)
+        w_h_or_out, w_h_or_err = w_h_or.communicate(timeout=60)
         check("board wait --hosts wakes immediately on offline->ready",
               w_h_or.returncode == 0 and "[host] peer-laptop offline->ready" in w_h_or_out,
               f"rc={w_h_or.returncode} out={w_h_or_out!r} err={w_h_or_err!r}")

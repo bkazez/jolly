@@ -11589,7 +11589,6 @@ def cmd_wait(args) -> int:
     watch_hosts = bool(getattr(args, "hosts", False))
     handle = (args.handle or author or "").strip().lstrip("@")
     interval = max(0.05, float(args.interval))
-    deadline = time.monotonic() + max(0.05, float(args.timeout))
 
     conn = connect()
     try:
@@ -11606,6 +11605,9 @@ def cmd_wait(args) -> int:
         hosts_snap = _hosts_wait_snapshot(conn) if watch_hosts else None
     finally:
         conn.close()
+    # Only what changes from here on wakes it, so whoever started it can tell when that is.
+    print("watching", file=sys.stderr, flush=True)
+    deadline = time.monotonic() + max(0.05, float(args.timeout))
 
     while True:
         conn = connect()

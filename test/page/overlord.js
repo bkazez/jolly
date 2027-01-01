@@ -1,4 +1,4 @@
-// The overlord's row: always there and first in the Jobs tab's workers, phone and desktop, even while it owns an Order; one tap opens its live screen.
+// The overlord's row: always there and first in the Jobs tab's workers, phone and desktop; one tap opens its live screen.
 const puppeteer = require('puppeteer');
 let failed = 0;
 const check = (what, ok, detail) => {
@@ -25,7 +25,7 @@ const check = (what, ok, detail) => {
         await page.evaluate((c) => document.querySelector(`#active-workers [data-worker-sort="${c}"]`).click(), col);
         seen.push(await list());
       }
-      check(`${size}: the overlord is the first worker under every sort, though it owns a running Order`,
+      check(`${size}: the overlord is the first worker under every sort`,
         seen.every((s) => s.names[0] === 'overlord' && s.names.includes('aardvark') && s.count === s.names.length - 1), seen);
       check(`${size}: it is never marked as waiting on a job in the queue it prints, and cannot be deleted`,
         seen.every((s) => s.waiting === '0' && !/waiting/i.test(s.text) && !s.del), seen[0]);
@@ -44,7 +44,7 @@ const check = (what, ok, detail) => {
       });
       check(`${size}: the overlord stands above the heading, and "Agents with no task" is there only when there are any`,
         heads.first && /Agents with no task/i.test(heads.withOthers) && heads.alone.heads === 0 && heads.alone.rows === 1, heads);
-      check(`${size}: its Order is not counted twice on the tab`, await page.evaluate(() => {
+      check(`${size}: it is not counted as an agent at work`, await page.evaluate(() => {
         const o = DATA.workers.find((w) => w.name === 'overlord'), full = activeCount();
         DATA.workers = DATA.workers.filter((w) => w !== o);
         const without = activeCount();

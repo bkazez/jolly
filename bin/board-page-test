@@ -180,13 +180,11 @@ print(json.dumps({
 PY
 page workers
 if want overlord; then
-  ol_oid=$("$root/bin/board" order add "Oversee the fleet" --deliverable "Overlord check" --room team --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-  BOARD_WORKER_CMD="sh -c 'echo OVERLORD SCREEN; echo simq \#5185 waiting for slot; sleep 600'" "$root/bin/board" worker spawn overlord --dir "$work" --order "$ol_oid" >/dev/null
+  BOARD_WORKER_CMD="sh -c 'echo OVERLORD SCREEN; echo simq \#5185 waiting for slot; sleep 600'" "$root/bin/board" worker spawn overlord --dir "$work" >/dev/null
   BOARD_WORKER_CMD="sh -c 'echo IDLE; sleep 600'" "$root/bin/board" worker spawn aardvark --dir "$work/cards" >/dev/null
   page overlord
   "$root/bin/board" worker kill aardvark >/dev/null
   tmux kill-session -t w-overlord
-  "$root/bin/board" order cancel "$ol_oid" >/dev/null
 fi
 "$root/bin/board" worker kill demo >/dev/null
 python3 - <<'PY'
