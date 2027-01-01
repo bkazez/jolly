@@ -2541,7 +2541,7 @@ def test_eta(etmp):
               and "malka-lookup" not in after_ws,
               json.dumps({"before": before_ws, "after": after_ws, "kres": kres}))
     _bh = (Path(__file__).resolve().parent.parent / "lib" / "board.html").read_text(encoding="utf-8")
-    _bb = (Path(__file__).resolve().parent / "board").read_text(encoding="utf-8")
+    _bb = (Path(__file__).resolve().parent / "board_main.py").read_text(encoding="utf-8")
     check("board.html Delete worker: header + row buttons, two-tap confirm, POSTs /kill with host, hidden for overlord; server refuses overlord",
           'id="worker-delete"' in _bh and "data-worker-delete=" in _bh and "return !!name && !isOverlord(name);" in _bh
           and "/kill`" in _bh and "host: host || ''" in _bh
