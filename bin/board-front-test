@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
             return ask(there, "GET", "/healthz", timeout=5)[0].status == 200
         if not until(probe):
             raise RuntimeError(f"front did not become ready (rc={p.poll()}): {front_log.read_text(errors='replace')[-500:]}")
-    start_home = lambda: run(ROOT / "bin/board", "serve", "--port", str(here), "--no-open")
+    start_home = lambda **e: run(ROOT / "bin/board", "serve", "--port", str(here), "--no-open", **e)
     front, home = start_front(), start_home()
     try:
         wait_front(front)
@@ -258,16 +258,11 @@ with tempfile.TemporaryDirectory() as tmp:
             (r_app.status, b_app[:200]),
         )
 
-        # Freshly shared post pushes missing files immediately (without waiting 20s FULL_SECONDS)
         wav2 = Path(tmp) / "fresh_fast.wav"
         wav2.write_bytes(bytes((i * 37) % 256 for i in range(180000)))
-        t_share = time.time()
         board("share", str(wav2), "-b", "team", "--from", "ann", "--not-a-mix", "fresh fast test", "-m", "@ben fresh wav")
-        arrived_fast = until(lambda: [p for p in Path(tmp, "data/files").rglob("*fresh_fast.wav") if p.is_file() and p.stat().st_size == wav2.stat().st_size], seconds=12)
-        fast_elapsed = time.time() - t_share
-        check("a freshly shared file reaches front within 6s (not waiting 20s full sync)",
-              bool(arrived_fast) and arrived_fast[0].read_bytes() == wav2.read_bytes() and fast_elapsed < 6.0,
-              f"{fast_elapsed:.2f}s")
+        arrived_fast = until(lambda: [p for p in Path(tmp, "data/files").rglob("*fresh_fast.wav") if p.is_file() and p.stat().st_size == wav2.stat().st_size])
+        check("a freshly shared file reaches front", bool(arrived_fast) and arrived_fast[0].read_bytes() == wav2.read_bytes())
 
         # Concurrent uncached Range + HEAD requests (like iOS Safari) all succeed with exact bytes
         fast_rel = "/files/" + quote([p for p in state()["posts"] if p.get("attachments") and any("fresh_fast.wav" in f["rel"] for a in p["attachments"] for f in a.get("files", []))][0]["attachments"][0]["files"][0]["rel"])
@@ -778,9 +773,17 @@ const cookieHeader = {json.dumps(me["Cookie"])};
         check("what he writes then is kept", r.status == 202, r.status)
         stop_proc(front); front = start_front()
         wait_front(front)
-        home = start_home()
+        before = state()["generated_at"]
+        home = start_home(BOARD_FULL_SECONDS="86400")
         check("and goes out when homebase is back, once", bool(until(lambda: "said while it was away" in board("-b", "team"), 100)) and
               (time.sleep(2) or board("-b", "team").count("said while it was away") == 1), board("-b", "team")[-500:])
+        # The one full sync of this homebase is behind it, so only the post itself can bring its file along
+        until(lambda: state()["generated_at"] != before)
+        alone = Path(tmp) / "alone.wav"
+        alone.write_bytes(bytes((i * 41) % 256 for i in range(180000)))
+        board("share", str(alone), "-b", "team", "--from", "ann", "--not-a-mix", "test bytes", "-m", "@ben one more")
+        check("a freshly shared file does not wait for the full sync",
+              bool(until(lambda: any(p.read_bytes() == alone.read_bytes() for p in Path(tmp, "data/files").rglob("*alone.wav")))))
     finally:
         front.kill(); home.kill()
 report_skips("board-front-test")
