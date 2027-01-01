@@ -1897,6 +1897,12 @@ def _simq_ram_args(ram_gb: float | None) -> list[str]:
 SIMQ_REQUEUES = 3
 
 
+def _why_failed(res: subprocess.CompletedProcess, otherwise: str) -> str:
+    """The end of what a failed command said, without simq's lines about its wait in the queue."""
+    said = re.sub(r"(?m)^simq: #\d+ (?:waiting|warning)\b.*\n?", "", res.stderr or "").strip() or (res.stdout or "").strip()
+    return (said or otherwise)[-600:]
+
+
 def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 600,
              use_simq: bool = False, heavy: bool = True,
              timing_out: dict[str, float] | None = None, cwd: Path | None = None,
@@ -2753,7 +2759,7 @@ def _execute_project_ci_body(
                 }
                 if r_mix.returncode != 0:
                     mix_rc_agg = r_mix.returncode
-                    piece_mix_err = (r_mix.stderr or r_mix.stdout or "cno mix failed").strip()[-600:]
+                    piece_mix_err = _why_failed(r_mix, "cno mix failed")
                     if not mix_err:
                         mix_err = f"[{piece}] {piece_mix_err}"
                     assertions.append({
@@ -2809,7 +2815,7 @@ def _execute_project_ci_body(
                 passed_count += int(one_chk.get("passed", sum(1 for a in one_asserts if a.get("ok"))))
                 failed_count += int(one_chk.get("failed", sum(1 for a in one_asserts if not a.get("ok"))))
             elif not one_chk and r_chk.returncode != 0:
-                err_msg = (r_chk.stderr or r_chk.stdout or "cno check --mix failed").strip()[-600:]
+                err_msg = _why_failed(r_chk, "cno check --mix failed")
                 assertions.append({
                     "id": "cno_check_error",
                     "ok": False,
@@ -2857,7 +2863,7 @@ def _execute_project_ci_body(
                 "rc": r_mix.returncode, **({"cno": mix_prof} if mix_prof else {}),
             }
             if r_mix.returncode != 0:
-                mix_err = (r_mix.stderr or r_mix.stdout or "cno mix failed").strip()[-600:]
+                mix_err = _why_failed(r_mix, "cno mix failed")
             elif stems_tmp_dir is not None:
                 lp, rp = _stage_dumped_stems(stems_tmp_dir, renders_dir, run_uid)
                 primary_lead_wav = Path(lp) if lp else None
@@ -2955,7 +2961,7 @@ def _execute_project_ci_body(
             })
             failed_count += 1
         elif not chk_data and chk_rc != 0:
-            err_msg = (r_chk.stderr or r_chk.stdout or "cno check --mix failed").strip()[-600:]
+            err_msg = _why_failed(r_chk, "cno check --mix failed")
             assertions.append({
                 "id": "cno_check_error",
                 "ok": False,

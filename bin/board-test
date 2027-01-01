@@ -2829,7 +2829,7 @@ def test_scripts(stmp):
 
     # ETA grey invariant (#6266): header ETA value, worker/queue ETA column, and CI owner ETA render in muted grey var(--dim)
     next_eta_val_m = re.search(r"\.next-eta-val\s*\{([^}]*)\}", board_html_src)
-    ci_owner_eta_m = re.search(r"\.ci-owner-eta\s*\{([^}]*)\}", board_html_src)
+    ci_owner_eta_m = re.search(r"\.ci-proj-sub, \.ci-sentinel-excerpt\s*\{([^}]*)\}", board_html_src)
     simq_eta_accent = re.findall(r"\.simq-col-eta\.(?:overdue|critical|soon)\b[^}]*color\s*:", board_html_src)
     check("lib/board.html styles header ETA, queue/worker ETA, and CI owner ETA in grey var(--dim) with no accent/warn/bad override (#6266)",
           bool(next_eta_val_m) and "color: var(--dim)" in next_eta_val_m.group(1)
@@ -4436,6 +4436,9 @@ def test_overflow(atmp):
                     print('modified: false')
                     sys.exit(0)
                 if cmd == "mix":
+                    if mode == "mixfail":
+                        print("simq: #12 waiting, 3 in line, held back: cores 9 of 8\\nsimq: #12 warning: waited 3m24s, past its limit of 3m24s\\ncno: the separator is missing", file=sys.stderr)
+                        sys.exit(1)
                     sys.exit(0)
                 if cmd == "render":
                     out_idx = sys.argv.index("--out") + 1
@@ -4539,6 +4542,20 @@ def test_overflow(atmp):
                 check("a red run's fix order holds its failure lines in the deliverable, never as the owner's words (#408)",
                       not created_orders[0].get("ben_words") and "- verify_coverage_low:" in created_orders[0]["deliverable"], created_orders)
 
+                # What a failed mix says is its own words, not simq's about the wait before it (#401)
+                mode_file.write_text("mixfail")
+                with contextlib.closing(sqlite3.connect(str(ci_tmp / "mixfail.db"))) as cm:
+                    cm.row_factory = sqlite3.Row
+                    mci.register_project(cm, {"slug": "synth-ci", "name": "Synth CI", "project_file": "test.cno", "local_dir": str(fake_proj), "status": "active", "stage": "a", "subsystems": ["mix"]})
+                    r_mixfail = mci.run_project_ci(
+                        cm, "synth-ci", stage="a", use_simq=False, host="testbox",
+                        continuo_dir=fake_cno_repo, cache_root=ci_tmp / "cache-mixfail", cno_bin=str(fake_cno_bin),
+                    )
+                    said = [a["detail"] for a in mci.get_run_assertions(cm, r_mixfail["uid"]) if not a["ok"]]
+                check("a failed mix's reason leaves out simq's lines about waiting in the queue (#401)",
+                      r_mixfail["status"] == "fail" and said == ["cno: the separator is missing"], json.dumps(said))
+                mode_file.write_text("fail")
+
                 # Pending-remote skips cleanly and cannot be promoted
                 mci.register_project(cc, {
                     "slug": "synth-pending", "name": "Synth Pending", "repo": "demo/synth-pending",
@@ -4631,7 +4648,7 @@ def test_overflow(atmp):
                       and proj_after_reseed["status"] == "active"
                       and seeded_entry is not None and seeded_entry["status"] == "active"
                       and "Awaiting laptop push to GitHub" not in board_html_src
-                      and "No GitHub repo yet (auto-activates on push)" in board_html_src,
+                      and "Not on GitHub yet" in board_html_src,
                       json.dumps({
                           "st_missing": st_missing, "st_empty": st_empty, "probe_calls": len(probe_calls),
                           "runs_pushed": [(r["project_slug"], r["status"]) for r in runs_pushed],
@@ -12021,8 +12038,8 @@ def test_ui_audio_319(tmp):
           'class="aud-actions"' in html and ">Review on Continuo</a>" in html
           and '<a class="aud-btn" href="${fileHref(only.rel)}" target="_blank" rel="noopener noreferrer">Open</a>' in html
           and '>Download</a>`' in html)
-    check("Review on Continuo has no arrow and shares the .aud-btn style on the CI card",
-          "Review on Continuo ↗" not in html and 'class="simq-btn aud-btn is-main"' in html)
+    check("Review on Continuo has no arrow and is the CI page's own button there",
+          "Review on Continuo ↗" not in html and re.search(r'<a class="simq-btn" href="[^>]*>Review on Continuo</a>', html))
     check("old Continuo ↗ text link is gone from the audio card head", ">Continuo ↗</a>" not in html)
     if not has_chrome("ui_audio_319"):
         return

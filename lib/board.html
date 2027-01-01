@@ -1883,293 +1883,59 @@ button.media-ctx-pill:hover { color: var(--fg); }
   .ben-short, .room-hash { display: inline; }
   .ben-trigger, .rooms-trigger { min-width: 44px; justify-content: center; }
 }
-.ci-head {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px 16px;
-  height: 50px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
-  flex: none;
-  min-width: 0;
-  overflow: hidden;
-}
-.ci-head-meta {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 2px;
-  min-width: 0;
-  overflow: hidden;
-}
-.ci-head-build {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: nowrap;
-  gap: 8px;
-  height: 20px;
-  line-height: 20px;
-  font-weight: 600;
-  color: var(--fg);
-  font-variant-numeric: lining-nums tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ci-head-sub {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 6px;
-  height: 18px;
-  line-height: 18px;
-  color: var(--dim);
-  font-variant-numeric: lining-nums tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ci-stat-ok { color: var(--ok); font-weight: 500; }
-.ci-stat-bad { color: var(--bad); font-weight: 600; }
-.ci-stat-warn { color: var(--warn); font-weight: 500; }
-.ci-head-actions {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 8px;
-  flex: none;
-}
-.ci-notice {
-  line-height: 1.4;
-  color: var(--dim);
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--hover);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex: none;
-}
-.ci-notice.bad {
-  color: var(--bad);
-  background: color-mix(in srgb, var(--bad) 8%, var(--bg));
-}
-.ci-owner-eta {
-  color: var(--dim);
-  font-weight: 400;
-}
-.ci-col-head {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 76px 64px;
-  align-items: center;
-  gap: 10px;
-  height: 24px;
-  padding: 0 6px 6px;
-  border-bottom: 1px solid var(--line);
-  font-weight: 500;
-  color: var(--dim);
-  flex: none;
-  white-space: nowrap;
-}
-.ci-col-num { text-align: right; }
-.ci-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-.ci-row {
-  border-bottom: 1px solid var(--line);
-  min-width: 0;
-}
-.ci-row:last-child { border-bottom-color: transparent; }
+/* CI is the Jobs page's own heading and row (#401): a section says how its projects stand, so a row says only what its section does not. */
+.ci-notice { padding: 0 6px; color: var(--dim); line-height: 1.4; overflow-wrap: anywhere; flex: none; }
+.ci-notice.bad { color: var(--bad); }
+.ci-list { list-style: none; margin: 0; padding: 0; min-width: 0; }
+.ci-list > .simq-col-head { grid-template-columns: minmax(0, 1fr) auto 64px; line-height: var(--queue-line-height); }
+.ci-list > * + .simq-col-head { margin-top: 36px; }
+.ci-when { text-align: right; color: var(--dim); font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
+.ci-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-bottom: 1px solid var(--line); line-height: var(--queue-line-height); min-width: 0; }
+.ci-row:last-child, .ci-row:has(+ .simq-col-head) { border-bottom: 0; }
+.ci-build-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; padding: 12px 6px; line-height: var(--queue-line-height); }
+.ci-row > * { grid-column: 1 / -1; min-width: 0; }
 .ci-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 64px;
+  gap: 10px;
+  align-items: start;
   width: 100%;
-  height: 52px;
-  min-height: 52px;
-  max-height: 52px;
-  padding: 6px;
+  min-height: 44px;
+  padding: 12px 6px;
   border: 0;
   border-radius: 9px;
   background: none;
   color: inherit;
   font: inherit;
+  line-height: inherit;
   text-align: left;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 76px 64px;
-  align-items: center;
-  gap: 10px;
   cursor: pointer;
-  min-width: 0;
-  overflow: hidden;
 }
 .ci-summary:hover { background: var(--hover); }
-.ci-col-proj {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 2px;
-  min-width: 0;
-  overflow: hidden;
-}
-.ci-proj-top {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  height: 20px;
-  line-height: 20px;
-  min-width: 0;
-  overflow: hidden;
-}
-.ci-proj-name {
-  font-weight: 600;
-  color: var(--fg);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ci-proj-sub {
-  padding-left: 14px;
-  height: 18px;
-  line-height: 18px;
-  color: var(--dim);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
+.ci-name { display: grid; grid-template-columns: 7px minmax(0, 1fr); column-gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.ci-name > .dot { margin-top: 6.5px; }
+.ci-name > :not(.dot) { grid-column: 2; }
+.ci-name > .dot + * { font-weight: 500; color: var(--fg); }
+.ci-proj-sub, .ci-sentinel-excerpt { color: var(--dim); }
 .ci-proj-sub.bad { color: var(--bad); }
-.ci-col-stage {
-  line-height: 20px;
-  color: var(--body);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ci-col-state {
-  text-align: right;
-  line-height: 20px;
-  font-weight: 500;
-  color: var(--dim);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ci-detail {
-  margin: 2px 0 10px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: var(--hover);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-.ci-meta-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 14px;
-  color: var(--dim);
-  font-variant-numeric: tabular-nums;
-}
-.ci-meta-grid code {
-  font-family: var(--font-mono);
-  line-height: 1.3;
-  color: var(--body);
-}
-.ci-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.ci-sentinels {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 0 6px 10px 20px;
-  min-width: 0;
-}
-.ci-sentinel-row {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 7px 10px;
-  border-radius: 8px;
-  background: var(--hover);
-  min-width: 0;
-  overflow: hidden;
-}
-.ci-sentinel-head {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  min-height: 24px;
-  min-width: 0;
-}
-.ci-sentinel-labels {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-}
-.ci-sentinel-name {
-  color: var(--fg);
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex-shrink: 1;
-}
-.ci-sentinel-sep { color: var(--dim); flex: none; }
-.ci-sentinel-excerpt {
-  color: var(--dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex-shrink: 2;
-}
-.ci-sentinel-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  flex: none;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.ci-sentinel-age { color: var(--dim); }
-.ci-sentinel-approve {
-  appearance: none;
-  border: 1px solid var(--line);
-  background: var(--bg);
-  color: var(--fg);
-  font: inherit;
-  font-weight: 500;
-  line-height: 1;
-  padding: 5px 10px;
-  min-height: 26px;
-  border-radius: 999px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.ci-sentinel-approve:hover { border-color: var(--dim); }
-.ci-sentinel-approve.is-approved {
-  color: var(--ok);
-  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
-}
-.ci-sentinel-approve:disabled { opacity: 0.5; cursor: default; }
+.ci-sentinels { padding: 0 6px 12px 21px; display: grid; gap: 14px; }
+/* A closed row is a project's name, a word only where somebody must act, and its age. What plays stays in reach. */
+.ci-summary[aria-expanded="false"] .ci-proj-sub:not(.bad),
+.ci-summary[aria-expanded="false"] ~ .ci-sentinels:not(:has(> .playing)),
+.ci-summary[aria-expanded="false"] ~ .ci-sentinels > :not(.playing),
+.ci-sentinels[hidden] { display: none; }
+.ci-sentinel-row { position: relative; min-width: 0; }
+.ci-sentinel-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: start; }
+.ci-sentinel-right { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+.ci-sentinel-right button { margin-block: -5px; }
+.ci-sentinel-right .ci-when { min-width: 64px; }
+.ci-sentinel-approve { min-width: 100px; }
+.ci-sentinel-approve.is-approved { color: var(--ok); }
 /* A mix plays in its own row (#420): everything playing needs keeps its place from the start, so a press moves nothing. */
-.ci-sentinel-row.mix { border-top: 0; }
-.ci-sentinel-when { display: inline-grid; align-items: center; min-width: 5ch; }
+.ci-sentinel-row.mix { border-top: 0; padding: 0; }
+.ci-sentinel-when { display: inline-grid; align-items: center; min-height: 1lh; }
 .ci-sentinel-when > * { grid-area: 1 / 1; }
 .ci-sentinel-when .mix-of { display: none; }
-.ci-sentinel-when .mix-time:not(:empty) + .ci-sentinel-age { visibility: hidden; }
 .ci-sentinel-row .mix-seek {
   position: absolute;
   top: 100%;
@@ -2217,79 +1983,23 @@ button.media-ctx-pill:hover { color: var(--fg); }
 .ci-takes .mix-take { width: 100%; min-height: 32px; margin: 0; align-items: center; border-radius: 8px; }
 .ci-takes .mix-take:hover { background: var(--hover); }
 .ci-takes .mix-take span { border: 0; }
-.ci-sentinel-pending { color: var(--dim); }
 .ci-sentinel-player { display: contents; }
-.ci-sentinel-listen {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: 1px solid var(--line);
-  background: var(--bg);
-  color: var(--dim);
-  font: inherit;
-  font-weight: 500;
-  line-height: 1;
-  padding: 5px 10px;
-  min-height: 26px;
-  border-radius: 999px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.ci-sentinel-listen:hover { color: var(--fg); border-color: var(--dim); }
+.ci-sentinel-listen { gap: 6px; }
 .ci-sentinel-listen svg { width: 9px; height: 9px; fill: currentColor; flex: none; }
 .ci-sentinel-row:not(.playing) .ci-sentinel-listen path + path, .ci-sentinel-row.playing .ci-sentinel-listen path:first-child { display: none; }
-.ci-assert-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.ci-assert-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 5px 8px;
-  border-radius: 7px;
-  background: var(--bg);
-}
-.ci-assert-item.fail {
-  background: color-mix(in srgb, var(--bad) 7%, var(--bg));
-}
-.ci-assert-top {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-.ci-assert-id {
-  font-family: var(--font-mono);
-  line-height: 1.35;
-  color: var(--fg);
-  font-weight: 500;
-}
-.ci-assert-val {
-  margin-left: auto;
-  color: var(--dim);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.ci-assert-detail {
-  padding-left: 20px;
-  color: var(--body);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.ci-assert-fix {
-  padding-left: 20px;
-  font-family: var(--font-mono);
-  line-height: 1.35;
-  color: var(--dim);
-  overflow-wrap: anywhere;
-}
+.ci-detail { display: contents; }
+.ci-detail > * { grid-column: 1 / -1; order: 3; min-width: 0; padding: 0 6px 12px 21px; }
+.ci-detail > .ci-checks { order: 1; }
+.ci-row > .ci-sentinels { order: 2; }
+.ci-detail > [hidden] { display: none; }
+.ci-facts { color: var(--dim); overflow-wrap: anywhere; }
+.ci-facts > * + *::before { content: " · "; }
+.ci-facts a { color: var(--acc); }
+.ci-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ci-actions a { text-decoration: none; }
+.ci-checks { list-style: none; margin: 0; display: grid; gap: 10px; }
+.ci-checks > li > :first-child { color: var(--fg); font-weight: 500; }
+.ci-checks > li > * { display: block; }
 .ci-empty {
   padding: 28px 12px;
   text-align: center;
@@ -2866,10 +2576,10 @@ button.act-row:hover { background: var(--hover); }
   text-overflow: ellipsis;
   font-variant-numeric: lining-nums tabular-nums;
 }
-.simq-col-elapsed.running, .ci-col-state.running { color: var(--ok); font-weight: 500; }
+.simq-col-elapsed.running { color: var(--ok); font-weight: 500; }
 .simq-col-elapsed.waiting { color: var(--warn); font-weight: 500; }
 .simq-col-elapsed.needs-ben { color: var(--acc); font-weight: 600; }
-.simq-col-elapsed.blocked, .ci-col-state.fail { color: var(--bad); font-weight: 500; }
+.simq-col-elapsed.blocked { color: var(--bad); font-weight: 500; }
 .order-num { color: var(--dim); font-variant-numeric: tabular-nums; }
 .order-link { white-space: nowrap; }
 .order-row.is-linked { background: var(--hover); border-radius: 8px; transition: background .4s; }
@@ -3195,31 +2905,8 @@ button.act-row:hover { background: var(--hover); }
   .att-media-ctx { padding: 2px 4px 2px 10px; gap: 12px; }
   .att-media-ctx-dismiss { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .active-view, .ci-view { padding: 12px 16px 24px; gap: 14px; }
-  .ci-sentinels {
-    padding: 0 2px 12px 2px;
-    gap: 8px;
-  }
-  .ci-sentinel-row {
-    padding: 10px 10px;
-    gap: 8px;
-  }
-  .ci-sentinel-head {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 10px;
-    min-height: 44px;
-  }
-  .ci-sentinel-labels {
-    flex-direction: column;
-    gap: 1px;
-  }
-  .ci-sentinel-labels .ci-sentinel-sep { display: none; }
-  .ci-sentinel-approve, .ci-sentinel-listen {
-    min-height: 44px;
-    padding: 0 14px;
-  }
   .ci-takes-open, .ci-takes .mix-take { min-height: 44px; }
   .ci-takes .mix-take { min-width: 120px; }
-  .ci-assert-val { margin-left: 15px; }
   .act-top .act-ctx, .act-ctx-tok { display: none; }
   .rooms-scroll {
     -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
@@ -3546,57 +3233,6 @@ button.act-row:hover { background: var(--hover); }
   .next-eta { display: none !important; }
 }
 /* #339 CI + Active: compact utility scale (one 12/13px size, weight and colour carry hierarchy), nothing fixed-height or clipped, no boxes inside boxes. */
-.ci-head {
-  grid-template-rows: auto;
-  height: auto;
-  overflow: visible;
-  align-items: start;
-  padding-bottom: 12px;
-}
-.ci-head-meta { overflow: visible; justify-content: flex-start; gap: 2px; }
-.ci-head-build, .ci-head-sub {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 6px;
-  height: auto;
-  line-height: 1.4;
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
-  overflow-wrap: anywhere;
-}
-.ci-head-actions { flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.ci-notice { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
-.ci-col-head { height: auto; padding: 0 6px 6px; }
-.ci-summary {
-  height: auto;
-  min-height: 44px;
-  max-height: none;
-  padding: 12px 6px 6px;
-  overflow: visible;
-  align-items: start;
-}
-.ci-summary > .ci-col-stage, .ci-summary > .ci-col-state { padding-top: 0; }
-.ci-col-proj { overflow: visible; gap: 1px; }
-.ci-proj-top { height: auto; line-height: 1.4; overflow: visible; align-items: baseline; }
-.ci-proj-name, .ci-col-stage, .ci-col-state, .ci-proj-sub, .ci-sentinel-name, .ci-sentinel-excerpt {
-  overflow: visible;
-  text-overflow: clip;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-.ci-col-stage, .ci-col-state { line-height: 1.4; }
-.ci-proj-sub { height: auto; line-height: 1.4; }
-.ci-detail { background: none; border-radius: 0; margin: 0; padding: 0 6px 14px 21px; gap: 6px; }
-.ci-assert-item, .ci-assert-item.fail { background: none; padding: 2px 0; border-radius: 0; }
-.ci-assert-item.fail .ci-assert-id { color: var(--bad); }
-.ci-sentinels { padding: 0 6px 14px 21px; gap: 8px; }
-.ci-sentinel-row { background: none; padding: 0; border-radius: 0; overflow: visible; gap: 2px; }
-.ci-sentinel-head { align-items: start; min-height: 0; }
-.ci-sentinel-labels { flex-wrap: wrap; white-space: normal; overflow: visible; gap: 2px 6px; }
-.ci-sentinel-name { flex-shrink: 0; max-width: 100%; }
-.ci-sentinel-right { flex-wrap: wrap; justify-content: flex-end; }
-
 .active-view { gap: 36px; }
 .active-body { gap: 36px; }
 #active-tasks .order-summary,
@@ -3618,12 +3254,7 @@ button.act-row:hover { background: var(--hover); }
 #active-tasks .order-reorder { margin-block: -3px; }
 .simq-summary-wrap > .simq-grip { margin-top: 12px; }
 #active-tasks .simq-col-job > .dot,
-.worker-col-top > .dot,
-.ci-proj-top > .dot, .ci-sentinel-labels > .dot, .ci-assert-top > .dot { margin-top: 6.5px; }
-.ci-proj-top > .dot, .ci-sentinel-labels > .dot, .ci-assert-top > .dot { align-self: flex-start; }
-.ci-proj-top { gap: 8px; }
-.ci-sentinel-labels > .dot { margin-right: 2px; }
-.ci-proj-sub, .ci-sentinel-pending, .ci-assert-detail, .ci-assert-fix { padding-left: 15px; }
+.worker-col-top > .dot { margin-top: 6.5px; }
 .simq-summary-title,
 .worker-summary .act-title,
 .simq-col-elapsed,
@@ -3669,21 +3300,19 @@ button.act-row:hover { background: var(--hover); }
 .host-name { white-space: normal; overflow-wrap: anywhere; }
 .host-spec, .host-stat, .host-cno { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 780px), (max-height: 500px) and (max-width: 960px) {
-  /* A phone's CI tab is each project's name and one status; a tap opens the rest. */
-  .ci-head, .ci-col-head, .ci-col-stage,
-  .ci-summary[aria-expanded="false"] .ci-proj-sub,
-  .ci-summary[aria-expanded="false"] ~ .ci-sentinels:not(:has(.playing)) { display: none; }
-  .ci-summary { grid-template-columns: minmax(0, 1fr) auto; gap: 16px; min-height: 52px; padding: 16px 0; border-radius: 0; }
+  .ci-list > .is-cno { display: none; }
+  .ci-summary { gap: 16px; padding-inline: 2px; border-radius: 0; }
   .ci-summary:hover { background: none; }
-  .ci-proj-name { font-weight: 400; }
-  .ci-actions { gap: 8px; }
-  .ci-detail, .ci-sentinels { padding-inline: 0; }
-  /* Opened: a mix's name has the whole line, its age and buttons the next; what only a computer needs stays on the wide page. */
-  .ci-sentinel-head { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-  .ci-sentinel-right { display: flex; }
-  .ci-sentinel-when { margin-right: auto; }
-  .ci-build, .ci-actions button:disabled { display: none; }
-  .ci-actions:not(:has(> :not(:disabled))) { display: none; }
+  .ci-row > .ci-sentinels { padding: 0 2px 16px 17px; }
+  .ci-detail > * { padding-inline: 17px 2px; }
+  .mix > .ci-sentinel-head { grid-template-columns: minmax(0, 1fr); }
+  .ci-sentinel-right button { margin-block: 0; }
+  .ci-sentinel-right { padding-left: 15px; }
+  .ci-sentinel-right .ci-when { min-width: 52px; }
+  .ci-sentinel-right .ci-takes-open { order: 1; flex-direction: row-reverse; }
+  .ci-takes-open .one-of { justify-items: start; }
+  .ci-sentinel-right .ci-sentinel-when { order: 2; margin-left: auto; }
+  .ci-list .act-link { min-height: 44px; padding-block: 22px 2px; margin-block: -22px -2px; }
   .simq-summary-wrap { height: auto; min-height: 44px; max-height: none; padding-left: 2px; }
   #active-tasks .order-reorder { margin-block: -12px; }
   .simq-sort-btn.num { min-width: 44px; }
@@ -8212,7 +7841,7 @@ const ciUi = {
   error: '',
 };
 
-const CI_STAGE_SHORT = { a: 'a · 30s', b: 'b · song', c: 'c · record' };
+const CI_STAGE = { a: '30 seconds', b: 'the whole song', c: 'the whole record' };
 
 async function refreshCi() {
   if (!LIVE) return;
@@ -8284,34 +7913,13 @@ function openCi({ push = true, restoreScroll = false } = {}) {
   refreshCi();
 }
 
-function ciAudioExcerptLabel(p) {
-  const audioStage = p.audio_stage || p.stage || 'a';
-  const pieces = ciRound(p, audioStage);
-  return [pieces.map((t) => t.region || t.sequence).join(' + ') || `Stage ${audioStage}`, ciClipRange(p, audioStage)].filter(Boolean).join(' · ');
-}
-
-// What a stage mixes, by the project's mix-ci.toml; only the first clip is mixed.
-function ciRound(p, stage) {
-  const s = p.steps || {};
-  return stage === 'a' ? (s.clip || []).slice(0, 1) : (stage === 'b' ? s.song : s.full) || [];
-}
-
-function ciClipRange(p, stage) {
-  const [clip] = stage === 'a' ? ciRound(p, 'a') : [];
-  return clip && clip.from_s != null && clip.to_s != null ? `${Math.round(clip.from_s)}–${Math.round(clip.to_s)}s` : '';
-}
-
 function ensureCiShell(host) {
   if (host._ciShell) return host._ciShell;
-  host.innerHTML = `<header class="ci-head" data-ci-part="head"></header>`
-    + `<div class="ci-notice" data-ci-part="notice" hidden></div>`
-    + `<div class="ci-col-head" data-ci-part="col-head" hidden><span>Project</span><span>Stage</span><span class="ci-col-num">Status</span></div>`
+  host.innerHTML = `<div class="ci-notice" data-ci-part="notice" hidden></div>`
     + `<ul class="ci-list" data-ci-part="list" hidden></ul>`
     + `<div class="ci-empty" data-ci-part="empty" hidden></div>`;
   host._ciShell = {
-    head: host.querySelector('[data-ci-part="head"]'),
     notice: host.querySelector('[data-ci-part="notice"]'),
-    colHead: host.querySelector('[data-ci-part="col-head"]'),
     list: host.querySelector('[data-ci-part="list"]'),
     empty: host.querySelector('[data-ci-part="empty"]'),
   };
@@ -8325,17 +7933,11 @@ function setHtmlIfChanged(el, html) {
   }
 }
 
+// A project's only mix is known by its piece, one of several by its own name.
 function ciSentinelLabelParts(s, isMultiMix) {
   const mix = String(s.mix_name || s.sequence_name || '').trim();
-  const excerpt = String(s.excerpt_title || '').trim();
-  const rangeTxt = s.from_s != null && s.to_s != null ? `${Math.round(s.from_s)}–${Math.round(s.to_s)}s` : '';
-  if (isMultiMix) {
-    const primary = mix || excerpt || 'Mix';
-    const secondary = [excerpt && excerpt.toLowerCase() !== primary.toLowerCase() ? excerpt : '', rangeTxt].filter(Boolean).join(' · ');
-    return { primary, secondary };
-  }
-  const primary = excerpt || mix || 'Preview';
-  const secondary = [mix && mix.toLowerCase() !== primary.toLowerCase() && !/^mix$/i.test(mix) ? mix : '', rangeTxt].filter(Boolean).join(' · ');
+  const piece = String(s.excerpt_title || '').trim();
+  const [primary = 'Mix', secondary = ''] = (isMultiMix ? [mix, piece] : [piece, mix]).filter((x, i, all) => x && (i === 0 || x.toLowerCase() !== all[0].toLowerCase()));
   return { primary, secondary };
 }
 
@@ -8345,7 +7947,7 @@ const CI_GEM = { running: 'working', pass: 'working', fail: 'blocked' };
 // How one mix stands in its project's newest run.
 function ciMixState(p, s) {
   if (s.playable) return { gem: CI_GEM.pass, text: 'Passed' };
-  if (p.last_status === 'running' || s.status === 'running') return { gem: CI_GEM.running, text: 'Rendering…' };
+  if (p.last_status === 'running') return { gem: CI_GEM.running, text: 'Rendering…' };
   if (p.last_status === 'fail' || s.status === 'fail') return { gem: CI_GEM.fail, text: 'The newest run failed' };
   if (p.last_status === 'skipped') return { gem: '', text: 'The newest run was skipped' };
   if (p.last_status === 'pass') return { gem: '', text: s.run_uid && s.run_uid !== p.last_run_uid ? 'Not in the newest run' : 'No audio' };
@@ -8369,11 +7971,9 @@ function renderCiSentinelsSlot(slot, p) {
     const sKey = `${p.slug}|${s.mix_key}`;
     const { primary, secondary } = ciSentinelLabelParts(s, isMultiMix);
     const mixState = ciMixState(p, s);
-    const ageTxt = fmtSince(s.rendered_at);
-    const ageTip = s.rendered_at ? `Rendered ${s.rendered_at}` : '';
     const approved = Boolean(s.approved);
     const approveHtml = LIVE && s.playable
-      ? `<button type="button" class="ci-sentinel-approve${approved ? ' is-approved' : ''}" data-ci-approve-slug="${esc(p.slug)}" data-ci-approve-mix="${esc(s.mix_key)}" data-ci-approved="${approved ? '1' : '0'}" aria-pressed="${approved ? 'true' : 'false'}"${ciUi.busy ? ' disabled' : ''}>${approved ? '✓ Approved' : 'Approve'}</button>`
+      ? `<button type="button" class="simq-btn ci-sentinel-approve${approved ? ' is-approved' : ''}" data-ci-approve-slug="${esc(p.slug)}" data-ci-approve-mix="${esc(s.mix_key)}" data-ci-approved="${approved ? '1' : '0'}" aria-pressed="${approved ? 'true' : 'false'}"${ciUi.busy ? ' disabled' : ''}>${approved ? '✓ Approved' : 'Approve'}</button>`
       : '';
 
     const tracks = [];
@@ -8387,12 +7987,13 @@ function renderCiSentinelsSlot(slot, p) {
     // A mix being listened to stays until it stops, even when a newer run takes its place.
     const isPlaying = [...(existing.get(sKey)?.querySelectorAll('audio') || [])].some((a) => !a.paused);
     const hasPlayer = tracks.length > 0 || isPlaying;
+    if (!hasPlayer && p.last_status === 'fail') continue; // the checks that failed say it, not every mix again
     const takesId = `ci-takes-${sKey}`;
     const takesBtn = tracks.length > 1
       ? `<button type="button" class="ci-takes-open" popovertarget="${esc(takesId)}" title="Choose what to hear"><span class="one-of">${tracks.map((t) => `<span>${esc(t.label)}</span>`).join('')}</span><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 3.5 5 7 8.5 3.5"/></svg></button>`
       : '';
     const listenHtml = hasPlayer
-      ? `${takesBtn}<button type="button" class="ci-sentinel-listen" data-ci-listen="${esc(sKey)}" title="${esc(primary)}"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 0.5 L9 5 L2 9.5 Z"/><path d="M1.5 0.5h2.5v9h-2.5zM6 0.5h2.5v9h-2.5z"/></svg><span class="one-of"><span>Listen</span><span>Pause</span></span></button>`
+      ? `${takesBtn}<button type="button" class="simq-btn ci-sentinel-listen" data-ci-listen="${esc(sKey)}" title="${esc(primary)}"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 0.5 L9 5 L2 9.5 Z"/><path d="M1.5 0.5h2.5v9h-2.5zM6 0.5h2.5v9h-2.5z"/></svg><span class="one-of"><span>Listen</span><span>Pause</span></span></button>`
       : '';
 
     let row = existing.get(sKey);
@@ -8406,8 +8007,8 @@ function renderCiSentinelsSlot(slot, p) {
     }
 
     const headEl = row.querySelector(':scope > .ci-sentinel-head');
-    const headHtml = `<span class="ci-sentinel-labels">${statusGem(mixState.gem, mixState.text)}<span class="ci-sentinel-name" title="${esc(primary)}">${esc(primary)}</span>${secondary ? `<span class="ci-sentinel-sep" aria-hidden="true">·</span><span class="ci-sentinel-excerpt" title="${esc(secondary)}">${esc(secondary)}</span>` : ''}</span>`
-      + `<span class="ci-sentinel-right"><span class="ci-sentinel-when"><span class="mix-time"></span><span class="ci-sentinel-age" title="${esc(ageTip)}">${esc(ageTxt)}</span></span>${listenHtml}${approveHtml}</span>`;
+    const headHtml = `<span class="ci-name">${statusGem(mixState.gem, mixState.text)}<span class="ci-sentinel-name">${esc(primary)}</span>${secondary ? `<span class="ci-sentinel-excerpt">${esc(secondary)}</span>` : ''}${hasPlayer ? '' : `<span class="ci-sentinel-excerpt">${mixState.text}</span>`}</span>`
+      + `<span class="ci-sentinel-right">${listenHtml}${approveHtml}<span class="ci-sentinel-when ci-when"><span class="mix-time"></span></span></span>`;
     if (!row.querySelector(':popover-open')) setHtmlIfChanged(headEl, headHtml); // the menu hangs from a button in it
 
     const playerEl = row.querySelector(':scope > .ci-sentinel-player');
@@ -8415,7 +8016,7 @@ function renderCiSentinelsSlot(slot, p) {
     if (!hasPlayer) {
       row.classList.remove('playing');
       delete playerEl.dataset.ciAudioSig;
-      setHtmlIfChanged(playerEl, `<span class="ci-sentinel-pending">${mixState.text}</span>`);
+      setHtmlIfChanged(playerEl, '');
     } else if (playerEl.dataset.ciAudioSig !== audioSig && !isPlaying) {
       // Jolly's own Continuo-style player over Jolly's own audio endpoint (never a continuo.fm share/iframe); nothing loads before a press.
       Object.assign(row.dataset, { on: '0', mediaSource: 'ci', projectSlug: p.slug, projectName: p.name || p.slug, mixKey: s.mix_key, sentinelLabel: primary });
@@ -8433,6 +8034,7 @@ function renderCiSentinelsSlot(slot, p) {
     nextEls.push(row);
   }
 
+  slot.hidden = !nextEls.length;
   const keep = new Set(nextEls);
   for (const ch of [...slot.children]) if (!keep.has(ch)) ch.remove();
   let at = slot.firstElementChild;
@@ -8443,27 +8045,46 @@ function renderCiSentinelsSlot(slot, p) {
 }
 
 function ciProjectNeedsApproval(p) {
-  if (!p || p.status === 'pending-remote') return false;
+  if (!p || p.status === 'pending-remote' || p.last_status !== 'pass') return false;
   const sents = Array.isArray(p.sentinels) ? p.sentinels : [];
   if (sents.some((s) => s && s.playable && !s.approved)) {
     return true;
   }
-  return p.last_status === 'pass' && !p.approved_at && !sents.some((s) => s && s.approved);
+  return !p.approved_at && !sents.some((s) => s && s.approved);
 }
 
-function ciProjectSortRank(p) {
-  if (!p || p.status === 'pending-remote') return 5;
+// The page's sections, in the order Ben acts on them.
+const CI_GROUPS = ['To approve', 'Checking', 'Failing', 'Approved', 'Not running'];
+function ciProjectGroup(p) {
+  if (!p || p.status === 'pending-remote') return 4;
   if (ciProjectNeedsApproval(p)) return 0;
-  if (p.last_status === 'running') return 1;
-  if (p.last_status === 'fail') return 2;
-  if (p.last_status === 'pass') return 3;
-  return 4;
+  if (p.status === 'paused') return 4;
+  return { running: 1, fail: 2, pass: 3 }[p.last_status] ?? 4;
+}
+
+// What a project's row says under its name: who is on a failure, or why one is not running. Only what is `bad`, where somebody must act, shows on a closed row.
+function ciProjectLine(p) {
+  if (p.status === 'pending-remote') return { text: 'Not on GitHub yet' };
+  if (p.status === 'paused') return { text: p.last_status === 'fail' ? 'Paused, the last check failed' : 'Paused' };
+  const o = p.owner || {};
+  if (p.last_status === 'fail') {
+    if (!o.worker_short && !o.order_id) return { text: 'No fix started', bad: true, unowned: true };
+    if (o.status === 'blocked') return { text: 'Fix blocked', bad: true };
+    if (!o.worker_short) return { text: 'Fix queued' };
+    if (o.parked) return { text: 'Fix paused' };
+    const left = o.eta_at ? Math.round((parseUtcMs(o.eta_at) - Date.now()) / 1000) : 0;
+    return { text: left > 0 ? `Being fixed, ${fmtCountdown(left)} left` : 'Being fixed' };
+  }
+  if (p.last_status === 'running') return { text: 'Checking now' };
+  if (p.last_status === 'skipped') return { text: 'The last check was skipped' };
+  if (p.last_status !== 'pass') return { text: 'Not checked yet' };
+  return { text: '' };
 }
 
 function sortCiProjects(list) {
   return [...(list || [])].sort((a, b) => {
-    const ra = ciProjectSortRank(a);
-    const rb = ciProjectSortRank(b);
+    const ra = ciProjectGroup(a);
+    const rb = ciProjectGroup(b);
     if (ra !== rb) return ra - rb;
     return String(a?.name || a?.slug || '').toLowerCase().localeCompare(String(b?.name || b?.slug || '').toLowerCase());
   });
@@ -8507,30 +8128,8 @@ function renderCi() {
   const prevWinY = window.scrollY;
   const shell = ensureCiShell(host);
 
-  const installedBuild = cno.installed_build || (cno.installed_sha ? `cno ${cno.installed_sha.slice(0, 7)}` : 'cno');
-  const originShort = cno.origin_short || (cno.origin_sha ? cno.origin_sha.slice(0, 7) : '');
-  const buildState = cno.up_to_date === true
-    ? '<span class="ci-stat-ok">current</span>'
-    : (cno.up_to_date === false && originShort ? `<span class="ci-stat-warn">behind ${esc(originShort)}</span>` : '');
-
-  const unownedFailN = Number(counts.unowned_fail) || 0;
-  const statParts = [];
-  if (counts.active) statParts.push(`<span>${counts.active} active</span>`);
-  if (passN) statParts.push(`<span class="ci-stat-ok">${passN} pass</span>`);
-  if (failN) statParts.push(`<span class="ci-stat-bad">${failN} fail${unownedFailN ? ` (${unownedFailN} unowned)` : ''}</span>`);
-  if (runN) statParts.push(`<span class="ci-stat-warn">${runN} running</span>`);
-  if (counts.pending_remote) statParts.push(`<span>${counts.pending_remote} pending remote</span>`);
-  if (!statParts.length) statParts.push('<span>No projects registered</span>');
-
-  const headActions = LIVE
-    ? `<div class="ci-head-actions">
-        ${unownedFailN > 0 ? `<button type="button" class="simq-btn simq-danger" id="ci-sweep-btn"${ciUi.busy ? ' disabled' : ''}>Sweep fixes (${unownedFailN})</button>` : ''}
-        <button type="button" class="simq-btn" id="ci-tick-btn"${ciUi.busy || !counts.active ? ' disabled' : ''}>Tick</button>
-        <button type="button" class="simq-btn" id="ci-seed-btn"${ciUi.busy ? ' disabled' : ''}>Seed</button>
-      </div>`
-    : '';
-  const headHtml = `<div class="ci-head-meta"><div class="ci-head-build"><span>${esc(installedBuild)}</span>${buildState}</div><div class="ci-head-sub">${statParts.join('<span>·</span>')}</div></div>${headActions}`;
-  setHtmlIfChanged(shell.head, headHtml);
+  const unownedFailN = projects.filter((p) => ciProjectLine(p).unowned).length;
+  const busy = ciUi.busy ? ' disabled' : '';
 
   const noticeMsg = ciUi.error || ciUi.notice || '';
   shell.notice.hidden = !noticeMsg;
@@ -8541,66 +8140,43 @@ function renderCi() {
   }
 
   if (!projects.length) {
-    shell.colHead.hidden = true;
     shell.list.hidden = true;
     shell.empty.hidden = false;
     setHtmlIfChanged(
       shell.empty,
-      `<div>No Mix CI projects seeded yet.</div>${LIVE ? `<button type="button" class="simq-btn simq-primary" id="ci-seed-empty-btn"${ciUi.busy ? ' disabled' : ''}>Seed active projects</button>` : ''}`,
+      `<div>No projects yet.</div>${LIVE ? `<button type="button" class="simq-btn simq-primary" id="ci-seed-empty-btn"${ciUi.busy ? ' disabled' : ''}>Find projects</button>` : ''}`,
     );
     return;
   }
 
   shell.empty.hidden = true;
-  shell.colHead.hidden = false;
   shell.list.hidden = false;
 
   // Reconcile project rows in place keyed by slug so neither scroll position nor playing <audio> nodes are ever disrupted.
   const existingRows = new Map([...shell.list.children].map((li) => [li.dataset.ciSlug, li]));
   const nextRows = [];
+  const plainRow = (key, cls, html) => {
+    const li = existingRows.get(key) || Object.assign(document.createElement('li'), { className: cls });
+    li.dataset.ciSlug = key;
+    setHtmlIfChanged(li, html);
+    nextRows.push(li);
+  };
+  const sizes = projects.reduce((n, p) => { n[ciProjectGroup(p)] = (n[ciProjectGroup(p)] || 0) + 1; return n; }, {});
+  let group = -1;
 
   for (const p of projects) {
     const slug = p.slug;
     const expanded = ciUi.expanded.has(slug);
     const isPending = p.status === 'pending-remote';
     const st = isPending ? 'pending' : (p.last_status || 'never');
-    const stLabel = isPending ? 'Pending' : (st === 'pass' ? 'Pass' : (st === 'fail' ? 'Fail' : (st === 'running' ? 'Running' : 'Idle')));
-    const stageTxt = CI_STAGE_SHORT[p.stage] || p.stage || 'a';
     const owner = p.owner || null;
-    const excerptLabel = ciAudioExcerptLabel(p);
-
-    let subHtml = '';
-    let subTip = '';
-    let subCls = 'ci-proj-sub';
-    let subAttr = '';
-    if (isPending) {
-      subTip = 'No GitHub repo yet (auto-activates on push)';
-      subHtml = esc(subTip);
-    } else if (st === 'fail') {
-      if (owner && owner.worker_short) {
-        const prefix = owner.parked ? 'Parked' : (owner.waiting ? 'Waiting' : (owner.kind === 'shared_fix' ? 'Shared fix' : 'Fixing'));
-        const etaMs = owner.eta_at ? parseUtcMs(owner.eta_at) : NaN;
-        const etaRemSec = Number.isFinite(etaMs) ? Math.round((etaMs - Date.now()) / 1000) : -1;
-        const etaBit = etaRemSec > 0 ? `<span class="ci-owner-eta"> · ETA ${esc(fmtCountdown(etaRemSec))}</span>` : '';
-        const baseTxt = `${prefix}: ${owner.worker} (#${owner.order_id})`;
-        subTip = [baseTxt, p.failure_reason || ''].filter(Boolean).join(' · ');
-        subHtml = `${esc(baseTxt)}${etaBit}`;
-      } else if (owner && owner.order_id) {
-        const prefix = owner.status === 'blocked' ? 'Blocked' : (owner.status === 'waiting' ? 'Waiting' : 'Queued');
-        subTip = `${prefix}: #${owner.order_id}${p.failure_reason ? ` · ${p.failure_reason}` : ''}`;
-        subHtml = esc(subTip);
-      } else {
-        subCls = 'ci-proj-sub bad';
-        subAttr = ` data-ci-unowned="${esc(slug)}"`;
-        subTip = p.failure_reason ? `Unowned · ${p.failure_reason}` : 'Unowned · no active fixer';
-        subHtml = esc(subTip);
-      }
-    } else if (st === 'running') {
-      subTip = 'Running checks…';
-      subHtml = esc(subTip);
-    } else {
-      subTip = p.last_summary || (ciRound(p, 'a')[0] ? ciAudioExcerptLabel({ steps: p.steps, stage: 'a' }) : 'Not run yet');
-      subHtml = esc(subTip);
+    const latestRun = p.last_run_uid ? runsByUid.get(p.last_run_uid) : null;
+    const line = ciProjectLine(p);
+    if (ciProjectGroup(p) !== group) {
+      group = ciProjectGroup(p);
+      const sweep = LIVE && CI_GROUPS[group] === 'Failing' && unownedFailN
+        ? `<button type="button" class="act-link" id="ci-sweep-btn"${busy}>Start ${unownedFailN} ${unownedFailN === 1 ? 'fix' : 'fixes'}</button>` : '<span></span>';
+      plainRow(`=${CI_GROUPS[group]}`, 'simq-col-head', `<span>${CI_GROUPS[group]} <span class="act-sec-count">${sizes[group]}</span></span>${sweep}<span class="ci-when">Checked</span>`);
     }
 
     let li = existingRows.get(slug);
@@ -8621,9 +8197,11 @@ function renderCi() {
     const sumBtn = li.querySelector(':scope > .ci-summary');
     const expStr = expanded ? 'true' : 'false';
     if (sumBtn.getAttribute('aria-expanded') !== expStr) sumBtn.setAttribute('aria-expanded', expStr);
-    const summaryInner = `<span class="ci-col-proj"><span class="ci-proj-top">${statusGem(CI_GEM[st] || '')}<span class="ci-proj-name" title="${esc(p.name)}">${esc(p.name)}</span></span><span class="${subCls}"${subAttr} title="${esc(subTip)}">${subHtml}</span></span>`
-      + `<span class="ci-col-stage">${esc(stageTxt)}</span>`
-      + `<span class="ci-col-state ${esc(st)}">${esc(stLabel)}</span>`;
+    const mixes = isPending ? [] : (p.sentinels || []);
+    // Only the newest runs are on the page; an older one is dated by its checks.
+    const checkedAt = latestRun?.finished_at || p.latest_assertions?.[0]?.created_at || mixes.map((s) => s.rendered_at || '').sort().pop();
+    const summaryInner = `<span class="ci-name">${statusGem(p.status === 'paused' ? '' : CI_GEM[st] || '')}<span class="ci-proj-name">${esc(p.name)}</span>${line.text ? `<span class="ci-proj-sub${line.bad ? ' bad' : ''}"${line.unowned ? ` data-ci-unowned="${esc(slug)}"` : ''}>${esc(line.text)}</span>` : ''}</span>`
+      + `<span class="ci-when">${esc(checkedAt ? fmtAgo(checkedAt) : '—')}</span>`;
     setHtmlIfChanged(sumBtn, summaryInner);
 
     let sentSlot = li.querySelector(':scope > .ci-sentinels');
@@ -8642,84 +8220,73 @@ function renderCi() {
       if (!detailEl) {
         detailEl = document.createElement('div');
         detailEl.className = 'ci-detail';
-        detailEl.innerHTML = '<div class="ci-meta-grid" data-ci-slot="meta"></div><div class="ci-actions" data-ci-slot="actions" hidden></div><div data-ci-slot="asserts"></div>';
+        detailEl.innerHTML = '<ul class="ci-checks" data-ci-slot="failed"></ul><div class="ci-facts" data-ci-slot="meta"></div><div class="ci-actions" data-ci-slot="actions" hidden></div>';
         li.appendChild(detailEl);
       }
       const metaSlot = detailEl.querySelector('[data-ci-slot="meta"]');
       const actionsSlot = detailEl.querySelector('[data-ci-slot="actions"]');
-      const assertsSlot = detailEl.querySelector('[data-ci-slot="asserts"]');
+      const failedSlot = detailEl.querySelector('[data-ci-slot="failed"]');
 
-      const latestRun = p.last_run_uid ? runsByUid.get(p.last_run_uid) : null;
       const assertions = p.latest_assertions || latestRun?.assertions || [];
       const nextStage = p.stage === 'a' ? 'b' : (p.stage === 'b' ? 'c' : '');
       const canAdvance = !isPending && st === 'pass' && !!nextStage;
-      const canFix = !isPending && st === 'fail' && !!p.last_run_uid;
+      const canFix = !isPending && st === 'fail' && !!p.last_run_uid && !owner?.order_id && !owner?.worker_short;
       const hasDeliver = !!p.steps?.deliver?.length;
       const stageCGreen = p.stage === 'c' && latestRun?.stage === 'c' && latestRun?.status === 'pass';
       const canDeliver = !isPending && stageCGreen && hasDeliver;
-      const spanBits = ciRound(p, p.stage).map((t) => [t.sequence, t.region].filter(Boolean).join(' · ')).join(' + ');
-      const rangeBit = ciClipRange(p, p.stage);
-      const deltaObj = latestRun?.delta || {};
-      const deltaBits = Object.entries(deltaObj)
-        .filter(([, v]) => typeof v === 'number' && v !== 0)
-        .slice(0, 4)
-        .map(([k, v]) => `${k} ${v > 0 ? '+' : ''}${v}`)
-        .join(', ');
       const deliverLabel = hasDeliver
         ? (p.steps.deliver_to.length && !p.steps.deliver_to.includes('continuo')
             ? `folder (${p.steps.deliver.join(', ')})`
-            : (p.steps.share ? `continuo.fm/${p.steps.share} (${p.steps.deliver.join(', ')})` : `set ${p.steps.deliver.join(', ')}`))
+            : (p.steps.share ? `continuo.fm/${p.steps.share}` : `set ${p.steps.deliver.join(', ')}`))
         : '';
 
-      const fixOrderId = latestRun?.fix_order_id || owner?.order_id || null;
       const metaBits = [
-        p.repo ? `<span class="ci-build"><code>${esc(p.repo)}</code></span>` : '',
-        spanBits ? `<span class="ci-build">${esc(spanBits)}${rangeBit ? ` (${esc(rangeBit)})` : ''}</span>` : '',
-        p.last_cno_sha ? `<span class="ci-build">cno <code>${esc(p.last_cno_sha.slice(0, 7))}</code>${originShort ? ` / origin <code>${esc(originShort)}</code>` : ''}</span>` : '',
-        latestRun?.runner_host ? `<span class="ci-build">runner <code>${esc(latestRun.runner_host)}</code></span>` : '',
-        latestRun?.finished_at ? `<span>${esc(fmtSince(latestRun.finished_at))}</span>` : '',
-        deltaBits ? `<span>Δ ${esc(deltaBits)}</span>` : '',
-        deliverLabel ? `<span>Stage c → ${p.last_delivered_url ? `<a href="${esc(p.last_delivered_url)}" target="_blank" rel="noopener">${esc(deliverLabel)}</a>` : esc(deliverLabel)}${p.last_delivered_at ? ` · delivered ${esc(fmtSince(p.last_delivered_at))}` : ''}</span>` : '',
-        latestRun?.ab_share_post_id ? `<span>A/B #${latestRun.ab_share_post_id}</span>` : '',
-        fixOrderId ? `<span>Fix Order #${fixOrderId}${owner?.worker ? ` (${esc(owner.worker)})` : ''}</span>` : '',
+        `<span>Checked on ${CI_STAGE[p.stage] || CI_STAGE.a}</span>`,
+        deliverLabel ? `<span>Goes to ${p.last_delivered_url ? `<a href="${esc(p.last_delivered_url)}" target="_blank" rel="noopener">${esc(deliverLabel)}</a>` : esc(deliverLabel)}${p.last_delivered_at ? `, sent ${esc(fmtSince(p.last_delivered_at))}` : ''}</span>` : '',
       ].filter(Boolean).join('');
       setHtmlIfChanged(metaSlot, metaBits);
 
       if (LIVE) {
         actionsSlot.hidden = false;
         const ownerBtnHtml = (!isPending && st === 'fail' && owner && owner.worker_short)
-          ? `<button type="button" class="simq-btn" data-ci-owner="${esc(slug)}" data-worker="${esc(owner.worker_short)}" data-host="${esc(owner.host || '')}">Open ${esc(owner.worker)} →</button>`
+          ? `<button type="button" class="simq-btn" data-ci-owner="${esc(slug)}" data-worker="${esc(owner.worker_short)}" data-host="${esc(owner.host || '')}">Open ${esc(owner.worker)}</button>`
           : ((!isPending && st === 'fail' && owner && owner.order_id)
-            ? `<button type="button" class="simq-btn" data-ci-owner="${esc(slug)}" data-ci-open-order="${esc(owner.order_id)}">Order #${esc(owner.order_id)} →</button>`
+            ? `<button type="button" class="simq-btn" data-ci-owner="${esc(slug)}" data-ci-open-order="${esc(owner.order_id)}">Open order #${esc(owner.order_id)}</button>`
             : '');
         const reviewBase = String(DATA.continuo_review_url || '').trim();
         const reviewCiBtn = (reviewBase && p.audio_playable)
-          ? `<a class="simq-btn aud-btn is-main" href="${esc(`${reviewBase}?source=${encodeURIComponent(`mix-ci:${slug}`)}`)}" target="_blank" rel="noopener noreferrer">Review on Continuo</a>`
+          ? `<a class="simq-btn" href="${esc(`${reviewBase}?source=${encodeURIComponent(`mix-ci:${slug}`)}`)}" target="_blank" rel="noopener noreferrer">Review on Continuo</a>`
           : '';
-        const actionsInner = `<button type="button" class="simq-btn" data-ci-run="${esc(slug)}" data-ci-stage="${esc(p.stage)}"${ciUi.busy || isPending || st === 'running' ? ' disabled' : ''}>Run stage ${esc(p.stage)}</button>`
-          + (nextStage ? `<button type="button" class="simq-btn" data-ci-advance="${esc(slug)}" data-ci-to="${esc(nextStage)}"${ciUi.busy || !canAdvance ? ' disabled' : ''}>Promote → ${esc(nextStage)}</button>` : '')
-          + reviewCiBtn
-          + (p.stage === 'c' && hasDeliver ? `<button type="button" class="simq-btn simq-primary" data-ci-deliver="${esc(slug)}"${ciUi.busy || !canDeliver ? ' disabled' : ''}>Deliver → continuo.fm</button>` : '')
+        const actionsInner = (canFix && !latestRun?.fix_order_id ? `<button type="button" class="simq-btn" data-ci-fix="${esc(p.last_run_uid)}"${busy}>Start a fix</button>` : '')
           + ownerBtnHtml
-          + (canFix && !latestRun?.fix_order_id ? `<button type="button" class="simq-btn simq-danger" data-ci-fix="${esc(p.last_run_uid)}"${ciUi.busy ? ' disabled' : ''}>Dispatch fix</button>` : '');
+          + reviewCiBtn
+          + (canDeliver ? `<button type="button" class="simq-btn" data-ci-deliver="${esc(slug)}"${busy}>Deliver to continuo.fm</button>` : '')
+          + (canAdvance ? `<button type="button" class="simq-btn" data-ci-advance="${esc(slug)}" data-ci-to="${esc(nextStage)}"${busy}>Check ${CI_STAGE[nextStage]}</button>` : '')
+          + (isPending || st === 'running' ? '' : `<button type="button" class="simq-btn" data-ci-run="${esc(slug)}" data-ci-stage="${esc(p.stage)}"${busy}>Check again</button>`);
         setHtmlIfChanged(actionsSlot, actionsInner);
       } else {
         actionsSlot.hidden = true;
       }
 
-      const assertHtml = assertions.length
-        ? `<ul class="ci-assert-list">${assertions.map((a) => {
-          const ok = !!a.ok;
-          const meas = a.measured != null ? `${a.measured}${a.unit ? ` ${a.unit}` : ''}` : '';
-          const vs = [meas, a.threshold].filter(Boolean).join(' / ');
-          return `<li class="ci-assert-item${ok ? '' : ' fail'}"><div class="ci-assert-top">${statusGem(ok ? CI_GEM.pass : CI_GEM.fail, ok ? 'Passed' : 'Failed')}<span class="ci-assert-id">${esc(a.assertion_id)}</span>${vs ? `<span class="ci-assert-val">${esc(vs)}</span>` : ''}</div>${!ok && a.detail ? `<div class="ci-assert-detail">${esc(a.detail)}</div>` : ''}${!ok && a.fix_cmd ? `<div class="ci-assert-fix">${esc(a.fix_cmd)}</div>` : ''}</li>`;
-        }).join('')}</ul>`
-        : (isPending ? '<div class="ci-meta-grid"><span>Push this project to GitHub to enable CI runs.</span></div>' : '');
-      setHtmlIfChanged(assertsSlot, assertHtml);
+      const words = (a) => { const w = String(a.assertion_id).replaceAll('_', ' '); return esc(w[0].toUpperCase() + w.slice(1)); };
+      const found = (a) => esc([a.measured != null ? `${a.measured}${a.unit ? ` ${a.unit}` : ''}` : '', a.threshold].filter(Boolean).join(' / '));
+      const failed = assertions.filter((a) => !a.ok);
+      // A command that stopped has the end of its log for a detail: for the agent on the fix, never for this page.
+      const why = (a) => (a.unit === 'exit' ? '' : a.detail ? esc(a.detail) : found(a));
+      const reason = st === 'fail' && !failed.length ? (p.failure_reason || 'No reason was given') : '';
+      setHtmlIfChanged(failedSlot, failed.map((a) => `<li class="ci-check"><span>${words(a)}</span>${why(a) ? `<span>${why(a)}</span>` : ''}</li>`).join('')
+        + (reason ? `<li class="ci-check"><span>The check stopped</span><span>${esc(reason)}</span></li>` : ''));
+      failedSlot.hidden = !failed.length && !reason;
     }
 
     nextRows.push(li);
   }
+
+  plainRow('=cno', 'simq-col-head is-cno', '<span>Mixer</span>');
+  const build = cno.installed_build || (cno.installed_sha ? `cno ${cno.installed_sha.slice(0, 7)}` : 'cno');
+  const behind = cno.up_to_date === false;
+  plainRow('=build', 'ci-build-row is-cno', `<span class="ci-name">${statusGem(behind ? 'waiting' : CI_GEM.pass)}<span>${esc(build)}</span><span class="ci-proj-sub">${behind ? 'A newer one is available' : 'The newest'}</span></span>`
+    + (LIVE ? `<span class="ci-sentinel-right"><button type="button" class="simq-btn" id="ci-tick-btn"${busy || (counts.active ? '' : ' disabled')}>Check what is due</button><button type="button" class="simq-btn" id="ci-seed-btn"${busy}>Find new projects</button></span>` : ''));
 
   const keepRows = new Set(nextRows);
   for (const child of [...shell.list.children]) if (!keepRows.has(child)) child.remove();

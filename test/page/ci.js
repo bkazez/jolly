@@ -111,7 +111,7 @@ const check = (what, ok, detail) => {
       rows: document.querySelectorAll('#ci-view .ci-row').length,
       failBadge: document.getElementById('ci-count').textContent.trim(),
       overflow: document.documentElement.scrollWidth > innerWidth,
-      leftBorders: [...document.querySelectorAll('#ci-view .ci-row, #ci-view .ci-detail, #ci-view .ci-assert-item')]
+      leftBorders: [...document.querySelectorAll('#ci-view .ci-row, #ci-view .ci-detail, #ci-view .ci-check')]
         .map((el) => getComputedStyle(el).borderLeftWidth),
     }));
     check('CI tab opens cleanly on desktop with seeded rows, fail badge, zero overflow, and zero left accent bars',
@@ -124,17 +124,13 @@ const check = (what, ok, detail) => {
     const desktopStability = await page.evaluate(() => {
       const cv = document.getElementById('ci-view');
       const snap = () => ({
-        headH: Math.round(cv.querySelector('.ci-head').getBoundingClientRect().height),
         hasRunners: !!document.querySelector('#ci-runners, .ci-runner-row'),
         ownerRowCount: cv.querySelectorAll('.ci-owner-row').length,
-        sumHs: [...cv.querySelectorAll('.ci-row > .ci-summary')].map((r) => Math.round(r.getBoundingClientRect().height)),
-        rowHs: [...cv.querySelectorAll('.ci-row')].map((r) => Math.round(r.getBoundingClientRect().height)),
-        maxLinesPerRow: Math.max(...[...cv.querySelectorAll('.ci-row .ci-summary')].map((btn) => {
-          const topR = btn.querySelector('.ci-proj-top').getBoundingClientRect();
-          const subR = btn.querySelector('.ci-proj-sub').getBoundingClientRect();
-          const lh = parseFloat(getComputedStyle(btn.querySelector('.ci-proj-top')).lineHeight) || 20;
-          return Math.round(topR.height / lh) + Math.round(subR.height / lh);
-        })),
+        others: [...cv.querySelectorAll('.ci-row')].filter((r) => !/^demo-(guitar|piano)$/.test(r.dataset.ciSlug))
+          .map((r) => [r.dataset.ciSlug, r.getBoundingClientRect().height, r.querySelector('.ci-summary').getBoundingClientRect().height].join()).sort(),
+        // A closed row is its project's name and at most one line under it.
+        maxLines: Math.max(...[...cv.querySelectorAll('.ci-summary .ci-name')].map((n) => Math.round(n.getBoundingClientRect().height / parseFloat(getComputedStyle(n).lineHeight)))),
+        guitarUnder: [...cv.querySelectorAll('.ci-list > li')].reduce((a, li) => (li.matches('.simq-col-head') ? { ...a, head: li.textContent } : li.dataset.ciSlug === 'demo-guitar' ? { ...a, at: a.head } : a), {}).at,
       });
       const before = snap();
       const origProjs = structuredClone(DATA.ci.projects || []);
@@ -151,17 +147,14 @@ const check = (what, ok, detail) => {
       renderCi();
       return { before, afterLong, afterFlip };
     });
-    const allSame = (arr) => arr.length > 0 && arr.every((v) => v === arr[0]);
-    // #339: long text wraps in full (never clipped), so only the rows whose text changed may grow; every other row keeps its height.
-    const untouched = (x, y) => JSON.stringify(x.slice(2)) === JSON.stringify(y.slice(2));
-    check('desktop CI omits hardware runners list, wraps long summaries/failure reasons in full (no row clipped), and leaves every other row untouched on long text and status flips (#6172, #6870, #339)',
+    const same = (x, y) => x.length === 15 && JSON.stringify(x) === JSON.stringify(y);
+    check('desktop CI omits hardware runners list, keeps closed rows to two lines however long a summary or failure reason is, moves a project to the section its status names, and leaves every other row\'s height alone (#6172, #6870, #339, #401)',
       !desktopStability.before.hasRunners
       && desktopStability.before.ownerRowCount === 0
-      && allSame(desktopStability.before.sumHs)
-      && untouched(desktopStability.before.sumHs, desktopStability.afterLong.sumHs)
-      && untouched(desktopStability.before.rowHs, desktopStability.afterLong.rowHs)
-      && untouched(desktopStability.before.sumHs, desktopStability.afterFlip.sumHs)
-      && untouched(desktopStability.before.rowHs, desktopStability.afterFlip.rowHs),
+      && [desktopStability.before, desktopStability.afterLong, desktopStability.afterFlip].every((s) => s.maxLines <= 2)
+      && /^To approve/.test(desktopStability.before.guitarUnder) && /^Failing/.test(desktopStability.afterFlip.guitarUnder)
+      && same(desktopStability.before.others, desktopStability.afterLong.others)
+      && same(desktopStability.before.others, desktopStability.afterFlip.others),
       desktopStability);
 
     // 2. Expand green project (demo-guitar): assertions + Jolly's own native Listen player over /api/ci (no continuo.fm iframe, #342) + Promote -> b -> c works live
@@ -179,15 +172,15 @@ const check = (what, ok, detail) => {
     const demo_guitarBefore = await page.evaluate(() => {
       const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]');
       const adv = row.querySelector('[data-ci-advance="demo-guitar"]');
-      const asserts = [...row.querySelectorAll('.ci-assert-id')].map((el) => el.textContent.trim());
       const audioBox = row.querySelector('.ci-sentinel-row');
       const listen = row.querySelector('.ci-sentinel-row [data-ci-listen]');
       const player = row.querySelector('.ci-sentinel-row .ci-sentinel-player');
       return {
-        stage: row.querySelector('.ci-col-stage').textContent.trim(),
+        stage: row.querySelector('.ci-facts').textContent.trim(),
+        checks: row.querySelectorAll('.ci-check').length,
+        words: row.innerText,
         advEnabled: !!adv && !adv.disabled,
         advTo: adv?.dataset.ciTo || '',
-        asserts,
         detailLeftBorder: getComputedStyle(row.querySelector('.ci-detail')).borderLeftWidth,
         listenText: seenText(listen),
         playerH: player.getBoundingClientRect().height,
@@ -197,9 +190,9 @@ const check = (what, ok, detail) => {
         audioLeftBorder: audioBox ? getComputedStyle(audioBox).borderLeftWidth : '',
       };
     });
-    check('expanding green project shows a quiet Listen pill (no player panel, nothing loaded), zero iframes and no continuo.fm embed anywhere, assertions, zero left border, and enables Promote -> b (#6036, #342)',
-      demo_guitarBefore.stage === 'a · 30s' && demo_guitarBefore.advEnabled && demo_guitarBefore.advTo === 'b'
-      && demo_guitarBefore.asserts.includes('true_peak_ceiling') && demo_guitarBefore.detailLeftBorder === '0px'
+    check('expanding green project shows a quiet Listen pill (no player panel, nothing loaded), zero iframes and no continuo.fm embed anywhere, no word of any check that passed, zero left border, and enables Promote -> b (#6036, #342)',
+      demo_guitarBefore.stage.startsWith('Checked on 30 seconds') && demo_guitarBefore.checks === 0 && !/peak|passed|PASS|details/i.test(demo_guitarBefore.words) && demo_guitarBefore.advEnabled && demo_guitarBefore.advTo === 'b'
+      && demo_guitarBefore.detailLeftBorder === '0px'
       && demo_guitarBefore.listenText === 'Listen'
       && demo_guitarBefore.playerH === 0 && demo_guitarBefore.loaded.length === 0
       && demo_guitarBefore.iframesInPage === 0 && !demo_guitarBefore.embedMarkup
@@ -345,25 +338,24 @@ const check = (what, ok, detail) => {
 
     await page.evaluate(() => document.querySelector('#ci-view [data-ci-advance="demo-guitar"]')?.click());
     await page.waitForFunction(() => {
-      const el = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-col-stage');
+      const el = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-facts');
       const btn = document.querySelector('#ci-view [data-ci-advance="demo-guitar"]');
-      return el && el.textContent.trim() === 'b · song' && btn && !btn.disabled;
+      return el && el.textContent.startsWith('Checked on the whole song') && btn && !btn.disabled;
     });
     check('Promote button advances green project from stage a to stage b live', true);
 
     await page.evaluate(() => document.querySelector('#ci-view [data-ci-advance="demo-guitar"]')?.click());
     await page.waitForFunction(() => {
-      const el = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-col-stage');
-      return el && el.textContent.trim() === 'c · record';
+      const el = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-facts');
+      return el && el.textContent.startsWith('Checked on the whole record');
     });
     const demo_guitarStageC = await page.evaluate(() => {
       const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]');
       const del = row.querySelector('[data-ci-deliver="demo-guitar"]');
-      const meta = row.querySelector('.ci-meta-grid')?.innerText || '';
-      return { exists: !!del, disabled: !!del && del.disabled, txt: del?.textContent.trim() || '', meta };
+      return { offered: !!del, meta: row.querySelector('.ci-facts').innerText };
     });
-    check('Stage c promotion surfaces continuo.fm delivery target and keeps Deliver disabled until Stage c passes',
-      demo_guitarStageC.exists && demo_guitarStageC.disabled && demo_guitarStageC.txt.includes('continuo.fm') && demo_guitarStageC.meta.includes('continuo.fm/demo-guitar'),
+    check('Stage c promotion surfaces continuo.fm delivery target and offers Deliver only once Stage c passes',
+      !demo_guitarStageC.offered && demo_guitarStageC.meta.includes('continuo.fm/demo-guitar'),
       demo_guitarStageC);
 
     // 3. Expand red project (brian), verify zero runners strip + unowned status + Sweep button + failing assertion detail + Dispatch fix creates Order & adds owner action
@@ -383,38 +375,38 @@ const check = (what, ok, detail) => {
       const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"]');
       const adv = row.querySelector('[data-ci-advance="demo-piano"]');
       const fix = row.querySelector('[data-ci-fix]');
-      const failText = row.querySelector('.ci-assert-item.fail')?.innerText || '';
+      const failText = row.querySelector('.ci-check')?.innerText || '';
       return {
-        advDisabled: !!adv && adv.disabled,
+        advOffered: !!adv,
+        checks: row.querySelectorAll('.ci-check').length,
+        failing: DATA.ci.projects.find((p) => p.slug === 'demo-piano').latest_assertions.filter((a) => !a.ok).length,
+        words: row.innerText,
         hasFix: !!fix && !fix.disabled,
         failText,
         listen: row.querySelector('.ci-sentinel-row [data-ci-listen]')?.textContent.trim() || '',
         approve: row.querySelectorAll('[data-ci-approve-slug]').length,
-        line: row.querySelector('.ci-sentinel-pending')?.textContent.trim() || '',
-        gem: row.querySelector('.ci-sentinel-labels > .dot')?.className || '',
+        gem: row.querySelector('.ci-sentinel-head .dot')?.className || '',
+        why: row.querySelector('.ci-sentinel-head .dot')?.getAttribute('aria-label') || '',
         frames: document.querySelectorAll('iframe').length,
         localAudio: row.querySelectorAll('audio').length,
         syncingText: /continuo\.fm/i.test(row.querySelector('.ci-sentinels')?.innerText || ''),
       };
     });
-    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and its failed render is a plain line and a red gem with no Listen or Approve pill (no iframe, no "Syncing to continuo.fm", no audio loaded while closed) (#6036, #342)',
-      brianBefore.advDisabled && brianBefore.hasFix
-      && brianBefore.failText.includes('verify_coverage_low') && brianBefore.failText.includes('cno mix')
-      && brianBefore.listen === '' && brianBefore.approve === 0 && brianBefore.line === 'The newest run failed' && brianBefore.gem === 'dot blocked'
+    check('red project does not offer Promote, lists the checks that failed and nothing else, offers Start a fix, and repeats no mix under them, with no Listen or Approve pill (no iframe, no "Syncing to continuo.fm", no audio loaded while closed) (#6036, #342)',
+      !brianBefore.advOffered && brianBefore.hasFix
+      && brianBefore.checks === brianBefore.failing && brianBefore.checks > 0 && !/passed|cno mix|details/i.test(brianBefore.words) && brianBefore.failText.includes('Verify coverage low') && brianBefore.failText.includes('judged 2.8 s')
+      && brianBefore.listen === '' && brianBefore.approve === 0 && brianBefore.why === '' && brianBefore.gem === ''
       && brianBefore.frames === 0 && brianBefore.localAudio === 0 && !brianBefore.syncingText,
       brianBefore);
 
     await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] [data-ci-fix]')?.click());
-    await page.waitForFunction(() => {
-      const txt = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] .ci-detail')?.innerText || '';
-      return /Fix Order #\d+/.test(txt);
-    });
+    await page.waitForFunction(() => /^Open order #\d+$|^Open w-/.test(document.querySelector('#ci-view [data-ci-owner="demo-piano"]')?.textContent || ''));
     const brianOwnedAfter = await page.evaluate(() => ({
       hasOwnerPill: !!document.querySelector('#ci-view [data-ci-owner="demo-piano"]'),
       hasUnownedPill: !!document.querySelector('#ci-view [data-ci-unowned="demo-piano"]'),
       hasSweepBtn: !!document.getElementById('ci-sweep-btn'),
     }));
-    check('Dispatch fix opens bugfix Order, links Fix Order #N in drawer, and flips red project from Unowned to clickable owner pill',
+    check('Dispatch fix opens bugfix Order, and flips red project from Unowned to clickable owner pill',
       brianOwnedAfter.hasOwnerPill && !brianOwnedAfter.hasUnownedPill && !brianOwnedAfter.hasSweepBtn,
       brianOwnedAfter);
 
@@ -466,7 +458,8 @@ c.commit()`, status, newest, mixRun]);
       const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]');
       return {
         shown: ['[data-ci-listen]', 'audio', '[data-ci-approve-slug]', '.ci-actions a'].filter((q) => row.querySelector(q)).join(' '),
-        line: row.querySelector('.ci-sentinel-pending')?.textContent.trim() || '',
+        line: row.querySelector('.ci-sentinel-head .dot')?.getAttribute('aria-label') || '',
+        read: [...row.querySelectorAll('.ci-sentinel-excerpt')].map((el) => el.textContent.trim()),
       };
     });
     const pass1 = 'ci-demo-guitar-a-pass1', newer = 'ci-demo-guitar-a-newer';
@@ -475,11 +468,12 @@ c.commit()`, status, newest, mixRun]);
       ['failed', 'fail', newer, pass1], ['stopped', 'never', '', pass1], ['skipped', 'skipped', newer, pass1],
       ['running', 'running', newer, pass1], ['older', 'pass', newer, pass1], ['newest', 'pass', pass1, pass1],
     ]) { setRuns(...runs); cases[name] = await guitar(); }
-    const none = (c, line) => c.shown === '' && c.line === line;
-    check('a failed, stopped, skipped, running or older run offers no Listen, Approve or Review and says why; the newest passing run offers all three (#400)',
-      none(cases.failed, 'The newest run failed') && none(cases.stopped, 'Not run yet') && none(cases.skipped, 'The newest run was skipped')
+    // Under a failed run only the failed checks stand; a mix with nothing to hear for any other reason says why in words.
+    const none = (c, line) => c.shown === '' && c.line === line && (line ? c.read.includes(line) : c.read.length === 0);
+    check('a failed, stopped, skipped, running or older run offers no Listen, Approve or Review, and all but the failed say why; the newest passing run offers all three (#400)',
+      none(cases.failed, '') && none(cases.stopped, 'Not run yet') && none(cases.skipped, 'The newest run was skipped')
       && none(cases.running, 'Rendering…') && none(cases.older, 'Not in the newest run')
-      && cases.newest.shown === '[data-ci-listen] audio [data-ci-approve-slug] .ci-actions a' && cases.newest.line === '',
+      && cases.newest.shown === '[data-ci-listen] audio [data-ci-approve-slug] .ci-actions a',
       cases);
 
     // A mix being listened to is not cut off by a newer run; it goes once it stops
@@ -492,7 +486,7 @@ c.commit()`, status, newest, mixRun]);
     setRuns('pass', pass1, pass1);
     await guitar();
     check('a mix that is playing when a newer run fails plays on, and its player goes once it stops (#400)',
-      whilePlaying.shown === '[data-ci-listen] audio' && none(afterStop, 'The newest run failed'), { whilePlaying, afterStop });
+      whilePlaying.shown === '[data-ci-listen] audio' && none(afterStop, ''), { whilePlaying, afterStop });
 
     // 4. Mobile 390x844: closed rows are a name and one status; touch targets >= 44px, zero horizontal overflow (#376)
     await page.setViewport({ width: 390, height: 844, hasTouch: true, isMobile: true });
@@ -506,10 +500,14 @@ c.commit()`, status, newest, mixRun]);
       const closed = [...view.querySelectorAll('.ci-row')].filter((r) => !r.querySelector('.ci-detail'))
         .map((r) => [...r.querySelectorAll('*')].filter((el) => ownText(el) && shown(el)).map((el) => el.className.split(' ')[0]).join(' '));
       const openRow = view.querySelector('.ci-row:has(.ci-detail)');
-      const openShows = !!openRow && ['.ci-proj-sub', '.ci-detail', '.ci-sentinel-row'].every((q) => shown(openRow.querySelector(q)));
-      const above = ['.ci-head', '.ci-col-head'].filter((q) => shown(view.querySelector(q)));
+      const openShows = !!openRow && ['.ci-facts', '.ci-sentinel-row'].every((q) => shown(openRow.querySelector(q)));
+      const mixer = [...view.querySelectorAll('.is-cno')].filter(shown).length;
+      const first = [...view.querySelectorAll('.ci-list > li, button')].filter(shown).slice(0, 2).map((el) => el.className.split(' ')[0]);
       const hasRunners = !!document.querySelector('#ci-runners, .ci-runner-row');
-      const btns = [...view.querySelectorAll('button:not([disabled])')].filter(shown).map((b) => {
+      // With nobody on the failing one, its heading offers to start the fix.
+      Object.assign(DATA.ci.projects.find((p) => p.slug === 'demo-piano'), { owner: null });
+      renderCi();
+      const btns = [...view.querySelectorAll('button:not([disabled]), summary')].filter(shown).map((b) => {
         const r = b.getBoundingClientRect();
         return { txt: b.textContent.trim().slice(0, 24), w: Math.round(r.width), h: Math.round(r.height), right: Math.round(r.right) };
       });
@@ -522,17 +520,37 @@ c.commit()`, status, newest, mixRun]);
         hasRunners,
         closed,
         openShows,
-        above,
+        mixer,
+        first,
         btns,
         topTabs,
       };
     });
-    check('mobile 390px CI list shows only each closed project\'s name and status, with no heading or buttons above; an open project shows its line, mixes and details; zero overflow and all targets >= 44px (#376)',
-      !mobile.overflow && !mobile.hasRunners && mobile.above.length === 0 && mobile.openShows
-      && mobile.closed.length > 0 && mobile.closed.every((c) => c === 'ci-proj-name ci-col-state')
+    check('mobile 390px CI list shows only each closed project\'s name and its age, with no status while a fix is under way, under its section\'s heading, with nothing above and no Mixer row; an open project shows its mixes and details; zero overflow and all targets >= 44px (#376)',
+      !mobile.overflow && !mobile.hasRunners && mobile.mixer === 0 && mobile.first.join() === 'simq-col-head,ci-row' && mobile.openShows
+      && mobile.closed.length > 0 && mobile.closed.every((c) => /^ci-proj-name (ci-proj-sub )?ci-when$/.test(c)) && mobile.closed.every((c) => !/sub/.test(c))
       && mobile.topTabs.every((t) => t.h >= 44 && t.right <= 390)
-      && mobile.btns.length > 0 && mobile.btns.every((b) => b.h >= 44 && b.right <= 390),
+      && mobile.btns.some((b) => b.txt === 'Start 1 fix') && mobile.btns.every((b) => b.h >= 44 && b.right <= 390),
       mobile);
+
+    const approving = await page.evaluate(() => {
+      const mixes = DATA.ci.projects.flatMap((p) => p.sentinels || []).filter((m) => m.playable);
+      const was = mixes.map((m) => m.approved);
+      const places = (on) => {
+        mixes.forEach((m) => { m.approved = on; });
+        renderCi();
+        return [...document.querySelectorAll('#ci-view .ci-sentinel-right button')].filter((b) => b.getClientRects().length)
+          .map((b) => { const r = b.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.width), b.scrollWidth <= b.clientWidth].join(); });
+      };
+      const before = places(false), after = places(true);
+      const fits = Math.min(...[...document.querySelectorAll('#ci-view .ci-sentinel-approve.is-approved')].filter((b) => b.getClientRects().length)
+        .map((b) => { const t = document.createRange(); t.selectNodeContents(b); return Math.round((b.getBoundingClientRect().width - t.getBoundingClientRect().width) / 2); }));
+      mixes.forEach((m, i) => { m.approved = was[i]; });
+      renderCi();
+      return { before, after, fits };
+    });
+    check('phone: approving a mix moves none of its buttons, and "✓ Approved" keeps its margins (#401)',
+      approving.before.length > 0 && approving.before.join() === approving.after.join() && approving.fits >= 10 && approving.fits < 100, approving);
 
     const phoneGems = await gems();
     check('phone: each CI status is the Jobs page\'s gem, same size, colour and place, and no other status mark is left (#414)', sameGems(phoneGems), phoneGems);
@@ -596,7 +614,7 @@ c.commit()`, status, newest, mixRun]);
           if (arr.length < 4) arr.push(`${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}${el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`);
         }
         const ciSizes = [...new Set(
-          [...document.querySelectorAll('#ci-view .ci-proj-name, #ci-view .ci-proj-sub, #ci-view .ci-col-stage, #ci-view .ci-col-state')]
+          [...document.querySelectorAll('#ci-view .ci-proj-name, #ci-view .ci-proj-sub, #ci-view .ci-row .ci-when')]
             .filter(isVisible)
             .map((el) => getComputedStyle(el).fontSize)
         )];
@@ -608,7 +626,7 @@ c.commit()`, status, newest, mixRun]);
         const textInputSizes = [...document.querySelectorAll('input:not([type="range"]), textarea, select')]
           .filter(isVisible)
           .map((el) => parseFloat(getComputedStyle(el).fontSize));
-        const clipped = [...document.querySelectorAll('#ci-view .ci-head, #ci-view .ci-summary, #ci-view .ci-proj-top, #ci-view .ci-proj-sub')]
+        const clipped = [...document.querySelectorAll('#ci-view .simq-col-head, #ci-view .ci-summary, #ci-view .ci-name, #ci-view .ci-proj-sub')]
           .filter(isVisible)
           .filter((el) => el.scrollHeight > el.clientHeight + 2)
           .map((el) => ({ cls: el.className, sh: el.scrollHeight, ch: el.clientHeight }));
@@ -657,7 +675,7 @@ c.commit()`, status, newest, mixRun]);
     await auditFontSizes('desktop 1440x900', { width: 1440, height: 900, hasTouch: false, isMobile: false }, '14px', ['14px', '17px', '11px']);
     await auditFontSizes('mobile 390x844', { width: 390, height: 844, hasTouch: true, isMobile: true }, '14px', ['14px', '16px', '17px', '11px']);
 
-    // 6. Bidirectional ETA grey color audit (header #next-eta, Workers/Tasks .simq-col-eta, CI owner ETA .ci-owner-eta) (#6266)
+    // 6. Bidirectional ETA grey color audit (header #next-eta, Workers/Tasks .simq-col-eta, CI fix ETA under its project's name) (#6266)
     await page.setViewport({ width: 1280, height: 800, hasTouch: false, isMobile: false });
     await page.click('#ci-tab');
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
@@ -684,8 +702,8 @@ c.commit()`, status, newest, mixRun]);
 
       const lblColor = getComputedStyle(document.querySelector('#next-eta .next-eta-lbl')).color;
       const valColor = getComputedStyle(document.getElementById('next-eta-val')).color;
-      const ciOwnerEtaEl = document.querySelector('#ci-view .ci-owner-eta');
-      const ciOwnerEtaColor = ciOwnerEtaEl ? getComputedStyle(ciOwnerEtaEl).color : '';
+      const ciOwnerEtaEl = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-piano"] .ci-proj-sub');
+      const ciOwnerEtaColor = /^Being fixed, .+ left$/.test(ciOwnerEtaEl?.textContent || '') ? getComputedStyle(ciOwnerEtaEl).color : '';
 
       // Planted negative control: accent color on #next-eta-val must fail equality with dimRgb
       const valEl = document.getElementById('next-eta-val');
@@ -839,10 +857,10 @@ c.commit()`, status, newest, mixRun]);
               small.push(`${el.tagName}.${String(el.className).split(/\s+/)[0]}:${Math.round(r.width)}x${Math.round(r.height)}`);
             }
           }
-          const containers = [root, ...root.querySelectorAll('.ci-head, .ci-summary, .ci-col-proj, .simq-summary, .order-summary, .worker-summary, .act-sec')];
+          const containers = [root, ...root.querySelectorAll('.simq-col-head, .ci-summary, .ci-name, .ci-sentinel-head, .simq-summary, .order-summary, .worker-summary, .act-sec')];
           const boxClip = containers.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => String(el.className).split(/\s+/)[0]);
           const bg = (el) => getComputedStyle(el).backgroundColor !== 'rgba(0, 0, 0, 0)';
-          const nestedBoxes = [...root.querySelectorAll('.ci-detail, .ci-audio, .ci-sentinel-row, .ci-assert-item')].filter(bg).map((el) => el.className);
+          const nestedBoxes = [...root.querySelectorAll('.ci-detail > *, .ci-sentinel-row, .ci-check')].filter(bg).map((el) => el.className);
           const stripes = [...root.querySelectorAll('*')].filter((el) => parseFloat(getComputedStyle(el).borderLeftWidth) > 0 && getComputedStyle(el).borderLeftStyle !== 'none' && el.getBoundingClientRect().height > 12 && !/^(INPUT|SELECT|BUTTON|TEXTAREA)$/.test(el.tagName)).map((el) => el.className);
           return {
             sizes: [...sizes], clipped: clipped.slice(0, 8), ellipsis: ellipsis.slice(0, 8), small: small.slice(0, 8), boxClip, nestedBoxes, stripes,
@@ -861,7 +879,7 @@ c.commit()`, status, newest, mixRun]);
       }
     }
 
-    // A date reads as a person says it: "5 min ago" for a recent run, "Dec 29" for an old one, never "Dec 29 ago"
+    // An age in a row is the Jobs page's short one ("5m"), a date in a sentence is as a person says it ("5 min ago"); an old one is its date in both, never "Dec 29 ago"
     const dates = await page.evaluate(() => {
       const saved = DATA.ci, open = [...ciUi.expanded];
       const at = (sec) => new Date(Date.now() - sec * 1000).toISOString();
@@ -871,16 +889,29 @@ c.commit()`, status, newest, mixRun]);
         for (const p of DATA.ci.projects) { p.last_delivered_at = at(sec); for (const m of p.sentinels || []) m.rendered_at = at(sec); }
         ciUi.expanded.add('demo-guitar');
         renderCi();
-        return document.querySelector('.ci-row[data-ci-slug="demo-guitar"]').textContent;
+        const row = document.querySelector('.ci-row[data-ci-slug="demo-guitar"]');
+        return [row.querySelector('.ci-summary > .ci-when').textContent, row.querySelector('.ci-facts').textContent.split('sent ')[1]].join('|');
       };
       try {
         return { min: read(300), hour: read(3700), hours: read(3 * 3600), old: read(3 * 86400), day: new Date(Date.now() - 3 * 86400e3).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) };
       } finally { DATA.ci = saved; ciUi.expanded = new Set(open); renderCi(); }
     });
-    const times = (text, what) => text.split(what).length - 1;
-    check('CI dates read naturally: "5 min ago", "1 hour ago", "3 hours ago", then the plain date',
-      times(dates.min, '5 min ago') === 3 && times(dates.hour, '1 hour ago') === 3 && times(dates.hours, '3 hours ago') === 3
-      && times(dates.old, dates.day) === 3 && !/ ago/.test(dates.old), dates);
+    const oldRun = await page.evaluate(() => {
+      const saved = DATA.ci;
+      try {
+        DATA.ci = structuredClone(saved);
+        const p = DATA.ci.projects.find((x) => x.slug === 'demo-piano');
+        DATA.ci.runs = [];
+        p.latest_assertions.forEach((a) => { a.created_at = new Date(Date.now() - 3600e3 * 2.1).toISOString(); });
+        for (const m of p.sentinels || []) m.rendered_at = new Date(Date.now() - 86400e3 * 9).toISOString();
+        renderCi();
+        return document.querySelector('.ci-row[data-ci-slug="demo-piano"] .ci-when').textContent;
+      } finally { DATA.ci = saved; renderCi(); }
+    });
+    check('a project whose newest run is no longer in the list of runs is dated by that run\'s checks, not by an older render (#401)', oldRun === '2h', oldRun);
+    check('CI dates read naturally: 5m, 1h and 3h in the rows, "5 min ago", "1 hour ago" and "3 hours ago" in a sentence, then the plain date in both',
+      dates.min === '5m|5 min ago' && dates.hour === '1h|1 hour ago' && dates.hours === '3h|3 hours ago'
+      && dates.old === [dates.day, dates.day].join('|'), dates);
   } finally {
     await browser.close();
   }
