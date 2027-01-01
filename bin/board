@@ -110,6 +110,7 @@ import mix_showcase
 import mix_steps
 import net_resume
 import node_caps
+import order_waits
 import subscription_usage
 import tmux_reaper
 import trust
@@ -240,7 +241,8 @@ TABLE orders (deliverable ledger; live-reconciled against local tmux workers, sy
   ben_words    TEXT       operator's exact verbatim words
   deliverable  TEXT       concrete thing the operator gets when delivered
   verify_cmd   TEXT       optional shell command that must exit 0 before `order done`
-  status       TEXT       open | running | blocked | delivered | cancelled
+  status       TEXT       open | running | waiting | blocked | delivered | cancelled
+  after_ids    TEXT       ids of the undelivered orders it waits for (`371,372`), and `ben` for a word from Ben; never started while any is left
   worker       TEXT       assigned tmux worker session (`w-<name>`)
   worker_tool  TEXT       agent CLI (`agy` | `claude`) that ran this order
   worker_session_id TEXT  conversation/session ID for resuming follow-ups (`--resume-order`)
@@ -4794,6 +4796,47 @@ ORDER_PRIORITY_ALIASES = {
 QUEUED_ORDER_STATUSES = ("open", "waiting", "blocked")
 
 
+def settle_order_waits(conn: sqlite3.Connection) -> list[dict]:
+    return order_waits.settle(conn, lambda prev: _next_order_updated_at(prev, now_utc()))
+
+
+def announce_freed_orders(conn: sqlite3.Connection, freed: list[dict]) -> list[str]:
+    """Wake the worker of each freed order that has one; an order whose worker is gone is open for anybody."""
+    lines = []
+    for o in freed:
+        line = f"order #{o['id']} is open: nothing it waits for is left"
+        if o["worker"]:
+            why = f"{', '.join(f'#{i}' for i in o['was'])} delivered" if o["was"] else "the wait was dropped"
+            try:
+                told = _deliver_worker_directive(conn, o["worker"], f"Order #{o['id']} ({o['title']}) can go on: {why}. It is running again and yours.")
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                told = "failed"
+                _tell_overlord(conn, f"Order #{o['id']} can go on, but {o['worker']} could not be told: {exc}")
+            if told:
+                line = f"order #{o['id']} is running again: {o['worker']} " + ("could not be told" if told == "failed" else "was told")
+            else:
+                with conn:
+                    conn.execute("UPDATE orders SET status = 'open', worker = '', updated_at = ? WHERE id = ? AND status = 'running' AND worker = ?",
+                                 (_next_order_updated_at(now_utc(), now_utc()), o["id"], o["worker"]))
+        lines.append(line)
+    return lines
+
+
+def _tell_overlord(conn: sqlite3.Connection, line: str) -> None:
+    create_post_record(
+        conn, board="agent-ops", title="", body=f"@overlord {line}", author=detect_meta(None)[0], to="overlord", tags="",
+        reply_id=None, project="agent-ops", host=local_host(), session_id="", touch=False,
+    )
+
+
+def tell_cancelled_wait(conn: sqlite3.Connection, order_id: int) -> None:
+    """A cancelled order frees nobody by itself: whether the next one still makes sense is the overlord's call."""
+    rows = order_waits.waiting_for(conn, order_id)
+    if rows:
+        _tell_overlord(conn, f"#{order_id} is cancelled, and " + ", ".join(f"#{r['id']} ({r['title']})" for r in rows)
+                       + " still waits for it. Start it with `board order wait ID --after none`, name other orders, or cancel it.")
+
+
 def _norm_order_priority(raw: str | None, *, strict: bool = True) -> str:
     s = str(raw or "").strip().lower()
     if not s:
@@ -6070,7 +6113,7 @@ def cmd_order(args) -> int:
             return 0
         for o in rows:
             disp_status = str(o.get("effective_status") or o["status"])
-            wait_s = f": {o['waiting_reason']}" if disp_status == "waiting" and o.get("waiting_reason") else ""
+            wait_s = f": {o['waiting_reason']}" if disp_status == "waiting" and o.get("waiting_reason") else (f", {o['waits_for']}" if o.get("waits_for") else "")
             w = f" @{o['worker']}" if o["worker"] else ""
             pr_val = _norm_order_priority(o.get("priority"), strict=False)
             pr = f" [{pr_val}]" if pr_val != "normal" else ""
@@ -6153,15 +6196,23 @@ def cmd_order(args) -> int:
                 priority = "multiplier"
             else:
                 priority = "normal"
+            after = []
+            if args.after:
+                try:
+                    after = order_waits.check(conn, order_waits.parse_ids(args.after))
+                except ValueError as exc:
+                    sys.exit(f"board order add: {exc}")
             if priority == "urgent" and not ranks_urgent(prow if post_id is not None else None, ben_words):
                 sys.exit(f"board order add: {urgent_refusal('board order add ... --priority urgent')}")
             with conn:
                 cur = conn.execute(
-                    """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd, status, host, room, note, priority, eta_at, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)""",
-                    (uid, post_id, args.title.strip(), ben_words, (args.deliverable or "").strip(), (args.verify or "").strip(), me, room, note, priority, eta_at, ts, ts),
+                    """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd, status, host, room, note, after_ids, priority, eta_at, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (uid, post_id, args.title.strip(), ben_words, (args.deliverable or "").strip(), (args.verify or "").strip(), "waiting" if after else "open", me, room, note, ",".join(map(str, after)), priority, eta_at, ts, ts),
                 )
                 _auto_place_order_in_queue(conn, int(cur.lastrowid), priority)
+                freed = settle_order_waits(conn)  # one of them may have been delivered since the check
+            announce_freed_orders(conn, freed)
             row = conn.execute("SELECT * FROM orders WHERE id = ?", (cur.lastrowid,)).fetchone()
             mix_ci.ensure_ci_schema(conn)
             for pair in mix_ci.same_recording_pairs(conn, order_id=row["id"]):
@@ -6172,7 +6223,7 @@ def cmd_order(args) -> int:
                 print(json.dumps(row_to_dict(row)))
             else:
                 ptag = f" [{priority}]" if priority != "normal" else ""
-                print(f"order #{row['id']} [open]{ptag} {row['title']}" + (f" (from #{post_id}{', with its words' if ben_words else ''})" if post_id else ""))
+                print(f"order #{row['id']} [{order_waits.label(row) or 'open'}]{ptag} {row['title']}" + (f" (from #{post_id}{', with its words' if ben_words else ''})" if post_id else ""))
             return 0
 
         if action == "backfill-sessions":
@@ -6207,8 +6258,11 @@ def cmd_order(args) -> int:
             try:
                 sess = _worker_session(args.worker)
                 refuse_overlord_task(sess, oid)
+                if sess != row["worker"]:  # its own worker, moving to another computer, keeps it and goes on waiting
+                    order_waits.refuse_start(conn, oid)
             except ValueError as exc:
                 sys.exit(f"board order assign: {exc}")
+            status = "waiting" if order_waits.ids_of(row) else "running"
             wt = str(Path(args.worktree).expanduser().resolve()) if args.worktree else row["worktree"]
             me = local_host()
             next_mig = "" if (me.lower().startswith("homebase") and row["migrate_to"] == "homebase") else (row["migrate_to"] or "")
@@ -6218,14 +6272,14 @@ def cmd_order(args) -> int:
             eff_sid = det_sid or str(row["worker_session_id"] or "")
             with conn:
                 conn.execute(
-                    "UPDATE orders SET status = 'running', worker = ?, worker_tool = ?, worker_session_id = ?, worktree = ?, host = ?, migrate_to = ?, "
+                    "UPDATE orders SET status = ?, worker = ?, worker_tool = ?, worker_session_id = ?, worktree = ?, host = ?, migrate_to = ?, "
                     "started_at = CASE WHEN started_at = '' OR status != 'running' THEN ? ELSE started_at END, updated_at = ? WHERE id = ?",
-                    (sess, eff_tool, eff_sid, wt, me, next_mig, ts, ts, oid),
+                    (status, sess, eff_tool, eff_sid, wt, me, next_mig, ts, ts, oid),
                 )
             updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
             refresh_html_snapshot(conn)
             trigger_bg_sync()
-            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> running ({sess})")
+            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> {status} ({sess})")
             return 0
 
         if action == "migrate":
@@ -6264,6 +6318,7 @@ def cmd_order(args) -> int:
                     "note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ? WHERE id = ?",
                     (target, note, note, ts, oid),
                 )
+                settle_order_waits(conn)
             if old_worker:
                 with contextlib.suppress(ValueError, OSError):
                     write_worker_eta_marker(old_worker, "")
@@ -6271,7 +6326,7 @@ def cmd_order(args) -> int:
             updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
             refresh_html_snapshot(conn)
             trigger_bg_sync()
-            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> open on {target} (handed off" + (f": {note})" if note else ")"))
+            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> {updated['status']} on {target} (handed off" + (f": {note})" if note else ")"))
             return 0
 
         if action == "eta":
@@ -6328,14 +6383,30 @@ def cmd_order(args) -> int:
             return 0
 
         if action == "wait":
+            if row["status"] in ("delivered", "cancelled"):
+                sys.exit(f"board order wait: order #{oid} is {row['status']}")
             note = " ".join(args.reason).strip()
+            after, status = order_waits.ids_of(row), "waiting"
+            if args.after:
+                note = note or str(row["note"] or "")
+                try:
+                    after = order_waits.check(conn, order_waits.parse_ids(args.after), oid)
+                except ValueError as exc:
+                    sys.exit(f"board order wait: {exc}")
+                if not after:
+                    status = row["status"] if row["status"] != "waiting" else "running" if row["worker"] else "open"
             ts = _next_order_updated_at(str(row["updated_at"] or ""), now_utc())
             with conn:
-                conn.execute("UPDATE orders SET status = 'waiting', note = ?, updated_at = ? WHERE id = ?", (note, ts, oid))
+                conn.execute("UPDATE orders SET status = ?, note = ?, after_ids = ?, updated_at = ? WHERE id = ?",
+                             (status, note, ",".join(map(str, after)), ts, oid))
+                settled = settle_order_waits(conn)  # one of them may have been delivered since the check
+            freed = settled + [{"id": oid, "title": row["title"], "worker": row["worker"], "was": []}] if row["status"] == "waiting" and status == "running" else []
+            announce_freed_orders(conn, freed)
             updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
             refresh_html_snapshot(conn)
             trigger_bg_sync()
-            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> waiting" + (f": {note}" if note else ""))
+            why = order_waits.reason(updated) if updated["status"] == "waiting" else ""
+            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> {updated['status']}" + (f": {why}" if why else ""))
             return 0
 
         if action == "block":
@@ -6352,7 +6423,8 @@ def cmd_order(args) -> int:
             note = " ".join(args.reason).strip()
             old_worker = (row["worker"] or "").strip()
             with conn:
-                conn.execute("UPDATE orders SET status = 'cancelled', worker = '', migrate_to = '', note = ?, updated_at = ? WHERE id = ?", (note, now_utc(), oid))
+                conn.execute("UPDATE orders SET status = 'cancelled', worker = '', after_ids = '', migrate_to = '', note = ?, updated_at = ? WHERE id = ?", (note, now_utc(), oid))
+            tell_cancelled_wait(conn, oid)
             if old_worker:
                 with contextlib.suppress(ValueError, OSError):
                     write_worker_eta_marker(old_worker, "")
@@ -6434,12 +6506,14 @@ def cmd_order(args) -> int:
                             (new_tags, new_to, ts, delivery_pid),
                         )
                 conn.execute(
-                    "UPDATE orders SET status = 'delivered', migrate_to = '', eta_at = '', "
+                    "UPDATE orders SET status = 'delivered', after_ids = '', migrate_to = '', eta_at = '', "
                     "worker_tool = COALESCE(NULLIF(?, ''), worker_tool), "
                     "worker_session_id = COALESCE(NULLIF(?, ''), worker_session_id), "
                     "delivery_post_id = COALESCE(?, delivery_post_id), delivered_at = ?, updated_at = ? WHERE id = ?",
                     (done_tool, done_sid, delivery_pid, ts, ts, oid),
                 )
+                freed = settle_order_waits(conn)
+            freed_lines = announce_freed_orders(conn, freed)
             if (row["worker"] or "").strip():
                 with contextlib.suppress(ValueError, OSError):
                     write_worker_eta_marker(str(row["worker"]).strip(), "")
@@ -6457,7 +6531,7 @@ def cmd_order(args) -> int:
                 print(json.dumps(row_to_dict(updated)))
             else:
                 post_s = f" (post #{updated['delivery_post_id']})" if updated["delivery_post_id"] else ""
-                print(f"order #{oid} -> delivered{post_s}")
+                print("\n".join([f"order #{oid} -> delivered{post_s}", *freed_lines]))
             return 0
     finally:
         conn.close()
@@ -6771,7 +6845,7 @@ def classify_worker_state(
     if not simq_running and simq_waiting and not ord_blocked:
         return "waiting", _simq_waiting_reason(simq_waiting)
     if ord_waiting:
-        return "waiting", ord_note or "order waiting"
+        return "waiting", order_waits.reason({"after_ids": "", "note": "", **order}) or "order waiting"
 
     if not nonempty:
         now_ts = time.time() if now is None else float(now)
@@ -6867,7 +6941,7 @@ def list_tmux_workers(
     finished_by_worker: dict[str, dict] = {}
     if conn is not None:
         with contextlib.suppress(sqlite3.Error):
-            for r in conn.execute("SELECT id, title, deliverable, room, status, note, worker, worktree, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"):
+            for r in conn.execute("SELECT id, title, deliverable, room, after_ids, status, note, worker, worktree, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"):
                 d = row_to_dict(r)
                 wkey = d["worker"]
                 if d["status"] in ("running", "waiting", "blocked"):
@@ -7012,7 +7086,7 @@ def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None
     pending_wm: dict[tuple[str, str], str] = {}
     killed_workers: dict[tuple[str, str], str] = {}
     with contextlib.suppress(sqlite3.Error):
-        for r in conn.execute("SELECT id, title, deliverable, room, status, note, worker, worktree, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"):
+        for r in conn.execute("SELECT id, title, deliverable, room, after_ids, status, note, worker, worktree, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"):
             d = row_to_dict(r)
             if d["status"] in ("running", "waiting", "blocked"):
                 orders_by_worker.setdefault(d["worker"], d)
@@ -7096,7 +7170,7 @@ def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None
             if can_wait and ord_fresh and str(ord_fresh.get("status") or "").lower() == "waiting":
                 item["state"] = "waiting"
                 item["waiting"] = True
-                item["waiting_reason"] = str(ord_fresh.get("note") or "").strip() or "order waiting"
+                item["waiting_reason"] = order_waits.reason(ord_fresh) or "order waiting"
             elif can_wait and host_simq:
                 m_sq = _match_worker_simq_jobs(
                     host_simq,
@@ -8981,7 +9055,7 @@ def enrich_orders_with_est_eta(
         if raw_status == "waiting":
             eff_status = "waiting"
             is_waiting = True
-            wait_reason = str(item.get("note") or "").strip() or str((w or {}).get("waiting_reason") or "").strip() or "order waiting"
+            wait_reason = order_waits.reason({"after_ids": "", "note": "", **item}) or str((w or {}).get("waiting_reason") or "").strip() or "order waiting"
         elif raw_status == "running" and w_waiting:
             eff_status = "waiting"
             is_waiting = True
@@ -8990,6 +9064,7 @@ def enrich_orders_with_est_eta(
             eff_status = raw_status
             is_waiting = False
             wait_reason = ""
+        item["waits_for"] = order_waits.label({"after_ids": "", **item})
         item["worker_parked"] = is_parked
         item["worker_waiting"] = w_waiting
         item["waiting"] = is_waiting
@@ -10227,6 +10302,7 @@ def spawn_tmux_worker(
     sess = f"w-{short}"
     if order_id is not None:
         refuse_overlord_task(sess, order_id)
+        order_waits.refuse_start(conn, order_id)
     raw_dir = (directory or "").strip()
     raw_tool = tool if tool is not None else subscription_usage.preferred_spawn_tool()
     clean_tool = validate_tool(raw_tool, allowed=SPAWN_TOOLS)
@@ -10610,6 +10686,7 @@ def spawn_worker(
     sess = f"w-{short}"
     if order_id is not None:
         refuse_overlord_task(sess, order_id)
+        order_waits.refuse_start(conn, order_id)
     raw_dir = (directory or "").strip()
     if fresh_reason is not None:
         if not str(fresh_reason).strip():
@@ -10797,6 +10874,7 @@ def run_worker(
     sess = f"w-{short}"
     if order_id is not None or order_title.strip():
         refuse_overlord_task(sess, order_id)
+        order_waits.refuse_start(conn, order_id)
     raw_dir = (directory or "").strip()
     if not raw_dir:
         raise ValueError("directory is required")
@@ -10873,9 +10951,11 @@ def run_worker(
                         if not pr["host"] or _is_local_host(pr["host"]):
                             superseded_orders.append(int(pr["id"]))
                             conn.execute(
-                                "UPDATE orders SET status = 'cancelled', worker = '', migrate_to = '', note = ?, updated_at = ? WHERE id = ?",
+                                "UPDATE orders SET status = 'cancelled', worker = '', after_ids = '', migrate_to = '', note = ?, updated_at = ? WHERE id = ?",
                                 (f"Superseded by rollover ({decision['reason']})", ts, int(pr["id"])),
                             )
+                for gone in superseded_orders:
+                    tell_cancelled_wait(conn, gone)
             uid = f"{me}-{uuid.uuid4().hex[:12]}"
             with conn:
                 cur = conn.execute(
@@ -13916,6 +13996,8 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
                 d["uid"] = f"{d.get('host') or me}-{d['id']}"
             if not d.get("host"):
                 d["host"] = me
+            if ids := order_waits.ids_of(d):
+                d["after_uids"] = {str(x["id"]): x["uid"] for x in conn.execute(f"SELECT id, uid FROM orders WHERE id IN ({','.join('?' * len(ids))})", ids)}
             lines.append(json.dumps({"kind": "order", **d}))
     for a in get_online(conn):
         if (not a.get("host")) or a.get("host") == me:
@@ -14139,6 +14221,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                         elif pull_shares and slug not in missing_slugs:
                             missing_slugs.append(slug)
 
+                incoming_waits: dict[str, tuple[str, list[int], dict]] = {}
                 for o in buckets["order"]:
                     o_host = str(o.get("host") or remote_host or "").strip()
                     o_uid = str(o.get("uid") or f"{o_host or 'remote'}-{o.get('id') or uuid.uuid4().hex[:8]}").strip()
@@ -14159,6 +14242,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                     o_started = str(o.get("started_at") or "").strip()
                     o_wtool = str(o.get("worker_tool") or "").strip().lower()
                     o_wsid = str(o.get("worker_session_id") or "").strip()
+                    if "after_ids" in o:  # a board of before 2027 does not send it: keep ours
+                        incoming_waits[o_uid] = (inc_upd, order_waits.ids_of(o), o.get("after_uids") or {})
                     existing_o = conn.execute("SELECT id, updated_at, started_at, delivery_post_id, worker_tool, worker_session_id FROM orders WHERE uid = ?", (o_uid,)).fetchone()
                     if existing_o:
                         if inc_upd > (existing_o["updated_at"] or ""):
@@ -14226,6 +14311,13 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             with contextlib.suppress(ValueError, OSError):
                                 write_worker_migrate_marker(str(o.get("worker")), o_migrate)
                         added_orders += 1
+
+                # Every order is in by now, so an id of the other computer can be turned into ours.
+                for o_uid, (inc_upd, ids, uids) in incoming_waits.items():
+                    here = [conn.execute("SELECT id FROM orders WHERE uid = ?", (uids.get(str(i), ""),)).fetchone() for i in ids]
+                    conn.execute("UPDATE orders SET after_ids = ? WHERE uid = ? AND updated_at = ?",
+                                 (",".join(str(h["id"] if h else i) for h, i in zip(here, ids)), o_uid, inc_upd))
+                freed_orders = settle_order_waits(conn)
 
                 for hs in buckets["host_state"]:
                     hs_host = str(hs.get("host") or remote_host or "").strip()
@@ -14508,6 +14600,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
 
+    announce_freed_orders(conn, freed_orders)
     executed_actions = execute_pending_remote_actions(conn)
 
     if bcast_in and bcast_in.get("id"):
@@ -17375,6 +17468,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_add.add_argument("--improves-others", "--enabler", dest="improves_others", action="store_true", help="shorthand for --priority multiplier (items that improve sound or efficiency of other items; enqueues right below urgent)")
     o_add.add_argument("--eta", default="", help="expected completion time (e.g. '+20m', '14:30 PST')")
     o_add.add_argument("--allow-ci-work", default="", help="explicit non-empty reason permitting an Order on a Mix CI project when non-CI work is genuinely needed")
+    o_add.add_argument("--after", default="", metavar="IDS", help="orders it waits for (371,372); it starts by itself when all are delivered. ben: waits for a word from Ben")
     o_add.add_argument("--json", action="store_true")
     o_ls = osub.add_parser("ls", help="list orders (reconciling dead workers -> open)")
     o_ls.add_argument("--all", action="store_true")
@@ -17387,6 +17481,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_wt = osub.add_parser("wait", help="mark an order waiting on a dependency, queue, or resource")
     o_wt.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
     o_wt.add_argument("reason", nargs="*")
+    o_wt.add_argument("--after", default="", metavar="IDS", help="orders it waits for (371,372); it starts by itself when all are delivered. ben: waits for a word from Ben. none: drop the wait, as when Ben has said yes")
     o_wt.add_argument("--json", action="store_true")
     for act in ("block", "cancel"):
         o_bc = osub.add_parser(act, help=f"mark an order {act}ed")

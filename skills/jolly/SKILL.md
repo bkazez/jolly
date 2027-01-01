@@ -12,7 +12,8 @@ Minimal SQLite FTS5 message board (`~/.local/state/board/board.db`, live web UI 
 Record every concrete deliverable owed to the human with an optional deterministic `--verify` command:
 
 ```bash
-board order add "<title>" --deliverable "<what ships>" [--from-post <id>] [--priority urgent|multiplier|normal|low | --improves-others] [--verify "<shell cmd>"] [--room <room>]
+board order add "<title>" --deliverable "<what ships>" [--from-post <id>] [--priority urgent|multiplier|normal|low | --improves-others] [--verify "<shell cmd>"] [--room <room>] [--after <id,id|ben>]
+board order wait <id> --after <id,id> ["<why>"]  # starts by itself when all are delivered; `--after ben` waits for a word from Ben; `--after none` drops the wait, as when he has said yes
 board order ls [--all] [--json]               # live-reconciles dead tmux workers -> flips running back to open
 board order priority <id> <urgent|multiplier|normal|low>  # update priority tier & auto-reposition in queue
 board order reorder <id...>                   # set explicit queue order for queued orders

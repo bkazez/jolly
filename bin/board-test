@@ -13189,6 +13189,138 @@ def test_waiting_status_359(tmp):
           "missing waiting UI rules in lib/board.html")
 
 
+def test_order_waits_427(tmp):
+    """Order #427: an order names the orders it waits for, and starts by itself when they are delivered."""
+    import watchdog as wd
+    bmod = load_board_module()
+    env = board_env(tmp)
+
+    def add(title, *more):
+        return json.loads(run(env, "order", "add", title, "--deliverable", title, *more, "--json").stdout)["id"]
+
+    def order(oid):
+        conn = sqlite3.connect(env["BOARD_DB"])
+        conn.row_factory = sqlite3.Row
+        try:
+            return dict(conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone())
+        finally:
+            conn.close()
+
+    def startable():
+        conn = sqlite3.connect(env["BOARD_DB"])
+        conn.row_factory = sqlite3.Row
+        try:
+            return {o["id"] for o in wd._select_eligible_open_orders(conn, workers=[])}
+        finally:
+            conn.close()
+
+    a, b = add("First"), add("Second")
+    c = add("Third", "--after", f"{a},#{b}")
+    d = add("Fourth")
+    run(env, "order", "wait", str(d), "then the vendored part", "--after", str(c))
+    check("an order stores the orders it waits for as ids", (order(c)["after_ids"], order(c)["status"], order(d)["after_ids"]) == (f"{a},{b}", "waiting", str(c)))
+    ls = run(env, "order", "ls").stdout
+    check("order ls says which orders it waits for", f"waits for #{a}, #{b}" in ls and f"waits for #{c}: then the vendored part" in ls, ls)
+
+    for label, args, words in (
+        ("an unknown id", ("wait", str(c), "--after", "9999"), "#9999 not found"),
+        ("itself", ("wait", str(c), "--after", str(c)), "cannot wait for itself"),
+        ("a circle", ("wait", str(a), "--after", str(d)), f"#{a} waits for #{d} waits for #{c} waits for #{a}"),
+        ("words in place of ids", ("wait", str(c), "--after", "the hall"), "takes order ids"),
+        ("an unknown id on a new order", ("add", "Fifth", "--deliverable", "x", "--after", "9999"), "#9999 not found"),
+    ):
+        res = run(env, "order", *args, expect_ok=False)
+        check(f"--after refuses {label}", res.returncode != 0 and words in res.stderr, res.stderr)
+
+    # Even an order that something else marked open stays shut while an id is left.
+    conn = sqlite3.connect(env["BOARD_DB"])
+    conn.execute("UPDATE orders SET status = 'open' WHERE id = ?", (c,))
+    conn.commit()
+    conn.close()
+    check("the hourly check starts no order that waits for another", startable() == {a, b}, repr(startable()))
+    for how, args in (("spawn", ("worker", "spawn", "zed", "--dir", tmp, "--order", str(c))), ("an agent's own next order", ("order", "assign", str(c), "zed"))):
+        res = run(env, *args, expect_ok=False)
+        check(f"{how} is refused, and the refusal names what the order waits for", res.returncode != 0 and f"waits for #{a}, #{b}" in res.stderr, res.stderr)
+
+    run(env, "order", "done", str(a))
+    check("one of two delivered: the order waits for the other", (order(c)["status"], order(c)["after_ids"]) == ("waiting", str(b)), repr(order(c)))
+    run(env, "order", "done", str(b))
+    check("the last one delivered opens the order, and only that order",
+          (order(c)["status"], order(c)["after_ids"], order(d)["status"]) == ("open", "", "waiting") and startable() == {c}, repr(startable()))
+
+    run(env, "order", "cancel", str(c), "not needed")
+    conn = sqlite3.connect(env["BOARD_DB"])
+    told = [r[0] for r in conn.execute("SELECT body FROM posts WHERE body LIKE '%@overlord%'")]
+    conn.close()
+    check("a cancelled order frees nobody and tells the overlord once",
+          order(d)["status"] == "waiting" and order(d)["after_ids"] == str(c) and len(told) == 1 and f"#{c} is cancelled" in told[0] and f"#{d}" in told[0], repr(told))
+    run(env, "order", "wait", str(d), "--after", "none")
+    check("--after none drops the wait and keeps the note", (order(d)["status"], order(d)["after_ids"], order(d)["note"]) == ("open", "", "then the vendored part"))
+
+    # A wait for a word from Ben: no delivery ends it, only `--after none`.
+    first = add("Before Ben")
+    held = add("Held for Ben", "--after", f"{first},Ben")
+    check("an order can wait for a word from Ben", (order(held)["after_ids"], order(held)["status"]) == (f"{first},ben", "waiting") and f"waits for #{first}, Ben" in run(env, "order", "ls").stdout)
+    run(env, "order", "done", str(first))
+    conn = sqlite3.connect(env["BOARD_DB"])
+    conn.execute("UPDATE orders SET status = 'open' WHERE id = ?", (held,))
+    conn.commit()
+    conn.close()
+    res = run(env, "worker", "spawn", "zed", "--dir", tmp, "--order", str(held), expect_ok=False)
+    check("a delivery does not end the wait for Ben, and neither the hourly check nor spawn starts the order",
+          order(held)["after_ids"] == "ben" and held not in startable() and res.returncode != 0 and "waits for Ben. It starts only after Ben's yes" in res.stderr, res.stderr)
+
+    e = add("Sixth", "--after", str(d))
+    conn = sqlite3.connect(env["BOARD_DB"])
+    conn.row_factory = sqlite3.Row
+    from datetime import datetime, timezone
+    metrics, _ = wd.analyze_orders(conn, now_dt=datetime.now(timezone.utc))
+    body = wd.format_alert_body("ok", [], [], {}, metrics, None, None)
+    check("the hourly post says which order waits for which", f"#{e} waits for #{d}" in body, body)
+
+    # The other computer numbers the same orders differently, and delivers the one that is waited for.
+    other = board_env(str(Path(tmp, "other").mkdir() or Path(tmp, "other")))
+    other["BOARD_HOST"] = "otherbox"
+    for n in range(8):
+        run(other, "order", "add", f"Filler {n}", "--deliverable", "x")
+    sent = run(env, "export").stdout
+    run(other, "import", stdin=sent)
+    db = sqlite3.connect(other["BOARD_DB"])
+    there = dict(db.execute("SELECT title, id FROM orders").fetchall())
+    waits_there = db.execute("SELECT after_ids FROM orders WHERE title = 'Sixth'").fetchone()[0]
+    held_there = db.execute("SELECT after_ids, status FROM orders WHERE title = 'Held for Ben'").fetchone()
+    db.close()
+    check("a wait copied to another computer names the same order there", waits_there == str(there["Fourth"]) and there["Fourth"] != d, f"{waits_there} {there}")
+    check("a wait for Ben is the same on another computer", held_there == ("ben", "waiting"), repr(held_there))
+    run(env, "order", "wait", str(held), "--after", "none")
+    check("Ben's yes, --after none, opens the order", (order(held)["status"], order(held)["after_ids"]) == ("open", "") and held in startable())
+    time.sleep(1.1)
+    run(other, "order", "done", str(there["Fourth"]))
+    run(env, "import", stdin=run(other, "export").stdout)
+    check("a delivery on the other computer opens the order here", (order(e)["status"], order(e)["after_ids"]) == ("open", ""), repr(order(e)))
+
+    # A live worker of its own is woken instead.
+    f, g = add("Seventh"), add("Eighth")
+    conn.execute("UPDATE orders SET status = 'running', worker = 'w-own' WHERE id = ?", (g,))
+    conn.commit()
+    run(env, "order", "wait", str(g), "--after", str(f))
+    run(env, "order", "assign", str(g), "own")
+    check("a worker that moves keeps its own waiting order, and the order goes on waiting", (order(g)["status"], order(g)["worker"], order(g)["after_ids"]) == ("waiting", "w-own", str(f)), repr(order(g)))
+    sent_to, real = [], bmod._deliver_worker_directive
+    for alive in (True, False):
+        bmod._deliver_worker_directive = lambda _c, name, text, alive=alive: sent_to.append((name, text)) or ("local" if alive else "")
+        conn.execute("UPDATE orders SET status = 'waiting', worker = 'w-own', after_ids = ? WHERE id = ?", (str(f), g))
+        conn.execute("UPDATE orders SET status = 'delivered' WHERE id = ?", (f,))
+        with conn:
+            freed = bmod.settle_order_waits(conn)
+        bmod.announce_freed_orders(conn, freed)
+        got = (order(g)["status"], order(g)["worker"])
+        check("the order's own live worker is woken and goes on" if alive else "an order whose worker is gone is open for anybody",
+              got == (("running", "w-own") if alive else ("open", "")) and f"#{f} delivered" in sent_to[-1][1], f"{got} {sent_to}")
+    bmod._deliver_worker_directive = real
+    conn.close()
+
+
 def test_bare_cmd_output_362(tmp):
     """Order #362: tee bare simq command output to per-job logs, simq log CLI, /api/job-log (+ops), and live UI view."""
     import re
@@ -15329,6 +15461,7 @@ GROUPS = {
     "continuo_two_way_sync": test_continuo_two_way_sync,
     "mix_feedback_route": test_mix_feedback_route,
     "waiting_status_359": test_waiting_status_359,
+    "order_waits_427": test_order_waits_427,
     "bare_cmd_output_362": test_bare_cmd_output_362,
     "jobs_usage_364": test_jobs_usage_364,
     "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,

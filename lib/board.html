@@ -3306,7 +3306,9 @@ button.act-row:hover { background: var(--hover); }
   #active-tasks .simq-summary > .simq-col-elapsed { grid-row: 1; grid-column: 2; align-self: start; }
   #active-tasks .order-summary > .simq-col-eta,
   #active-tasks .simq-summary > .simq-col-eta { grid-row: 2; grid-column: 2; align-self: start; }
-  #active-tasks .order-note-inline { display: none; }
+  #active-tasks .order-note-inline:not([data-order-after]) { display: none; }
+  #active-tasks .simq-col-job:has(> [data-order-after]) { flex-wrap: wrap; }
+  #active-tasks .simq-col-job:has(> [data-order-after]) > .simq-summary-title { flex: 1 0 100%; }
   #active-tasks .simq-col-head { grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; }
   .order-reply-input { min-height: 44px; }
   .order-reply-form .att-icon-btn { min-width: 44px; min-height: 44px; }
@@ -7551,7 +7553,9 @@ function renderWorkers() {
       const oPrioSelect = LIVE && o.status !== 'delivered' && o.status !== 'cancelled'
         ? `<select class="simq-prio order-prio-select" data-order-priority="${esc(o.id)}" data-prio="${esc(oPrio)}" aria-label="Priority for order #${esc(o.id)}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${ORDER_PRIOS.map((lvl) => `<option value="${lvl}"${lvl === oPrio ? ' selected' : ''}>${esc(ORDER_PRIO_LABEL[lvl])}</option>`).join('')}</select>`
         : (oPrio !== 'normal' ? `<span class="order-prio-badge is-${oPrio}" title="${esc(ORDER_PRIO_TIP[oPrio])}">${esc(ORDER_PRIO_LABEL[oPrio])}</span>` : '');
-      const oNoteInline = o.note
+      const oNoteInline = o.waits_for
+        ? `<span class="order-note-inline is-waiting" data-order-after="${esc(o.id)}" title="${esc(oWaitReason || o.waits_for)}">${esc(o.waits_for)}</span>`
+        : o.note
         ? `<span class="order-note-inline${oWaiting ? ' is-waiting' : ''}" data-order-note="${esc(o.id)}" title="${esc(o.note)}">${esc(shortTitle(o.note, 5))}</span>`
         : (oWaiting && !oSimq.length && oWaitReason
           ? `<span class="order-note-inline is-waiting" data-order-waiting-reason="${esc(o.id)}" title="${esc(oWaitReason)}">${esc(shortTitle(oWaitReason, 5))}</span>`

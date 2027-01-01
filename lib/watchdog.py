@@ -27,6 +27,7 @@ import disk_hygiene
 import mix_ci
 import mix_steps
 import net_resume
+import order_waits
 import subscription_usage
 
 WATCHDOG_SCHEMA_SQL = """
@@ -431,6 +432,7 @@ def analyze_orders(
 
     ocols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
     sel_prio = "priority" if "priority" in ocols else "'normal' AS priority"
+    sel_after = "after_ids" if "after_ids" in ocols else "'' AS after_ids"
     sel_sort = "sort_order" if "sort_order" in ocols else "0 AS sort_order"
     order_clause = (
         "ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END ASC, "
@@ -441,7 +443,7 @@ def analyze_orders(
         else "ORDER BY id ASC"
     )
     active_rows = conn.execute(
-        f"""SELECT id, title, status, worker, host, room, post_id, {sel_prio}, {sel_sort}, eta_at, started_at, created_at, updated_at
+        f"""SELECT id, title, status, worker, host, room, post_id, {sel_prio}, {sel_sort}, {sel_after}, eta_at, started_at, created_at, updated_at
            FROM orders WHERE status IN ('open', 'running', 'waiting') {order_clause}"""
     ).fetchall()
 
@@ -469,7 +471,7 @@ def analyze_orders(
         o = dict(row)
         oid = int(o["id"])
         worker = str(o.get("worker") or "").strip()
-        if o["status"] == "waiting" or (o["status"] == "running" and worker and worker.lower() in waiting_worker_sessions):
+        if o["status"] == "waiting" or o["after_ids"] or (o["status"] == "running" and worker and worker.lower() in waiting_worker_sessions):
             waiting_count += 1
             continue
         eta_dt = _parse_iso(o.get("eta_at"))
@@ -550,6 +552,7 @@ def analyze_orders(
         "open_count": sum(1 for r in active_rows if r["status"] == "open"),
         "running_count": sum(1 for r in active_rows if r["status"] == "running"),
         "waiting_count": waiting_count,
+        "waits_for": [f"#{r['id']} {order_waits.label(r)}" for r in active_rows if r["after_ids"]],
         "stalled_count": len(stalled),
         "stalled": stalled,
         "open_unassigned_ready": open_unassigned_ready,
@@ -1475,7 +1478,7 @@ def _is_meta_or_ineligible_order(order: dict[str, Any]) -> bool:
     status = str(order.get("status") or "").strip().lower()
     if status != "open":
         return True
-    if str(order.get("worker") or "").strip():
+    if str(order.get("worker") or "").strip() or order.get("after_ids"):
         return True
     title = str(order.get("title") or "").strip()
     deliverable = str(order.get("deliverable") or "").strip()
@@ -1789,6 +1792,7 @@ def _select_eligible_open_orders(
         "COALESCE(ben_words, '') AS ben_words" if has_ben else "'' AS ben_words",
         "COALESCE(verify_cmd, '') AS verify_cmd" if has_verify else "'' AS verify_cmd",
         "COALESCE(note, '') AS note" if has_note else "'' AS note",
+        "after_ids" if "after_ids" in cols else "'' AS after_ids",
         "COALESCE(priority, 'normal') AS priority" if has_prio else "'normal' AS priority",
         "COALESCE(sort_order, 0) AS sort_order" if has_sort else "0 AS sort_order",
         "created_at",
@@ -3441,6 +3445,8 @@ def format_alert_body(
         brief = format_worker_introspection_brief(worker_introspection)
         if brief:
             lines.append("- **Active worker & command introspection**:\n" + brief)
+    if order_metrics.get("waits_for"):
+        lines.append("- **Orders that wait**: " + "; ".join(order_metrics["waits_for"]))
     stat_bits = []
     if ci_metrics.get("median_s") is not None:
         stat_bits.append(f"CI Stage A med={ci_metrics['median_s']}s p95={ci_metrics['p95_s']}s ({ci_metrics['median_rtf']}× RT)")

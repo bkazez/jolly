@@ -168,6 +168,25 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     const boardBin = path.resolve(__dirname, '../../bin/board');
     const q1 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued alpha task', '--deliverable', 'Alpha', '--room', 'team', '--note', 'Scheduled: surplus budget only', '--json'], { encoding: 'utf8' })).id;
     const q2 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued beta task', '--deliverable', 'Beta', '--room', 'team', '--json'], { encoding: 'utf8' })).id;
+    // An order that waits for others says for which, in full, on a computer and on a phone (#427)
+    const q3 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'A queued task with quite a long title that has to give way', '--deliverable', 'Gamma', '--room', 'team', '--after', `${q1},${q2}`, '--json'], { encoding: 'utf8' })).id;
+    for (const vp of [{ width: 375, height: 812, hasTouch: true, isMobile: true }, { width: 1280, height: 800, hasTouch: false, isMobile: false }]) {
+      await page.setViewport(vp);
+      await page.evaluate(() => refreshActive({ force: true }));
+      await page.waitForSelector(`#active-tasks [data-order-after="${q3}"]`, { visible: true, timeout: 5000 });
+      const wait = await page.evaluate((id) => {
+        const pill = document.querySelector(`#active-tasks [data-order-after="${id}"]`);
+        const row = pill.closest('[data-order]').getBoundingClientRect();
+        const r = pill.getBoundingClientRect();
+        return { text: pill.textContent, cut: pill.scrollWidth > pill.clientWidth + 1, inRow: r.left >= row.left && r.right <= row.right && r.top >= row.top && r.bottom <= row.bottom,
+          onScreen: document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === pill || r.top > innerHeight, pill: [r.left, r.top, r.width, r.height].map(Math.round),
+          titleWidth: Math.round(pill.parentElement.querySelector('.simq-summary-title').getBoundingClientRect().width), rowBox: [row.width, row.height].map(Math.round), wide: document.documentElement.scrollWidth > innerWidth };
+      }, q3);
+      console.log(`waits pill at ${vp.width}: ${JSON.stringify(wait)}`);
+      assert(wait.text === `waits for #${q1}, #${q2}` && !wait.cut && wait.inRow && wait.onScreen && !wait.wide && wait.titleWidth >= 200, JSON.stringify(wait));
+      if (process.env.SHOT_DIR) { const el = await page.$(`#active-tasks [data-order="${q3}"]`); await el.screenshot({ path: `${process.env.SHOT_DIR}/wait-${vp.width}.png` }); }
+    }
+    execFileSync(boardBin, ['order', 'cancel', String(q3)]);
     try {
       // Forced: for 4 s after a tap, such as the sort above, an ordinary refresh leaves the rows alone.
       await page.evaluate(() => refreshActive({ force: true }));
