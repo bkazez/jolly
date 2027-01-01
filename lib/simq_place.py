@@ -242,15 +242,15 @@ def os_login():
     """The OS Login user gcloud signs in with, asked of gcloud once and kept; '' when gcloud does not say."""
     if (user := store.read_json(LOGIN, {}).get("user")):
         return user
+    user = ""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        out = subprocess.run(["gcloud", "compute", "os-login", "describe-profile", f"--project={PROJECT}",
+        user = subprocess.run(["gcloud", "compute", "os-login", "describe-profile", f"--project={PROJECT}",
                               "--format=value(posixAccounts[0].username)"], capture_output=True, text=True, timeout=30,
                              stdin=subprocess.DEVNULL).stdout.strip()
-        if out:
+        if user:
             store.make_dirs()
-            store.write_json(LOGIN, {"user": out})
-        return out
-    return ""
+            store.write_json(LOGIN, {"user": user})
+    return user
 
 
 def rsh(h):
@@ -481,6 +481,7 @@ def remote_command(h, job, argv, rel, dest, origin_id, portable=False):
     boxed = shlex.join(["docker", "run", "--rm", "--network", "none" if job.get("offline") else "bridge",
                         "--cpus", f"{job['cores'] if job.get('cores') else job['req_cores']:g}",
                         "--memory", f"{max(job['req_ram_gb'], float(job.get('max_ram_gb') or 0)):g}g", "--user", "$(id -u):$(id -g)",
+                        "-e", "HOME=/tmp",   # the image knows no such user: its home would be /, closed to it
                         "-v", f"{dest}:/work", "-w", "/work" + (f"/{rel}" if rel not in ("", ".") else ""), image,
                         "sh", "-c", inner, "sh", *argv]).replace("'$(id -u):$(id -g)'", "$(id -u):$(id -g)")
     bare = f"SIMQ_NO_PLACE=1 simq run {shlex.join(opts)} -- {shlex.join(argv)}"

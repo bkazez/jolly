@@ -39,7 +39,8 @@ def as_json(running, waiting, line):
     return {**line["machine"], "mode": line["mode"], "reason": line["reason"], "paused": line["mode"] == "low_battery",
             "cpu_busy_pct": busy, "cpu_cap_pct": round(cap, 1), "utilization_pct": round(busy or 0), "at_cap": (busy or 0) >= cap,
             "status": usage_text(running, line), "simq_waiting": len(waiting),
-            "simq_waiting_for_room": sum(line["why"].get(str(j["id"])) != sched.SAME_CHECKOUT for j in waiting), "oldest_wait_sec": round(max(waits, default=0.0), 1),
+            "simq_waiting_for_room": sum(line["why"].get(str(j["id"])) != sched.SAME_CHECKOUT for j in waiting),
+            "oldest_wait_sec": round(max(waits, default=0.0), 1),
             "budget": {"cores_used": cores, "cores_allocatable": line["budget"][0], "ram_gb_used": round(ram, 2),
                        "ram_gb_allocatable": round(line["budget"][1], 2), "text": usage_text(running, line)}}
 

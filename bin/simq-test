@@ -1174,7 +1174,7 @@ def case_route(_):
         machine.HOST = "ops"
         hs = [{"name": "homebase", "os": "macos"}, {"name": "ops-burst", "os": "linux"}]
         host, why = place.choose({"req_cores": 0.5, "req_ram_gb": 1}, {"names": [], "os": "any", "why": "", "stay": ""}, hs,
-                                 place.survey([]) | {"ops-burst": None})
+                                 {"ops-burst": None})
         check("ops says 'no route from here' for homebase, not 'unreachable'", "homebase: no route from here" in why and "homebase: unreachable" not in why, why)
         check("and a burst machine that is down is 'unreachable'", "ops-burst: unreachable" in why, why)
     finally:
@@ -1449,7 +1449,8 @@ def case_image(q):
     """A job that needs nothing named runs in the image where there is one, and says which; a computer without it runs the job as is."""
     far = Far(q, cpu_busy_pct=5)
     far.host["image"] = "img:1"
-    far.far.tool("docker", 'if [ "$1" = image ]; then echo sha256:beef; exit 0; fi\n'
+    far.far.tool("docker", f'echo "$*" >> {q.root}/docker.log\n'
+                           'if [ "$1" = image ]; then echo sha256:beef; exit 0; fi\n'
                            'while [ "$1" != img:1 ]; do shift; done; shift; exec "$@"')
     try:
         placing(q, far)
@@ -1459,6 +1460,7 @@ def case_image(q):
         code, out = q.end(p)
         check("the job ran in the image, whose id is said", code == 4 and "ran in image img:1 sha256:beef" in out, f"{code} {out[-400:]}")
         check("and its files came back", (here / "out.txt").read_text() == "in the box\n")
+        check("with a home it can write to", "-e HOME=/tmp" in (q.root / "docker.log").read_text(), (q.root / "docker.log").read_text())
         far.far.tool("docker", "exit 1")
         p = q.run("--cores", "1", cwd=here, sh="exit 0")
         code, out = q.end(p)
