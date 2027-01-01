@@ -13675,6 +13675,19 @@ def test_final_message_440(tmp):
     check("an agent that died before its final message leaves one plain line after an hour", early is None and "stopped before it wrote a final message" in (delivery(nine) or {}).get("body", ""))
     check("an order closed before this began is left alone", delivery(ten) is None)
 
+    # One agent on ops closes two orders with one message; one order was made on this computer (#552).
+    two, three = add("Two hosts, first", "w-split"), add("Two hosts, second", "w-split")
+    said_on_ops = json.loads(run(env, "post", "-b", "team", "--from", "w-split", "Both are in, said on the other computer.", "--json").stdout)["id"]
+    rows("UPDATE orders SET status = 'delivered', worker_tool = 'claude', worker_session_id = 'sid-split', delivered_at = ? WHERE id IN (?, ?)",
+         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock - 3700)), two, three)
+    rows("UPDATE orders SET host = 'ops', delivery_post_id = ? WHERE id = ?", said_on_ops, three)
+    rows("UPDATE posts SET created_at = ? WHERE id = ?", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock - 3600)), said_on_ops)
+    before_split = posts()
+    sweep()
+    check("an order whose agent ran on another computer links to the message that computer posted, and nothing is posted to Ben",
+          order(two)["delivery_post_id"] == said_on_ops and posts() == before_split
+          and not rows("SELECT 1 FROM posts WHERE body LIKE '%stopped before it wrote%' AND body LIKE ?", f"%#{two}%"), repr(order(two)))
+
     # A worker on ops that could not finish there.
     ops = {**env, "BOARD_HOST": "ops"}
     eleven = json.loads(run(ops, "order", "add", "Floor guard", "--deliverable", "x", "--from-post", str(asked), "--json").stdout)["id"]

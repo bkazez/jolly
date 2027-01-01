@@ -4594,6 +4594,8 @@ def post_final_messages(conn: sqlite3.Connection) -> list[int]:
         ).fetchall():
             if _is_local_host(row["host"]):
                 with contextlib.suppress(OSError, ValueError, KeyError):  # one bad transcript holds up no other order
+                    if _linked_to_sibling_message(conn, row):
+                        continue
                     if found := _final_message_of(row):
                         said, body = found
                         messages.setdefault(said, (body, []))[1].append(row)
@@ -4605,6 +4607,25 @@ def post_final_messages(conn: sqlite3.Connection) -> list[int]:
         refresh_html_snapshot(conn)
         trigger_bg_sync()
     return posted
+
+
+def _linked_to_sibling_message(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    """One agent closed two orders with one message, and the orders are on different computers: this one's agent runs elsewhere,
+    so its transcript is not here, and the other computer has already posted the message. This order links to it, and nothing is posted (#552)."""
+    sid = str(row["worker_session_id"])
+    if final_message.read(str(row["worker_tool"] or "") or infer_session_tool(sid), sid).found:
+        return False  # the agent is here: its own turns say which message covers the order
+    sibling = conn.execute(
+        "SELECT o.delivery_post_id FROM orders o JOIN posts p ON p.id = o.delivery_post_id "
+        "WHERE o.worker_session_id = ? AND o.id != ? AND o.status = 'delivered' AND p.created_at >= ? ORDER BY p.created_at LIMIT 1",
+        (sid, row["id"], row["delivered_at"]),
+    ).fetchone()
+    if not sibling:
+        return False
+    with conn:
+        conn.execute("UPDATE orders SET delivery_post_id = ?, updated_at = ? WHERE id = ?",
+                     (sibling["delivery_post_id"], _next_order_updated_at(str(row["updated_at"] or ""), now_utc()), row["id"]))
+    return True
 
 
 def _final_message_of(row: sqlite3.Row) -> tuple[str, str] | None:
