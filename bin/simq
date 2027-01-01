@@ -288,8 +288,8 @@ PLACE_EVERY_SEC = float(os.environ.get("SIMQ_PLACE_EVERY", "5"))
 
 
 def tell(job, **fields):
-    """Has the leader write FIELDS into JOB; whether it did."""
-    return store.ask([{"id": job["id"], "set": fields}])
+    """Has the leader write FIELDS (a note, not a change of place) into JOB; whether it did."""
+    return store.ask([{"id": job["id"], "note": fields}])
 
 
 def elsewhere_for(job, argv, need, cloud=None):

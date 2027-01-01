@@ -899,9 +899,27 @@ def case_replaced(q):
     check("jobs in line then still run", q.end(after)[0] == 0)
 
 
+def case_note_keeps_place(q):
+    """What a waiting job's simq writes about where it may run never moves it in the line."""
+    far = Far(q, cpu_busy_pct=100)   # no room there: the jobs wait, and write what keeps them
+    try:
+        placing(q, far)
+        hold = jam(q)
+        waits = [q.run("--cores", "4", "--label", n, sh="true", cwd=repo(q.root / f"w{n}")) for n in "abc"]
+        q.ask("reorder", waits[2].id, waits[0].id)
+        until(lambda: all(q.job(w).get("placement") for w in waits))
+        time.sleep(2)
+        line = [j["id"] for j in json.loads(q.ask("ls", "--json")[1])["jobs"] if j["state"] == "waiting"]
+        check("each waiting job has its note, and the line is as it was reordered", line == [waits[2].id, waits[0].id, waits[1].id], str(line))
+        (q.root / "go").touch()
+        for p in (hold, *waits):
+            q.end(p)
+    finally:
+        far.close()
+
+
 def case_handover(q):
     """Restarting the leader, as a deploy does: the job goes on, its room stays booked, and the line keeps its order."""
-    q.extra = {"SIMQ_PLACE": "off"}   # a placement note would go through the leader too, and that is another case's business
     hold = q.run("--cores", "4", "--label", "running", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done; exit 7")
     waits = [q.run("--cores", "4", "--label", n, sh=f"echo {n} >> {q.root}/order") for n in "abc"]
     q.is_running(hold)

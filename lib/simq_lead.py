@@ -267,6 +267,9 @@ class Leader:
                 if job["state"] == "waiting":
                     job.update(state="placed", placed={**r["place"], "since": time.time()})
                     self.save(job)
+            elif job and r.get("note"):   # what its simq says of it (where it may run): never a change of its place in line
+                job.update(r["note"])
+                self.save(job)
             elif job and r.get("unplace"):   # that computer went away: back in line, in the same place
                 if job["state"] == "placed":
                     job.update(state="waiting")
