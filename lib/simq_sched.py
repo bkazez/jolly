@@ -98,11 +98,12 @@ def plan(waiting, running, budget, now, barred=None, stop="", free=math.inf):
     is a reason to start nothing beside what runs. The first job short of room gets a reservation, the time it is sure
     to fit; a later one may start only if it cannot delay that.
     FREE is how many cores the machine has idle, whatever is booked. When they will be idle nobody can know, so a job short
-    of them reserves nothing and others pass it. Once it has waited PATIENCE_SEC its booking alone decides: kept for it
-    instead, the idle cores stood unused behind a job that needed more of them than ever came."""
+    of them reserves nothing, and others that the idle cores hold pass it. Once it has waited PATIENCE_SEC its booking alone
+    decides: kept for it instead, the idle cores stood unused behind a job that needed more of them than ever came. But that
+    passes nobody: behind a job still short of idle cores, it would fill the very ones that job waits for."""
     barred = barred or {}
     going, start, why = list(running), [], {}
-    first = when = None
+    first = when = short = None
     beside = []
     for job in in_line(waiting):
         reason = barred.get(job["id"], "")
@@ -122,8 +123,12 @@ def plan(waiting, running, budget, now, barred=None, stop="", free=math.inf):
             clear = not misfit([*beside, first, job], budget) and not clash(job, first)
             if not in_time and not clear:
                 reason = f"it would delay #{first['id']}, ahead of it"
-        if not reason and going and job["req_cores"] > free and now - job.get("enqueued", now) < PATIENCE_SEC:
-            reason = f"CPU has {max(0.0, free):.1f} cores idle, it books {job['req_cores']:.2g}"
+        if not reason and going and job["req_cores"] > free:
+            if now - job.get("enqueued", now) < PATIENCE_SEC:
+                reason = f"CPU has {max(0.0, free):.1f} cores idle, it books {job['req_cores']:.2g}"
+                short = short or job
+            elif short:
+                reason = f"#{short['id']}, ahead of it, waits for idle CPU"
         if reason:
             why[job["id"]] = reason
             continue
