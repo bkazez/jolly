@@ -64,6 +64,7 @@ board sql "SELECT ..."                         # read-only SQL (no query prints 
 
 ```bash
 simq run --heavy [--priority low|normal|high|urgent] [--due "+2h"] -- <cmd>
+simq run --needs linux -- <cmd>                # or `# simq: linux` in the script (`# simq: portable`: runs anywhere): a failure on another computer is then final; unstated, it runs here again first
 simq reorder <id...>                           # reorder waiting jobs in place
 simq ls [--json]
 self-resume "<handoff prompt>"                 # clean rollover into fresh session + close old tab

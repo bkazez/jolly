@@ -1448,6 +1448,25 @@ def case_failed_there(q):
         far.close()
 
 
+def case_own_script_placed(q):
+    """A job that states its need and starts a script by its path in the checkout: the script is looked for in the copy."""
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work", {"own": "#!/bin/bash\necho made there > made.txt\nexit 3\n"})
+        (here / "own").chmod(0o755)
+        blocker = jam(q)
+        p = q.run("--needs", "linux", "--cores", "1", cwd=here, cmd=["./own"])
+        until(lambda: q.job(p).get("refused") or p.poll() is not None)
+        check("the other computer finds it", not q.job(p).get("refused"), str(q.job(p)))
+        (q.root / "go").touch()
+        code, out = q.end(p)
+        check("and its exit code counts", code == 3 and "placed on far-ops" in out and (here / "made.txt").exists(), f"{code} {out[-300:]}")
+        q.end(blocker)
+    finally:
+        far.close()
+
+
 def case_rm_placed(q):
     far = Far(q, cpu_busy_pct=5)
     try:

@@ -473,7 +473,7 @@ def remote_command(h, job, argv, rel, dest, origin_id, portable=False):
     cwd = f"{dest}/{rel}" if rel not in ("", ".") else dest
     image = h.get("image") if portable else None
     if not image:
-        return (f"command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; cd {shlex.quote(cwd)} && "
+        return (f"cd {shlex.quote(cwd)} && {{ command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; }} && "
                 f"SIMQ_NO_PLACE=1 exec simq run {shlex.join(opts)} -- {shlex.join(argv)}")
     # In the image, with the cores and memory the job was given, as the user who owns the copy. The image's id is printed after:
     # it is what the result was made with. A computer without the image runs the job as it is.
