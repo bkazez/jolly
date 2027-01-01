@@ -1,5 +1,6 @@
 """Is Ben writing to this agent right now? Whatever ends an agent asks here first, and lets it live while he is.
 
+When the computer is too busy to tell, the answer is that he may be: a wrong yes costs a second look, a wrong no his message.
 Three signs: unsent text in the agent's own tmux prompt, a draft in the message field of its page on the board
 (the page tells only that there is one), or a message from him in the last few minutes.
 """
@@ -27,6 +28,10 @@ PLACEHOLDER_RE = re.compile(r"Auto mode:.*|Try\s+\".*\"|Press up to edit queued 
 
 class BenIsWriting(RuntimeError):
     pass
+
+
+class NoAnswer(RuntimeError):
+    """Nobody can tell right now: a command or the database did not answer in time."""
 
 
 def _gray(codes: list[int]) -> bool:
@@ -81,18 +86,33 @@ def typed_text(screen: str) -> str:
     return "" if PLACEHOLDER_RE.fullmatch(text) else text
 
 
+def _ask(*cmd: str) -> str:
+    """What `cmd` prints, '' when it fails or is not installed."""
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=10)
+    except subprocess.TimeoutExpired:
+        raise NoAnswer(f"{Path(cmd[0]).name} did not answer in time, so he may be writing to it") from None
+    except OSError:
+        return ""
+    return res.stdout if res.returncode == 0 else ""
+
+
 def _tmux(*args: str) -> str:
     from tmux_reaper import _tmux_bin
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        res = subprocess.run([_tmux_bin(), *args], capture_output=True, text=True, errors="replace", timeout=10)
-        return res.stdout if res.returncode == 0 else ""
-    return ""
+    return _ask(_tmux_bin(), *args)
 
 
 def unsent_text(target: str) -> str:
     """What stands unsent in `target`, a pane (`%7`) or every pane of a session (its name)."""
     panes = [target] if target.startswith("%") else _tmux("list-panes", "-s", "-t", f"={target}", "-F", "#{pane_id}").split()
     return next(filter(None, (typed_text(_tmux("capture-pane", "-e", "-p", "-J", "-t", p)) for p in panes)), "")
+
+
+def may_hold_text(target: str) -> bool:
+    try:
+        return bool(unsent_text(target))
+    except NoAnswer:
+        return True
 
 
 def _db(db_path: Path | str | None) -> Path:
@@ -109,17 +129,35 @@ def note(conn: sqlite3.Connection, worker: str, page: str = SENT, *, writing: bo
         conn.execute("DELETE FROM ben_writing WHERE at < ?", (time.time() - LEFT_SEC,))
 
 
+def _noted(session: str, db_path: Path | str | None) -> list[tuple[str, float]]:
+    if not _db(db_path).exists():
+        return []
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{_db(db_path)}?mode=ro", uri=True, timeout=5.0)) as conn:
+            return conn.execute("SELECT page, at FROM ben_writing WHERE worker = ?", (session,)).fetchall()
+    except sqlite3.Error as exc:
+        if "no such table" in str(exc):
+            return []
+        raise NoAnswer(f"the board's database did not answer ({exc}), so he may be writing to it") from None
+
+
 def reason(session: str, *, db_path: Path | str | None = None, sent: bool = True, info: dict | None = None) -> str:
     """Why the agent in tmux session `session` must live on for now, or ''. `sent=False`: what he has sent already does not count."""
+    try:
+        return _reason(session, db_path, sent, info)
+    except NoAnswer as exc:
+        return str(exc)
+
+
+def _reason(session: str, db_path: Path | str | None, sent: bool, info: dict | None) -> str:
     from tmux_reaper import list_tmux_sessions
     if info is None:
         info = next((s for s in list_tmux_sessions() if s["session"] == session), None)
+    if info is None and session in _tmux("list-sessions", "-F", "#{session_name}").splitlines():
+        raise NoAnswer("tmux did not answer in time, so he may be writing to it")    # the list above is empty when it times out
     if info is None or info.get("exited"):
         return ""
-    now, rows = time.time(), []
-    with contextlib.suppress(sqlite3.Error, OSError):
-        with contextlib.closing(sqlite3.connect(f"file:{_db(db_path)}?mode=ro", uri=True, timeout=5.0)) as conn:
-            rows = conn.execute("SELECT page, at FROM ben_writing WHERE worker = ?", (session,)).fetchall()
+    now, rows = time.time(), _noted(session, db_path)
     if any(page != SENT and now - at < LEFT_SEC for page, at in rows):
         return "Ben has an unsent message for it on the board"
     # Only the keys of an attached terminal move a session's activity: what the board itself types in leaves it alone.
@@ -134,12 +172,14 @@ def reason(session: str, *, db_path: Path | str | None = None, sent: bool = True
 
 def reason_for_pid(pid: int, **kw) -> str:
     """`reason` for the tmux session whose terminal process `pid` runs in; '' outside tmux."""
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        tty = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
-        for line in _tmux("list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}").splitlines() if tty.startswith("tty") else []:
-            pane_tty, _, session = line.partition("\t")
-            if pane_tty == f"/dev/{tty}":
-                return reason(session, **kw)
+    try:
+        tty = _ask("ps", "-o", "tty=", "-p", str(pid)).strip()
+        panes = _tmux("list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}").splitlines() if tty.startswith("tty") else []
+    except NoAnswer as exc:
+        return str(exc)
+    for pane_tty, _, session in (line.partition("\t") for line in panes):
+        if pane_tty == f"/dev/{tty}":
+            return reason(session, **kw)
     return ""
 
 
@@ -163,9 +203,10 @@ def _close(target: str, delay: float, then: list[str]) -> None:
         os._exit(0)
     end = time.time() + LEFT_SEC
     time.sleep(delay)
-    while unsent_text(target) and time.time() < end:
+    while may_hold_text(target) and time.time() < end:
         time.sleep(1)
-    _tmux(*(("kill-pane", "-t", target) if target.startswith("%") else ("kill-session", "-t", f"={target}")))
+    with contextlib.suppress(NoAnswer):
+        _tmux(*(("kill-pane", "-t", target) if target.startswith("%") else ("kill-session", "-t", f"={target}")))
     if then:
         subprocess.run(then, check=False)
 
