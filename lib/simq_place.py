@@ -32,6 +32,8 @@ CLOUD_USER, CLOUD_HOME = "bkazez", "/srv/ops-home"
 CLOUD_WRAP = ["sudo", "-H", "-u", CLOUD_USER, "env", f"HOME={CLOUD_HOME}",
               f"PATH={CLOUD_HOME}/.local/bin:{CLOUD_HOME}/bin:/usr/local/bin:/usr/bin:/bin"]
 MAC_PATH = "$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin"
+IMAGE = os.environ.get("SIMQ_IMAGE", "simq-portable:20270101")   # docker/simq-portable.Dockerfile; a job that needs nothing named runs in it
+
 # What a job may ask for by name, and what each computer offers. The one table: a job goes only to a computer that offers all it
 # needs, and a name not here is refused. A job that names none may run on any computer.
 NEEDS = {
@@ -46,8 +48,8 @@ NEEDS = {
 MAC_OFFERS = ("macos", "xcode", "simulator", "metal", "coreaudio", "au")
 DEFAULT_HOSTS = [
     {"name": "homebase", "os": "macos", "offers": list(MAC_OFFERS)},
-    {"name": "ops", "os": "linux", "cloud": True, "offers": ["linux"]},
-    {"name": "ops-burst", "os": "linux", "cloud": True, "offers": ["linux"]},
+    {"name": "ops", "os": "linux", "cloud": True, "offers": ["linux"], "image": IMAGE},
+    {"name": "ops-burst", "os": "linux", "cloud": True, "offers": ["linux"], "image": IMAGE},
 ]
 
 
@@ -359,7 +361,7 @@ def tidy(h, dest):
         subprocess.run(remote_argv(h, f"rm -rf {shlex.quote(dest)}"), capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
 
 
-def remote_command(h, job, argv, rel, dest, origin_id):
+def remote_command(h, job, argv, rel, dest, origin_id, portable=False):
     """The shell line that runs the job there: in its copy, under that computer's simq, with nothing of this environment."""
     opts = ["--label", f"{job['label'][:120]} (from {machine.HOST} #{origin_id})", "--timeout", f"{job['timeout_min']:g}",
             "--priority", job["priority"], "--cores", f"{job['cores'] if job.get('cores') else job['req_cores']:g}",
@@ -372,8 +374,24 @@ def remote_command(h, job, argv, rel, dest, origin_id):
         opts += ["--max-ram", f"{job['max_ram_gb']:g}"]
     prog = argv[0]
     cwd = f"{dest}/{rel}" if rel not in ("", ".") else dest
-    return (f"command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; cd {shlex.quote(cwd)} && "
-            f"SIMQ_NO_PLACE=1 exec simq run {shlex.join(opts)} -- {shlex.join(argv)}")
+    image = h.get("image") if portable else None
+    if not image:
+        return (f"command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; cd {shlex.quote(cwd)} && "
+                f"SIMQ_NO_PLACE=1 exec simq run {shlex.join(opts)} -- {shlex.join(argv)}")
+    # In the image, with the cores and memory the job was given, as the user who owns the copy. The image's id is printed after:
+    # it is what the result was made with. A computer without the image runs the job as it is.
+    inner = f'command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; exec "$@"'
+    boxed = shlex.join(["docker", "run", "--rm", "--network", "none" if job.get("offline") else "bridge",
+                        "--cpus", f"{job['cores'] if job.get('cores') else job['req_cores']:g}",
+                        "--memory", f"{max(job['req_ram_gb'], float(job.get('max_ram_gb') or 0)):g}g", "--user", "$(id -u):$(id -g)",
+                        "-v", f"{dest}:/work", "-w", "/work" + (f"/{rel}" if rel not in ("", ".") else ""), image,
+                        "sh", "-c", inner, "sh", *argv]).replace("'$(id -u):$(id -g)'", "$(id -u):$(id -g)")
+    bare = f"SIMQ_NO_PLACE=1 simq run {shlex.join(opts)} -- {shlex.join(argv)}"
+    boxed = f"SIMQ_NO_PLACE=1 simq run {shlex.join(opts)} -- sh -c {shlex.quote(boxed)}"
+    return (f"cd {shlex.quote(cwd)} && if docker image inspect {shlex.quote(image)} >/dev/null 2>&1; then {boxed}; c=$?; "
+            f"echo \"simq: ran in image {image} $(docker image inspect --format '{{{{.Id}}}}' {shlex.quote(image)})\" >&2; exit $c; "
+            f"else echo 'simq: no image {image} there, ran as it is' >&2; command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; "
+            f"{bare.replace('simq run', 'exec simq run', 1)}; fi")
 
 
 def execute(h, job, argv, *, spawn, say):
@@ -388,7 +406,7 @@ def execute(h, job, argv, *, spawn, say):
     push(h, top, files, dest)
     kept = False
     try:
-        proc, wait = spawn(remote_argv(h, remote_command(h, job, argv, rel, dest, job["id"])))
+        proc, wait = spawn(remote_argv(h, remote_command(h, job, argv, rel, dest, job["id"], portable=not (job.get("needs") or {}).get("names"))))
         code = proc.wait()
         wait()
         if code == 255:

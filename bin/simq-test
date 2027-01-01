@@ -1273,6 +1273,30 @@ def case_rm_placed(q):
         far.close()
 
 
+def case_image(q):
+    """A job that needs nothing named runs in the image where there is one, and says which; a computer without it runs the job as is."""
+    far = Far(q, cpu_busy_pct=5)
+    far.host["image"] = "img:1"
+    far.far.tool("docker", 'if [ "$1" = image ]; then echo sha256:beef; exit 0; fi\n'
+                           'while [ "$1" != img:1 ]; do shift; done; shift; exec "$@"')
+    try:
+        placing(q, far)
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        p = q.run("--cores", "1", cwd=here, sh="echo in the box > out.txt; exit 4")
+        code, out = q.end(p)
+        check("the job ran in the image, whose id is said", code == 4 and "ran in image img:1 sha256:beef" in out, f"{code} {out[-400:]}")
+        check("and its files came back", (here / "out.txt").read_text() == "in the box\n")
+        far.far.tool("docker", "exit 1")
+        p = q.run("--cores", "1", cwd=here, sh="exit 0")
+        code, out = q.end(p)
+        check("without the image it runs as it is, and says so", code == 0 and "no image img:1 there" in out, f"{code} {out[-400:]}")
+        (q.root / "go").touch()
+        q.end(blocker)
+    finally:
+        far.close()
+
+
 CASES = {n[5:]: f for n, f in list(globals().items()) if n.startswith("case_")}
 CASES.update({f"simulator {how}": simulator_case(how) for how in SIMULATOR_ENDS})
 
