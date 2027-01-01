@@ -3,6 +3,11 @@
 # The board's page in a real browser: questions beside their files, takes that trade places mid-note, and the @ben room, and the microphone.
 set -euo pipefail
 ONLY=("$@")
+groups="$(sed -nE 's/^(page|webkit_check|if want) ([a-z-]+).*/\2/p; s/.*\|\| want ([a-z-]+);.*/\1/p' "$0" | sort -u)"
+[ "${1:-}" != --list ] || { echo "$groups"; exit 0; }
+for x in ${ONLY[@]+"${ONLY[@]}"}; do
+  grep -qxF -- "$x" <<<"$groups" || { echo "board-page-test: no group '$x'. Groups: $(echo $groups)" >&2; exit 2; }
+done
 failed=()
 # Every group runs, whatever failed before it, and the last line names those that did.
 page() { want "$1" || return 0; node "$root/test/page/$1.js" "http://127.0.0.1:$port/" "${@:2}" || failed+=("$1"); }

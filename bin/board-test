@@ -12303,7 +12303,7 @@ def test_ui_mobile_328(tmp):
     check("attention Send / Cancel / Dismiss are icon-only",
           ">Send</button>" not in html and ">Dismiss</button>" not in html
           and not re.search(r'data-att-reply-cancel="[^"]*">Cancel</button>', html)
-          and 'aria-label="Dismiss">${DISMISS_SVG}' in html and 'aria-label="Send reply">${SEND_SVG}' in html)
+          and 'aria-label="Dismiss">${CLOSE_X_SVG}' in html and 'aria-label="Send reply">${SEND_SVG}' in html)
     check("expanded task renders an inline reply form", 'class="order-reply-form"' in html and "orderReplyHtml" in html)
 
     # 2. Headless Chrome on a real server: desktop 1440 + mobile 375
@@ -16217,8 +16217,21 @@ def test_answer_carried_535(tmp):
     ask = post("@ben May I open the code?", "overlord", tags="needs-reply")
     c = held(ask, "w-nessie")
     sent.clear()
-    post("Yes", "ben", reply=ask)
-    check("the overlord's question: the worker whose order waits for it hears the answer", [n for n, _ in sent] == ["w-nessie"] and state(c)[0] == "waiting", repr(sent))
+    post("Yes, but only to read it", "ben", reply=ask)
+    check("the overlord's question: the worker whose order waits for it hears the answer, and a yes with a condition opens nothing",
+          [n for n, _ in sent] == ["w-nessie"] and state(c)[0] == "waiting", repr(sent))
+
+    # The checkmark sends the bare word (#530)
+    live = post("@ben The new graph. Shall I put it live?", "w-graph", tags="needs-reply,review")
+    d = held(live, "w-graph")
+    offered = {it["source_ref"]: it["choices"] for it in bmod.attention.list_items(conn, status="open")}
+    errand = bmod.attention.open_item(conn, title="Call the bank", kind="venture", owner="manager", source_system="manager", actor="manager")
+    check("a question offers a yes, a blind test its own answers, and an errand without a post that it is done",
+          offered[f"post:{live}"] == ["Yes"] and errand["choices"] == ["Done"]
+          and bmod.attention.answers_offered({"payload": {"post_id": 1, "choices": ["Prefer A", "Same"]}}) == ["Prefer A", "Same"], repr(offered))
+    sent.clear()
+    post("Yes", "ben", reply=live)
+    check("his yes opens the order that waits for it and reaches the worker once", state(d) == ("running", "") and [n for n, _ in sent] == ["w-graph"] and "Yes" in sent[0][1], f"{state(d)} {sent}")
 
     by_session = post("@ben Ready to look at?", "jolly-voice/room", tags="needs-reply", sid="sid-w-voice")
     root = post("@ben Phone or desktop first?", "w-voice", tags="needs-reply")
@@ -16236,6 +16249,10 @@ def test_answer_carried_535(tmp):
     gone.add("w-nessie")
     post("No, leave it", "ben", reply=ask)
     told = conn.execute("SELECT body FROM posts WHERE body LIKE '%could not be told%'").fetchall()
+    gone.add("w-left")
+    post("Yes", "ben", reply=post("@ben Shall I delete the old copies?", "w-left", tags="needs-reply"))
+    check("a yes whose worker is gone goes to the overlord, also when no order waits",
+          conn.execute("SELECT COUNT(*) FROM posts WHERE body LIKE '%but w-left could not be told%'").fetchone()[0] == 1)
     check("when the worker is gone and its order still waits, the overlord is told", len(told) == 1 and f"#{c}" in told[0][0] and f"#{ask}" in told[0][0], repr([tuple(t) for t in told]))
     conn.close()
 

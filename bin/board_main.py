@@ -5068,8 +5068,9 @@ def carry_answer(conn: sqlite3.Connection, reply: sqlite3.Row, still_open: set[i
             heard = _deliver_worker_directive(conn, worker, said + rule)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
             heard = ""
-        if not heard and held:
-            _tell_overlord(conn, f"{NAME} answered #{question['id']} in #{reply['id']}, and order {held} waits for that, but {worker} could not be told.")
+        if not heard:
+            waits = f", and order {held} waits for that" if held else ""
+            _tell_overlord(conn, f"{NAME} answered #{question['id']} in #{reply['id']}{waits}, but {worker} could not be told.")
 
 
 def link_question(conn: sqlite3.Connection, ids: list[int | str], *handles: str, session_id: str = "") -> list[int | str]:

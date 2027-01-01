@@ -670,6 +670,41 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
       && backToAll.text.includes('Nightly backup finished')
       && mobFilter.rW >= 44 && mobFilter.rH >= 44 && mobFilter.fromRight <= 24 && !mobFilter.overflow,
       { filterHiddenInRoom, allView, stripInRoom, replyOnly, ansJson, afterReplyInFilter, backToAll, mobFilter });
+    // The checkmark is his yes, in the thread; the cross only puts a question away (#530)
+    for (const vp of [{ width: 390, height: 844, hasTouch: true, isMobile: true }, { width: 1280, height: 800 }]) {
+      await page.setViewport(vp);
+      const asked = await page.evaluate(async (where) => {
+        const ids = [];
+        // Other words for each width: the server takes the same words within a minute for the same post.
+        for (const body of [`@ben The new graph is ready for the ${where}. Shall I put it live?`, `@ben Shall I also rename the old one on the ${where}?`]) {
+          ids.push((await (await fetch('/api/posts', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ board: 'team', author: 'cy', to: 'ben', tags: 'needs-reply', body }) })).json()).id);
+        }
+        state.benFilter = 'needs-reply';
+        await refresh(false);
+        render(true);
+        return ids;
+      }, vp.isMobile ? 'phone' : 'computer');
+      const item = (id) => `#msgs .att-item:has([data-att-post-id="${id}"])`;
+      await page.waitForSelector(item(asked[1]), { visible: true, timeout: 8000 });
+      const looks = await page.evaluate((sel) => [...document.querySelectorAll(`${sel} .att-actions button`)].map((b) => {
+        const r = b.getBoundingClientRect();
+        return { says: b.innerText.trim() || b.getAttribute('aria-label'), tick: b.innerHTML.includes('12 13 4.5'), w: r.width, h: r.height, mid: r.top + r.height / 2 };
+      }), item(asked[0]));
+      if (process.env.SHOT_DIR) { const el = await page.$(item(asked[0])); await el.screenshot({ path: `${process.env.SHOT_DIR}/yes-${vp.width}.png` }); }
+      const press = async (sel, route) => {
+        const [r] = await Promise.all([page.waitForResponse((x) => new RegExp(`/api/attention/[^/]+/${route}$`).test(x.url())), page.click(sel)]);
+        return r.json();
+      };
+      const yes = await press(`${item(asked[0])} [data-att-choice="Yes"]`, 'resolve');
+      const away = await press(`${item(asked[1])} [data-att-dismiss]`, 'dismiss');
+      const replies = await page.evaluate(async (id) => (await refresh(false), DATA.posts.filter((p) => p.parent_id === id).length), asked[1]);
+      check(`the checkmark says Yes and answers the question in its thread; the cross beside it sends nothing (${vp.width}px, #530)`,
+        looks.map((b) => b.says).join() === 'Yes,Reply,Dismiss' && looks.map((b) => b.tick).join() === 'true,false,false'
+        && looks.every((b) => Math.abs(b.mid - looks[0].mid) <= 1 && (vp.width > 390 || (b.w >= 44 && b.h >= 44)))
+        && yes.reply_post?.body === 'Yes' && yes.reply_post.parent_id === asked[0] && yes.item.status === 'answered'
+        && away.item.status === 'withdrawn' && replies === 0, { looks, yes, away, replies });
+    }
   } finally { await browser.close(); }
   process.exit(failed);
 })();

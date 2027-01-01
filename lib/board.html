@@ -909,6 +909,7 @@ h1 {
   align-items: center;
   justify-content: center;
 }
+.att-choice-btn svg { margin-right: 6px; }
 .att-choice-btn:hover { background: var(--acc-bg); border-color: var(--acc); color: var(--acc); }
 .att-actions {
   display: flex;
@@ -4955,7 +4956,7 @@ function recordMediaContext(mediaEl, { forceShow = false, playing = null } = {})
 
 const SEND_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>';
 const REPLY_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 3 2.5 7l4 4M2.5 7H9a4.5 4.5 0 0 1 4.5 4.5V13"/></svg>';
-const DISMISS_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5"/></svg>';
+const YES_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5"/></svg>';
 const CLOSE_X_SVG = '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg>';
 
 function renderReplyBanner() {
@@ -5250,11 +5251,11 @@ function attentionItemHtml(it, byId) {
   // A title with no space in it is a share's file name.
   const showTitle = !showSummary || (/\s/.test(titleText) && !opensWithTitle);
 
-  const choices = Array.isArray(payload.choices)
-    ? payload.choices.map((c) => String(c || '').trim()).filter((c) => c && !isUselessAttentionChoice(c))
-    : [];
+  const choices = (it.choices || []).filter((c) => !isUselessAttentionChoice(c));
+  // The checkmark stands only on a plain yes or done: it is the word beside it, and that is what it sends.
+  const check = payload.choices?.length ? '' : YES_SVG;
   const choiceBtnsHtml = (LIVE && choices.length)
-    ? `<div class="att-picks">${choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${esc(c)}</button>`).join('')}</div>`
+    ? `<div class="att-picks">${choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${check}${esc(c)}</button>`).join('')}</div>`
     : '';
 
   const hasTrackAudio = Array.isArray(payload.tracks) && payload.tracks.some((t) => t && (t.stream_path || t.stream_url || t.url));
@@ -5264,7 +5265,7 @@ function attentionItemHtml(it, byId) {
     const { asked } = takeQuestions(linkedPost.body || '', linkedPost.attachments.flatMap((a) => a.files || []));
     attachmentsHtml = renderAttachments(linkedPost.attachments, asked, linkedPost.id, {
       inAttention: true,
-      hideBlindVotes: choices.length > 0,
+      hideBlindVotes: payload.choices?.length > 0,
       bodyHasPrompt: showSummary && /which\s+sounds\s+better/i.test(rawSummary),
     });
   }
@@ -5282,7 +5283,7 @@ function attentionItemHtml(it, byId) {
     ? `<div class="att-actions">
         ${choiceBtnsHtml}
         <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-reply-toggle="${esc(it.uid)}" title="Reply" aria-label="Reply">${REPLY_SVG}</button>
-        <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-dismiss="${esc(it.uid)}" title="Dismiss" aria-label="Dismiss">${DISMISS_SVG}</button>
+        <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-dismiss="${esc(it.uid)}" title="Dismiss" aria-label="Dismiss">${CLOSE_X_SVG}</button>
       </div>
       <form class="att-reply-form" data-att-reply-form="${esc(it.uid)}"${postId ? ` data-att-post-id="${postId}"` : ''} hidden>
         <div class="att-media-ctx" hidden><span class="att-media-ctx-text"><span>About:</span><span class="att-media-ctx-clip"></span><span class="att-media-ctx-at"></span></span><button type="button" class="att-media-ctx-dismiss" data-att-media-dismiss="${esc(it.uid)}" aria-label="Clear audio context" title="Clear audio context">${CLOSE_X_SVG}</button></div>
@@ -9677,7 +9678,13 @@ async function dismissAttentionItem(uid) {
       const errBody = await r.json().catch(() => null);
       throw new Error(errBody?.error || `HTTP ${r.status}`);
     }
-    flashAttentionStatus('Dismissed');
+    const kept = (await r.json().catch(() => null))?.item?.status === 'open';
+    if (kept) {
+      for (const du of dropUids) pendingAttentionDone.delete(du);
+      DATA.attention = prev;
+      render(false);
+    }
+    flashAttentionStatus(kept ? 'An order waits for your answer' : 'Dismissed');
     refresh(false);
   } catch (err) {
     for (const du of dropUids) pendingAttentionDone.delete(du);

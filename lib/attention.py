@@ -282,7 +282,15 @@ def decode_row(row: sqlite3.Row | dict) -> dict:
     d = dict(row)
     d["payload"] = _parse_json_obj(d.get("payload_json"))
     d["resolution"] = _parse_json_obj(d.get("resolution_json"))
+    d["choices"] = answers_offered(d)
     return d
+
+
+def answers_offered(item: dict) -> list[str]:
+    """What Ben can press: the answers the item names, else a yes to a post that asks, else that an errand is done."""
+    own = item["payload"].get("choices")
+    named = [c for c in (str(c or "").strip() for c in (own if isinstance(own, list) else [])) if c]
+    return named or ([YES] if linked_post_id(item) else ["Done"])
 
 
 def is_human_actor(actor: str | None) -> bool:
@@ -1660,6 +1668,7 @@ def question_now(conn: sqlite3.Connection, post_id: int | None, open_ids: set[in
     return pid if pid in open_ids else 0
 
 
+YES = "Yes"
 _NOT_A_YES = {"needs changes"}
 
 
@@ -1670,6 +1679,8 @@ def is_decision(conn: sqlite3.Connection, question: sqlite3.Row | dict, answer: 
     for r in conn.execute("SELECT * FROM attention_items WHERE source_ref = ? OR subject_key = ?", (f"post:{pid}", f"board:post:{pid}")):
         choices |= {str(c).strip().lower() for c in _parse_json_obj(r["payload_json"]).get("choices") or []}
     text = str(answer or "").strip().lower()
+    if not choices:
+        return text.rstrip(".!") == YES.lower()  # the bare word: "Yes, but the other hall" is for the agent to read
     return any(re.match(rf"\[{re.escape(c)}\]|{re.escape(c)}\s*(?:$|[\n(—])", text) for c in choices - _NOT_A_YES if c)
 
 
