@@ -718,6 +718,8 @@ def case_order(q):
     check("reorder puts jobs first", line() == "dbca", line())
     q.ask("reorder", "--moved", d.id, b.id, c.id, d.id, a.id)
     check("a dragged job lands where it was dropped", line() == "bcda", line())
+    (q.dir / "requests" / "note.json").write_text(json.dumps({"id": c.id, "set": {"placement": "stays here"}}))
+    check("a note on a job leaves it where it was dropped", until(lambda: q.job(c).get("placement")) and line() == "bcda", line())
     q.ask("due", a.id, "+10m")
     due = q.job(a)
     check("a deadline is kept, and moves the job up", due.get("due_at") and due["at"] < due["enqueued"], str(due))
