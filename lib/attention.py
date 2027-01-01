@@ -33,18 +33,9 @@ from pathlib import Path
 
 from jolly_identity import USER, NAME
 
-VALID_KINDS = (
-    "decision",
-    "audio_review",
-    "mix_sentinel",
-    "share_review",
-    "approval",
-    "question",
-    "travel",
-    "venture",
-)
+from cli_defaults import VALID_KINDS
 VALID_STATUSES = ("open", "answered", "superseded", "withdrawn", "expired")
-VALID_PRIORITIES = ("urgent", "normal", "low")
+from cli_defaults import VALID_PRIORITIES
 VALID_SOURCES = ("jolly", "continuo.fm", "tournee", "manager", "github")
 PRIORITY_RANK = {"urgent": 0, "normal": 1, "low": 2}
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".aif", ".aiff", ".aac", ".ogg", ".opus"}

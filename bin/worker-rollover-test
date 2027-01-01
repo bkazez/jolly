@@ -20,7 +20,7 @@ import worker_rollover  # noqa: E402
 
 
 def load_board():
-    loader = importlib.machinery.SourceFileLoader("board_mod_rollover", str(REPO / "bin" / "board"))
+    loader = importlib.machinery.SourceFileLoader("board_mod_rollover", str(REPO / "bin" / "board_main.py"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)

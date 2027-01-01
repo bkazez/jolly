@@ -4,11 +4,13 @@
 (Replaces the #8266 embed-widget tests, which asserted the now-removed ci-* share mirroring.)"""
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
 import tempfile
 from pathlib import Path
 
+os.environ.setdefault("BOARD_HTML_REFRESH", "now")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 

@@ -25,7 +25,7 @@ import continuo_review
 import mix_ci
 import mix_steps
 
-DEFAULT_SHOWCASE_SLUG = "before-after"
+from cli_defaults import DEFAULT_SHOWCASE_SLUG
 DEFAULT_SHOWCASE_TITLE = "Continuo Automix — Before & After"
 DEFAULT_SHOWCASE_DESCRIPTION = (
     "Raw unmixed microphones (Before) compared against Continuo's latest "

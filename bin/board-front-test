@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+os.environ.setdefault("BOARD_HTML_REFRESH", "now")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "front"))
 from front import Board, is_web_playable_mp4, signed

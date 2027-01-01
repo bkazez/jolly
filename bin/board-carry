@@ -1,0 +1,30 @@
+#!/bin/bash
+# board-carry: bring a branch that edited the old one-file bin/board over to the split (bin/board = small starter, bin/board_main.py = the program).
+# Run it on your branch, work committed, after `git fetch`. It merges origin/main and replays your edits of bin/board onto bin/board_main.py.
+# A spot both of you changed is left with <<<<<<< marks in bin/board_main.py: fix it, `git add bin/board_main.py`, `git commit --no-edit`.
+set -euo pipefail
+git diff --quiet && git diff --cached --quiet || { echo "board-carry: commit or set aside your changes first" >&2; exit 1; }
+onto="${1:-origin/main}"
+base="$(git merge-base HEAD "$onto")"
+git show "$base:bin/board" >/dev/null 2>&1 || { echo "board-carry: $onto has no old-style bin/board at the fork point; nothing to carry" >&2; exit 1; }
+patch="$(mktemp)"
+git diff "$base" HEAD -- bin/board | sed -e 's#^\(--- a/\)bin/board$#\1bin/board_main.py#' -e 's#^\(+++ b/\)bin/board$#\1bin/board_main.py#' -e 's#^diff --git a/bin/board b/bin/board$#diff --git a/bin/board_main.py b/bin/board_main.py#' > "$patch"
+git merge --no-commit --no-ff "$onto" >/dev/null 2>&1 || true   # bin/board conflicts when you edited it: the starter of $onto wins below
+git checkout "$onto" -- bin/board
+git add bin/board
+if [ -s "$patch" ]; then
+  # board_main.py at $onto came from the old bin/board; your edits go on top with a three-way merge
+  git show "$base:bin/board" > "$patch.base"
+  git show "$onto:bin/board_main.py" > "$patch.theirs"
+  git show "HEAD:bin/board" > "$patch.mine"
+  cp "$patch.theirs" "$patch.out"
+  if git merge-file -L "origin/main" -L "base" -L "your branch" "$patch.out" "$patch.base" "$patch.mine"; then :; else echo "board-carry: a few spots need you (marked <<<<<<< in bin/board_main.py)"; fi
+  cp "$patch.out" bin/board_main.py
+fi
+git add -- bin/board bin/board_main.py 2>/dev/null || true
+if grep -q '^<<<<<<< ' bin/board_main.py; then
+  echo "board-carry: fix the marked spots, then: git add bin/board_main.py && git commit --no-edit"
+else
+  git commit -q -m "Carry bin/board edits over to bin/board_main.py" && echo "board-carry: done"
+fi
+rm -f "$patch" "$patch".*

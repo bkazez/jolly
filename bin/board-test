@@ -39,7 +39,9 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+os.environ.setdefault("BOARD_HTML_REFRESH", "now")  # tests read the page at once
 BOARD = Path(__file__).resolve().parent / "board"
+BODY = BOARD.with_name("board_main.py")  # the code behind the small `board` script
 sys.path.append(str(BOARD.parent.parent / "lib"))
 sys.path.append(str(BOARD.parent.parent / "test"))
 import newer_python
@@ -82,7 +84,7 @@ def run(env, *args, stdin=None, expect_ok=True):
 
 
 def load_board_module():
-    loader = importlib.machinery.SourceFileLoader("board_mod", str(BOARD))
+    loader = importlib.machinery.SourceFileLoader("board_mod", str(BODY))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
@@ -706,7 +708,7 @@ def test_orders(tmp):
     # unexpected non-zero stderr, or BOARD_NO_TMUX=1) MUST NOT wipe running orders back to open,
     # while verified empty tmux ("no server running" or rc=0 empty) DOES flip dead running orders.
     import importlib.machinery as _im, importlib.util as _iu
-    _b_spec = _iu.spec_from_loader("board_reconcile_mod", _im.SourceFileLoader("board_reconcile_mod", str(BOARD)))
+    _b_spec = _iu.spec_from_loader("board_reconcile_mod", _im.SourceFileLoader("board_reconcile_mod", str(BODY)))
     _bmod = _iu.module_from_spec(_b_spec)
     _b_spec.loader.exec_module(_bmod)
     rec_db = Path(tmp) / "reconcile_guard.db"
@@ -2791,7 +2793,7 @@ def test_scripts(stmp):
     repo_root = BOARD.parent.parent
     oss_blobs = "\n".join(
         (repo_root / rel).read_text(errors="ignore")
-        for rel in ("bin/board", "lib/board.html", "lib/publish.py", "front/front.py")
+        for rel in ("bin/board_main.py", "lib/board.html", "lib/publish.py", "front/front.py")
     )
     check("OSS board files contain zero personal Wi-Fi or hardcoded personal script logic",
           "getairportnetwork" not in oss_blobs and "home_ssid" not in oss_blobs.lower(),
@@ -6177,7 +6179,7 @@ def test_overflow(atmp):
                 run(fb_env, "ci", "register", "fb-proj", "--name", "FB Proj", "--status", "active", "--stage", "a")
                 # Import board module dynamically to call create_mix_ci_feedback_post directly
                 import importlib.machinery, importlib.util
-                _b_loader = importlib.machinery.SourceFileLoader("board_mod_test", str(BOARD))
+                _b_loader = importlib.machinery.SourceFileLoader("board_mod_test", str(BODY))
                 _b_spec = importlib.util.spec_from_loader("board_mod_test", _b_loader)
                 _b_mod = importlib.util.module_from_spec(_b_spec)
                 _b_loader.exec_module(_b_mod)
@@ -6336,7 +6338,7 @@ def test_overflow(atmp):
 def test_scrub(_tmp):
     # ---- Worker env scrubbing: exact + prefix vars (including SSH_* for macOS keychain auth)
     import importlib.machinery as _im_mach, importlib.util as _im_util
-    _b_loader = _im_mach.SourceFileLoader("board_scrub_mod", str(BOARD))
+    _b_loader = _im_mach.SourceFileLoader("board_scrub_mod", str(BODY))
     _b_spec = _im_util.spec_from_loader(_b_loader.name, _b_loader)
     _b_mod = _im_util.module_from_spec(_b_spec)
     _b_loader.exec_module(_b_mod)
@@ -7013,7 +7015,7 @@ def test_liveness(_tmp):
     # 28. Deterministic liveness & ACK guard: pid_alive rejects SIGSTOP/zombie, send_to_tmux_worker refuses bare shell / suspended / unsubmitted panes
     import importlib.machinery as _imach, importlib.util as _iutil, signal as _sig
 
-    _board_spec = _iutil.spec_from_loader("board_liveness_mod", _imach.SourceFileLoader("board_liveness_mod", str(BOARD)))
+    _board_spec = _iutil.spec_from_loader("board_liveness_mod", _imach.SourceFileLoader("board_liveness_mod", str(BODY)))
     _bmod = _iutil.module_from_spec(_board_spec)
     _board_spec.loader.exec_module(_bmod)
 
@@ -8032,7 +8034,7 @@ def test_watchdog(_wd_tmp_s):
     _fb_out = subprocess.run(
         [sys.executable, "-c",
          "import importlib.machinery, importlib.util, json; "
-         f"l=importlib.machinery.SourceFileLoader('bm',{str(BOARD)!r}); "
+         f"l=importlib.machinery.SourceFileLoader('bm',{str(BODY)!r}); "
          "m=importlib.util.module_from_spec(importlib.util.spec_from_loader('bm',l)); l.exec_module(m); "
          "print(json.dumps(m.collect_simq_snapshot()))"],
         env=_fb_env, capture_output=True, text=True, check=True,
@@ -8349,7 +8351,7 @@ def test_watchdog(_wd_tmp_s):
     import importlib.util as _ilu_tar
     import io as _io_tar
     import tarfile as _tf_tar
-    _b_spec = _ilu_tar.spec_from_loader("board_mod_tar", importlib.machinery.SourceFileLoader("board_mod_tar", str(BOARD)))
+    _b_spec = _ilu_tar.spec_from_loader("board_mod_tar", importlib.machinery.SourceFileLoader("board_mod_tar", str(BODY)))
     _b_mod = _ilu_tar.module_from_spec(_b_spec)
     _b_spec.loader.exec_module(_b_mod)
     _tar_dest = _wd_tmp / "tar-dest"
@@ -10455,7 +10457,7 @@ sys.exit(0)
     _orig_getfqdn = _bmod_open.socket.getfqdn
     try:
         _bmod_open.socket.getfqdn = lambda *a, **kw: (_fqdn_calls.append(a), "unexpected.invalid")[1]
-        _bsrv = _bmod_open._BoardServer(("127.0.0.1", 0), _bmod_open.BaseHTTPRequestHandler)
+        _bsrv = _bmod_open._board_server_class()(("127.0.0.1", 0), __import__("http.server").server.BaseHTTPRequestHandler)
         _bsrv_ok = _bsrv.server_name == "127.0.0.1" and _bsrv.server_port > 0 and _bsrv.daemon_threads is True and _bsrv.request_queue_size >= 64
         _bsrv.server_close()
     finally:
@@ -12986,7 +12988,7 @@ def test_waiting_status_359(tmp):
     sys.path.insert(0, str(BOARD.parent.parent / "lib"))
     import watchdog as wd
 
-    loader = importlib.machinery.SourceFileLoader("board_mod_359", str(BOARD))
+    loader = importlib.machinery.SourceFileLoader("board_mod_359", str(BODY))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     bmod = importlib.util.module_from_spec(spec)
     loader.exec_module(bmod)
