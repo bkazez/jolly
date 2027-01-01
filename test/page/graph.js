@@ -12,7 +12,7 @@ const measure = () => {
     if (el.closest('svg') && el.tagName !== 'svg') continue;
     if ([...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) sizes.add(getComputedStyle(el).fontSize);
   }
-  const clipped = [...g.querySelectorAll('.ag-name b, .ag-xaxis span, .ag-range button')]
+  const clipped = [...g.querySelectorAll('.ag-name b, .ag-label, .ag-xaxis span, .ag-range button')]
     .filter((el) => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > window.innerWidth + 0.5 || el.getBoundingClientRect().left < -0.5)
     .map((el) => el.textContent);
   const small = [...g.querySelectorAll('button')].map((b) => { const r = b.getBoundingClientRect(); return { t: b.textContent.trim(), w: Math.round(r.width), h: Math.round(r.height) }; });
@@ -97,12 +97,15 @@ async function openGraphOrder(page) {
       };
     });
     assert(sums.tab > 0 && new Set(Object.values(sums)).size === 1, `the tab, the total, the lanes and the rows agree: ${JSON.stringify(sums)}`);
-    // The legend is a gem and a number, its name for a screen reader; the plot is lines alone
-    const bare = await page.evaluate(() => ({
-      legend: [...document.querySelectorAll('.ag-name')].map((e) => `${e.querySelector('[role="img"]').getAttribute('aria-label')}:${/^\d+$/.test(e.textContent.trim())}`).join(' '),
-      text: document.querySelector('[data-ag-plot]').innerText.trim(), fills: [...document.querySelectorAll('.ag-lane path')].filter((e) => getComputedStyle(e).fill !== 'none').length,
+    // The legend is a gem, a very small label and a number. Each lane is filled from its line down to its own x axis, clear of the next lane.
+    const look = await page.evaluate(() => ({
+      legend: [...document.querySelectorAll('.ag-name')].map((e) => `${e.querySelector('.dot') ? '' : 'no gem '}${e.querySelector('.ag-label').textContent}:${/^\d+$/.test(e.querySelector('b').textContent)}`).join(' '),
+      small: [...document.querySelectorAll('.ag-label')].every((e) => parseFloat(getComputedStyle(e).fontSize) < parseFloat(getComputedStyle(e.nextElementSibling).fontSize)),
+      text: document.querySelector('[data-ag-plot]').innerText.trim(),
+      axes: [...document.querySelectorAll('.ag-fill')].map((e) => { const b = e.getBBox(); return getComputedStyle(e).fill === getComputedStyle(e.nextElementSibling).stroke ? b.y + b.height : 'another color'; }),
+      apart: [...document.querySelectorAll('.ag-fill')].every((e, n, all) => !n || e.getBBox().y > all[n - 1].getBBox().y + all[n - 1].getBBox().height),
     }));
-    assert.deepStrictEqual(bare, { legend: 'Total:true Running:true Waiting:true Not started:true Blocked:true', text: '', fills: 0 }, 'gem and number only, no scale numbers, no fill');
+    assert.deepStrictEqual(look, { legend: 'Total:true Running:true Waiting:true Not started:true Blocked:true', small: true, text: '', axes: [32, 68, 104, 140, 176], apart: true }, 'gem, small label and number; filled down to the x axis of each lane; no scale numbers');
     // Each lane is drawn in the color of the gem beside its name, which is the gem of its rows; in light and in dark.
     for (const value of ['dark', 'light']) {
       await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value }]);

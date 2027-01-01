@@ -1885,6 +1885,7 @@ button.media-ctx-pill:hover { color: var(--fg); }
 /* Active and CI: one compact font size (the small token: 12px desktop, 13px phone) for every line (#331, #339). Weight and color carry the hierarchy. */
 .active-view, .ci-view { font-size: var(--font-size-sm); }
 .active-view *, .ci-view * { font-size: inherit !important; }
+.active-view .ag-label,
 .active-view .ag-xaxis,
 .active-view .ag-xaxis *,
 .active-view .usage-svg .axis { font-size: var(--font-size-axis) !important; }
@@ -3344,7 +3345,8 @@ button.act-row:hover { background: var(--hover); }
 .act-graph { display: grid; grid-template-columns: max-content minmax(0, 1fr); grid-template-areas: ". range" "names plot" ". xaxis"; gap: 4px 16px; min-width: 0; font-variant-numeric: lining-nums tabular-nums; line-height: 1.35; }
 .act-graph[hidden] { display: none; }
 .ag-names { grid-area: names; display: grid; grid-auto-rows: var(--ag-lane); margin-top: 20px; }
-.ag-name { display: grid; grid-template-columns: auto minmax(2ch, 1fr); align-items: center; gap: 8px; white-space: nowrap; }
+.ag-name { display: grid; grid-template-columns: auto 1fr minmax(2ch, auto); align-items: center; gap: 6px; white-space: nowrap; }
+.ag-label { color: var(--dim); }
 .ag-name b { font-weight: 600; text-align: right; }
 .ag-range button:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; border-radius: 6px; }
 .ag-range { grid-area: range; justify-self: end; display: flex; padding: 2px; border-radius: 8px; background: var(--hover); }
@@ -3357,6 +3359,7 @@ button.act-row:hover { background: var(--hover); }
 .ag-lane[data-s="waiting"] { color: var(--gem-waiting); }
 .ag-lane[data-s="queued"] { color: var(--gem-idle); }
 .ag-lane[data-s="blocked"] { color: var(--gem-blocked); }
+.ag-fill { fill: currentColor; opacity: .28; }
 .ag-line { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 .ag-hair { stroke: var(--fg); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .ag-tip { position: absolute; top: -20px; padding: 0 4px; background: var(--bg); color: var(--fg); white-space: nowrap; pointer-events: none; transform: translateX(-50%); }
@@ -6615,15 +6618,17 @@ function renderActiveGraph() {
   agUi.sig = sig;
   const X = (t) => (((t - start) / (end - start)) * 1000).toFixed(1);
   const shown = AG_SERIES.filter((s) => !s.onlyIfAny || steps.some((r) => r[s.i] > 0));
-  const names = shown.map((s) => `<div class="ag-name">${statusGem(s.gem, s.label)}<b data-ag-val="${s.k}">${last[s.i] ?? '–'}</b></div>`).join('');
+  const names = shown.map((s) => `<div class="ag-name">${statusGem(s.gem)}<span class="ag-label">${s.label}</span><b data-ag-val="${s.k}">${last[s.i] ?? '–'}</b></div>`).join('');
   const range = AG_RANGES.map(([sec, lbl]) => `<button type="button" data-ag-range="${sec}" aria-pressed="${agUi.range === sec}">${lbl}</button>`).join('');
   const lanes = shown.map((s, n) => {
     // A lane is as tall as its own peak, and never less than 4, so that one job does not look like a flood.
     const top = Math.max(4, ...steps.map((r) => r[s.i]));
     const base = n * AG_LANE + (AG_LANE + AG_FULL) / 2;
     // A line starts at the first sample that holds its count
-    const line = steps.filter((r) => r[s.i] !== null).map((r, i) => `${i ? `H${X(r[0])}V` : `M${X(r[0])} `}${(base - (r[s.i] / top) * AG_FULL).toFixed(1)}`).join('') + 'H1000';
-    return `<g class="ag-lane" data-s="${s.k}" data-ag-top="${top}"><path class="ag-line" d="${line}"/></g>`;
+    const held = steps.filter((r) => r[s.i] !== null);
+    const line = held.length ? held.map((r, i) => `${i ? `H${X(r[0])}V` : `M${X(r[0])} `}${(base - (r[s.i] / top) * AG_FULL).toFixed(1)}`).join('') + 'H1000' : '';
+    const fill = line && `${line}V${base}H${X(held[0][0])}Z`;
+    return `<g class="ag-lane" data-s="${s.k}" data-ag-top="${top}"><path class="ag-fill" d="${fill}"/><path class="ag-line" d="${line}"/></g>`;
   }).join('');
   const H = shown.length * AG_LANE;
   el.style.setProperty('--ag-lane', `${AG_LANE}px`);
