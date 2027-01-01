@@ -1,8 +1,8 @@
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 let failed = 0;
 const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${ok ? '' : ` (${JSON.stringify(detail)})`}`); if (!ok) failed = 1; };
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell', args: ['--no-sandbox', '--mute-audio'] });
+  const browser = await launch({ args: ['--no-sandbox'] });
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => check('no script error', false, e.message));

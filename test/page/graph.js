@@ -1,5 +1,5 @@
 // Order #345: the Active graph (sampled queue / running / blocked / simq waiting history) and child-simq dedup.
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const assert = require('assert');
 const fs = require('fs');
 
@@ -36,7 +36,7 @@ const measure = () => {
 };
 
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   const shots = process.env.GRAPH_SHOTS;
   if (shots) fs.mkdirSync(shots, { recursive: true });
   try {

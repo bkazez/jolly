@@ -1,11 +1,11 @@
 // webkit-code.js in Chrome: phone and desktop, light and dark.
 const fs = require('fs'), path = require('path');
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const body = fs.readFileSync(path.join(__dirname, 'webkit-code.js'), 'utf8');
 
 (async () => {
   let failed = 0;
-  const browser = await puppeteer.launch({ headless: 'shell', args: ['--disable-features=WebUSB,WebHID,UsbDeviceDetection'] });
+  const browser = await launch();
   try {
     for (const [width, height, phone] of [[390, 844, true], [1440, 900, false]]) for (const value of ['light', 'dark']) {
       const page = await browser.newPage();

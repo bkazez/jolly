@@ -1,9 +1,9 @@
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 let failed = 0;
 const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${ok ? '' : ` (${JSON.stringify(detail)})`}`); if (!ok) failed = 1; };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell', args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
+  const browser = await launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => check('no script error', false, e.message));

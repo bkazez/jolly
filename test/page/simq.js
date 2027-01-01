@@ -1,8 +1,8 @@
 // Interactive simq queue controls on the Active view: plain-English hardware status (no manual load-cap knob), priority, bump, due set/clear/error, cancel/stop, and phone touch targets.
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const assert = require('assert');
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => { throw e; });

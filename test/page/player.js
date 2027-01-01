@@ -1,12 +1,13 @@
 const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 let failed = 0;
 const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${ok ? '' : ` (${JSON.stringify(detail)})`}`); if (!ok) failed = 1; };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   // BROWSER=firefox runs the one Ben has, in a profile of its own.
-  const browser = await puppeteer.launch(process.env.BROWSER === 'firefox'
-    ? { browser: 'firefox', headless: true, executablePath: '/Applications/Firefox.app/Contents/MacOS/firefox', extraPrefsFirefox: { 'media.autoplay.default': 0, 'media.volume_scale': '0.0' } }
-    : { headless: 'shell', args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio', '--disable-features=WebUSB,WebHID,UsbDeviceDetection'] });
+  const browser = await (process.env.BROWSER === 'firefox'
+    ? puppeteer.launch({ browser: 'firefox', headless: true, executablePath: '/Applications/Firefox.app/Contents/MacOS/firefox', extraPrefsFirefox: { 'media.autoplay.default': 0, 'media.volume_scale': '0.0' } })
+    : launch({ args: ['--autoplay-policy=no-user-gesture-required'] }));
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => check('no script error', false, e.message));

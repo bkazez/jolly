@@ -1,10 +1,10 @@
 // An Order's number, tapped anywhere on the board or opened as a link, shows that Order open and in view, whatever its status (#399).
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const assert = require('assert');
 (async () => {
   const [, , url, running] = process.argv;
   const orders = { running, waiting: '601', open: '602', delivered: '603', cancelled: '604' };
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   const failed = [];
   const check = async (name, fn) => { try { await fn(); } catch (e) { failed.push(`${name}: ${e.message.split('\n')[0]}`); } };
   // The Order's row is open, wholly named, and inside the list's own window

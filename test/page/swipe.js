@@ -1,6 +1,6 @@
 // The swipe between tabs (@, #, Jobs, CI) must stay out of the way of pinch-zoom, zoomed panning, diagonal scroll, jitter,
 // and scrollable media, while still switching cleanly on a deliberate unzoomed single-finger swipe.
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const fs = require('fs');
 const path = require('path');
 const base = process.argv[2];
@@ -12,7 +12,7 @@ const check = (what, ok, detail) => {
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => check('no script error', false, e.message));

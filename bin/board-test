@@ -45,6 +45,7 @@ import newer_python
 if __name__ == "__main__":
     newer_python.ensure()
 from mix_steps_fixture import CLIP, steps_json, write_project
+from page_tools import NODE, VISUAL_TEST_TOOLS, has_chrome, node_env, report_skips, skip
 from queue_job import end_with_me, queue_job
 import mix_steps
 
@@ -9390,11 +9391,7 @@ def test_attention(atmp):
 
         # Headless Chrome DOM/behavior proof for #7308 (audio context pill + submit + dismiss + control),
         # #7320 (barren attention row without "Needs work"/"Needs changes"), and #7348 (unified Running/ETA format)
-        vtt_root = Path.home() / "Projects/visual-test-tools"
-        vtt_chrome = vtt_root / "lib/chrome.mjs"
-        vtt_mods = vtt_root / "node_modules"
-        node_bin = shutil.which("node")
-        if node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir():
+        if has_chrome("attention"):
             # Seed a post with an audio attachment in #continuo-mix and a second attention item with "Needs changes"
             clip_dir = a_dir / "clip-share"
             clip_dir.mkdir(exist_ok=True)
@@ -9423,12 +9420,11 @@ def test_attention(atmp):
                 "--json",
             )
             ui_js = f"""
-const puppeteer = require("puppeteer");
+const {{ launch }} = require("quiet-chrome");
 const base = {json.dumps(f"http://127.0.0.1:{aud_port}")};
 const sharePostId = {share_post_id};
 (async () => {{
-  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
-  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, "--autoplay-policy=no-user-gesture-required", "--mute-audio"] }});
+  const browser = await launch({{ args: ["--autoplay-policy=no-user-gesture-required"] }});
   try {{
     const page = await browser.newPage();
     page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
@@ -9546,8 +9542,7 @@ const sharePostId = {share_post_id};
 """
             ui_script = a_dir / "audio_ctx_7308_test.cjs"
             ui_script.write_text(ui_js, encoding="utf-8")
-            ui_env = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
-            up = subprocess.run([node_bin, str(ui_script)], env=ui_env, capture_output=True, text=True, timeout=60)
+            up = subprocess.run([NODE, str(ui_script)], env=node_env(), capture_output=True, text=True, timeout=60)
             uout = json.loads(up.stdout.strip().splitlines()[-1]) if up.returncode == 0 and up.stdout.strip() else {}
             check(
                 "headless Chrome (#7308): audio playback populates dismissible composer context pill (desktop & 375px mobile), auto-threads + attaches clip/time/post on submit, dismiss clears cleanly, control untouched",
@@ -10250,8 +10245,10 @@ sys.exit(0)
         check("POST /api/ci/sentinels/approve persists per-mix approval", bool(horn_s and horn_s.get("approved") is True), horn_s)
 
         # Headless Chrome verification (desktop 1440x900 + mobile 390x844) if pageeval is installed
-        pageeval_bin = Path.home() / "Projects/visual-test-tools/bin/pageeval"
-        if pageeval_bin.is_file():
+        pageeval_bin = VISUAL_TEST_TOOLS / "bin/pageeval"
+        if not pageeval_bin.is_file():
+            skip("sentinels", "pageeval")
+        else:
             # A mix can be heard only from the project's newest run, once it has passed (#400)
             with sqlite3.connect(s_env_a["BOARD_DB"]) as _c_run:
                 _c_run.execute("UPDATE ci_projects SET last_status='pass', last_run_uid='ci-laurens-cd-a-newest' WHERE slug='laurens-cd'")
@@ -11277,11 +11274,7 @@ def test_blind_ab(tmp):
     # Headless Chrome DOM + layout check (1440px desktop & 375px mobile):
     # - Channel feed post with 2 separate --attach WAVs renders ONE segmented A/B player + inline choices, ZERO .att-block / raw .wav chrome
     # - /#ben Needs reply renders ONE unified card (no duplicate cards), ONE player, clean title, zero overflow, >=44px mobile touch targets
-    vtt_root = Path.home() / "Projects/visual-test-tools"
-    vtt_chrome = vtt_root / "lib/chrome.mjs"
-    vtt_mods = vtt_root / "node_modules"
-    node_bin = shutil.which("node")
-    if node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir():
+    if has_chrome("blind_ab"):
         with _sock.create_server(("127.0.0.1", 0)) as _cs:
             c_port = _cs.getsockname()[1]
         c_srv = subprocess.Popen(
@@ -11299,12 +11292,11 @@ def test_blind_ab(tmp):
                 except Exception:
                     time.sleep(0.1)
             con_js = f"""
-const puppeteer = require("puppeteer");
+const {{ launch }} = require("quiet-chrome");
 const base = {json.dumps(f"http://127.0.0.1:{c_port}")};
 const pid = {pid_multi};
 (async () => {{
-  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
-  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, "--mute-audio"] }});
+  const browser = await launch();
   try {{
     const page = await browser.newPage();
     page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
@@ -11383,8 +11375,7 @@ const pid = {pid_multi};
 """
             con_script = c_dir / "consolidate_7422_test.cjs"
             con_script.write_text(con_js, encoding="utf-8")
-            con_env = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
-            cp = subprocess.run([node_bin, str(con_script)], env=con_env, capture_output=True, text=True, timeout=60)
+            cp = subprocess.run([NODE, str(con_script)], env=node_env(), capture_output=True, text=True, timeout=60)
             cout = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
             d_feed = cout.get("desktop", {}).get("feed", {})
             d_att = cout.get("desktop", {}).get("att", {})
@@ -12031,11 +12022,7 @@ def test_ui_audio_319(tmp):
     check("Review on Continuo has no arrow and shares the .aud-btn style on the CI card",
           "Review on Continuo ↗" not in html and 'class="simq-btn aud-btn is-main"' in html)
     check("old Continuo ↗ text link is gone from the audio card head", ">Continuo ↗</a>" not in html)
-    vtt_root = Path.home() / "Projects/visual-test-tools"
-    vtt_chrome = vtt_root / "lib/chrome.mjs"
-    vtt_mods = vtt_root / "node_modules"
-    node_bin = shutil.which("node")
-    if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
+    if not has_chrome("ui_audio_319"):
         return
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
@@ -12055,11 +12042,10 @@ def test_ui_audio_319(tmp):
             except Exception:
                 time.sleep(0.1)
         js = f"""
-const puppeteer = require("puppeteer");
+const {{ launch }} = require("quiet-chrome");
 const base = {json.dumps(f"http://127.0.0.1:{port}")};
 (async () => {{
-  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
-  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  const browser = await launch();
   try {{
     const page = await browser.newPage();
     page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
@@ -12097,8 +12083,7 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
 """
         script = Path(tmp) / "ui_audio_319.cjs"
         script.write_text(js, encoding="utf-8")
-        cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
-        cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+        cp = subprocess.run([NODE, str(script)], env=node_env(), capture_output=True, text=True, timeout=90)
         out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
         d, m = out.get("desktop", {}), out.get("mobile", {})
         detail = {"rc": cp.returncode, "stderr": cp.stderr[:500], "out": out}
@@ -12124,11 +12109,7 @@ def test_ui_ci_audio_317(tmp):
     check("CI Listen plays natively in Jolly: no continuo.fm iframe/embed anywhere in board.html (#342)",
           "ci-sentinel-embed" not in html and "ciEmbedSrc" not in html and "continuo_embed_url" not in html
           and "row.classList.toggle('mix', hasPlayer)" in html and "mediaSource: 'ci'" in html)
-    vtt_root = Path.home() / "Projects/visual-test-tools"
-    vtt_chrome = vtt_root / "lib/chrome.mjs"
-    vtt_mods = vtt_root / "node_modules"
-    node_bin = shutil.which("node")
-    if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
+    if not has_chrome("ui_ci_audio_317"):
         return
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
@@ -12148,11 +12129,10 @@ def test_ui_ci_audio_317(tmp):
             except Exception:
                 time.sleep(0.1)
         js = f"""
-const puppeteer = require("puppeteer");
+const {{ launch }} = require("quiet-chrome");
 const base = {json.dumps(f"http://127.0.0.1:{port}")};
 (async () => {{
-  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
-  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  const browser = await launch();
   try {{
     const page = await browser.newPage();
     page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
@@ -12202,8 +12182,7 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
 """
         script = Path(tmp) / "ui_ci_audio_317.cjs"
         script.write_text(js, encoding="utf-8")
-        cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
-        cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+        cp = subprocess.run([NODE, str(script)], env=node_env(), capture_output=True, text=True, timeout=90)
         out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
         d, m = out.get("desktop", {}), out.get("mobile", {})
         detail = {"rc": cp.returncode, "stderr": cp.stderr[:500], "out": out}
@@ -12247,11 +12226,7 @@ def test_ui_mobile_328(tmp):
     check("expanded task renders an inline reply form", 'class="order-reply-form"' in html and "orderReplyHtml" in html)
 
     # 2. Headless Chrome on a real server: desktop 1440 + mobile 375
-    vtt_root = Path.home() / "Projects/visual-test-tools"
-    vtt_chrome = vtt_root / "lib/chrome.mjs"
-    vtt_mods = vtt_root / "node_modules"
-    node_bin = shutil.which("node")
-    if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
+    if not has_chrome("ui_mobile_328"):
         return
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
@@ -12275,11 +12250,10 @@ def test_ui_mobile_328(tmp):
             except Exception:
                 time.sleep(0.1)
         js = f"""
-const puppeteer = require("puppeteer");
+const {{ launch }} = require("quiet-chrome");
 const base = {json.dumps(f"http://127.0.0.1:{port}")};
 (async () => {{
-  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
-  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  const browser = await launch();
   try {{
     const page = await browser.newPage();
     page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
@@ -12334,8 +12308,7 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
 """
         script = Path(tmp) / "ui_mobile_328.cjs"
         script.write_text(js, encoding="utf-8")
-        cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
-        cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+        cp = subprocess.run([NODE, str(script)], env=node_env(), capture_output=True, text=True, timeout=90)
         out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
         d, m = out.get("desktop", {}), out.get("mobile", {})
         detail = {"rc": cp.returncode, "stderr": cp.stderr[-400:], "out": out}
@@ -12380,11 +12353,7 @@ def test_ui_readmore_327(tmp):
           and "'Read more'" in html and "'Show less'" in html)
 
     # 2. Real browser: desktop 1440 + mobile 375
-    vtt_root = Path.home() / "Projects/visual-test-tools"
-    vtt_chrome = vtt_root / "lib/chrome.mjs"
-    vtt_mods = vtt_root / "node_modules"
-    node_bin = shutil.which("node")
-    if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
+    if not has_chrome("ui_readmore_327"):
         return
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
@@ -12407,11 +12376,10 @@ def test_ui_readmore_327(tmp):
             except Exception:
                 time.sleep(0.1)
         js = f"""
-const puppeteer = require("puppeteer");
+const {{ launch }} = require("quiet-chrome");
 const base = {json.dumps(f"http://127.0.0.1:{port}")};
 (async () => {{
-  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
-  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  const browser = await launch();
   try {{
     const page = await browser.newPage();
     page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
@@ -12450,8 +12418,7 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
 """
         script = Path(tmp) / "ui_readmore_327.cjs"
         script.write_text(js, encoding="utf-8")
-        cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
-        cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+        cp = subprocess.run([NODE, str(script)], env=node_env(), capture_output=True, text=True, timeout=90)
         out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
         detail = {"rc": cp.returncode, "stderr": cp.stderr[-400:], "out": out}
         views = [out["desktop"], out["mobile"]] if out else []
@@ -12527,11 +12494,7 @@ def test_ui_font_sizes_333(tmp):
     bad = [b for b in bad if b.strip() not in ("14px", "16px", "17px", "13px", "12px", "11px")]  # only the token definitions
     check("no stray literal font-size values in CSS", not bad, str(bad[:5]))
     check("Active and CI views force one inherited font size", ".active-view *, .ci-view * { font-size: inherit !important; }" in html)
-    vtt_root = Path.home() / "Projects/visual-test-tools"
-    vtt_chrome = vtt_root / "lib/chrome.mjs"
-    vtt_mods = vtt_root / "node_modules"
-    node_bin = shutil.which("node")
-    if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
+    if not has_chrome("ui_font_sizes_333"):
         return
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
@@ -12560,13 +12523,12 @@ def test_ui_font_sizes_333(tmp):
             except Exception:
                 time.sleep(0.1)
         js = f"""
-const puppeteer = require("puppeteer");
+const {{ launch }} = require("quiet-chrome");
 const base = {json.dumps(f"http://127.0.0.1:{port}")};
 {FONT_SIZE_COLLECTOR_JS}
 const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"], ["active", "#active"], ["ci", "#ci"]];
 (async () => {{
-  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
-  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  const browser = await launch();
   const out = {{}};
   try {{
     const page = await browser.newPage();
@@ -12605,8 +12567,7 @@ const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"]
 """
         script = Path(tmp) / "ui_font_sizes_333.cjs"
         script.write_text(js, encoding="utf-8")
-        cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
-        cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=180)
+        cp = subprocess.run([NODE, str(script)], env=node_env(), capture_output=True, text=True, timeout=180)
         out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
         detail = {"rc": cp.returncode, "stderr": cp.stderr[:500]}
         check("rendered every view at desktop + 375px", cp.returncode == 0 and len(out) == 10, detail)
@@ -13535,19 +13496,14 @@ def test_bare_cmd_output_362(tmp):
         check("API #362: missing id or invalid kind returns HTTP 400", c_bad == 400 and c_badk == 400, (c_bad, c_badk))
 
         # 3. Headless Chrome UI test: desktop 1440 + mobile 375 (running simq, waiting simq, ops job)
-        vtt_root = Path.home() / "Projects/visual-test-tools"
-        vtt_chrome = vtt_root / "lib/chrome.mjs"
-        vtt_mods = vtt_root / "node_modules"
-        node_bin = shutil.which("node")
-        if node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir():
+        if has_chrome("bare_cmd_output_362"):
             js = f"""
-const puppeteer = require("puppeteer");
+const {{ launch }} = require("quiet-chrome");
 const base = {json.dumps(f"http://127.0.0.1:{port}")};
 const runId = {json.dumps(str(jid))};
 {FONT_SIZE_COLLECTOR_JS}
 (async () => {{
-  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
-  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  const browser = await launch();
   try {{
     const page = await browser.newPage();
     page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
@@ -13634,8 +13590,7 @@ const runId = {json.dumps(str(jid))};
 """
             script = Path(tmp) / "bare_cmd_output_362.cjs"
             script.write_text(js, encoding="utf-8")
-            cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
-            cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+            cp = subprocess.run([NODE, str(script)], env=node_env(), capture_output=True, text=True, timeout=90)
             out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
             detail = {"rc": cp.returncode, "stderr": cp.stderr[:600], "out": out}
             d, m = out.get("desktop", {}), out.get("mobile", {})
@@ -13781,19 +13736,14 @@ def test_jobs_usage_364(tmp):
               probe_marker.read_text() if probe_marker.exists() else "")
 
         # 3. Headless Chrome rendering checks across both-active, single-active, and empty states
-        vtt_root = Path.home() / "Projects/visual-test-tools"
-        vtt_chrome = vtt_root / "lib/chrome.mjs"
-        vtt_mods = vtt_root / "node_modules"
-        node_bin = shutil.which("node")
-        if node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir():
+        if has_chrome("jobs_usage_364"):
             def run_browser_check(tag):
                 js = f"""
-const puppeteer = require("puppeteer");
+const {{ launch }} = require("quiet-chrome");
 const base = {json.dumps(f"http://127.0.0.1:{port}")};
 {FONT_SIZE_COLLECTOR_JS}
 (async () => {{
-  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
-  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  const browser = await launch();
   try {{
     const page = await browser.newPage();
     page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
@@ -13852,8 +13802,7 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
 """
                 script = Path(tmp) / f"jobs_usage_{tag}.cjs"
                 script.write_text(js, encoding="utf-8")
-                cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
-                cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+                cp = subprocess.run([NODE, str(script)], env=node_env(), capture_output=True, text=True, timeout=90)
                 return cp, (json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {})
 
             # 3a. Both subscriptions active
@@ -14765,13 +14714,12 @@ def test_order_priority_dnd_361(tmp: str):
               st_rem == 200 and d_rem.get("queued") is True and len(ra_rows) == 1 and ra_rows[0]["target_host"] == "peer-mac")
 
         # Headless Puppeteer DnD test: desktop HTML5 + PointerEvent + mobile touch grip visibility & drag for both orders & simq
-        pup_modules = os.environ.get("PUPPETEER_MODULES") or str(Path.home() / "Projects/visual-test-tools/node_modules")
-        if Path(pup_modules, "puppeteer").exists() and shutil.which("node"):
+        if has_chrome("order_priority_dnd_361"):
             js_test = r"""
-const puppeteer = require('puppeteer');
+const { launch } = require("quiet-chrome");
 const assert = require('assert');
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => { throw e; });
@@ -15002,7 +14950,7 @@ const assert = require('assert');
 """
             pr = subprocess.run(
                 ["node", "-e", js_test, base + "/"],
-                env={**os.environ, "NODE_PATH": pup_modules},
+                env=node_env(),
                 capture_output=True, text=True, timeout=60,
             )
             check("browser desktop+touch drag-and-drop reorders queued orders (open+blocked) and simq jobs and persists across reload",
@@ -15034,11 +14982,7 @@ def test_ui_worker_expand_367(tmp):
           bool(comp_m) and "border-top: 1px solid var(--line)" in comp_m.group(1))
 
     # 2. Headless Chrome on real server: desktop 1440x900 + mobile 375x812
-    vtt_root = Path.home() / "Projects/visual-test-tools"
-    vtt_chrome = vtt_root / "lib/chrome.mjs"
-    vtt_mods = vtt_root / "node_modules"
-    node_bin = shutil.which("node")
-    if not (node_bin and vtt_chrome.is_file() and (vtt_mods / "puppeteer").is_dir()):
+    if not has_chrome("ui_worker_expand_367"):
         return
 
     env = board_env(tmp)
@@ -15096,14 +15040,13 @@ def test_ui_worker_expand_367(tmp):
             except Exception:
                 time.sleep(0.1)
         js = f"""
-const puppeteer = require("puppeteer");
+const {{ launch }} = require("quiet-chrome");
 const base = {json.dumps(f"http://127.0.0.1:{port}")};
 const runId = {int(o_run["id"])};
 const blkId = {int(o_blk["id"])};
 {FONT_SIZE_COLLECTOR_JS}
 (async () => {{
-  const {{ CHROME_LAUNCH_ARGS }} = await import({json.dumps(vtt_chrome.as_uri())});
-  const browser = await puppeteer.launch({{ headless: "shell", args: [...CHROME_LAUNCH_ARGS, ...(process.env.BOARD_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])] }});
+  const browser = await launch();
   try {{
     const page = await browser.newPage();
     page.on("pageerror", (e) => {{ console.error("pageerror:", e); process.exit(2); }});
@@ -15233,8 +15176,7 @@ const blkId = {int(o_blk["id"])};
 """
         script = Path(tmp) / "ui_worker_expand_367.cjs"
         script.write_text(js, encoding="utf-8")
-        cenv = {**os.environ, "NODE_PATH": os.environ.get("PUPPETEER_MODULES") or str(vtt_mods)}
-        cp = subprocess.run([node_bin, str(script)], env=cenv, capture_output=True, text=True, timeout=90)
+        cp = subprocess.run([NODE, str(script)], env=node_env(), capture_output=True, text=True, timeout=90)
         out = json.loads(cp.stdout.strip().splitlines()[-1]) if cp.returncode == 0 and cp.stdout.strip() else {}
         d, m = out.get("desktop", {}), out.get("mobile", {})
         detail = {"rc": cp.returncode, "stderr": cp.stderr[-500:], "out": out}
@@ -15507,6 +15449,7 @@ def main():
                     os.environ.pop("BOARD_CI_CONTINUO_DIR", None)
                 else:
                     os.environ["BOARD_CI_CONTINUO_DIR"] = prev_continuo_dir
+    report_skips("board-test")
     return 1 if failures else 0
 
 

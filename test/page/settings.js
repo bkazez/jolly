@@ -1,8 +1,8 @@
 // The gear: names for computers and the limits agents work under, saved as he changes them.
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const assert = require('assert');
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   try {
     for (const width of [1280, 390]) {
       const page = await browser.newPage();

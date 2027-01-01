@@ -1,8 +1,8 @@
 // Ben removes a room under the gear, hides or moves its messages, and brings it back.
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const assert = require('assert');
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   try {
     for (const width of [1280, 390]) {
       const page = await browser.newPage();

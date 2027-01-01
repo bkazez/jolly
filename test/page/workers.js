@@ -1,5 +1,5 @@
 // Front-and-center Active view (live tmux workers, live agy subagents, orders, excluding retired) and 1:1 tmux worker chat.
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const assert = require('assert');
 const { execFileSync } = require('child_process');
 const path = require('path');
@@ -12,7 +12,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
   execFileSync(boardBin, ['worker', 'spawn', 'loose', '--dir', require('os').tmpdir()], {
     env: { ...process.env, BOARD_WORKER_CMD: "sh -c 'echo IDLE; while IFS= read -r line; do echo ECHO:$line; done'" },
   });
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => { throw e; });

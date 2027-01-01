@@ -76,6 +76,7 @@ for _ in $(seq 50); do curl -sf -o /dev/null "http://127.0.0.1:$port/" && break;
 export NODE_PATH="${PUPPETEER_MODULES:-$HOME/Projects/visual-test-tools/node_modules}"
 page player
 page ltcard cards
+page ding
 "$root/bin/board" post -b team --from bob "@ann the bridge is yours" >/dev/null
 "$root/bin/board" post -b hall --from cy --plan "@ben which hall?" >/dev/null
 "$root/bin/board" post -b hall --from cy "@ann ours to settle" >/dev/null

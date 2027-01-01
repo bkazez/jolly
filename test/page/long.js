@@ -1,12 +1,12 @@
 // A long room draws its newest messages only, more as he scrolls up, and post numbers are links that say where.
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const base = process.argv[2];
 let failed = 0;
 const check = (label, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}${ok ? '' : `: ${JSON.stringify(detail)}`}`); if (!ok) failed = 1; };
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => check('no script error', false, e.message));

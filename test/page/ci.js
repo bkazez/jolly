@@ -1,4 +1,4 @@
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const { execFileSync } = require('child_process');
 let failed = 0;
 const check = (what, ok, detail) => {
@@ -7,7 +7,7 @@ const check = (what, ok, detail) => {
 };
 
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell', args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio'] });
+  const browser = await launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => check('no script error', false, e.message));

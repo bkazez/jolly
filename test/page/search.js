@@ -1,8 +1,8 @@
 // Search as he types, in every room or only the open one, and from a find to its place in its room.
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const assert = require('assert');
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   try {
     for (const width of [1280, 390]) {
       const page = await browser.newPage();
@@ -17,6 +17,11 @@ const assert = require('assert');
         scope: $('search-scope').hidden ? null : [...document.querySelectorAll('#search-scope button')].map((b) => [b.textContent, b.getAttribute('aria-pressed')]),
         found: [...document.querySelectorAll('#msgs .msg')].map((m) => m.dataset.id), lit: CSS.highlights.get('found')?.size || 0, room: state.room,
       }));
+      // The box slides open and shut; a fixed sleep measured it halfway on a busy Mac.
+      const settled = () => page.evaluate(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await Promise.allSettled($('search').parentElement.getAnimations({ subtree: true }).map((a) => a.finished));
+      });
       assert.strictEqual((await look()).scope, null);
       // Both desktop (1280) and mobile (390) compress #search to a magnifying glass icon until clicked or '/' pressed.
       const beforeOpen = await page.evaluate(() => {
@@ -30,8 +35,7 @@ const assert = require('assert');
       });
       assert(!beforeOpen.open && beforeOpen.w <= (width < 700 ? 46 : 34) && beforeOpen.xDisplay === 'none', JSON.stringify({ width, beforeOpen }));
       await page.click('#search');
-      // Wait briefly for desktop width transition to settle before measuring expanded width
-      await new Promise((r) => setTimeout(r, 220));
+      await settled();
       const settledOpen = await page.evaluate(() => ({
         open: $('search').parentElement.classList.contains('open'),
         w: Math.round($('search').getBoundingClientRect().width),
@@ -56,13 +60,13 @@ const assert = require('assert');
       assert.deepStrictEqual([at.scope, at.room, at.lit, seen, at.found.includes('5038')], [null, 'brook', 0, true, true], JSON.stringify(at));
       // Search by exact post number (both '5040' and '#5040') finds post #5040 directly (#5666)
       await page.click('#search');
-      await new Promise((r) => setTimeout(r, 220));
+      await settled();
       await page.keyboard.type('#5040');
       const byHashId = await look();
       assert.deepStrictEqual(byHashId.found, ['5040'], `expected #5040 search to match post 5040: ${JSON.stringify(byHashId)}`);
       await page.click('#search-x');
       await page.click('#search');
-      await new Promise((r) => setTimeout(r, 220));
+      await settled();
       await page.keyboard.type('5040');
       const byBareId = await look();
       assert.deepStrictEqual(byBareId.found, ['5040'], `expected 5040 search to match post 5040: ${JSON.stringify(byBareId)}`);
@@ -71,7 +75,7 @@ const assert = require('assert');
       if (width >= 700) {
         await page.evaluate(() => { document.activeElement?.blur(); });
         await page.keyboard.press('/');
-        await new Promise((r) => setTimeout(r, 220));
+        await settled();
         const bySlash = await page.evaluate(() => ({
           open: $('search').parentElement.classList.contains('open'),
           focused: document.activeElement?.id === 'search',
@@ -79,7 +83,7 @@ const assert = require('assert');
         }));
         assert(bySlash.open && bySlash.focused && bySlash.w >= 160, JSON.stringify(bySlash));
         await page.keyboard.press('Escape');
-        await new Promise((r) => setTimeout(r, 220));
+        await settled();
         const afterEsc = await page.evaluate(() => ({
           open: $('search').parentElement.classList.contains('open'),
           w: Math.round($('search').getBoundingClientRect().width),

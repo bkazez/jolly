@@ -1,12 +1,12 @@
 // However the text box, the reply line or the keyboard changes the list's height, the newest message stays in view, and a line he scrolled back to does not move.
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 const base = process.argv[2];
 let failed = 0;
 const check = (label, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}${ok ? '' : `: ${JSON.stringify(detail)}`}`); if (!ok) failed = 1; };
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   const run = async (screen, viewport) => {
     const page = await browser.newPage();
     page.on('pageerror', (e) => check('no script error', false, e.message));

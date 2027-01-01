@@ -1,12 +1,12 @@
 // The overlord's row: always there and first in the Jobs tab's workers, phone and desktop; one tap opens its live screen.
-const puppeteer = require('puppeteer');
+const { launch } = require('../quiet-chrome');
 let failed = 0;
 const check = (what, ok, detail) => {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${ok ? '' : ` (${JSON.stringify(detail)})`}`);
   if (!ok) failed = 1;
 };
 (async () => {
-  const browser = await puppeteer.launch({ headless: 'shell' });
+  const browser = await launch();
   try {
     for (const [size, viewport] of [['phone', { width: 390, height: 844, hasTouch: true, isMobile: true }], ['desktop', { width: 1280, height: 800 }]]) {
       const page = await browser.newPage();
