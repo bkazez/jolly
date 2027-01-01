@@ -100,6 +100,7 @@ page dictation
 page search
 page settings
 page remove-room
+page message-box
 if want long || want typing; then
 python3 - <<'PY'
 import os, sqlite3
