@@ -5548,12 +5548,12 @@ def _build_fixer_prompt(group: dict[str, Any], order_id: int, *, slot: dict[str,
         else ""
     )
     share_step = (
-        f"Once green, ALWAYS attach the passing Stage a audio clip to your delivery post so `@{USER}` can hear "
+        f"Once green, ALWAYS share the passing Stage a audio clip so `@{USER}` can hear "
         "whether the mix goals themselves sound right (never just report 'passes CI cleanly' without audio): "
         "copy `~/.cache/board-mix-ci/renders/<uid>.wav` (using `uid` from the verify JSON) into a temp folder "
         "with a plain-English name (e.g. `01-<project>-ci-passing.wav`) and share it via `board share`, "
         "then run `board order done "
-        f"{order_id} --post <POST_ID>` and exit immediately (do not linger for other failures)."
+        f"{order_id}` and write your final message (do not linger for other failures)."
     )
     sibling_note = (
         f"\nFastest Stage {group['stage']} sentinel reproducer: `{repro_slug}`"

@@ -843,8 +843,8 @@ def test_workers(tmp):
                   info["tool"] == "codex" and args_file.read_text().split("\nWorker board etiquette:")[0] == expected)
             if prompt:
                 told = args_file.read_text()
-                check("a worker is told to say what it changed, where and with what effect, in its own words (#413)",
-                      all(t in told for t in ("the mix goal, a project setting or the code", "the effect you measured", "your own concrete words"))
+                check("a worker is told that its final message is read word for word, and to say what it changed, where and with what effect (#413, #440)",
+                      all(t in told for t in ("the mix goal, a project setting or the code", "the effect you measured", "reads that message word for word"))
                       and "An answer to a listening test, or a remark on how a song sounds, is that listener's preference for that recording" in told
                       and "short plain-English sentences" not in told, told[-900:])
         finally:
@@ -13164,6 +13164,229 @@ def test_waiting_status_359(tmp):
           "missing waiting UI rules in lib/board.html")
 
 
+def test_final_message_440(tmp):
+    """Order #440: the delivery of an order is its worker's final message, posted word for word by the board."""
+    from datetime import datetime, timezone
+    import final_message as fm
+    home, brain = Path(tmp, "home"), Path(tmp, "brain")
+    project = home / ".claude-2" / "projects" / "-work"
+    project.mkdir(parents=True)
+    env = {**board_env(tmp), "HOME": str(home), "AGY_BRAIN_DIR": str(brain), "BOARD_HOST": "homebase"}
+    env.pop("CLAUDE_CODE_SESSION_ID")
+    clock = time.time()
+
+    def stamp(offset=0.0):
+        return datetime.fromtimestamp(time.time() + offset, timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def rows(sql, *args, db=env["BOARD_DB"]):
+        conn = sqlite3.connect(db)
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        finally:
+            conn.close()
+
+    def order(oid):
+        return rows("SELECT * FROM orders WHERE id = ?", oid)[0]
+
+    def delivery(oid):
+        found = rows("SELECT p.* FROM posts p JOIN orders o ON o.delivery_post_id = p.id WHERE o.id = ?", oid)
+        return found[0] if found else None
+
+    def add(title, worker, *more, **kw):
+        oid = json.loads(run(env, "order", "add", title, "--deliverable", title, "--room", "team", *more, "--json").stdout)["id"]
+        run(env, "order", "assign", str(oid), worker)
+        return oid
+
+    def ask(words):
+        return json.loads(run(env, "post", "-b", "team", "--from", "ben", words, "--json").stdout)["id"]
+
+    def as_worker(sid, worker, tool="claude"):
+        return {**env, "BOARD_WORKER": worker, **({"CLAUDE_CODE_SESSION_ID": sid} if tool == "claude" else {"ANTIGRAVITY_CONVERSATION_ID": sid})}
+
+    def claude(sid, *recs, quiet=0):
+        path = project / f"{sid}.jsonl"
+        with path.open("a") as out:
+            for rec in recs:
+                out.write(json.dumps({"timestamp": stamp(), **rec}) + "\n")
+        os.utime(path, (time.time() - quiet,) * 2)
+
+    def said(mid, text, stop="end_turn"):
+        return {"type": "assistant", "message": {"id": mid, "role": "assistant", "stop_reason": stop, "content": [{"type": "text", "text": text}]}}
+
+    def works(mid):
+        return {"type": "assistant", "message": {"id": mid, "role": "assistant", "stop_reason": "tool_use", "content": [{"type": "text", "text": "Working on it."}, {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]}}
+
+    def told(text):
+        return {"type": "user", "message": {"role": "user", "content": text}}
+
+    ended = {"type": "system", "subtype": "stop_hook_summary"}
+
+    def sweep(e=env):
+        run(e, "_sync-exchange", stdin="")
+
+    def posts():
+        return rows("SELECT COUNT(*) AS n FROM posts")[0]["n"]
+
+    # The words arrive unchanged, whatever they are.
+    final = ("You're right. The hall is `cno hall --decay 1.8`:\n\n```sh\ncno render  \"a b\"   # two  spaces\n```\n\n| t | dB |\n|---|---|\n| 1 | −3 |\n\n"
+             "As approved by Ben, @overlord keeps it.  \n\n***PUSHED*** is a word in the middle.\n" + "A long line of the report. " * 900 + "\nEnd — “quoted” 🎻")
+    asked = ask("Make the hall warmer")
+    one = add("Warmer hall", "w-hall", "--from-post", str(asked))
+    me = as_worker("sid-hall", "w-hall")
+    claude("sid-hall", told("go"), {**said("m0", "An earlier turn."), "timestamp": stamp(-60)}, ended, told("more"), works("m1"))
+    second_version = json.loads(run(me, "reply", str(asked), "A short summary", "--json").stdout)["id"]
+    out = run(me, "order", "done", str(one), "--post", str(second_version)).stdout
+    check("order done closes the order at once, links no post of the worker, and tells it to write its final message",
+          order(one)["status"] == "delivered" and order(one)["delivery_post_id"] is None and "write your final message and end the turn" in out
+          and f"Post #{second_version} stays an ordinary post" in out, out)
+    before = posts()
+    sweep()
+    claude("sid-hall", said("m2", final + "\n\n***PUSHED***\n\n🎻"))
+    sweep()
+    check("nothing is posted before the turn has ended", posts() == before and delivery(one) is None)
+    claude("sid-hall", ended)
+    sweep()
+    got = delivery(one)
+    check("the posted text is the session's final message, character for character, without the closing PUSHED and emoji lines",
+          got is not None and got["body"] == final, repr(got and got["body"][:200]))
+    check("it answers the request, goes to Ben as delivered, and tags nobody named in it",
+          got["parent_id"] == asked and got["to_agent"] == "ben" and set(got["tags"].split(",")) == {"delivered", "fyi"} and got["session_id"] == "sid-hall", repr({**got, "body": ""}))
+    after = posts()
+    sweep()
+    rows("UPDATE orders SET delivery_post_id = NULL WHERE id = ?", one)
+    sweep()
+    check("a second look, and one after a crash before the link was saved, post nothing more", posts() == after and delivery(one)["id"] == got["id"])
+
+    # A message a Stop hook refused is not the final one; its rewrite is, and a question in it waits for Ben.
+    two = add("Retry", "w-retry", "--from-post", str(asked))
+    claude("sid-retry", told("go"), works("m1"))
+    run(as_worker("sid-retry", "w-retry"), "order", "done", str(two))
+    claude("sid-retry", said("m2", "First try."), told("Stop hook feedback:\nsay it plainly"), ended)
+    sweep()
+    early = delivery(two)
+    claude("sid-retry", said("m3", "Second try. Should I keep the old hall too?"), ended)
+    sweep()
+    check("a message sent back by a Stop hook is not posted, its rewrite is", early is None and delivery(two)["body"] == "Second try. Should I keep the old hall too?")
+    check("a question in the final message waits for Ben's answer", "needs-reply" in delivery(two)["tags"]
+          and len(rows("SELECT 1 FROM attention_items WHERE status = 'open' AND source_ref = ?", f"post:{delivery(two)['id']}")) == 1)
+
+    # agy, in an order that is not Ben's and has no thread.
+    three = add("Tidy the cache", "w-agy")
+    log = brain / "agy-sid" / ".system_generated" / "logs" / "transcript.jsonl"
+    log.parent.mkdir(parents=True)
+    steps = [{"step_index": 1, "type": "USER_INPUT", "content": "go"}, {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "", "tool_calls": [{}]}]
+    log.write_text("".join(json.dumps({"created_at": stamp(), **s}) + "\n" for s in steps))
+    run(as_worker("agy-sid", "w-agy", "agy"), "order", "done", str(three))
+    words = "Cache `x` is gone.\n\n- 3 GB   freed"
+    with log.open("a") as out_:
+        out_.write(json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": stamp(), "content": words}) + "\n")
+    sweep()
+    early = delivery(three)
+    os.utime(log, (time.time() - 61,) * 2)
+    sweep()
+    got = delivery(three)
+    check("an agy session: its final message opens a thread in the order's room, and Ben is not tagged in what he did not ask for",
+          early is None and got and got["body"] == words and got["title"] == "Tidy the cache" and got["channel"] == "team" and got["to_agent"] == "" and got["parent_id"] is None, repr(got))
+
+    # Fixed rule: closing an order ends the turn, so the next ended turn is always about that order.
+    four, five, six = add("Four", "w-many", "--from-post", str(asked)), add("Five", "w-many", "--from-post", str(asked)), add("Six", "w-many", "--from-post", str(asked))
+    many = as_worker("sid-many", "w-many")
+    claude("sid-many", told("go"), works("m1"))
+
+    def hook(command, e=many, sid="sid-many"):
+        res = run(e, "hook", "--event", "PreToolUse", stdin=json.dumps({"session_id": sid, "cwd": tmp, "tool_name": "Bash", "tool_input": {"command": command}})).stdout
+        return "You closed order" in res
+
+    free = hook("git status")
+    run(many, "order", "done", str(four))
+    check("after order done the agent can close another order, and nothing else, until it has ended its turn",
+          not free and hook("git status") and not hook(f"board order done {five}") and not hook("git status", as_worker("sid-x", "w-x"), "sid-x"))
+    run(many, "order", "done", str(five))
+    run(many, "order", "assign", str(five), "w-many")
+    check("an order opened again still leaves the other one owed", hook("git status"))
+    run(many, "order", "done", str(five))
+    claude("sid-many", said("m2", "Four and five are in."), told("Stop hook feedback:\nclose the ticket"), ended)
+    check("a Stop hook that refuses the message and asks for work gets that work", not hook("git status"))
+    claude("sid-many", said("m3", "Four and five are in, and the ticket is closed."), ended)
+
+    bmod = load_board_module()
+    woken, keep = [], {k: os.environ.get(k) for k in ("HOME", "AGY_BRAIN_DIR", "BOARD_DB", "BOARD_HOST")}
+    bmod.send_to_tmux_worker = lambda name, text: woken.append((name, text))
+    os.environ.update({k: env[k] for k in keep})
+    try:
+        with contextlib.closing(bmod.connect()) as conn:
+            bmod.post_final_messages(conn)
+            bmod.post_final_messages(conn)
+    finally:
+        for k, v in keep.items():
+            os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+    check("two orders closed in one turn share one post", delivery(four)["id"] == delivery(five)["id"] and delivery(four)["body"] == "Four and five are in, and the ticket is closed.")
+    check("the worker is woken once for the order it still holds", len(woken) == 1 and woken[0][0] == "w-many" and f"#{six} (Six)" in woken[0][1], repr(woken))
+    claude("sid-many", told("[BOARD] go on"), works("m4"))
+    check("its next turn may use every tool", not hook("git status"))
+    run(many, "order", "done", str(six))
+    claude("sid-many", said("m5", "Six is in."), ended)
+    sweep()
+    check("each order gets the message of its own turn", delivery(six)["body"] == "Six is in." and delivery(six)["id"] != delivery(four)["id"])
+
+    # Closed by somebody else after the worker had finished.
+    seven = add("Seven", "w-early")
+    claude("sid-early", told("go"), said("m1", "Seven is in."), ended)
+    rows("UPDATE orders SET worker_tool = 'claude', worker_session_id = 'sid-early' WHERE id = ?", seven)
+    time.sleep(1.1)
+    run({**env, "CLAUDE_CODE_SESSION_ID": "sid-overlord"}, "order", "done", str(seven))
+    sweep()
+    check("an order that somebody else closes gets the message its worker had already written", (delivery(seven) or {}).get("body") == "Seven is in.")
+
+    # A blind test that is still out.
+    eight = add("Eight", "w-blind", "--from-post", str(ask("Which hall?")))
+    clip = json.loads(run(as_worker("sid-blind", "w-blind"), "reply", str(order(eight)["post_id"]), "@ben Which one sounds better?", "--needs-reply", "--json").stdout)["id"]
+    rows("UPDATE attention_items SET payload_json = json_set(payload_json, '$.blind', json('true')) WHERE source_ref = ?", f"post:{clip}")
+    claude("sid-blind", told("go"), works("m1"))
+    run(as_worker("sid-blind", "w-blind"), "order", "done", str(eight))
+    claude("sid-blind", said("m2", "A is the new hall."), ended)
+    sweep()
+    held = delivery(eight)
+    run(env, "reply", str(clip), "--from", "ben", "B")
+    sweep()
+    check("a message that explains a blind test waits for Ben's vote", held is None and (delivery(eight) or {}).get("body") == "A is the new hall.")
+
+    # An agent that died, and an order from before all this.
+    nine, ten = add("Nine", "w-dead"), add("Ten", "w-old")
+    claude("sid-dead", told("go"), works("m1"))
+    run(as_worker("sid-dead", "w-dead"), "order", "done", str(nine))
+    run(as_worker("sid-old", "w-old"), "order", "done", str(ten))
+    rows("UPDATE orders SET delivered_at = '2026-12-27T22:57:44Z' WHERE id = ?", ten)
+    sweep()
+    early = delivery(nine)
+    os.utime(project / "sid-dead.jsonl", (clock - 4000,) * 2)
+    rows("UPDATE orders SET delivered_at = ? WHERE id = ?", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock - 3700)), nine)
+    sweep()
+    check("an agent that died before its final message leaves one plain line after an hour", early is None and "stopped before it wrote a final message" in (delivery(nine) or {}).get("body", ""))
+    check("an order closed before this began is left alone", delivery(ten) is None)
+
+    # A worker on ops that could not finish there.
+    ops = {**env, "BOARD_HOST": "ops"}
+    eleven = json.loads(run(ops, "order", "add", "Floor guard", "--deliverable", "x", "--from-post", str(asked), "--json").stdout)["id"]
+    run(ops, "order", "assign", str(eleven), "w-ops")
+    claude("sid-ops", told("go"), works("m1"))
+    run({**as_worker("sid-ops", "w-ops"), "BOARD_HOST": "ops"}, "order", "done", str(eleven))
+    partial = "Guard pushed. Not done: the audit, because the files live on homebase."
+    claude("sid-ops", said("m2", partial), ended)
+    sweep()
+    elsewhere = rows("SELECT 1 FROM posts WHERE body = ?", partial)
+    sweep(ops)
+    got, there = rows("SELECT * FROM posts WHERE body = ?", partial), order(eleven)
+    check("only the worker's own computer posts, and work left for homebase goes there without a tag for Ben",
+          not elsewhere and len(got) == 1 and "ben" not in got[0]["to_agent"] and "delivered" not in got[0]["tags"]
+          and (there["status"], there["host"], there["worker"]) == ("open", "homebase", "") and f"#{got[0]['id']}" in there["note"], repr(there))
+
+    for text, left in (("Done.\n\n***PUSHED***\n🎉", "Done."), ("Done.\n***PUSHED*** 🎉", "Done."), ("***PUSHED***\n\nMore words.", "***PUSHED***\n\nMore words.")):
+        check(f"only the closing lines come off {text!r}", fm.without_closing(text) == left, repr(fm.without_closing(text)))
+
+
 def test_order_waits_427(tmp):
     """Order #427: an order names the orders it waits for, and starts by itself when they are delivered."""
     import watchdog as wd
@@ -15548,6 +15771,7 @@ GROUPS = {
     "mix_feedback_route": test_mix_feedback_route,
     "waiting_status_359": test_waiting_status_359,
     "order_waits_427": test_order_waits_427,
+    "final_message_440": test_final_message_440,
     "false_alarm_undo_428": test_false_alarm_undo_428,
     "false_alarm_names_429": test_false_alarm_names_429,
     "delivery_post_of_its_own_429": test_delivery_post_of_its_own_429,

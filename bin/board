@@ -46,6 +46,7 @@ import argparse
 import array
 import contextlib
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -110,6 +111,7 @@ import mix_showcase
 import mix_steps
 import net_resume
 import node_caps
+import final_message
 import order_waits
 import subscription_usage
 import tmux_reaper
@@ -2487,7 +2489,7 @@ def room_for(conn: sqlite3.Connection, to_agent: str, room: str) -> str:
 def create_post_record(
     conn: sqlite3.Connection, *, board: str | None, title: str, body: str, author: str,
     to: str | None, tags: str | None, reply_id: int | None, project: str, host: str,
-    session_id: str, explicit_to_only: bool = False, touch: bool = True,
+    session_id: str, explicit_to_only: bool = False, touch: bool = True, uid: str = "",
 ) -> sqlite3.Row:
     parent_id, thread_id, thread_uid, parent_uid = reply_id, None, None, None
     channel = norm_board(board) if board else None
@@ -2513,7 +2515,7 @@ def create_post_record(
     to_agent = extract_mentions(to, "", "") if explicit_to_only else extract_mentions(to, title, body)
     norm_t = norm_tags(tags or "")
     created_at = now_utc()
-    uid = f"{host}-{uuid.uuid4().hex[:12]}"
+    uid = uid or f"{host}-{uuid.uuid4().hex[:12]}"
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         ensure_board(conn, channel, created_by=author)
@@ -4462,6 +4464,176 @@ def set_worker_eta(conn: sqlite3.Connection, name: str, spec: str, *, clear: boo
     return {"ok": True, "name": short, "session": sess, "host": local_host(), "eta_at": eta_at, "order_ids": updated_ids}
 
 
+UNFINISHED_RE = re.compile(r"\bnot\s+(?:done|run(?:\s+here)?|installed)\b", re.I)
+HOMEBASE_WORK_RE = re.compile(
+    r"\b(?:files\s+live\s+on\s+homebase|on\s+homebase,\s*not\s+ops|not\s+installed\s+on\s+ops|bin/install\s+ship|run\b[^\n.]{0,60}\bon\s+homebase)\b",
+    re.I,
+)
+
+
+def reports_unfinished_homebase_work(body: str) -> bool:
+    return bool(UNFINISHED_RE.search(body) and HOMEBASE_WORK_RE.search(body))
+
+
+def hand_order_off(conn: sqlite3.Connection, row: sqlite3.Row, target: str, note: str) -> None:
+    """Open the order again on another host, for a new worker there."""
+    with conn:
+        conn.execute(
+            "UPDATE orders SET status = 'open', worker = '', worktree = '', host = ?, migrate_to = '', eta_at = '', delivered_at = '', "
+            "note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ? WHERE id = ?",
+            (target, note, note, _next_order_updated_at(str(row["updated_at"] or ""), now_utc()), row["id"]),
+        )
+        settle_order_waits(conn)
+    old_worker = (row["worker"] or "").strip()
+    if old_worker:
+        with contextlib.suppress(ValueError, OSError):
+            write_worker_eta_marker(old_worker, "")
+        _close_tabs_for_worker(conn, old_worker)
+
+
+# ---- The delivery of an order is its worker's final message, posted word for word (#440)
+
+FINAL_MESSAGES_SINCE = "2026-12-28T00:00:00Z"  # older orders without a delivery post stay as they are
+NO_FINAL_MESSAGE_SEC = 3600
+ORDER_COMMAND_RE = re.compile(r"\bboard\s+orders?\s")
+
+
+def _epoch(stamp: str) -> float:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
+def owed_messages_dir() -> Path:
+    return state_dir() / "final-messages-owed"
+
+
+def owe_final_message(session_id: str, tool: str, worker: str, order_id: int, closed_at: str) -> None:
+    """Note that the session closed an order and has yet to end its turn with the final message about it."""
+    owed_messages_dir().mkdir(parents=True, exist_ok=True)
+    path = owed_messages_dir() / f"{re.sub(r'[^A-Za-z0-9_-]', '_', session_id)}.json"
+    orders = [order_id]
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        orders = sorted({*json.loads(path.read_text())["orders"], order_id})
+    atomic_write_json(path, {"session_id": session_id, "tool": tool, "worker": worker, "orders": orders, "at": closed_at})
+
+
+def owes_final_message(payload: dict, session_id: str) -> str:
+    """Why a tool call must wait: this turn closed an order, and its last words have to be about that order.
+
+    Without this an agent that goes straight on to its next order ends the turn with a message about that one.
+    """
+    path = owed_messages_dir() / f"{re.sub(r'[^A-Za-z0-9_-]', '_', session_id or '-')}.json"
+    if not session_id or not path.is_file():
+        return ""
+    if ORDER_COMMAND_RE.search(str((payload.get("tool_input") or {}).get("command") or "")):
+        return ""
+    with contextlib.suppress(OSError, ValueError, KeyError, sqlite3.Error):
+        owed = json.loads(path.read_text())
+        session, at = final_message.read(owed["tool"], session_id), _epoch(owed["at"])
+        with contextlib.closing(connect(readonly=True)) as conn:
+            closed = [i for i in owed["orders"] if conn.execute("SELECT 1 FROM orders WHERE id = ? AND status = 'delivered'", (i,)).fetchone()]
+        # A Stop hook that refused the message may ask for work, so its turn may use tools again.
+        if not closed or not session.found or session.first_since(at) or session.sent_back_at >= at:
+            path.unlink(missing_ok=True) if not closed or session.first_since(at) else None
+            return ""
+        names = ", ".join(f"#{i}" for i in closed)
+        return (f"You closed order {names}. Write your final message about it now and end the turn: {NAME} reads it word for word as the delivery. "
+                f"If you have another order, the board wakes you for it right after. If {names} is not finished after all, `board order assign {closed[0]} {owed['worker']}` opens it again.")
+    return ""
+
+
+def wake_for_next_orders(conn: sqlite3.Connection) -> None:
+    """A worker that ended its turn with the final message it owed goes on with the next order it holds."""
+    for path in owed_messages_dir().glob("*.json"):
+        with contextlib.suppress(OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+            owed = json.loads(path.read_text())
+            session = final_message.read(owed["tool"], owed["session_id"])
+            if session.found and not session.first_since(_epoch(owed["at"])) and session.quiet_sec < NO_FINAL_MESSAGE_SEC:
+                continue
+            path.unlink(missing_ok=True)
+            held = conn.execute("SELECT id, title, host FROM orders WHERE worker = ? AND status = 'running' ORDER BY id", (owed["worker"],)).fetchall()
+            held = [o for o in held if _is_local_host(o["host"])]
+            if held and not session.busy:
+                names = ", ".join(f"#{o['id']} ({o['title']})" for o in held)
+                send_to_tmux_worker(owed["worker"], f"[BOARD] Your final message goes to {NAME} as the delivery. Go on with order {names}: still yours.")
+
+
+def _blind_test_open(conn: sqlite3.Connection, thread_id: int, session_id: str) -> bool:
+    """A listening test that is still out: the final message would tell which clip is which."""
+    for item in conn.execute("SELECT * FROM attention_items WHERE status = 'open' AND payload_json LIKE '%\"blind\"%'").fetchall():
+        if not attention.decode_row(item)["payload"].get("blind"):
+            continue
+        post = conn.execute("SELECT thread_id, session_id FROM posts WHERE id = ?", (attention.linked_post_id(item),)).fetchone()
+        if post and (post["session_id"] == session_id or (thread_id and post["thread_id"] == thread_id)):
+            return True
+    return False
+
+
+def post_final_messages(conn: sqlite3.Connection) -> list[int]:
+    """Post the final message of every worker on this computer that closed an order, and return the posts."""
+    posted: list[int] = []
+    state_dir().mkdir(parents=True, exist_ok=True)
+    with open(state_dir() / ".final-messages.lock", "a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return posted
+        for row in conn.execute(
+            "SELECT * FROM orders WHERE status = 'delivered' AND delivery_post_id IS NULL AND worker != '' AND worker_session_id != '' "
+            "AND delivered_at >= ? ORDER BY delivered_at, id", (FINAL_MESSAGES_SINCE,),
+        ).fetchall():
+            if _is_local_host(row["host"]):
+                with contextlib.suppress(OSError, ValueError, KeyError):  # one bad transcript holds up no other order
+                    if pid := _post_final_message(conn, row):
+                        posted.append(pid)
+        wake_for_next_orders(conn)
+    if posted:
+        refresh_html_snapshot(conn)
+        trigger_bg_sync()
+    return posted
+
+
+def _post_final_message(conn: sqlite3.Connection, row: sqlite3.Row) -> int | None:
+    sid, closed_at = str(row["worker_session_id"]), _epoch(row["delivered_at"])
+    asked = conn.execute("SELECT id, uid, thread_id, thread_uid FROM posts WHERE id = ?", (row["post_id"],)).fetchone()
+    thread_id = int(asked["thread_id"] or asked["id"]) if asked else 0
+    if _blind_test_open(conn, thread_id, sid):
+        return None
+    session = final_message.read(str(row["worker_tool"] or "") or infer_session_tool(sid), sid)
+    turn = session.first_since(closed_at)
+    if turn is None and session.turns and not session.busy:
+        turn = session.turns[-1]  # somebody else closed the order after its worker had finished
+    if turn:
+        body, said = turn.text, f"{sid}:{turn.message_id}"
+    else:
+        if not row["host"] or min(time.time() - closed_at, session.quiet_sec if session.found else float("inf")) < NO_FINAL_MESSAGE_SEC:
+            return None
+        body, said = f"Order #{row['id']} ({row['title']}) is done. Its agent stopped before it wrote a final message.", str(row["uid"])
+    # The same message in the same place is one post, however often and wherever this runs.
+    place = (asked["thread_uid"] or asked["uid"]) if asked else f"room:{row['room']}"
+    uid = f"final-{hashlib.sha256(f'{said}:{place}'.encode()).hexdigest()[:20]}"
+    post = conn.execute("SELECT * FROM posts WHERE uid = ?", (uid,)).fetchone()
+    unfinished = not local_host().lower().startswith("homebase") and reports_unfinished_homebase_work(body)
+    if not post:
+        for_ben = bool(asked or str(row["ben_words"] or "").strip()) and not unfinished
+        who = conn.execute("SELECT handle, project FROM presence WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1", (sid,)).fetchone()
+        asks = for_ben and attention.text_asks(body)
+        post = create_post_record(
+            conn, board=row["room"] or None, title="" if asked else row["title"], body=body, author=who["handle"] if who else row["worker"],
+            to=USER if for_ben else "", tags=",".join([*([] if unfinished else ["delivered"]), "needs-reply" if asks else "fyi"]),
+            reply_id=asked["id"] if asked else None, project=who["project"] if who else "", host=local_host(), session_id=sid,
+            explicit_to_only=True, touch=False, uid=uid,
+        )
+        with contextlib.suppress(PermissionError, ValueError):
+            attention.open_from_post(conn, post)
+    if unfinished:
+        hand_order_off(conn, row, "homebase", f"Finish what post #{post['id']} says is not done.")
+    else:
+        with conn:
+            conn.execute("UPDATE orders SET delivery_post_id = ?, updated_at = ? WHERE id = ?",
+                         (post["id"], _next_order_updated_at(str(row["updated_at"] or ""), now_utc()), row["id"]))
+    return int(post["id"])
+
+
 def _find_delivery_post(conn: sqlite3.Connection, order_row: sqlite3.Row) -> sqlite3.Row | None:
     """Auto-detect the worker's final delivery post for an order when --post was omitted."""
     oid = int(order_row["id"])
@@ -6333,19 +6505,7 @@ def cmd_order(args) -> int:
             if target not in ("homebase", "ops"):
                 sys.exit("board order handoff: --to must be homebase or ops")
             note = " ".join(args.note or []).strip() if isinstance(args.note, list) else str(args.note or "").strip()
-            old_worker = (row["worker"] or "").strip()
-            ts = _next_order_updated_at(str(row["updated_at"] or ""), now_utc())
-            with conn:
-                conn.execute(
-                    "UPDATE orders SET status = 'open', worker = '', worktree = '', host = ?, migrate_to = '', eta_at = '', "
-                    "note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ? WHERE id = ?",
-                    (target, note, note, ts, oid),
-                )
-                settle_order_waits(conn)
-            if old_worker:
-                with contextlib.suppress(ValueError, OSError):
-                    write_worker_eta_marker(old_worker, "")
-                _close_tabs_for_worker(conn, old_worker)
+            hand_order_off(conn, row, target, note)
             updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
             refresh_html_snapshot(conn)
             trigger_bg_sync()
@@ -6471,9 +6631,17 @@ def cmd_order(args) -> int:
                     if res.stderr:
                         sys.stderr.write(res.stderr)
                     sys.exit(f"board order done: verify_cmd failed (exit {res.returncode}); order #{oid} NOT marked delivered")
+            row_worker = str(row["worker"] or "").strip()
+            caller_worker = _detect_current_worker_session(conn=conn)
+            caller_tool, caller_sid = detect_current_session()
+            by_worker = bool(row_worker and caller_sid and (caller_worker == row_worker or caller_sid == row["worker_session_id"]))
             explicit_pid = getattr(args, "post", None)
+            # The worker's final message is the delivery: a post it wrote before it finished is a second version.
+            software_posts = by_worker or (explicit_pid is None and bool(row_worker and row["worker_session_id"]))
             delivery_row = None
-            if explicit_pid is not None:
+            if software_posts:
+                pass
+            elif explicit_pid is not None:
                 delivery_row = conn.execute("SELECT * FROM posts WHERE id = ?", (explicit_pid,)).fetchone()
                 if not delivery_row:
                     sys.exit(f"board order done: post #{explicit_pid} not found")
@@ -6481,13 +6649,7 @@ def cmd_order(args) -> int:
                 delivery_row = _find_delivery_post(conn, row)
             delivery_pid = int(delivery_row["id"]) if delivery_row else None
             if delivery_row is not None:
-                d_body = str(delivery_row["body"] or "")
-                has_unfinished = bool(re.search(r"\bnot\s+(?:done|run(?:\s+here)?|installed)\b", d_body, re.I))
-                mentions_other_host = bool(re.search(
-                    r"\b(?:files\s+live\s+on\s+homebase|on\s+homebase,\s*not\s+ops|not\s+installed\s+on\s+ops|bin/install\s+ship|run\b[^\n.]{0,60}\bon\s+homebase)\b",
-                    d_body, re.I,
-                ))
-                if has_unfinished and mentions_other_host:
+                if reports_unfinished_homebase_work(str(delivery_row["body"] or "")):
                     sys.exit(
                         f"board order done: delivery post #{delivery_pid} reports unfinished homebase work; "
                         f"do NOT close order #{oid} or tag @{USER} — run "
@@ -6497,9 +6659,8 @@ def cmd_order(args) -> int:
             # Capture worker tool & conversation/session ID deterministically before closing tabs.
             done_tool = str(row["worker_tool"] or "").strip().lower()
             done_sid = str(row["worker_session_id"] or "").strip()
-            caller_worker = _detect_current_worker_session(conn=conn)
-            caller_tool, caller_sid = detect_current_session()
-            row_worker = str(row["worker"] or "").strip()
+            if by_worker:  # a worker that handed itself to a fresh session has another id than the order
+                done_tool, done_sid = caller_tool, caller_sid
             if not done_sid and delivery_row is not None and str(delivery_row["session_id"] or "").strip():
                 done_sid = str(delivery_row["session_id"]).strip()
             if (not done_sid or not done_tool) and caller_sid and (not row_worker or not caller_worker or caller_worker == row_worker):
@@ -6532,10 +6693,12 @@ def cmd_order(args) -> int:
                     "UPDATE orders SET status = 'delivered', after_ids = '', migrate_to = '', eta_at = '', "
                     "worker_tool = COALESCE(NULLIF(?, ''), worker_tool), "
                     "worker_session_id = COALESCE(NULLIF(?, ''), worker_session_id), "
-                    "delivery_post_id = COALESCE(?, delivery_post_id), delivered_at = ?, updated_at = ? WHERE id = ?",
-                    (done_tool, done_sid, delivery_pid, ts, ts, oid),
+                    "delivery_post_id = CASE WHEN ? THEN NULL ELSE COALESCE(?, delivery_post_id) END, delivered_at = ?, updated_at = ? WHERE id = ?",
+                    (done_tool, done_sid, software_posts, delivery_pid, ts, _next_order_updated_at(str(row["updated_at"] or ""), ts), oid),
                 )
                 freed = settle_order_waits(conn)
+            if by_worker:
+                owe_final_message(caller_sid, caller_tool, row_worker, oid, ts)
             freed_lines = announce_freed_orders(conn, freed)
             if (row["worker"] or "").strip():
                 with contextlib.suppress(ValueError, OSError):
@@ -6554,7 +6717,13 @@ def cmd_order(args) -> int:
                 print(json.dumps(row_to_dict(updated)))
             else:
                 post_s = f" (post #{updated['delivery_post_id']})" if updated["delivery_post_id"] else ""
-                print("\n".join([f"order #{oid} -> delivered{post_s}", *freed_lines]))
+                final_s = ""
+                if by_worker:
+                    final_s = (f". Now write your final message and end the turn: {NAME} reads it word for word as the delivery."
+                               + (f" Post #{explicit_pid} stays an ordinary post." if explicit_pid is not None else ""))
+                elif software_posts:
+                    final_s = f". The final message of {row_worker} will be posted as the delivery."
+                print("\n".join([f"order #{oid} -> delivered{post_s}{final_s}", *freed_lines]))
             return 0
     finally:
         conn.close()
@@ -10464,12 +10633,11 @@ def spawn_tmux_worker(
         if prompt:
             parts.append(prompt)
         if parts:
-            ord_hint = f" `board order done {order_id} --post <POST_ID>`" if order_id is not None else " `board order done <ID> --post <POST_ID>`"
             parts.append(
                 "Worker board etiquette:\n"
                 "- Live ETA: as soon as you know roughly when the ENTIRE remaining order will be delivered (including builds, tests, renders, rebase/push/ship, and the final board report — never just the next sub-step or current simq job), run `board worker eta \"+25m\"` (or `\"15:40 PST\"`) and refresh whenever a step shifts it. It is your honest estimate of final delivery, not a deadline.\n"
                 f"- Sharing audio with {NAME}: default to blind, loudness-matched A/B listening tests (`board share --blind` or `cno ask`) whenever {NAME}'s ears decide a real question — never attach intermediate steps or synthetic test clips that already passed deterministically. Never tell the listener what to listen for (zero priming): for blind A/B, `-m` must name the piece and the musical dimension being improved in plain words (e.g. \"Cathedral recital: testing vocal clarity and room warmth — which sounds better?\"; a bare \"Which sounds better?\" is refused) while A/B stays shuffled and unlabelled — never say which clip is which and hold DSP jargon until after he votes; give at most an unprimed timestamp cue if needed. Name source clips in plain English with zero DSP/internal jargon (e.g. `01-cathedral-before.wav`, `02-cathedral-after.wav`) so the reveal is clear after he votes, and keep any DSP explanation out of the prompt until after he decides. {mix_ci.MIX_PREFERENCE_RULE}\n"
-                f"- Delivery post to `@{USER}`: say what you changed and where (the mix goal, a project setting or the code), how it now works, and the effect you measured, with its numbers. Write it as you would in the commit message: your own concrete words, short, each term explained in plain English. {NAME} reads this text itself, and whoever passes it on quotes it instead of summarising it. In a blind A/B, hold the explanation until {NAME} has voted. Then run{ord_hint} so the board marks that post with the delivered gem."
+                f"- Delivery: finish everything, clean-up too, then run `board order done {order_id if order_id is not None else '<ID>'}` as your last command and write your final message. {NAME} reads that message word for word: say what you changed and where (the mix goal, a project setting or the code), how it now works, and the effect you measured, with its numbers, each term explained in plain English."
             )
         return "\n\n".join(p.strip() for p in parts if p and p.strip())
 
@@ -13768,7 +13936,7 @@ def cmd_hook(args) -> int:
     hook_tool, session_id = detect_current_session(payload)
 
     if event == "PreToolUse":
-        for reason in (simq_bypass_reason(payload), check_subagent_bloat_gate(payload, db_path(), caller_id=session_id), check_verbatim_handoff_gate(payload, dbp=db_path(), caller_id=session_id)):
+        for reason in (owes_final_message(payload, session_id), simq_bypass_reason(payload), check_subagent_bloat_gate(payload, db_path(), caller_id=session_id), check_verbatim_handoff_gate(payload, dbp=db_path(), caller_id=session_id)):
             if reason:
                 print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}))
                 return 0
@@ -15018,6 +15186,8 @@ def cmd_sync_exchange(args) -> int:
             maybe_auto_resume_network_workers(conn, trigger_sync=False)
         with contextlib.suppress(Exception):
             wake_held_turn()
+        with contextlib.suppress(Exception):
+            post_final_messages(conn)
         sys.stdout.write(export_jsonl(conn, since=stats.get("req_since")) + json.dumps({"kind": "missing", "slugs": stats.get("missing_slugs") or []}) + "\n")
     return 0
 
@@ -17130,7 +17300,7 @@ def cmd_serve(args) -> int:
     try:
         if not os.environ.get("BOARD_DB"):
             me_file = Path(__file__).resolve()
-            changed_at = lambda: [f.stat().st_mtime_ns for f in (me_file, *(TEMPLATE_PATH.with_name(n) for n in ("dictation.py", "publish.py", "mix_ci.py", "continuo_review.py", "mix_showcase.py", "net_resume.py", "iterm_tab_title.py")), TEMPLATE_PATH.parent.parent / "front" / "front.py")]
+            changed_at = lambda: [f.stat().st_mtime_ns for f in (me_file, *(TEMPLATE_PATH.with_name(n) for n in ("dictation.py", "publish.py", "mix_ci.py", "continuo_review.py", "mix_showcase.py", "net_resume.py", "iterm_tab_title.py", "final_message.py")), TEMPLATE_PATH.parent.parent / "front" / "front.py")]
             started_as = changed_at()
 
             def _watch():
@@ -17221,6 +17391,8 @@ def cmd_serve(args) -> int:
                     time.sleep(10.0)
                     with contextlib.suppress(Exception):
                         wake_held_turn()
+                    with contextlib.suppress(Exception), contextlib.closing(connect()) as c:
+                        post_final_messages(c)
 
             threading.Thread(target=_bg_wake_held, daemon=True).start()
 
