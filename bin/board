@@ -88,6 +88,9 @@ PAGE_SCRIPTS = {
     "__DICTATION__": TEMPLATE_PATH.with_name("dictation.js"),
 }
 sys.path.insert(0, str(TEMPLATE_PATH.parent))
+import newer_python
+if __name__ == "__main__":
+    newer_python.ensure()
 import jolly_config
 jolly_config.load_local_env()
 import agy_tokens

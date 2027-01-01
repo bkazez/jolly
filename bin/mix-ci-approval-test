@@ -1164,6 +1164,10 @@ if a[0] == "deliver":
             f"cno {verb} x.cno {flag}--sequence RECORD --region {region}"
             for region in ("'Gebt mir'", "'Der Heiland fällt'") for verb, flag in (("mix", ""), ("check", "--mix "))]))
         self.assertEqual(said["deliver"], ["cno deliver x.cno --set Arias"])
+        newer = env["PATH"]
+        env["PATH"] = f"{self.tmp}:/usr/bin:/bin:{newer}"  # Apple's Python 3.9 first
+        self.assertEqual(plan(), (code, said))
+        env["PATH"] = newer
         self.assertEqual(self.calls("mix"), [])
         (self.src / mix_steps.FILE).unlink()
         code, said = plan()
