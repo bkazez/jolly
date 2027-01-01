@@ -308,6 +308,17 @@ class RolloverDecisionTests(unittest.TestCase):
         self.assertEqual(d_miss["action"], "spawn_fresh")
         self.assertEqual(d_miss["reason"], "missing_session_id")
 
+        # A session whose file is not on this computer cannot be resumed here, whichever agent wrote it;
+        # a live worker needs no file.
+        for tool in ("agy", "claude"):
+            d_away = worker_rollover.decide_resume_action(session_id="abc12345-0000-0000-0000-000000000001", tool=tool, transcript_info={})
+            self.assertEqual((d_away["action"], d_away["reason"]), ("spawn_fresh", "session_not_here"))
+        d_live = worker_rollover.decide_resume_action(
+            session_id="live-cid", tool="agy", transcript_info={},
+            live_worker_state={"running": True, "exited": False, "busy": False, "context_tokens": 50_000, "idle_sec": 60},
+        )
+        self.assertEqual(d_live["action"], "reuse_live")
+
 
 class BoardWorkerRunIntegrationTests(unittest.TestCase):
     def _make_env_and_conn(self, tmp: Path):

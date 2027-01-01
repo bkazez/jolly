@@ -455,6 +455,8 @@ def decide_resume_action(
         return result("spawn_fresh", "live_worker_busy", "original worker is actively mid-turn; spawning fresh with prior transcript path")
     if not live_running and not sid:
         return result("spawn_fresh", "missing_session_id", "no saved conversation/session ID on prior order; spawning fresh")
+    if not live_running and not transcript_path:
+        return result("spawn_fresh", "session_not_here", f"{exp_tool} session {sid[:8]} is not on this computer; spawning fresh")
     if ctx >= hard_cap:
         return result(
             "spawn_fresh",

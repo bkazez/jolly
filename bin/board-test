@@ -3969,6 +3969,40 @@ def test_overflow(atmp):
                   and sp_nosid.get("resumed") is False and sp_nosid.get("resume_reason") == "missing_session_id",
                   json.dumps({"fb": sp_fb, "t_fb": t_fb, "nosid": sp_nosid}))
 
+            # 7e2) The old session is on another computer, or its agent quits on being resumed: a fresh one starts, and the board says so
+            o_away = json.loads(run(rs_env, "order", "add", "Away r1", "--deliverable", "mix", "--json").stdout)["id"]
+            c_rs = sqlite3.connect(rs_db)
+            with c_rs:
+                c_rs.execute(
+                    "UPDATE orders SET status = 'delivered', worker = 'w-away-old', worker_tool = 'claude', worker_session_id = 'abc12345-0000-0000-0000-000000000001', worktree = ? WHERE id = ?",
+                    (str(rs_repo), o_away),
+                )
+            c_rs.close()
+
+            def _resume_follow_up(name: str, prior: int, cmd: str) -> tuple[dict, str]:
+                oid = json.loads(run(rs_env, "order", "add", f"{name} follow-up", "--deliverable", "remix", "--json").stdout)["id"]
+                info = json.loads(run({**rs_env, "BOARD_WORKER_CMD": cmd}, "worker", "spawn", name, "--order", str(oid),
+                                      "--resume-order", str(prior), "--prompt", "Go on", "--json").stdout)
+                tail = ""
+                for _ in range(30):
+                    tail = run(rs_env, "worker", "tail", name, expect_ok=False).stdout
+                    if "RESUME=NONE" in tail and "Go on" in tail:
+                        break
+                    time.sleep(0.1)
+                run(rs_env, "worker", "kill", name, expect_ok=False)
+                return info, tail
+
+            say = "echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; printf \"%s\\n\" \"$PROMPT\"; sleep 60"
+            sp_away, t_away = _resume_follow_up("away-r2", o_away, f"sh -c '{say}'")
+            sp_quit, t_quit = _resume_follow_up("quit-r2", o_warm, f"sh -c '[ -z \"$BOARD_RESUME_SESSION_ID\" ] || exit 1; {say}'")
+            check("an order whose old session is not on this computer, or ends as soon as it is resumed, starts a fresh worker with its prompt and is not called resumed",
+                  sp_away.get("resumed") is False and sp_away.get("resume_reason") == "session_not_here"
+                  and "RESUME=NONE" in t_away and "Go on" in t_away
+                  and sp_quit.get("resumed") is False and sp_quit.get("resume_mode") == "fresh_fallback"
+                  and sp_quit.get("resume_reason") == "resume_ended_at_once"
+                  and "RESUME=NONE" in t_quit and "Go on" in t_quit and warm_cid in t_quit.replace("\n", ""),
+                  json.dumps({"away": sp_away, "t_away": t_away, "quit": sp_quit, "t_quit": t_quit}))
+
             # 7f) Deterministic backfill-sessions: populates from delivery_post_id / Order #N mention without false-matching unrelated mega-thread posts
             p_mega = json.loads(run(rs_env, "post", "-b", "agent-ops", "--from", "ben", "Mega thread root", "--json").stdout)
             o_bf1 = json.loads(run(rs_env, "order", "add", "Backfill via delivery_post", "--from-post", str(p_mega["id"]), "--deliverable", "x", "--json").stdout)["id"]
