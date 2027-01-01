@@ -9759,6 +9759,8 @@ document.addEventListener('click', async (e) => {
     const rowEl = ciListenBtn.closest('.ci-sentinel-row');
     const slotEl = rowEl && rowEl.parentElement;
     if (slotEl && slotEl._ciProj) renderCiSentinelsSlot(slotEl, slotEl._ciProj);
+    const mix = ciUi.playerOpen.has(k) && rowEl.querySelector('.mix');
+    if (mix) playMix(mix); // now, inside the tap: later an iPhone refuses
     return;
   }
   const ciApproveBtn = e.target.closest('[data-ci-approve-slug]');

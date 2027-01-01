@@ -202,7 +202,16 @@ const check = (what, ok, detail) => {
     const audioReqs = [];
     const onReq = (r) => { if (/\/api\/ci\/(audio|sentinels)\b/.test(r.url()) && /audio/.test(r.url())) audioReqs.push(r.url()); };
     page.on('request', onReq);
-    await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] [data-ci-listen]').click());
+    const listenPlays = (slug) => page.evaluate((slug) => {
+      const row = document.querySelector(`#ci-view .ci-row[data-ci-slug="${slug}"]`);
+      row.querySelector('[data-ci-listen]').click();
+      const all = [...row.querySelectorAll('audio')];
+      all.forEach((a) => { a.loop = true; }); // the 2 s tone would end by itself on a busy machine
+      return { takes: all.length, playing: all.map((a) => !a.paused) };
+    }, slug);
+    const firstPress = await listenPlays('demo-guitar');
+    check('desktop: one press of Listen starts the first take inside that press, and only that one (#416)',
+      firstPress.playing[0] === true && firstPress.playing.slice(1).every((p) => !p), firstPress);
     await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio', { timeout: 3000 });
     const listenOpen = await page.evaluate(async () => {
       const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]');
@@ -230,7 +239,6 @@ const check = (what, ok, detail) => {
       && listenOpen.preload === 'none' && listenOpen.hasMixPlay && listenOpen.hasSeek && listenOpen.iframes === 0
       && (listenOpen.status === 200 || listenOpen.status === 206) && /^audio\//.test(listenOpen.type) && listenOpen.bytes > 0,
       listenOpen);
-    await page.click('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player .mix-play');
     await page.waitForFunction(() => {
       const a = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
       return a && !a.paused && a.readyState >= 2 && a.currentTime > 0;
@@ -484,7 +492,19 @@ c.commit()`, status, newest, mixRun]);
     check('phone: each CI status is the Jobs page\'s gem, same size, colour and place, and no other status mark is left (#414)', sameGems(phoneGems), phoneGems);
 
     // Mobile: the native player fits the 390px viewport with zero horizontal overflow and zero iframes, and survives a live refresh (#342)
-    await page.evaluate(() => { const l = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] [data-ci-listen]'); if (l && l.getAttribute('aria-expanded') !== 'true') l.click(); });
+    if (await page.$eval('#ci-view .ci-row[data-ci-slug="demo-guitar"] [data-ci-listen]', (l) => l.getAttribute('aria-expanded') === 'true')) {
+      await page.evaluate(() => document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] [data-ci-listen]').click());
+    }
+    const phonePress = await listenPlays('demo-guitar');
+    const heardOnPhone = await page.waitForFunction(() => { const a = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] audio'); return a && !a.paused && a.currentTime > 0; }, { timeout: 8000 }).then(() => true, () => false);
+    const hidden = await page.evaluate(() => {
+      const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]'), a = row.querySelector('audio');
+      row.querySelector('[data-ci-listen]').click();
+      return new Promise((r) => setTimeout(() => r({ players: row.querySelectorAll('audio').length, stopped: a.paused }), 100));
+    });
+    check('phone: one press of Listen plays the first take at once; Hide stops it (#416)',
+      phonePress.playing[0] === true && heardOnPhone && hidden.players === 0 && hidden.stopped, { phonePress, heardOnPhone, hidden });
+    await listenPlays('demo-guitar');
     await page.waitForSelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] .ci-sentinel-player audio');
     const mobileEmbed = await page.evaluate(async () => {
       const cv = document.getElementById('ci-view');
