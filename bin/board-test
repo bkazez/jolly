@@ -39,7 +39,9 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+os.environ.setdefault("BOARD_HTML_REFRESH", "now")  # tests read the page at once
 BOARD = Path(__file__).resolve().parent / "board"
+BODY = BOARD.with_name("board_main.py")  # the code behind the small `board` script
 sys.path.append(str(BOARD.parent.parent / "lib"))
 sys.path.append(str(BOARD.parent.parent / "test"))
 import newer_python
@@ -82,7 +84,7 @@ def run(env, *args, stdin=None, expect_ok=True):
 
 
 def load_board_module():
-    loader = importlib.machinery.SourceFileLoader("board_mod", str(BOARD))
+    loader = importlib.machinery.SourceFileLoader("board_mod", str(BODY))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
@@ -706,7 +708,7 @@ def test_orders(tmp):
     # unexpected non-zero stderr, or BOARD_NO_TMUX=1) MUST NOT wipe running orders back to open,
     # while verified empty tmux ("no server running" or rc=0 empty) DOES flip dead running orders.
     import importlib.machinery as _im, importlib.util as _iu
-    _b_spec = _iu.spec_from_loader("board_reconcile_mod", _im.SourceFileLoader("board_reconcile_mod", str(BOARD)))
+    _b_spec = _iu.spec_from_loader("board_reconcile_mod", _im.SourceFileLoader("board_reconcile_mod", str(BODY)))
     _bmod = _iu.module_from_spec(_b_spec)
     _b_spec.loader.exec_module(_bmod)
     rec_db = Path(tmp) / "reconcile_guard.db"
@@ -2539,7 +2541,7 @@ def test_eta(etmp):
               and "malka-lookup" not in after_ws,
               json.dumps({"before": before_ws, "after": after_ws, "kres": kres}))
     _bh = (Path(__file__).resolve().parent.parent / "lib" / "board.html").read_text(encoding="utf-8")
-    _bb = (Path(__file__).resolve().parent / "board").read_text(encoding="utf-8")
+    _bb = (Path(__file__).resolve().parent / "board_main.py").read_text(encoding="utf-8")
     check("board.html Delete worker: header + row buttons, two-tap confirm, POSTs /kill with host, hidden for overlord; server refuses overlord",
           'id="worker-delete"' in _bh and "data-worker-delete=" in _bh and "return !!name && !isOverlord(name);" in _bh
           and "/kill`" in _bh and "host: host || ''" in _bh
@@ -2791,7 +2793,7 @@ def test_scripts(stmp):
     repo_root = BOARD.parent.parent
     oss_blobs = "\n".join(
         (repo_root / rel).read_text(errors="ignore")
-        for rel in ("bin/board", "lib/board.html", "lib/publish.py", "front/front.py")
+        for rel in ("bin/board_main.py", "lib/board.html", "lib/publish.py", "front/front.py")
     )
     check("OSS board files contain zero personal Wi-Fi or hardcoded personal script logic",
           "getairportnetwork" not in oss_blobs and "home_ssid" not in oss_blobs.lower(),
@@ -6177,7 +6179,7 @@ def test_overflow(atmp):
                 run(fb_env, "ci", "register", "fb-proj", "--name", "FB Proj", "--status", "active", "--stage", "a")
                 # Import board module dynamically to call create_mix_ci_feedback_post directly
                 import importlib.machinery, importlib.util
-                _b_loader = importlib.machinery.SourceFileLoader("board_mod_test", str(BOARD))
+                _b_loader = importlib.machinery.SourceFileLoader("board_mod_test", str(BODY))
                 _b_spec = importlib.util.spec_from_loader("board_mod_test", _b_loader)
                 _b_mod = importlib.util.module_from_spec(_b_spec)
                 _b_loader.exec_module(_b_mod)
@@ -6310,7 +6312,7 @@ def test_overflow(atmp):
                  "loader = importlib.machinery.SourceFileLoader('board_mod', %r); "
                  "spec = importlib.util.spec_from_loader('board_mod', loader); "
                  "m = importlib.util.module_from_spec(spec); loader.exec_module(m); "
-                 "c = m.connect(); print(json.dumps([r['id'] for r in m.waiting_for_ben(c)]))" % str(BOARD)],
+                 "c = m.connect(); print(json.dumps([r['id'] for r in m.waiting_for_ben(c)]))" % str(BODY)],
                 env=nr_env, capture_output=True, text=True, check=True,
             ).stdout)
             check("--needs-reply / --no-reply tags post, reply, share cleanly, updates waiting_for_ben, and rejects bare/conflicting flags (#5936)",
@@ -6336,7 +6338,7 @@ def test_overflow(atmp):
 def test_scrub(_tmp):
     # ---- Worker env scrubbing: exact + prefix vars (including SSH_* for macOS keychain auth)
     import importlib.machinery as _im_mach, importlib.util as _im_util
-    _b_loader = _im_mach.SourceFileLoader("board_scrub_mod", str(BOARD))
+    _b_loader = _im_mach.SourceFileLoader("board_scrub_mod", str(BODY))
     _b_spec = _im_util.spec_from_loader(_b_loader.name, _b_loader)
     _b_mod = _im_util.module_from_spec(_b_spec)
     _b_loader.exec_module(_b_mod)
@@ -7013,7 +7015,7 @@ def test_liveness(_tmp):
     # 28. Deterministic liveness & ACK guard: pid_alive rejects SIGSTOP/zombie, send_to_tmux_worker refuses bare shell / suspended / unsubmitted panes
     import importlib.machinery as _imach, importlib.util as _iutil, signal as _sig
 
-    _board_spec = _iutil.spec_from_loader("board_liveness_mod", _imach.SourceFileLoader("board_liveness_mod", str(BOARD)))
+    _board_spec = _iutil.spec_from_loader("board_liveness_mod", _imach.SourceFileLoader("board_liveness_mod", str(BODY)))
     _bmod = _iutil.module_from_spec(_board_spec)
     _board_spec.loader.exec_module(_bmod)
 
@@ -8032,7 +8034,7 @@ def test_watchdog(_wd_tmp_s):
     _fb_out = subprocess.run(
         [sys.executable, "-c",
          "import importlib.machinery, importlib.util, json; "
-         f"l=importlib.machinery.SourceFileLoader('bm',{str(BOARD)!r}); "
+         f"l=importlib.machinery.SourceFileLoader('bm',{str(BODY)!r}); "
          "m=importlib.util.module_from_spec(importlib.util.spec_from_loader('bm',l)); l.exec_module(m); "
          "print(json.dumps(m.collect_simq_snapshot()))"],
         env=_fb_env, capture_output=True, text=True, check=True,
@@ -8349,7 +8351,7 @@ def test_watchdog(_wd_tmp_s):
     import importlib.util as _ilu_tar
     import io as _io_tar
     import tarfile as _tf_tar
-    _b_spec = _ilu_tar.spec_from_loader("board_mod_tar", importlib.machinery.SourceFileLoader("board_mod_tar", str(BOARD)))
+    _b_spec = _ilu_tar.spec_from_loader("board_mod_tar", importlib.machinery.SourceFileLoader("board_mod_tar", str(BODY)))
     _b_mod = _ilu_tar.module_from_spec(_b_spec)
     _b_spec.loader.exec_module(_b_mod)
     _tar_dest = _wd_tmp / "tar-dest"
@@ -10455,7 +10457,7 @@ sys.exit(0)
     _orig_getfqdn = _bmod_open.socket.getfqdn
     try:
         _bmod_open.socket.getfqdn = lambda *a, **kw: (_fqdn_calls.append(a), "unexpected.invalid")[1]
-        _bsrv = _bmod_open._BoardServer(("127.0.0.1", 0), _bmod_open.BaseHTTPRequestHandler)
+        _bsrv = _bmod_open._board_server_class()(("127.0.0.1", 0), __import__("http.server").server.BaseHTTPRequestHandler)
         _bsrv_ok = _bsrv.server_name == "127.0.0.1" and _bsrv.server_port > 0 and _bsrv.daemon_threads is True and _bsrv.request_queue_size >= 64
         _bsrv.server_close()
     finally:
@@ -13032,7 +13034,7 @@ def test_waiting_status_359(tmp):
     sys.path.insert(0, str(BOARD.parent.parent / "lib"))
     import watchdog as wd
 
-    loader = importlib.machinery.SourceFileLoader("board_mod_359", str(BOARD))
+    loader = importlib.machinery.SourceFileLoader("board_mod_359", str(BODY))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     bmod = importlib.util.module_from_spec(spec)
     loader.exec_module(bmod)
@@ -13698,8 +13700,12 @@ def test_order_waits_427(tmp):
 
     # A wait for a word from Ben: no delivery ends it, only `--after none`.
     first = add("Before Ben")
+    res = run(env, "order", "add", "Nothing asked", "--deliverable", "x", "--after", "ben", expect_ok=False)
+    check("an order cannot wait for Ben before he was asked", res.returncode != 0 and "Ask Ben first" in res.stderr and "ben:POST" in res.stderr, res.stderr)
+    ask = json.loads(run(env, "post", "-b", "team", "--needs-reply", "--json", "@ben May it start?").stdout)["id"]
+    ben_ask = f"ben:{ask}"
     held = add("Held for Ben", "--after", f"{first},Ben")
-    check("an order can wait for a word from Ben", (order(held)["after_ids"], order(held)["status"]) == (f"{first},ben", "waiting") and f"waits for #{first}, Ben" in run(env, "order", "ls").stdout)
+    check("an order that waits for Ben names the post that asks him", (order(held)["after_ids"], order(held)["status"]) == (f"{first},{ben_ask}", "waiting") and f"waits for #{first}, Ben (#{ask})" in run(env, "order", "ls").stdout)
     run(env, "order", "done", str(first))
     conn = sqlite3.connect(env["BOARD_DB"])
     conn.execute("UPDATE orders SET status = 'open' WHERE id = ?", (held,))
@@ -13707,7 +13713,7 @@ def test_order_waits_427(tmp):
     conn.close()
     res = run(env, "worker", "spawn", "zed", "--dir", tmp, "--order", str(held), expect_ok=False)
     check("a delivery does not end the wait for Ben, and neither the hourly check nor spawn starts the order",
-          order(held)["after_ids"] == "ben" and held not in startable() and res.returncode != 0 and "waits for Ben. It starts only after Ben's yes" in res.stderr, res.stderr)
+          order(held)["after_ids"] == ben_ask and held not in startable() and res.returncode != 0 and f"waits for Ben (#{ask}). It starts only after Ben's yes" in res.stderr, res.stderr)
 
     e = add("Sixth", "--after", str(d))
     conn = sqlite3.connect(env["BOARD_DB"])
@@ -13720,6 +13726,8 @@ def test_order_waits_427(tmp):
     # The other computer numbers the same orders differently, and delivers the one that is waited for.
     other = board_env(str(Path(tmp, "other").mkdir() or Path(tmp, "other")))
     other["BOARD_HOST"] = "otherbox"
+    for n in range(3):
+        run(other, "post", "-b", "team", f"filler {n}")
     for n in range(8):
         run(other, "order", "add", f"Filler {n}", "--deliverable", "x")
     sent = run(env, "export").stdout
@@ -13728,15 +13736,16 @@ def test_order_waits_427(tmp):
     there = dict(db.execute("SELECT title, id FROM orders").fetchall())
     waits_there = db.execute("SELECT after_ids FROM orders WHERE title = 'Sixth'").fetchone()[0]
     held_there = db.execute("SELECT after_ids, status FROM orders WHERE title = 'Held for Ben'").fetchone()
+    ask_there = db.execute("SELECT id FROM posts WHERE body LIKE '%May it start%'").fetchone()[0]
     db.close()
     check("a wait copied to another computer names the same order there", waits_there == str(there["Fourth"]) and there["Fourth"] != d, f"{waits_there} {there}")
-    check("a wait for Ben is the same on another computer", held_there == ("ben", "waiting"), repr(held_there))
+    check("a wait for Ben names the same question on another computer", held_there == (f"ben:{ask_there}", "waiting") and ask_there != ask, f"{held_there} {ask_there} {ask}")
     # A computer updated after the waits were set: its new column is empty, under the same times as here.
     db = sqlite3.connect(other["BOARD_DB"])
     with db:
         db.execute("UPDATE orders SET after_ids = ''")
     run(env, "import", stdin=run(other, "export").stdout)
-    check("a computer that was just updated does not wipe the waits here", (order(e)["after_ids"], order(held)["after_ids"]) == (str(d), "ben"), f"{order(e)} {order(held)}")
+    check("a computer that was just updated does not wipe the waits here", (order(e)["after_ids"], order(held)["after_ids"]) == (str(d), ben_ask), f"{order(e)} {order(held)}")
     run(other, "import", stdin=run(env, "export").stdout)
     check("and it learns them at the next sync", db.execute("SELECT after_ids FROM orders WHERE title = 'Sixth'").fetchone()[0] == str(there["Fourth"]))
     db.close()
@@ -15965,6 +15974,81 @@ def test_usage_auto_tool(tmp):
     conn.close()
 
 
+def test_answer_carried_535(tmp):
+    """Order #535: Ben's answer goes to the worker that asked, and his vote opens the order that waits for it."""
+    bmod = load_board_module()
+    env = board_env(tmp)
+    run(env, "boards")
+    conn = sqlite3.connect(env["BOARD_DB"])
+    conn.row_factory = sqlite3.Row
+    sent, gone = [], set()
+    bmod._deliver_worker_directive = lambda _c, name, text: "" if name in gone else sent.append((name, text)) or "queued:ops"
+    bmod.trigger_bg_sync = lambda *a, **k: None
+
+    def post(body, author, *, tags="", reply=None, sid=""):
+        row = bmod.create_post_record(conn, board="team", title="", body=body, author=author, to=None, tags=tags, reply_id=reply,
+                                      project="p", host="ops", session_id=sid)
+        if author != "ben":
+            bmod.attention.open_from_post(conn, row)
+        return int(row["id"])
+
+    def held(question, worker):
+        oid = json.loads(run(env, "order", "add", f"Held {question}", "--deliverable", "x", "--json").stdout)["id"]
+        with conn:
+            conn.execute("UPDATE orders SET status = 'waiting', worker = ?, worker_session_id = ?, after_ids = ? WHERE id = ?", (worker, f"sid-{worker}", f"ben:{question}", oid))
+        return oid
+
+    def state(oid):
+        return tuple(conn.execute("SELECT status, after_ids FROM orders WHERE id = ?", (oid,)).fetchone())
+
+    blind = "blind,needs-reply,review,share"
+    first, second = (post(f"@ben Mary {n}. Which sounds better?", "w-voice", tags=blind) for n in (1, 2))
+    a, b = held(first, "w-voice"), held(second, "w-voice")
+    vote = bmod.create_external_reply(conn, post_id=first, body="Prefer A \u2014 2 (B: 1)", external_reply_id="x1")[0]
+    check("a vote goes once to the worker that asked, in Ben's words, and opens only the order that waits for that test",
+          state(a) == ("running", "") and state(b) == ("waiting", f"ben:{second}") and [n for n, _ in sent] == ["w-voice"]
+          and "Prefer A \u2014 2 (B: 1)" in sent[0][1] and f"#{first}" in sent[0][1] and f"#{vote['id']}" in sent[0][1] and f"#{a}" in sent[0][1], f"{state(a)} {state(b)} {sent}")
+    sent.clear()
+    bmod.create_external_reply(conn, post_id=first, body="Prefer A \u2014 2 (B: 1)", external_reply_id="x1")
+    check("the same vote that arrives twice is told once", not sent, repr(sent))
+
+    post("Neither, both are too dry. Why is B so loud?", "ben", reply=second)
+    check("words of his own reach the worker and leave the order shut, with the command for a yes",
+          state(b)[0] == "waiting" and len(sent) == 1 and "too dry" in sent[0][1] and "--after none" in sent[0][1] and f"#{b}" in sent[0][1], f"{state(b)} {sent}")
+
+    with conn:
+        conn.execute("UPDATE attention_items SET status = 'superseded'")
+    again = post("@ben Mary 3. Which sounds better?", "w-voice", tags=blind)
+    sent.clear()
+    post("[Same] no difference", "ben", reply=again)
+    check("a test that closed without a vote and was made again: the vote on the new one opens the order", state(b) == ("running", "") and len(sent) == 1, f"{state(b)} {sent}")
+
+    ask = post("@ben May I open the code?", "overlord", tags="needs-reply")
+    c = held(ask, "w-nessie")
+    sent.clear()
+    post("Yes", "ben", reply=ask)
+    check("the overlord's question: the worker whose order waits for it hears the answer", [n for n, _ in sent] == ["w-nessie"] and state(c)[0] == "waiting", repr(sent))
+
+    by_session = post("@ben Ready to look at?", "jolly-voice/room", tags="needs-reply", sid="sid-w-voice")
+    root = post("@ben Phone or desktop first?", "w-voice", tags="needs-reply")
+    note = post("Built both.", "w-voice", reply=root, tags="fyi")
+    sent.clear()
+    post("Looks good", "ben", reply=by_session)
+    post("Phone", "ben", reply=note)
+    check("a worker is found by its session, and an answer under a later note still counts for the question above it",
+          [n for n, _ in sent] == ["w-voice"] * 2 and f"#{root}" in sent[1][1], repr(sent))
+    sent.clear()
+    lone = post("Pushed.", "w-voice", tags="fyi")
+    post("Thanks", "ben", reply=lone)
+    check("a reply to a post that asked nothing wakes nobody", not sent, repr(sent))
+
+    gone.add("w-nessie")
+    post("No, leave it", "ben", reply=ask)
+    told = conn.execute("SELECT body FROM posts WHERE body LIKE '%could not be told%'").fetchall()
+    check("when the worker is gone and its order still waits, the overlord is told", len(told) == 1 and f"#{c}" in told[0][0] and f"#{ask}" in told[0][0], repr([tuple(t) for t in told]))
+    conn.close()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -16013,6 +16097,7 @@ GROUPS = {
     "mix_feedback_route": test_mix_feedback_route,
     "waiting_status_359": test_waiting_status_359,
     "order_waits_427": test_order_waits_427,
+    "answer_carried_535": test_answer_carried_535,
     "final_message_440": test_final_message_440,
     "own_session_451": test_own_session_451,
     "false_alarm_undo_428": test_false_alarm_undo_428,

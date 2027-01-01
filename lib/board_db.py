@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 
-import apns
-import attention
-import mix_ci
-import net_resume
-import watchdog
+from lazy import lazy
+apns = lazy("apns")
+attention = lazy("attention")
+mix_ci = lazy("mix_ci")
+net_resume = lazy("net_resume")
+watchdog = lazy("watchdog")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS boards (
@@ -303,6 +305,18 @@ def migrate_schema(conn: sqlite3.Connection, local_host: Callable[[], str]) -> N
     apns.ensure_apns_schema(conn)
 
 
+SCHEMA_FILES = ("board_db.py", "mix_ci.py", "watchdog.py", "net_resume.py", "attention.py", "apns.py")
+
+
+def schema_stamp() -> int:
+    """A number for the code that sets the tables up: the database keeps it (user_version), and a start that finds the same number skips the set-up."""
+    here = Path(__file__).resolve().parent
+    h = hashlib.sha1()
+    for name in SCHEMA_FILES:
+        h.update((here / name).read_bytes())
+    return int.from_bytes(h.digest()[:3], "big") + 1
+
+
 def connect(
     path: Path, *, local_host: Callable[[], str], has_mention: Callable[[str, str], int],
     readonly: bool = False,
@@ -327,6 +341,15 @@ def connect(
         lock_path = path.with_name(path.name + ".init.lock")
         conn = sqlite3.connect(path, timeout=10.0)
         conn.execute("PRAGMA busy_timeout=10000")
+        stamp = schema_stamp()
+        if conn.execute("PRAGMA user_version").fetchone()[0] == stamp:
+            # Already set up by this very code: no lock, no schema script, no writes, and the modules that hold the migrations stay unloaded.
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=10000")
+            conn.row_factory = sqlite3.Row
+            conn.create_function("has_mention", 2, has_mention)
+            return conn
         with open(lock_path, "w") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
             try:
@@ -338,6 +361,7 @@ def connect(
                 conn.executescript(SCHEMA_SQL)
                 migrate_schema(conn, local_host)
                 conn.commit()
+                conn.execute(f"PRAGMA user_version={stamp}")
             finally:
                 fcntl.flock(lf, fcntl.LOCK_UN)
     conn.execute("PRAGMA busy_timeout=10000")

@@ -227,7 +227,7 @@ class Promotion(unittest.TestCase):
 
 
 def load_board():
-    loader = importlib.machinery.SourceFileLoader("board_cli_309", str(ROOT / "bin" / "board"))
+    loader = importlib.machinery.SourceFileLoader("board_cli_309", str(ROOT / "bin" / "board_main.py"))
     spec = importlib.util.spec_from_loader("board_cli_309", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
@@ -1064,7 +1064,7 @@ echo '{"assertions": [], "passed": 1, "failed": 0}'
         self.assertEqual([("ci_budget_exceeded" in p) for p in planned], [True, False])
 
     def test_a_pause_and_a_resume_reach_the_other_computer(self):
-        loader = importlib.machinery.SourceFileLoader("board_pause", str(ROOT / "bin/board"))
+        loader = importlib.machinery.SourceFileLoader("board_pause", str(ROOT / "bin/board_main.py"))
         board = importlib.util.module_from_spec(importlib.util.spec_from_loader("board_pause", loader))
         loader.exec_module(board)
 

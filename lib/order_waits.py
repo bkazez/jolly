@@ -1,15 +1,16 @@
 """Orders that wait for other orders, or for a word from Ben.
 
-`orders.after_ids` holds what an order still waits for, as "371,372" or "371,ben". A delivered order leaves
-every such list in the same transaction that marks it delivered (`settle`), so a list that is not
-empty always means: do not start this order. No delivery takes `ben` off: whoever hears his yes runs
-`board order wait ID --after none`.
+`orders.after_ids` holds what an order still waits for, as "371,372" or "371,ben:9849", where 9849 is the
+post that asks Ben. A delivered order leaves every such list in the same transaction that marks it delivered
+(`settle`), so a list that is not empty always means: do not start this order. No delivery takes Ben off: his
+vote or his press of an answer button on that post does, and after an answer in his own words, which may be a
+no, the worker that hears a yes runs `board order wait ID --after none`.
 """
 from __future__ import annotations
 
 import re
 import sqlite3
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 
 BEN = "ben"
 ACTIVE = ("open", "running", "waiting", "blocked")
@@ -20,22 +21,38 @@ def parse_ids(spec: str) -> list[int | str]:
     words = [w for w in re.split(r"[\s,]+", (spec or "").strip().lower()) if w]
     if words == ["none"]:
         return []
-    bad = next((w for w in words if not re.fullmatch(r"#?\d+|@?ben", w)), None)
+    bad = next((w for w in words if not re.fullmatch(r"#?\d+|@?ben(:#?\d+)?", w)), None)
     if bad is not None or not words:
-        raise ValueError(f"--after takes order ids like 371,372, ben for a word from Ben, or none; got {bad or spec!r}")
-    return list(dict.fromkeys(_item(w.lstrip("#@")) for w in words))
+        raise ValueError(f"--after takes order ids like 371,372, ben:POST for Ben's answer to that post, or none; got {bad or spec!r}")
+    return list(dict.fromkeys(_item(re.sub("[#@]", "", w)) for w in words))
 
 
 def _item(word: str) -> int | str:
     return int(word) if word.isdigit() else word
 
 
+def is_ben(item: int | str) -> bool:
+    return str(item).split(":")[0] == BEN
+
+
 def name(item: int | str) -> str:
-    return "Ben" if item == BEN else f"#{item}"
+    if not is_ben(item):
+        return f"#{item}"
+    post = str(item).partition(":")[2]
+    return f"Ben (#{post})" if post else "Ben"
 
 
 def ids_of(order: Any) -> list[int | str]:
     return [_item(x) for x in str(order["after_ids"] or "").split(",") if x]
+
+
+def waits_for_ben(order: Any) -> bool:
+    return any(is_ben(i) for i in ids_of(order))
+
+
+def question_of(order: Any) -> int | None:
+    """The post that asks Ben what ORDER waits for."""
+    return next((int(str(i).partition(":")[2]) for i in ids_of(order) if is_ben(i) and ":" in str(i)), None)
 
 
 def _join(ids: list[int | str]) -> str:
@@ -56,15 +73,15 @@ def reason(order: Any) -> str:
 def refuse_start(conn: sqlite3.Connection, order_id: int | None) -> None:
     row = conn.execute("SELECT id, after_ids FROM orders WHERE id = ?", (order_id,)).fetchone()
     if row and (waits := label(row)):
-        opens = "It starts only after Ben's yes" if BEN in ids_of(row) else "It starts by itself when they are delivered"
+        opens = "It starts only after Ben's yes" if waits_for_ben(row) else "It starts by itself when they are delivered"
         raise ValueError(f"order #{order_id} {waits}. {opens}; `board order wait {order_id} --after none` drops the wait")
 
 
 def check(conn: sqlite3.Connection, ids: list[int | str], order_id: int | None = None) -> list[int | str]:
-    """The IDS that are not delivered yet, `ben` among them. Refuses an unknown or cancelled id, and a circle through ORDER_ID."""
+    """The IDS that are not delivered yet, Ben among them. Refuses an unknown or cancelled id, and a circle through ORDER_ID."""
     left = []
     for oid in ids:
-        if oid == BEN:
+        if is_ben(oid):
             left.append(oid)
             continue
         row = conn.execute("SELECT status FROM orders WHERE id = ?", (oid,)).fetchone()
@@ -90,8 +107,9 @@ def check(conn: sqlite3.Connection, ids: list[int | str], order_id: int | None =
     return left
 
 
-def settle(conn: sqlite3.Connection, stamp: Callable[[str], str]) -> list[dict]:
-    """Take delivered orders off every waiting list and free the orders whose list is now empty.
+def settle(conn: sqlite3.Connection, stamp: Callable[[str], str], answered: Collection[int] = ()) -> list[dict]:
+    """Take delivered orders off every waiting list, and Ben off the lists of the orders in ANSWERED, and free
+    the orders whose list is now empty.
 
     Call it inside the transaction that changed an order: a copy of the board sent to another computer
     in between would free the order there a second time. STAMP turns an order's last `updated_at` into
@@ -102,7 +120,7 @@ def settle(conn: sqlite3.Connection, stamp: Callable[[str], str]) -> list[dict]:
     rows = conn.execute(f"SELECT * FROM orders WHERE after_ids != '' AND status IN ({','.join('?' * len(ACTIVE))})", ACTIVE).fetchall()
     for r in rows:
         ids = ids_of(r)
-        left = [i for i in ids if i not in delivered]
+        left = [i for i in ids if i not in delivered and not (is_ben(i) and r["id"] in answered)]
         status = r["status"]
         if left and status == "open":
             status = "waiting"

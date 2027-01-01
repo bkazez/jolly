@@ -12,6 +12,7 @@ webkit_check() {
   swift "$root/test/page/webkit-run.swift" "http://127.0.0.1:$port/" "$2" "$root/test/page/$3" || failed+=("$1-webkit")
 }
 want() { [ "${#ONLY[@]}" -eq 0 ] && return 0; local x; for x in "${ONLY[@]}"; do [ "$x" = "$1" ] && return 0; done; return 1; }
+export BOARD_HTML_REFRESH=now
 root="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")"; work="$(mktemp -d)"; server=
 trap 'rc=$?; [ -z "$server" ] || { kill -9 "$server"; wait "$server" || true; } 2>/dev/null; [ -z "${simq_pids:-}" ] || kill -9 $simq_pids 2>/dev/null || true; [ -z "${TMUX_TMPDIR:-}" ] || tmux kill-server 2>/dev/null || true; rm -rf "$work" 2>/dev/null || true; exit "$rc"' EXIT
 mkdir -p "$work/tmux" "$work/agy/brain" "$work/simq/jobs" "$work/usage-cache"

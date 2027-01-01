@@ -8,7 +8,7 @@ import trust
 
 
 RUN_TOOLS = ("agy", "claude")
-SPAWN_TOOLS = ("agy", "claude", "codex")
+from cli_defaults import SPAWN_TOOLS
 
 
 def _format_expected_tools(allowed: tuple[str, ...]) -> str:

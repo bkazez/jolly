@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS watchdog_told_pairs (
 """
 
 # Deterministic thresholds (plain, auditable defaults)
-DEFAULT_CI_STAGE_A_BUDGET_S = 120.0
+from cli_defaults import DEFAULT_CI_STAGE_A_BUDGET_S
 DEFAULT_CI_STAGE_A_SEVERE_S = 300.0
 DEFAULT_CI_REGRESSION_RATIO = 2.0
 DEFAULT_CI_REGRESSION_MIN_S = 30.0
@@ -80,7 +80,7 @@ DEFAULT_ALERT_DEDUP_HOURS = 4.0
 DEFAULT_REMEDIATION_COOLDOWN_HOURS = 4.0
 DEFAULT_MAX_SPAWNS_PER_RUN = 2
 DEFAULT_HOMEBASE_MAX_CPP_WORKERS = 3
-DEFAULT_BEN_UNANSWERED_MIN = 5.0
+from cli_defaults import DEFAULT_BEN_UNANSWERED_MIN
 DEFAULT_BEN_RELAUNCH_MIN = 10.0
 DEFAULT_OVERLORD_RELAUNCH_COOLDOWN_S = 180.0
 DEFAULT_BEN_LOOKBACK_HOURS = 24.0
@@ -591,6 +591,7 @@ def find_stale_ci_daemons(
     paths = code_paths or [
         Path(mix_ci.__file__).resolve(),
         Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board",
+        Path(mix_ci.__file__).resolve().parent.parent / "bin" / "board_main.py",
     ]
     latest_mtime = 0.0
     for p in paths:
