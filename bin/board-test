@@ -2917,8 +2917,7 @@ def test_scripts(stmp):
     # uniform header/row mobile grid including button.act-row.worker-summary, --font-size-sm compact columns, >=44px sort headers,
     # live tickActiveTimes + worker-meta ETA/elapsed + running-order ETA support
     def _check_mobile_active_eta_css(src: str) -> dict:
-        mob_m = re.search(r"@media \(max-width: 780px\)[^{]*\{(.*?)^\}", src, re.DOTALL | re.MULTILINE)
-        mob_css = mob_m.group(1) if mob_m else ""
+        mob_css = "\n".join(re.findall(r"@media \(max-width: 780px\)[^{]*\{\n(.*?)^\}", src, re.DOTALL | re.MULTILINE))
         hides_cols = bool(re.search(r"\.simq-col-(?:elapsed|eta)\b[^{]*\{[^}]*display\s*:\s*none", mob_css))
         uniform_grid = bool(re.search(
             r"\.simq-col-head,\s*\.simq-summary,\s*\.order-summary,\s*\.worker-summary,\s*button\.act-row\.worker-summary\s*\{[^}]*grid-template-columns\s*:\s*minmax\(0,\s*1fr\)\s+\d+px\s+\d+px[^}]*padding-inline\s*:\s*2px",
@@ -11415,13 +11414,13 @@ const pid = {pid_multi};
         const cards = [...document.querySelectorAll("#msgs .att-item")];
         const card = cards[0];
         const mixes = card ? [...card.querySelectorAll(".mix")] : [];
-        const choices = card ? [...card.querySelectorAll(".att-choice-btn")].map((b) => b.textContent.trim()) : [];
+        const choices = card ? [...card.querySelectorAll("[data-att-choice]")].map((b) => b.textContent.trim()) : [];
         const title = card?.querySelector(".att-title")?.textContent.trim() || "";
         const hasRoomJump = !!card?.querySelector("[data-go]");
         const attBlocks = card ? card.querySelectorAll(".att-block").length : -1;
         const text = card?.innerText || "";
         const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
-        const minTouch = card ? Math.min(...[...card.querySelectorAll(".att-choice-btn, .att-btn, .mix-play")].filter((el) => el.offsetParent !== null).map((el) => {{
+        const minTouch = card ? Math.min(...[...card.querySelectorAll(".att-answer .btn, .mix-play")].filter((el) => el.offsetParent !== null).map((el) => {{
           const r = el.getBoundingClientRect();
           return Math.round(Math.min(r.width, r.height));
         }})) : 0;
@@ -11446,7 +11445,7 @@ const pid = {pid_multi};
     // Click choice button on the single consolidated card -> posts reply on linked post and clears Needs reply to 0!
     const [resResp] = await Promise.all([
       page.waitForResponse((r) => /\\/api\\/attention\\/cnt-rv-69\\/resolve$/.test(r.url()) && r.status() === 200),
-      page.click('#msgs .att-item .att-choice-btn[data-att-choice="After"]'),
+      page.click('#msgs .att-item [data-att-choice="After"]'),
     ]);
     const resJson = await resResp.json();
     await page.waitForFunction(() => document.querySelectorAll("#msgs .att-item").length === 0, {{ timeout: 5000 }});
@@ -12101,7 +12100,7 @@ def test_ui_audio_319(tmp):
     html = (BOARD.parent.parent / "lib" / "board.html").read_text()
     check("audio card renders Review on Continuo, Open and Download in one .aud-actions row",
           'class="aud-actions"' in html and ">Review on Continuo</a>" in html
-          and '<a class="aud-btn" href="${fileHref(only.rel)}" target="_blank" rel="noopener noreferrer">Open</a>' in html
+          and '<a class="btn" href="${fileHref(only.rel)}" target="_blank" rel="noopener noreferrer">Open</a>' in html
           and '>Download</a>`' in html)
     check("Review on Continuo has no arrow and is the CI page's own button there",
           "Review on Continuo ↗" not in html and re.search(r'<a class="simq-btn" href="[^>]*>Review on Continuo</a>', html))
@@ -12139,11 +12138,11 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
       return await page.evaluate(() => {{
         const host = document.createElement("div");
         host.style.cssText = "position:absolute;top:0;left:0;width:" + (window.innerWidth - 32) + "px;padding:0 16px";
-        host.innerHTML = '<div class="att-audio lt-card"><div class="aud-actions"><a class="aud-btn is-main" href="#">Review on Continuo</a><a class="aud-btn" href="#">Open</a><a class="aud-btn" href="#">Download</a></div></div>';
+        host.innerHTML = '<div class="att-audio lt-card"><div class="aud-actions"><a class="btn main" href="#">Review on Continuo</a><a class="btn" href="#">Open</a><a class="btn" href="#">Download</a></div></div>';
         document.body.appendChild(host);
-        const bs = [...host.querySelectorAll(".aud-btn")].map((b) => b.getBoundingClientRect());
+        const bs = [...host.querySelectorAll(".aud-actions .btn")].map((b) => b.getBoundingClientRect());
         const card = host.querySelector(".lt-card").getBoundingClientRect();
-        const cs = [...host.querySelectorAll(".aud-btn")].map((b) => getComputedStyle(b));
+        const cs = [...host.querySelectorAll(".aud-actions .btn")].map((b) => getComputedStyle(b));
         return {{
           n: bs.length,
           oneRow: new Set(bs.map((r) => Math.round(r.top))).size === 1,
@@ -12300,13 +12299,13 @@ def test_ui_mobile_328(tmp):
     summaries = re.findall(r'<span class="simq-summary-title">[^\n]*?</span>', html)
     check("task summary rows never render the order number", not any("order-num" in x for x in summaries) and len(summaries) >= 2)
     check("Reply buttons are icon-only with aria-label and title",
-          '${replyAttrs} title="Reply" aria-label="Reply">${REPLY_SVG}</button>' in html
-          and 'aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button>' in html
+          'title="${says}" aria-label="${says}">${svg}</button>' in html and "iconButton('Reply', REPLY_SVG," in html
+          and html.count("REPLY_SVG") == 3  # its drawing, the one button, and the composer's "replying to" line
           and "<span>Reply</span>" not in html)
     check("attention Send / Cancel / Dismiss are icon-only",
           ">Send</button>" not in html and ">Dismiss</button>" not in html
           and not re.search(r'data-att-reply-cancel="[^"]*">Cancel</button>', html)
-          and 'aria-label="Dismiss">${CLOSE_X_SVG}' in html and 'aria-label="Send reply">${SEND_SVG}' in html)
+          and "iconButton('Dismiss', CLOSE_X_SVG," in html and 'aria-label="Send reply">${SEND_SVG}' in html)
     check("expanded task renders an inline reply form", 'class="order-reply-form"' in html and "orderReplyHtml" in html)
 
     # 2. Headless Chrome on a real server: desktop 1440 + mobile 375

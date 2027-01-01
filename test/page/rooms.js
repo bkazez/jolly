@@ -744,6 +744,38 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
           && !x.mark && !x.row.length)
         && yes.reply_post?.body === 'Yes' && yes.reply_post.parent_id === ask && after.there && !after.mark, { seen, yes, after });
     }
+    // One button everywhere: answers, votes, file actions, replies and crosses are measured together (#529)
+    for (const vp of [{ width: 390, height: 844, hasTouch: true, isMobile: true }, { width: 1280, height: 800 }]) {
+      await page.setViewport(vp);
+      await page.evaluate(async (body) => {
+        await fetch('/api/posts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ board: 'team', author: 'cy', to: 'ben', tags: 'needs-reply', body }) });
+        await refresh(false);
+      }, `@ben Is the ${vp.width} wide page right?`);
+      const found = [];
+      for (const [room, filter] of [['For you', 'needs-reply'], ['For you', 'all'], ['team', 'all'], ['blindab', 'all'], ['vidroom', 'all']]) {
+        found.push(...await page.evaluate((r, f) => {
+          state.benFilter = f;
+          openRoom(r, { type: false });
+          render(true);
+          const drawn = (e) => e.getClientRects().length > 0;
+          const rows = [...document.querySelectorAll('#msgs .att-actions, #msgs .aud-actions, #msgs .mix-votes, #msgs .msg-head, #msgs .msg-foot')].filter(drawn);
+          return rows.flatMap((row) => [...row.querySelectorAll('.btn')].filter(drawn).map((b, i, all) => {
+            const q = b.getBoundingClientRect(), c = getComputedStyle(b), mark = b.querySelector('svg')?.getBoundingClientRect(), first = all[0].getBoundingClientRect();
+            return { where: `${r}/${f} .${row.className}`, says: b.innerText.trim() || b.getAttribute('aria-label'), icon: b.classList.contains('icon'), d: b.querySelector('path')?.getAttribute('d') || '',
+              look: [Math.round(q.height), c.borderRadius, c.borderTopWidth, c.fontSize, c.fontWeight].join(' '), w: Math.round(q.width),
+              level: q.top > first.bottom - 1 || Math.abs(q.top + q.height / 2 - first.top - first.height / 2) <= 0.5,
+              centered: !mark || Math.abs(mark.top + mark.height / 2 - q.top - q.height / 2) <= 0.75,
+              inside: q.left >= -0.5 && q.right <= innerWidth + 0.5 };
+          }));
+        }, room, filter));
+      }
+      const of = (says) => found.filter((b) => b.says === says);
+      const size = vp.width === 390 ? 44 : 36;
+      const odd = found.filter((b) => b.look !== found[0].look || !b.level || !b.centered || !b.inside || (b.icon && b.w !== size) || b.w < size);
+      check(`every answer, vote, file, reply and dismiss button is one button, level in its row (${vp.width}px, #529)`,
+        found[0]?.look.startsWith(`${size} `) && !odd.length && new Set(of('Reply').map((b) => b.d)).size === 1
+        && ['Yes', 'Reply', 'Dismiss', 'Prefer A', 'Open'].every((says) => of(says).length), { n: found.length, look: found[0]?.look, odd: odd.slice(0, 6), kinds: [...new Set(found.map((b) => b.says))] });
+    }
   } finally { await browser.close(); }
   process.exit(failed);
 })();
