@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import os
 import sqlite3
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -185,7 +186,14 @@ class ToHomebaseTests(unittest.TestCase):
             self.assertEqual(mod.wait_for_pane("hb-tournee-784932", "Resume from laptop", timeout=5), "trust")
 
     def test_guarded_repos_and_agy_launch_flags(self):
+        # The list a computer keeps of its own (JOLLY_GUARDED_REPOS_FILE, ~/.config/jolly/guarded-repos) must not change what this asks.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patched = mock.patch.dict(os.environ, {"JOLLY_GUARDED_REPOS_FILE": "", "JOLLY_CONFIG_DIR": tmp.name})
+        patched.start()
+        self.addCleanup(patched.stop)
         mod = load()
+        mod.GUARDED_REPOS_FILE = Path(tmp.name) / "no-such-list"
         for path in (
             "secrets",
             "/Users/demo/Projects/secrets",
@@ -461,13 +469,13 @@ class ToHomebaseTests(unittest.TestCase):
             mod.shell_quote_remote_path("/Users/demo/Documents/Music/Recordings/2026-12-19 Demo Concert"),
             "'/Users/demo/Documents/Music/Recordings/2026-12-19 Demo Concert'",
         )
-        # Prove the quoted remote cd actually works in zsh on a real spaced directory
+        # Prove the quoted remote cd actually works in a shell (zsh where there is one) on a real spaced directory
         with tempfile.TemporaryDirectory() as tmp:
             spaced = Path(tmp).resolve() / "Documents/Music/Recordings/2026-12-19 Demo Concert"
             spaced.mkdir(parents=True)
             quoted = mod.shell_quote_remote_path("$HOME/Documents/Music/Recordings/2026-12-19 Demo Concert")
             res = sp.run(
-                ["/bin/zsh", "-c", f"cd {quoted} && pwd"],
+                [shutil.which("zsh") or "/bin/sh", "-c", f"cd {quoted} && pwd"],
                 env={**os.environ, "HOME": str(Path(tmp).resolve())},
                 capture_output=True, text=True,
             )

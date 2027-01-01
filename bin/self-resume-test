@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import tempfile
 from pathlib import Path
 
@@ -407,8 +408,13 @@ with tempfile.TemporaryDirectory(prefix="sr-mig-") as mtmp:
         mp / "fake-close-tab",
         f'python3 -c "import json,sys; open({str(close_log)!r}, \'w\').write(json.dumps(sys.argv[1:])); print(json.dumps(dict(closed=[], scheduled=[dict(session_id=sys.argv[-1])])))" "$@"\nexit 0\n',
     )
+    # No iTerm here: a stand-in that says nothing, so the test asks the same of every computer (ops has no osascript at all).
+    quiet_bin = mp / "quiet-bin"
+    quiet_bin.mkdir(exist_ok=True)
+    make_exec(quiet_bin / "osascript", "#!/bin/sh\nexit 0\n")
     iterm_mig_env = {
         **base_mig_env,
+        "PATH": f"{quiet_bin}{os.pathsep}{base_mig_env.get('PATH', os.environ.get('PATH', ''))}",
         "ITERM_SESSION_ID": "w0t0p0:ITERM-OLD-999",
         "SELF_RESUME_PMSET": str(pmset_low),
         "SELF_RESUME_CLOSE_TAB": str(fake_close),
@@ -426,7 +432,7 @@ with tempfile.TemporaryDirectory(prefix="sr-mig-") as mtmp:
     check("self-resume passes explicit --session to close-tab on handoff and skips it with --no-close",
           r_close_yes.returncode == 0 and close_args == ["--json", "--session", "ITERM-OLD-999"]
           and r_close_no.returncode == 0 and not close_log.exists(),
-          {"yes": r_close_yes.returncode, "args": close_args, "no": r_close_no.returncode, "no_exists": close_log.exists()})
+          {"yes": r_close_yes.returncode, "err": r_close_yes.stderr[-300:], "no_err": r_close_no.stderr[-200:], "args": close_args, "no": r_close_no.returncode, "no_exists": close_log.exists()})
 
 # 9. Space-in-path & special-character quoting (end-to-end + exact argv + ps fallback)
 with tempfile.TemporaryDirectory(prefix="sr-space-") as stmp:
@@ -443,7 +449,12 @@ with tempfile.TemporaryDirectory(prefix="sr-space-") as stmp:
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        live_argv = sr.read_process_argv(child.pid)
+        live_argv = None
+        for _ in range(100):  # on a busy machine the child has not run its program yet
+            live_argv = sr.read_process_argv(child.pid)
+            if live_argv and "--project" in live_argv:
+                break
+            time.sleep(0.05)
     finally:
         child.terminate()
         child.wait(timeout=5)
