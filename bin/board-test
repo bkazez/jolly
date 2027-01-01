@@ -41,6 +41,9 @@ from pathlib import Path
 BOARD = Path(__file__).resolve().parent / "board"
 sys.path.append(str(BOARD.parent.parent / "lib"))
 sys.path.append(str(BOARD.parent.parent / "test"))
+import newer_python
+if __name__ == "__main__":
+    newer_python.ensure()
 from mix_steps_fixture import CLIP, steps_json, write_project
 from queue_job import end_with_me, queue_job
 import mix_steps
