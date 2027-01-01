@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # simq: reads-only
+# simq: portable
 """Checks for simq. The scheduler runs months of random queue in a simulation; everything else runs real jobs, each case in
 a queue of its own, many at once. It signals only processes it started.
 
@@ -1306,7 +1307,7 @@ def case_placed(q):
         here = repo(q.root / "work", {"in.txt": "from here\n"})
         (here / "keep.sh").write_text("#!/bin/bash\n")
         blocker = jam(q)
-        p = q.run("--label", "suite", "--cores", "1", cwd=here, sh="cat in.txt > out.txt; echo ran on $SIMQ_NO_PLACE; "
+        p = q.run("--label", "suite", "--cores", "1", "--needs", "linux", cwd=here, sh="cat in.txt > out.txt; echo ran on $SIMQ_NO_PLACE; "
                                                                 "echo dirty > new.txt; exit 3")
         until(lambda: q.job(p).get("state") == "placed")
         job_ = q.job(p)
@@ -1427,6 +1428,26 @@ def case_not_installed(q):
         far.close()
 
 
+def case_failed_there(q):
+    """A job that never said what it needs and fails on the other computer may only have missed a tool: it runs here before it counts as failed."""
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        q.tool("quiet-tool", "echo made here > made.txt")
+        p = q.run("--cores", "1", cwd=here, sh="echo half > half.txt; quiet-tool || exit 1")
+        until(lambda: "exit 1 there" in (q.job(p).get("placement") or ""))
+        check("it waits here again, and not for that computer", q.job(p).get("state") == "waiting" and q.job(p).get("refused") == ["far-ops"], str(q.job(p)))
+        check("nothing of the failed run came back", not (here / "half.txt").exists())
+        (q.root / "go").touch()
+        code, out = q.end(p)
+        check("its result is the one from here", code == 0 and (here / "made.txt").read_text() == "made here\n", f"{code} {out[-300:]}")
+        q.end(blocker)
+    finally:
+        far.close()
+
+
 def case_rm_placed(q):
     far = Far(q, cpu_busy_pct=5)
     try:
@@ -1456,7 +1477,8 @@ def case_image(q):
         placing(q, far)
         here = repo(q.root / "work")
         blocker = jam(q)
-        p = q.run("--cores", "1", cwd=here, sh="echo in the box > out.txt; exit 4")
+        (here / "box.sh").write_text("#!/bin/bash\n# simq: portable\necho in the box > out.txt; exit 4\n")
+        p = q.run("--cores", "1", cwd=here, cmd=["bash", "box.sh"])
         code, out = q.end(p)
         check("the job ran in the image, whose id is said", code == 4 and "ran in image img:1 sha256:beef" in out, f"{code} {out[-400:]}")
         check("and its files came back", (here / "out.txt").read_text() == "in the box\n")
