@@ -126,6 +126,7 @@ from worker_launch import (
 )
 from order_title import joins_two_results
 from publish import Publisher
+from rsync_bin import rsync_bin
 
 sys.path.insert(0, str(TEMPLATE_PATH.parent.parent / "front"))
 from front import (
@@ -13105,7 +13106,7 @@ def cmd_tidy(args) -> int:
         return 0
     conn = connect(readonly=bool(args.dry_run))
     kept_at = os.environ.get("BOARD_PEER_SHARE") or f"{keeper}:Desktop/From Agents/"
-    rsync = [_rsync_bin(), "-rs", "-e", "ssh -o ConnectTimeout=5 -o BatchMode=yes"]
+    rsync = [rsync_bin(), "-rs", "-e", "ssh -o ConnectTimeout=5 -o BatchMode=yes"]
     clean_all = bool(getattr(args, "all", False))
     for item in sorted(share_root().iterdir()) if share_root().is_dir() else ():
         if item.name in SKIP_NAMES or item.name.startswith("."):
@@ -14884,14 +14885,6 @@ def peer_reachable(peer: str) -> bool:
     return True
 
 
-def _rsync_bin() -> str:
-    """The rsync on PATH, or Homebrew's where that is Apple's: openrsync refuses `-s`, so every copy would fail."""
-    found = shutil.which("rsync") or "rsync"
-    if found == "/usr/bin/rsync" and sys.platform == "darwin":
-        return shutil.which("rsync", path="/opt/homebrew/bin:/usr/local/bin") or found
-    return found
-
-
 @contextlib.contextmanager
 def _try_rsync_lock():
     """Non-blocking cross-process flock for board sync rsync transfers; yields False if another rsync is already running."""
@@ -14915,7 +14908,7 @@ def _offload_verified_audio_shares(conn: sqlite3.Connection, peer: str, peer_sha
     holds byte-identical files and background continuo.fm upload has had time to finish."""
     if is_keeper_host() or not root.is_dir():
         return []
-    rsync_check = [_rsync_bin(), "-rs", "-cn", "--itemize-changes"]
+    rsync_check = [rsync_bin(), "-rs", "-cn", "--itemize-changes"]
     if ":" in peer_share:
         rsync_check += ["-e", "ssh -o ConnectTimeout=3 -o BatchMode=yes"]
     removed: list[str] = []
@@ -15069,7 +15062,7 @@ def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = No
     with contextlib.closing(connect()) as conn:
         payload = export_jsonl(conn, since=since, req_since=since)
         peer_share = (os.environ.get("BOARD_PEER_SHARE") or f"{peer}:Desktop/From Agents").rstrip("/")
-        rsync_base = [_rsync_bin(), "-azs", "--ignore-existing"]
+        rsync_base = [rsync_bin(), "-azs", "--ignore-existing"]
         if ":" in peer_share:
             rsync_base += ["-e", "ssh -o ConnectTimeout=3 -o BatchMode=yes"]
         root = share_root()

@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+os.environ["JOLLY_NO_CONFIG"] = "1"  # this Mac's own guarded repos are not the ones tested here
+
 BIN = Path(__file__).resolve().parent / "to-homebase"
 
 
@@ -79,7 +81,9 @@ class ToHomebaseTests(unittest.TestCase):
             def to_far(args, **kw):
                 return real([a.replace("homebase:", f"{far}/", 1) if a.startswith("homebase:") else a for a in args], **kw)
 
-            with mock.patch.object(mod, "HOME", laptop), mock.patch.object(mod, "ssh", ssh), mock.patch.object(mod.subprocess, "run", to_far):
+            # Apple's rsync first on PATH, as in a shell that never read the Homebrew setup.
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}), \
+                 mock.patch.object(mod, "HOME", laptop), mock.patch.object(mod, "ssh", ssh), mock.patch.object(mod.subprocess, "run", to_far):
                 self.assertEqual(mod.places(log), ([str(fix)], None))
                 self.assertEqual(mod.carry_worktree(str(fix)), "app-fix: carried with 2 uncommitted files")
                 self.assertIn("left alone", mod.carry_worktree(str(fix)))

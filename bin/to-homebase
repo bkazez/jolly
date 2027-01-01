@@ -42,6 +42,7 @@ if str(LIB_DIR) not in sys.path:
 import jolly_config  # noqa: E402
 jolly_config.load_local_env()
 import iterm_tab_title  # noqa: E402
+from rsync_bin import rsync_bin  # noqa: E402
 OPEN_TAB = Path(os.environ.get("JOLLY_OPEN_TAB", str(HOME / "bin" / "open-tab"))).expanduser()
 GUARDED_REPOS_FILE = BIN_DIR.parent / "lib" / "guarded-repos"
 HOMEBASE_UP = BIN_DIR / "homebase-up" if (BIN_DIR / "homebase-up").is_file() else Path(shutil.which("homebase-up") or str(HOME / "bin" / "homebase-up"))
@@ -578,7 +579,7 @@ def carry_worktree(source):
     changed = [f for f in dict.fromkeys(listed.split(b"\0")) if f and (Path(source) / os.fsdecode(f)).is_file()]
     if not changed:
         return f"{rel.name}: carried"
-    sent = subprocess.run(["rsync", "-asI", "--from0", "--files-from=-", f"{source}/", f"{HOST}:{rel}/"],
+    sent = subprocess.run([rsync_bin(), "-asI", "--from0", "--files-from=-", f"{source}/", f"{HOST}:{rel}/"],
                           input=b"\0".join(changed), capture_output=True)
     if sent.returncode != 0:
         return f"{rel.name}: carried, but NOT its uncommitted changes: {sent.stderr.decode()[-200:]}"
@@ -592,7 +593,7 @@ def carry_places(transcript_path):
     if scratch and Path(scratch).is_dir():
         files = notes_in(scratch)
         ssh(f"mkdir -p {shlex.quote(scratch)}")
-        sent = subprocess.run(["rsync", "-as", "--from0", "--files-from=-", f"{scratch}/", f"{HOST}:{scratch}/"],
+        sent = subprocess.run([rsync_bin(), "-as", "--from0", "--files-from=-", f"{scratch}/", f"{HOST}:{scratch}/"],
                               input=b"\0".join(map(os.fsencode, files)), capture_output=True)
         print(f"  {len(files)} scratch files: {'carried' if sent.returncode == 0 else 'NOT all carried: ' + sent.stderr.decode().strip()[-200:]}"
               " (audio, builds and anything over 2 MB stay behind)", flush=True)
