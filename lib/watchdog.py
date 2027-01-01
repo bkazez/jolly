@@ -30,6 +30,7 @@ import mix_ci
 import mix_steps
 import net_resume
 import ben_writing
+import order_queue
 import order_waits
 import subscription_usage
 
@@ -99,7 +100,7 @@ DEFAULT_OVERLORD_BOOTSTRAP_PROMPT = (
     "1. Answer every unanswered `@ben` post immediately.\n"
     "2. Arm background `board wait --as overlord --orders --ben --workers --hosts --interval 5 --timeout 3600`.\n"
     "3. Coordinate active orders and respect homebase worker capacity.\n"
-    "4. **Queue priority & leverage**: Any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, performance speedups, CI/scheduler/tooling improvements) MUST be created or tagged with `--priority multiplier` (`--improves-others`) so it auto-enqueues at the top of the queue, strictly below `urgent` items and above individual-record/`normal`/`low` items.\n"
+    "4. **Queue priority & leverage**: Any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, performance speedups, CI/scheduler/tooling improvements) MUST be created or tagged with `--priority multiplier` (`--improves-others`) so it queues behind the multipliers already there and ahead of `normal` and `low`. Start orders in queue order, whatever kind of work they are.\n"
     "5. **Hourly worker/agent introspection**: During every hourly investigation and whenever anything looks slow, stalled, or messed up, introspect active workers and agents directly — inspect their tmux panes (`board worker tail <name>`), linked order specs (`board sql`), and running commands/processes (`simq ls`, `ps`) before reporting or deciding next steps."
 )
 
@@ -1491,18 +1492,12 @@ def _is_meta_or_ineligible_order(order: dict[str, Any]) -> bool:
     oid = int(order.get("id") or 0)
     if oid in META_ORDER_IDS:
         return True
-    status = str(order.get("status") or "").strip().lower()
-    if status != "open":
-        return True
-    if str(order.get("worker") or "").strip() or order.get("after_ids"):
+    if not order_queue.can_start(order):
         return True
     title = str(order.get("title") or "").strip()
     deliverable = str(order.get("deliverable") or "").strip()
     ben_words = str(order.get("ben_words") or "").strip()
-    note = str(order.get("note") or "").strip()
     if not title or (not deliverable and not ben_words):
-        return True
-    if note.lower().startswith(("blocked", "[blocked]", "waiting on ben", "paused")):
         return True
     combined = f"{title} {deliverable}"
     if _META_ORDER_RE.search(combined):
@@ -1828,16 +1823,7 @@ def _select_eligible_open_orders(
         if _is_meta_or_ineligible_order(o):
             continue
         eligible.append(o)
-    _prio_rank = {"urgent": 0, "multiplier": 1, "normal": 2, "low": 3}
-    eligible.sort(
-        key=lambda o: (
-            0 if int(o.get("sort_order") or 0) > 0 else 1,
-            int(o.get("sort_order") or 0),
-            _prio_rank.get(str(o.get("priority") or "normal").strip().lower(), 2),
-            str(o.get("created_at") or ""),
-            int(o["id"]),
-        )
-    )
+    eligible.sort(key=order_queue.key)
     return eligible
 
 
@@ -2347,41 +2333,11 @@ def plan_remediation_spawns(
         dispatch_codes = sorted({str(f["code"]) for f in dispatch_findings})
         eligible_orders = _select_eligible_open_orders(conn, workers=workers)
         if eligible_orders:
-            picked_order: dict[str, Any] | None = None
-            picked_target: dict[str, Any] | None = None
-            for cand_order in eligible_orders:
-                c_oid = int(cand_order["id"])
-                c_key = f"order_{c_oid}"
-                c_worker = f"wd-order-{c_oid}"
-                if _has_matching_live_worker(c_key, c_worker, order_id=c_oid, workers=workers, conn=conn):
-                    continue
-                if c_key in recent:
-                    continue
-                c_target = _infer_order_target(
-                    cand_order, continuo_dir=continuo_dir, jolly_dir=jolly_dir, projects_dir=projects_dir,
-                )
-                h_arg, _rh, _hskip = _select_remediation_host(
-                    hosts,
-                    needs_mac=bool(c_target["needs_mac"]),
-                    is_cpp=bool(c_target["is_cpp"]),
-                    repo_name=str(c_target["repo_name"] or ""),
-                    workers=workers,
-                    local_host=local_host,
-                    cpp_cap=eff_cpp_cap,
-                    extra_cpp_by_host={},
-                    prefer_auto=False,
-                )
-                if h_arg:
-                    picked_order = cand_order
-                    picked_target = c_target
-                    break
-            if picked_order is None:
-                # Fall back to the top-priority order so the guardrail loop records the exact skip reason
-                # (already_running / cooldown / daytime_laptop_blocked / cpp_worker_cap / no_eligible_host).
-                picked_order = eligible_orders[0]
-                picked_target = _infer_order_target(
-                    picked_order, continuo_dir=continuo_dir, jolly_dir=jolly_dir, projects_dir=projects_dir,
-                )
+            # Only the front of the queue: what keeps it from starting is reported, and nothing passes it.
+            picked_order = eligible_orders[0]
+            picked_target = _infer_order_target(
+                picked_order, continuo_dir=continuo_dir, jolly_dir=jolly_dir, projects_dir=projects_dir,
+            )
             oid = int(picked_order["id"])
             target = picked_target
             candidates.append({

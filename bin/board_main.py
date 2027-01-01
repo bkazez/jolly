@@ -120,6 +120,7 @@ node_caps = _lazy('node_caps')
 claude_config = _lazy('claude_config')
 final_message = _lazy('final_message')
 ben_writing = _lazy('ben_writing')
+order_queue = _lazy('order_queue')
 order_waits = _lazy('order_waits')
 subscription_usage = _lazy('subscription_usage')
 tmux_reaper = _lazy('tmux_reaper')
@@ -255,7 +256,8 @@ TABLE orders (deliverable ledger; live-reconciled against local tmux workers, sy
   worktree     TEXT       working directory / worktree path
   migrate_to   TEXT       '' | 'homebase' | 'ops' (auto-transfer on next self-resume context changeover)
   priority     TEXT       queue tier: urgent | multiplier | normal | low (multiplier = improves sound/efficiency of other items, auto-enqueued right below urgent)
-  sort_order   INTEGER    explicit queue position for queued orders (1 = next up; 0 = default order)
+  sort_order   INTEGER    place in the queue, lowest first; a new order goes behind all of its tier
+  live_fault   TEXT       what is broken in something live; lets the order start before those ahead of it
   eta_at           TEXT       optional UTC ISO-8601 expected completion time
   started_at       TEXT       UTC ISO-8601 time the order started running
   delivery_post_id INTEGER    optional posts.id of the final delivery message
@@ -2437,7 +2439,7 @@ def route_mix_feedback(
             enforce_cpp_worker_cap("w-mixfb", str(prior["worktree"] or proj["local_dir"] or ""))
             (spawn_fn or (lambda oid, rid: subprocess.run(
                 [sys.executable, str(BOARD_BIN), "worker", "spawn", f"mixfb-{slug}"[:40], "--order", str(oid), "--resume-order", str(rid)],
-                capture_output=True, text=True, timeout=120)))(int(created["id"]), int(prior["id"]))
+                check=True, capture_output=True, text=True, timeout=120)))(int(created["id"]), int(prior["id"]))
             action = "queued-order+resume"
         except Exception:
             pass
@@ -3887,6 +3889,7 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                                 tool_explicit=bool(payload.get("tool_explicit")),
                                 iterm=bool(payload.get("iterm")),
                                 allow_overcap=payload.get("allow_overcap"),
+                                turn_granted=True,  # the computer that sent this looked at the queue
                             )
                             result = {"ok": True, "host": local_host(), **info}
                         elif kind == "worker_migrate":
@@ -5043,7 +5046,6 @@ def backfill_order_sessions(conn: sqlite3.Connection, *, dry_run: bool = False) 
 
 
 ORDER_PRIORITIES = ("urgent", "multiplier", "normal", "low")
-ORDER_PRIORITY_RANK = {"urgent": 0, "multiplier": 1, "normal": 2, "low": 3}
 ORDER_PRIORITY_ALIASES = {
     "urgent": "urgent",
     "multiplier": "multiplier",
@@ -5054,7 +5056,6 @@ ORDER_PRIORITY_ALIASES = {
     "default": "normal",
     "low": "low",
 }
-QUEUED_ORDER_STATUSES = ("open", "waiting", "blocked")
 
 
 def settle_order_waits(conn: sqlite3.Connection, answered: list[int] | None = None) -> list[dict]:
@@ -5182,19 +5183,9 @@ def list_orders(conn: sqlite3.Connection, *, include_all: bool = False, reconcil
     where = "" if include_all else "WHERE status IN ('open', 'running', 'waiting', 'blocked')"
     if order_id:
         where = f"WHERE id = {int(order_id)}"
-    return [
-        row_to_dict(r)
-        for r in conn.execute(
-            f"""SELECT * FROM orders {where}
-                ORDER BY
-                  CASE WHEN status = 'running' THEN 0 WHEN status IN ('waiting', 'open', 'blocked') THEN 1 ELSE 2 END ASC,
-                  CASE WHEN sort_order > 0 THEN 0 ELSE 1 END ASC,
-                  CASE WHEN sort_order > 0 THEN sort_order ELSE 0 END ASC,
-                  CASE WHEN status = 'waiting' THEN 0 WHEN status = 'open' THEN 1 WHEN status = 'blocked' THEN 2 ELSE 3 END ASC,
-                  CASE priority WHEN 'urgent' THEN 0 WHEN 'multiplier' THEN 1 WHEN 'normal' THEN 2 WHEN 'low' THEN 3 ELSE 2 END ASC,
-                  id DESC"""
-        ).fetchall()
-    ]
+    group = {"running": 0, **dict.fromkeys(order_queue.QUEUED, 1)}
+    rows = conn.execute(f"SELECT * FROM orders {where}").fetchall()
+    return [row_to_dict(r) for r in sorted(rows, key=lambda r: (group.get(r["status"], 2), order_queue.key(r)))]
 
 
 def _next_order_updated_at(prev_ts: str, now_ts: str) -> str:
@@ -5207,53 +5198,22 @@ def _next_order_updated_at(prev_ts: str, now_ts: str) -> str:
         return now_ts
 
 
-def _auto_place_order_in_queue(conn: sqlite3.Connection, order_id: int, priority: str) -> list[int]:
-    """Place an open/waiting order into the prioritized front of the queue (`urgent` > `multiplier`).
+def queue_order_last(conn: sqlite3.Connection, order_id: int) -> None:
+    order_queue.place_last(conn, order_id, lambda prev: _next_order_updated_at(prev, now_utc()))
 
-    `normal` and `low` orders default to `sort_order = 0` so default ordering stays `id DESC`
-    within each tier while `urgent` and `multiplier` auto-enqueue strictly ahead of them
-    (with `multiplier` strictly below `urgent`). If any `low` order already has an explicit
-    `sort_order > 0`, a newly added/changed `normal` order slots ahead of it.
-    """
-    prio = _norm_order_priority(priority)
-    rank = ORDER_PRIORITY_RANK[prio]
-    queued = [
-        r for r in list_orders(conn, include_all=False, reconcile=False)
-        if str(r.get("status") or "") in ("open", "waiting")
-        or (str(r.get("status") or "") == "blocked" and int(r.get("sort_order") or 0) > 0)
-    ]
-    explicit_others = [r for r in queued if int(r["id"]) != int(order_id) and int(r.get("sort_order") or 0) > 0]
-    has_explicit_lower = any(
-        ORDER_PRIORITY_RANK.get(_norm_order_priority(r.get("priority"), strict=False), 2) > rank
-        for r in explicit_others
-    )
-    if prio in ("normal", "low") and not has_explicit_lower:
-        row = next((r for r in queued if int(r["id"]) == int(order_id)), None)
-        if row and int(row.get("sort_order") or 0) != 0:
-            next_ts = _next_order_updated_at(str(row.get("updated_at") or ""), now_utc())
-            conn.execute("UPDATE orders SET sort_order = 0, updated_at = ? WHERE id = ?", (next_ts, int(order_id)))
-        return [int(r["id"]) for r in list_orders(conn, include_all=False, reconcile=False) if str(r.get("status") or "") in QUEUED_ORDER_STATUSES]
 
-    insert_idx = len(explicit_others)
-    for idx, r in enumerate(explicit_others):
-        r_rank = ORDER_PRIORITY_RANK.get(_norm_order_priority(r.get("priority"), strict=False), 2)
-        if r_rank > rank:
-            insert_idx = idx
-            break
-    final_ids = [int(r["id"]) for r in explicit_others[:insert_idx]] + [int(order_id)] + [int(r["id"]) for r in explicit_others[insert_idx:]]
-    by_id = {int(r["id"]): r for r in queued}
-    ts = now_utc()
-    for pos, oid in enumerate(final_ids, start=1):
-        row = by_id.get(oid)
-        cur_so = int(row.get("sort_order") or 0) if row else 0
-        if cur_so != pos:
-            prev_ts = str(row.get("updated_at") or "") if row else ""
-            next_ts = _next_order_updated_at(prev_ts, ts)
-            conn.execute(
-                "UPDATE orders SET sort_order = ?, updated_at = ? WHERE id = ?",
-                (pos, next_ts, oid),
-            )
-    return final_ids
+def refuse_start(conn: sqlite3.Connection, order_id: int | None, live_fault: str | None = None) -> None:
+    """Everything that gives an order an agent asks here first. LIVE_FAULT, what is broken, is kept on the order and lets it pass the queue."""
+    if order_id is None:
+        return
+    order_waits.refuse_start(conn, order_id)
+    if live_fault is not None:
+        if not live_fault.strip():
+            raise ValueError("--live-fault needs what is broken, in words")
+        with conn:
+            conn.execute("UPDATE orders SET live_fault = ?, updated_at = ? WHERE id = ?", (live_fault.strip(), now_utc(), order_id))
+    reconcile_orders(conn)  # an order whose agent died has none
+    order_queue.refuse_jump(conn, order_id)
 
 
 def set_order_priority(conn: sqlite3.Connection, order_id: int, priority: str, *, by_ben: bool = False) -> dict:
@@ -5272,8 +5232,8 @@ def set_order_priority(conn: sqlite3.Connection, order_id: int, priority: str, *
             "UPDATE orders SET priority = ?, updated_at = ? WHERE id = ?",
             (prio, ts, int(order_id)),
         )
-        if str(row["status"] or "") in ("open", "waiting"):
-            _auto_place_order_in_queue(conn, int(order_id), prio)
+        if row["status"] in order_queue.QUEUED and prio != row["priority"]:
+            queue_order_last(conn, int(order_id))
     updated = conn.execute("SELECT * FROM orders WHERE id = ?", (int(order_id),)).fetchone()
     refresh_html_snapshot(conn)
     trigger_bg_sync()
@@ -5289,7 +5249,7 @@ def reorder_orders(
 ) -> list[int]:
     queued_rows = [
         r for r in list_orders(conn, include_all=False, reconcile=False)
-        if str(r.get("status") or "") in QUEUED_ORDER_STATUSES
+        if str(r.get("status") or "") in order_queue.QUEUED
     ]
     queued_by_id = {int(r["id"]): r for r in queued_rows}
     current_ids = [int(r["id"]) for r in queued_rows]
@@ -5360,6 +5320,7 @@ def _ci_create_order(conn: sqlite3.Connection, *, title: str, ben_words: str = "
                VALUES (?, NULL, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)""",
             (uid, title.strip(), ben_words.strip(), deliverable.strip(), verify_cmd.strip(), me, norm_board(room), note.strip(), ts, ts),
         )
+        queue_order_last(conn, int(cur.lastrowid))
     row = conn.execute("SELECT * FROM orders WHERE id = ?", (cur.lastrowid,)).fetchone()
     refresh_html_snapshot(conn)
     trigger_bg_sync()
@@ -6464,27 +6425,8 @@ def cmd_order(args) -> int:
             workers = merged_workers(conn)
             rows = enrich_orders_with_est_eta(conn, raw_rows, workers=workers)
             if not args.all:
-                _prio_rank = {"urgent": 0, "multiplier": 1, "normal": 2, "low": 3}
-                _q_status_rank = {"waiting": 0, "open": 1, "blocked": 2}
-                def _order_ls_key(o):
-                    st = str(o.get("status") or "")
-                    eff = str(o.get("effective_status") or st)
-                    if st == "running":
-                        grp = 0 if eff == "running" else 1
-                    elif st in _q_status_rank:
-                        grp = 2
-                    else:
-                        grp = 3
-                    so = int(o.get("sort_order") or 0)
-                    return (
-                        grp,
-                        0 if so > 0 else 1,
-                        so if so > 0 else 0,
-                        _q_status_rank.get(st, 3),
-                        _prio_rank.get(_norm_order_priority(o.get("priority"), strict=False), 2),
-                        -int(o.get("id") or 0),
-                    )
-                rows.sort(key=_order_ls_key)
+                # Running orders whose agent works come first; the queue keeps the order list_orders gave it.
+                rows.sort(key=lambda o: 2 if o["status"] != "running" else 0 if (o.get("effective_status") or "running") == "running" else 1)
         finally:
             conn.close()
         if args.json:
@@ -6504,7 +6446,8 @@ def cmd_order(args) -> int:
             rm = f" [#{o['room']}]" if o["room"] else ""
             pid = f" (post #{o['post_id']})" if o["post_id"] else ""
             deliv = f" -> {o['deliverable']}" if o["deliverable"] else ""
-            print(f"#{o['id']} [{disp_status}{wait_s}{w}]{pr}{ht}{mig}{rm}{pid} {o['title']}{deliv}")
+            fault = f" [live fault: {o['live_fault']}]" if o.get("live_fault") else ""
+            print(f"#{o['id']} [{disp_status}{wait_s}{w}]{pr}{fault}{ht}{mig}{rm}{pid} {o['title']}{deliv}")
         return 0
 
     conn = connect()
@@ -6588,11 +6531,11 @@ def cmd_order(args) -> int:
                 sys.exit(f"board order add: {urgent_refusal('board order add ... --priority urgent')}")
             with conn:
                 cur = conn.execute(
-                    """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd, status, host, room, note, after_ids, priority, eta_at, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (uid, post_id, args.title.strip(), ben_words, (args.deliverable or "").strip(), (args.verify or "").strip(), "waiting" if after else "open", me, room, note, ",".join(map(str, after)), priority, eta_at, ts, ts),
+                    """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd, status, host, room, note, after_ids, priority, live_fault, eta_at, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (uid, post_id, args.title.strip(), ben_words, (args.deliverable or "").strip(), (args.verify or "").strip(), "waiting" if after else "open", me, room, note, ",".join(map(str, after)), priority, args.live_fault.strip(), eta_at, ts, ts),
                 )
-                _auto_place_order_in_queue(conn, int(cur.lastrowid), priority)
+                queue_order_last(conn, int(cur.lastrowid))
                 freed = settle_order_waits(conn)  # one of them may have been delivered since the check
             announce_freed_orders(conn, freed)
             row = conn.execute("SELECT * FROM orders WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -6641,7 +6584,7 @@ def cmd_order(args) -> int:
                 sess = _worker_session(args.worker)
                 refuse_overlord_task(sess, oid)
                 if sess != row["worker"]:  # its own worker, moving to another computer, keeps it and goes on waiting
-                    order_waits.refuse_start(conn, oid)
+                    refuse_start(conn, oid, args.live_fault)
             except ValueError as exc:
                 sys.exit(f"board order assign: {exc}")
             status = "waiting" if order_waits.ids_of(row) else "running"
@@ -10815,6 +10758,8 @@ def spawn_tmux_worker(
     inspected_resume_tx: dict | None = None,
     inspected_live_worker: dict | None = None,
     allow_overcap: str | None = None,
+    live_fault: str | None = None,
+    turn_granted: bool = False,
 ) -> dict:
     short = _worker_short_name(name)
     sess = f"w-{short}"
@@ -10822,7 +10767,10 @@ def spawn_tmux_worker(
         raise ValueError(f"the overlord starts on homebase only; this computer is {os.uname().nodename.split('.')[0]} (declared {local_host()})")
     if order_id is not None:
         refuse_overlord_task(sess, order_id)
-        order_waits.refuse_start(conn, order_id)
+        if turn_granted:
+            order_waits.refuse_start(conn, order_id)
+        else:
+            refuse_start(conn, order_id, live_fault)
     raw_dir = (directory or "").strip()
     raw_tool = tool if tool is not None else subscription_usage.preferred_spawn_tool()
     clean_tool = validate_tool(raw_tool, allowed=SPAWN_TOOLS)
@@ -11200,13 +11148,14 @@ def spawn_worker(
     needs_mac: bool = False,
     requires: Any = None,
     allow_overcap: str | None = None,
+    live_fault: str | None = None,
 ) -> dict:
     """Spawn a local or remote `w-*` worker (supporting `--host auto` ops-first routing, AC-laptop overflow, and thread-aware auto-resume)."""
     short = _worker_short_name(name)
     sess = f"w-{short}"
     if order_id is not None:
         refuse_overlord_task(sess, order_id)
-        order_waits.refuse_start(conn, order_id)
+        refuse_start(conn, order_id, live_fault)
     raw_dir = (directory or "").strip()
     if fresh_reason is not None:
         if not str(fresh_reason).strip():
@@ -11400,7 +11349,7 @@ def run_worker(
         raise ValueError(f"--order-title: {problem}")
     if order_id is not None or order_title.strip():
         refuse_overlord_task(sess, order_id)
-        order_waits.refuse_start(conn, order_id)
+        refuse_start(conn, order_id)
     raw_dir = (directory or "").strip()
     if not raw_dir:
         raise ValueError("directory is required")
@@ -11451,24 +11400,36 @@ def run_worker(
     superseded_orders: list[int] = []
 
     if eff_order_id is None and order_title.strip():
-        ts = now_utc()
-        if action == "reuse":
-            existing = conn.execute(
-                "SELECT id FROM orders WHERE worker = ? AND status = 'running' ORDER BY id DESC LIMIT 1",
-                (sess,),
-            ).fetchone()
-            if existing:
-                eff_order_id = int(existing["id"])
-            else:
-                uid = f"{me}-{uuid.uuid4().hex[:12]}"
-                with conn:
-                    cur = conn.execute(
-                        """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd, status, worker, worktree, host, room, started_at, created_at, updated_at)
-                           VALUES (?, NULL, ?, '', ?, '', 'running', ?, ?, ?, ?, ?, ?, ?)""",
-                        (uid, order_title.strip(), deliverable.strip(), sess, str(work_dir), me, norm_rm, ts, ts, ts),
-                    )
-                eff_order_id = int(cur.lastrowid)
+        ts, title = now_utc(), order_title.strip()
+        own = conn.execute("SELECT id FROM orders WHERE worker = ? AND status = 'running' ORDER BY id DESC LIMIT 1", (sess,)).fetchone()
+        if action == "reuse" and own:
+            eff_order_id = int(own["id"])
         else:
+            # A scheduled run that had to wait left its order in the queue: the next one takes that order, though its title has a later date.
+            job = lambda t: re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", t)
+            queued = next((r for r in conn.execute("SELECT id, title FROM orders WHERE worktree = ? AND status = 'open' AND worker = '' ORDER BY id", (str(work_dir),))
+                           if job(r["title"]) == job(title)), None)
+            with conn:
+                if queued:
+                    eff_order_id = int(queued["id"])
+                    conn.execute("UPDATE orders SET title = ?, deliverable = ?, updated_at = ? WHERE id = ?", (title, deliverable.strip(), ts, eff_order_id))
+                else:
+                    eff_order_id = int(conn.execute(
+                        """INSERT INTO orders (uid, title, deliverable, status, worktree, host, room, created_at, updated_at)
+                           VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?)""",
+                        (f"{me}-{uuid.uuid4().hex[:12]}", title, deliverable.strip(), str(work_dir), me, norm_rm, ts, ts),
+                    ).lastrowid)
+                    queue_order_last(conn, eff_order_id)
+            try:
+                refuse_start(conn, eff_order_id)
+            except ValueError as exc:
+                refresh_html_snapshot(conn)
+                trigger_bg_sync()
+                return {
+                    "ok": True, "dry_run": False, "action": "queued", "reason": str(exc), "name": short, "session": sess,
+                    "cwd": str(work_dir), "tool": clean_tool, "order_id": eff_order_id, "superseded_orders": [], "host": me,
+                    "decision": {**decision, "action": "queued", "summary": str(exc)},
+                }
             if action == "rollover":
                 with conn, work_record.because(conn, f"replaced by a new agent: {decision['reason']}"):
                     prev_rows = conn.execute(
@@ -11487,14 +11448,6 @@ def run_worker(
                         attention.close_for_order(conn, pr)
                 for gone in superseded_orders:
                     tell_cancelled_wait(conn, gone)
-            uid = f"{me}-{uuid.uuid4().hex[:12]}"
-            with conn:
-                cur = conn.execute(
-                    """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd, status, host, room, created_at, updated_at)
-                       VALUES (?, NULL, ?, '', ?, '', 'open', ?, ?, ?, ?)""",
-                    (uid, order_title.strip(), deliverable.strip(), me, norm_rm, ts, ts),
-                )
-            eff_order_id = int(cur.lastrowid)
 
     if action == "rollover":
         with contextlib.suppress(KeyError):
@@ -11788,6 +11741,7 @@ def cmd_worker(args) -> int:
                     needs_mac=bool(getattr(args, "mac", False)),
                     requires=getattr(args, "require", None),
                     allow_overcap=getattr(args, "allow_overcap", None),
+                    live_fault=args.live_fault,
                 )
             except (KeyError, ValueError, RuntimeError) as exc:
                 sys.exit(f"board worker spawn: {exc}")
@@ -14808,7 +14762,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                         o_started = str(o.get("started_at") or "").strip()
                         o_wtool = str(o.get("worker_tool") or "").strip().lower()
                         o_wsid = str(o.get("worker_session_id") or "").strip()
-                        existing_o = conn.execute("SELECT id, updated_at, started_at, delivery_post_id, worker, worker_tool, worker_session_id FROM orders WHERE uid = ?", (o_uid,)).fetchone()
+                        existing_o = conn.execute("SELECT id, updated_at, started_at, delivery_post_id, worker, worker_tool, worker_session_id, live_fault FROM orders WHERE uid = ?", (o_uid,)).fetchone()
                         ours = str(existing_o["updated_at"] or "") if existing_o else ""
                         # A board of before 2027 does not send the list: keep ours. One that was just updated sends every
                         # list empty, under the time of our own row: between equal times only a list that names something counts.
@@ -14823,7 +14777,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                                 eff_wsid = o_wsid or str((existing_o["worker_session_id"] if same_worker else "") or "")
                                 conn.execute(
                                     """UPDATE orders SET post_id=?, title=?, ben_words=?, deliverable=?, verify_cmd=?,
-                                       status=?, worker=?, worker_tool=?, worker_session_id=?, worktree=?, host=?, room=?, note=?, migrate_to=?, priority=?, sort_order=?, eta_at=?, started_at=?, delivery_post_id=?, updated_at=?, delivered_at=?
+                                       status=?, worker=?, worker_tool=?, worker_session_id=?, worktree=?, host=?, room=?, note=?, migrate_to=?, priority=?, sort_order=?, live_fault=?, eta_at=?, started_at=?, delivery_post_id=?, updated_at=?, delivered_at=?
                                        WHERE uid=?""",
                                     (
                                         resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
@@ -14831,7 +14785,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                                         str(o.get("status") or "open"), str(o.get("worker") or ""),
                                         eff_wtool, eff_wsid,
                                         str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
-                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, o_eta, eff_started, eff_dpid, inc_upd, str(o.get("delivered_at") or ""), o_uid,
+                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, str(o.get("live_fault", existing_o["live_fault"]) or ""), o_eta, eff_started, eff_dpid, inc_upd, str(o.get("delivered_at") or ""), o_uid,
                                     ),
                                 )
                                 if o.get("worker") and _is_local_host(o_host):
@@ -14850,30 +14804,30 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             if use_id is not None:
                                 conn.execute(
                                     """INSERT INTO orders (id, uid, post_id, title, ben_words, deliverable, verify_cmd,
-                                       status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at)
-                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                       status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, live_fault, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                                     (
                                         use_id, o_uid, resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
                                         str(o.get("deliverable") or ""), str(o.get("verify_cmd") or ""),
                                         str(o.get("status") or "open"), str(o.get("worker") or ""),
                                         o_wtool, o_wsid,
                                         str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
-                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, o_eta, eff_started, resolved_dpid, str(o.get("created_at") or inc_upd), inc_upd,
+                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, str(o.get("live_fault") or ""), o_eta, eff_started, resolved_dpid, str(o.get("created_at") or inc_upd), inc_upd,
                                         str(o.get("delivered_at") or ""),
                                     ),
                                 )
                             else:
                                 conn.execute(
                                     """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd,
-                                       status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at)
-                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                       status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, live_fault, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                                     (
                                         o_uid, resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
                                         str(o.get("deliverable") or ""), str(o.get("verify_cmd") or ""),
                                         str(o.get("status") or "open"), str(o.get("worker") or ""),
                                         o_wtool, o_wsid,
                                         str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
-                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, o_eta, eff_started, resolved_dpid, str(o.get("created_at") or inc_upd), inc_upd,
+                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, str(o.get("live_fault") or ""), o_eta, eff_started, resolved_dpid, str(o.get("created_at") or inc_upd), inc_upd,
                                         str(o.get("delivered_at") or ""),
                                     ),
                                 )
@@ -18003,6 +17957,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_add.add_argument("--note", default="", help="short inline scheduling or waiting reason (e.g. 'Scheduled: surplus budget only')")
     o_add.add_argument("--priority", default=None, help=f"queue priority tier: urgent (only when --words holds {NAME}'s own ranking of it) | multiplier (improves-others/enabler) | normal | low")
     o_add.add_argument("--improves-others", "--enabler", dest="improves_others", action="store_true", help="shorthand for --priority multiplier (items that improve sound or efficiency of other items; enqueues right below urgent)")
+    o_add.add_argument("--live-fault", default="", metavar="WHAT", help="what is broken in something live: this order may start before those ahead of it, and the reason stays on it")
     o_add.add_argument("--eta", default="", help="expected completion time (e.g. '+20m', '14:30 PST')")
     o_add.add_argument("--allow-ci-work", default="", help="explicit non-empty reason permitting an Order on a Mix CI project when non-CI work is genuinely needed")
     o_add.add_argument("--after", default="", metavar="IDS", help="orders it waits for (371,372); it starts by itself when all are delivered. ben: waits for his answer to your open question, or ben:POST to name it")
@@ -18014,6 +17969,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_asgn.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
     o_asgn.add_argument("worker")
     o_asgn.add_argument("--worktree", default="")
+    o_asgn.add_argument("--live-fault", default=None, metavar="WHAT", help="what is broken in something live: this order may start before those ahead of it, and the reason stays on it")
     o_asgn.add_argument("--json", action="store_true")
     o_wt = osub.add_parser("wait", help="mark an order waiting on a dependency, queue, or resource")
     o_wt.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
@@ -18083,6 +18039,7 @@ def build_parser() -> argparse.ArgumentParser:
     w_sp.add_argument("--resume", default="", help="directly resume a specific agy conversation or claude session ID when context headroom fits")
     w_sp.add_argument("--fresh", default=None, metavar="REASON", help="explicitly override thread auto-resume and spawn cold (requires a non-empty reason)")
     w_sp.add_argument("--allow-overcap", default=None, metavar="REASON", help="override the homebase C++ worker cap (BOARD_MAX_CPP_WORKERS, default 3 per repo) with a non-empty reason")
+    w_sp.add_argument("--live-fault", default=None, metavar="WHAT", help="what is broken in something live: this order may start before those ahead of it, and the reason stays on it")
     w_sp.add_argument("--no-resume", action="store_true", help="refused on threads with a resumable prior order unless --fresh \"REASON\" is provided")
     w_sp.add_argument("--turns", type=int, default=worker_rollover.DEFAULT_EXPECTED_TURNS, help="expected follow-up turns for cache break-even when resuming (default 6)")
     w_sp.add_argument("--max-idle-sec", type=int, default=worker_rollover.DEFAULT_MAX_IDLE_SEC, help="max idle age before falling back to fresh spawn (default 14400 = 4h)")
