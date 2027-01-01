@@ -104,13 +104,17 @@ def simulate(rng, budget, count, measured=False):
         going = [j for j in going if started[j["id"]] + took[j["id"]] > now + 1e-6]
         for j in going:
             j["ran"] = now - started[j["id"]]
-        start, why = sched.plan(waiting, going, budget, now, free=rng.uniform(-2, budget[0]) if measured else math.inf)
+        free = rng.uniform(-2, budget[0]) if measured else math.inf
+        start, why = sched.plan(waiting, going, budget, now, free=free)
+        for a, b in itertools.product(waiting, start):
+            if going and "cores idle" in why.get(a["id"], "") and (a["at"], a["id"]) < (b["at"], b["id"]) and b["req_cores"] > free:
+                return f"#{b['id']} took more than the idle cores, past #{a['id']} that waits for them"
         for j in start:
             started[j["id"]] = now
             waiting.remove(j)
             if not measured and now > promised.get(j["id"], math.inf) + 1e-3:
                 return f"#{j['id']} started after the time it was promised"
-        if late := [j["id"] for j in waiting if "idle" in why.get(j["id"], "") and now - j["enqueued"] >= sched.PATIENCE_SEC]:
+        if late := [j["id"] for j in waiting if "cores idle" in why.get(j["id"], "") and now - j["enqueued"] >= sched.PATIENCE_SEC]:
             return f"{late} still wait for idle CPU"
         going += start
         if set(why) != set(ids(waiting)):
@@ -218,6 +222,14 @@ def case_busy_cpu(_):
           ids(start)[:1] == [6011] and "cores 11 of 8" in why[6012], str((ids(start), why)))
     fresh = [{**line[0], "enqueued": now - 60}, *line[2:]]
     check("and before its ten minutes the others pass it", ids(run(fresh, 2.8, (job(6007, 0, 2, 8),))[0]) == [6013, 6015, 6025])
+    booked = (job(7000, 0, 5, 8),)
+    older, urgent = job(7159, 2, 3, 4, enqueued=now - 900), job(7188, 1, 2, 4, enqueued=now - 120)
+    start, why = run([older, urgent], 0.4, booked)
+    check("1 January: a job that has waited its ten minutes does not pass a newer one ahead of it that waits for idle CPU",
+          not start and "0.4 cores idle" in why[7188] and "#7188" in why[7159], str((ids(start), why)))
+    check("one that the idle cores hold still passes both", ids(run([older, urgent, job(7200, 3, 1, enqueued=now)], 1.2, booked)[0]) == [7200])
+    check("and the one ahead starts first once its own ten minutes are over",
+          ids(run([older, {**urgent, "enqueued": now - sched.PATIENCE_SEC}], 0.4, booked)[0]) == [7188])
     check("memory and a stop hold it back however long it waited", not run(line[:1], 2.8, (job(1, 0, 1, 40),))[0]
           and not sched.plan(line[:1], [job(9)], big, now, stop="1 process left", free=2.8)[0])
     check("with nothing running a job starts on any machine", ids(run(two, -5.0, ())[0]) == [1])
@@ -1127,8 +1139,10 @@ def case_needs(q):
     for n, want in (("fixture-test", []), ("echo-test", []), ("run-test", ["macos", "simulator", "xcode"])):
         got_ = place.needs(["bash", n], here, program_path=str(here / n))["names"]
         check(f"{n}: needs come from what it runs, not from its text", got_ == want, str(got_))
-    mine = place.needs([sys.executable, str(ROOT / "bin/simq-test")], ROOT, program_path=str(ROOT / "bin/simq-test"))
+    mine = place.needs(["python3", "bin/simq-test"], ROOT, program_path=str(ROOT / "bin/simq-test"))
     check("the simq suite, whose text names xcrun, needs nothing from a Mac", mine["names"] == [], str(mine))
+    fixed = place.needs(["python3", "/Users/runner/work/bin/simq-test"], ROOT, program_path=str(ROOT / "bin/simq-test"))
+    check("a command line with a Mac path stays on a Mac: it is sent as it is", fixed["names"] == ["macos"], str(fixed))
     guarded = repo(q.root / "billing")
     check("a guarded repo never leaves", place.needs(["true"], guarded)["stay"], str(place.needs(["true"], guarded)))
 
