@@ -15647,7 +15647,6 @@ def _find_ci_sentinel_audio_for_publisher(slug: str, mix_key: str, track: str = 
 ACTIVE_METRICS_MIN_GAP_SEC = 60
 ACTIVE_METRICS_KEEP_SEC = 7 * 86400
 ACTIVE_METRICS_WINDOW_SEC = 24 * 3600
-ACTIVE_METRICS_FIELDS = (*job_counts.LANES, "total")
 
 
 def record_active_metrics(conn: sqlite3.Connection, counts: dict[str, int], *, now: float | None = None) -> bool:
@@ -15656,10 +15655,10 @@ def record_active_metrics(conn: sqlite3.Connection, counts: dict[str, int], *, n
     last = conn.execute("SELECT MAX(ts) FROM active_metrics").fetchone()[0]
     if last is not None and 0 <= ts - int(last) < ACTIVE_METRICS_MIN_GAP_SEC:
         return False
-    vals = [max(0, int(counts.get(k) or 0)) for k in ACTIVE_METRICS_FIELDS]
+    vals = [max(0, int(counts.get(k) or 0)) for k in job_counts.COUNTS]
     with conn:
         conn.execute(
-            f"INSERT OR REPLACE INTO active_metrics(ts, {', '.join(ACTIVE_METRICS_FIELDS)}) VALUES (?{', ?' * len(vals)})",
+            f"INSERT OR REPLACE INTO active_metrics(ts, {', '.join(job_counts.COUNTS)}) VALUES (?{', ?' * len(vals)})",
             (ts, *vals),
         )
         conn.execute("DELETE FROM active_metrics WHERE ts < ?", (ts - ACTIVE_METRICS_KEEP_SEC,))
@@ -15718,7 +15717,7 @@ def active_metrics_series(conn: sqlite3.Connection, *, now: float | None = None)
     start = end - ACTIVE_METRICS_WINDOW_SEC
     try:
         raw = [list(r) for r in conn.execute(
-            f"SELECT ts, {', '.join(ACTIVE_METRICS_FIELDS)} FROM active_metrics WHERE ts >= ? ORDER BY ts", (int(start),))]
+            f"SELECT ts, {', '.join(job_counts.COUNTS)} FROM active_metrics WHERE ts >= ? ORDER BY ts", (int(start),))]
     except sqlite3.Error:
         raw = []
     out: list[list[int | None]] = []
