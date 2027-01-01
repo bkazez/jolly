@@ -296,7 +296,7 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
   box-shadow: 0 12px 40px rgba(0, 0, 0, .3);
 }
 .settings h2 { margin: 20px 0 6px; color: var(--fg); font-weight: 600; }
-.settings h2:first-child { margin-top: 0; }
+.settings > h2:first-child { margin-top: 0; }
 .settings label { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 40px; }
 .settings label > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings .box {
@@ -320,7 +320,8 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
 .settings input::placeholder { color: var(--dim); }
 .settings .room-line { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 40px; }
 .settings .room-line > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.settings .room-line .btn { flex: none; }
+/* A list of rooms: each row's word ends on the edge the boxes above end on. */
+.settings .room-line .btn { margin-right: -13px; }
 .settings .room-ask { display: grid; gap: 10px; margin: 6px 0; padding: 12px; border: 1px solid var(--line); border-radius: 9px; }
 .settings .room-ask b { color: var(--fg); overflow-wrap: anywhere; }
 .settings .room-ask select { width: 100%; min-width: 0; height: 40px; font: inherit; }
@@ -3080,7 +3081,7 @@ button.act-row:hover { background: var(--hover); }
   }
   .settings::backdrop { background: rgba(0, 0, 0, .5); }
   .settings label, .settings .room-line { min-height: 44px; }
-  .settings #room-settings .btn, .settings .room-ask select { min-height: 44px; }
+  .settings .room-ask select { min-height: 44px; }
   .settings .box { height: 34px; }
   .room-form { margin: 4px 4px 0; }
   /* Lines, tables and media run to the edges of the screen; only text keeps a margin. */
@@ -4539,7 +4540,7 @@ function renderSettings() {
 }
 function renderRoomSettings(asking = '') {
   const names = getRooms(activePosts()).slice(1).map((r) => r.name).sort((a, b) => a.localeCompare(b));
-  const line = (name, button, label) => `<div class="room-line"><span>#${esc(name)}</span><button type="button" class="btn" data-${button}="${esc(name)}" aria-label="${label} #${esc(name)}">${label}</button></div>`;
+  const line = (name, button, label) => `<div class="room-line"><span>#${esc(name)}</span><button type="button" class="btn quiet" data-${button}="${esc(name)}" aria-label="${label} #${esc(name)}">${label}</button></div>`;
   const ask = (name) => {
     const n = activePosts().filter((p) => p.channel === name).length;
     return `<div class="room-ask" role="group" aria-label="Remove #${esc(name)}"><b>Remove #${esc(name)}?</b>
