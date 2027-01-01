@@ -71,6 +71,7 @@ import simq_machine as machine
 import simq_sched as sched
 import simq_sims
 import simq_store as store
+from simq_view import as_json, everything, ls_json, usage_text
 
 HOME = Path.home()
 PROFILE = HOME / "Projects/agent-ops/lib/session_profile.py"
@@ -521,47 +522,11 @@ def hold(args):
 
 # ---- looking and asking
 
-def everything():
-    """(running, waiting in order, what the leader last said). With no leader the machine is read here."""
-    jobs = [j for j in store.read_jobs() if store.alive(j)]
-    for j in jobs:
-        simq_lead.time_held(j)
-    running = [j for j in jobs if j["state"] == "running"]
-    line = store.read_json(store.LINE)
-    if not line or not 0 <= machine.clock() - line["beat"] <= 10:
-        before = machine.cpu_ticks()
-        m = machine.read()
-        rules = machine.policy(m)
-        time.sleep(0.2)
-        line = {"why": {}, "machine": m, "cpu_busy_pct": machine.busy_pct(before, machine.cpu_ticks()),
-                **{k: rules[k] for k in ("mode", "reason", "stop", "budget")}}
-    return running, sched.in_line([j for j in jobs if j["state"] == "waiting"]), line
-
-
-def usage_text(running, line):
-    cores, ram = sched.used(running)
-    busy = "" if line["cpu_busy_pct"] is None else f"; CPU {line['cpu_busy_pct']:.0f}% busy"
-    why = " and ".join(t for t in (line["reason"], line["stop"]) if t)
-    return f"cores {round(cores, 1):g}/{line['budget'][0]:g}, ram {ram:.1f}/{line['budget'][1]:.1f} GB{busy}" + (f"; {why}" if why else "")
-
-
-def as_json(running, waiting, line):
-    cores, ram = sched.used(running)
-    busy, waits = line["cpu_busy_pct"], [time.time() - j["enqueued"] for j in waiting]
-    cap = min(85.0, 100.0 * line["budget"][0] / machine.full_budget(line["machine"])[0])
-    return {**line["machine"], "mode": line["mode"], "reason": line["reason"], "paused": line["mode"] == "low_battery",
-            "cpu_busy_pct": busy, "cpu_cap_pct": round(cap, 1), "utilization_pct": round(busy or 0), "at_cap": (busy or 0) >= cap,
-            "status": usage_text(running, line), "simq_waiting": len(waiting), "oldest_wait_sec": round(max(waits, default=0.0), 1),
-            "budget": {"cores_used": cores, "cores_allocatable": line["budget"][0], "ram_gb_used": round(ram, 2),
-                       "ram_gb_allocatable": round(line["budget"][1], 2), "text": usage_text(running, line)}}
-
-
 def ls(args):
-    running, waiting, line = everything()
     if "--json" in args:
-        placed = [{**j, "queue_pos": i, "sort_order": i, "why": line["why"].get(str(j["id"]), "")} for i, j in enumerate(waiting, 1)]
-        print(json.dumps({"jobs": running + placed, **as_json(running, waiting, line)}))
+        print(json.dumps(ls_json()))
         return
+    running, waiting, line = everything()
     print(usage_text(running, line))
     for j in running:
         print(f"{describe(j)}  [running {span(time.time() - j['started'])}, {j['req_cores']:.2g} cores, {j['req_ram_gb']:g} GB]  in {j.get('cwd')}")

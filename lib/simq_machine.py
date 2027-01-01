@@ -1,4 +1,5 @@
 """What simq knows about this machine: its size, its battery, its memory, its processes."""
+import contextlib
 import ctypes
 import functools
 import json
@@ -44,12 +45,24 @@ def meminfo():
     return {k: number(rf"{k}:\s+(\d+)", text, 0) / 1024 ** 2 for k in ("MemTotal", "MemAvailable")}
 
 
+def sysctl_number(name):
+    """A number the Mac's kernel keeps, asked of the kernel itself: `sysctl` as a new process each time is a start of its own, and the leader asks every second."""
+    try:
+        size, value = ctypes.c_size_t(8), ctypes.c_uint64(0)
+        if ctypes.CDLL("/usr/lib/libSystem.B.dylib").sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, ctypes.c_size_t(0)) == 0:
+            return value.value
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
 def memory_pressure():
     if LINUX:
         m = meminfo()
         free = m["MemAvailable"] / (m["MemTotal"] or 1)
         return 4 if free < 0.05 else 3 if free < 0.10 else 2 if free < 0.20 else 1
-    return number(r"(\d+)", output("sysctl", "-n", "kern.memorystatus_vm_pressure_level"), 1)
+    level = sysctl_number("kern.memorystatus_vm_pressure_level")
+    return level if level else number(r"(\d+)", output("sysctl", "-n", "kern.memorystatus_vm_pressure_level"), 1)
 
 
 def forced():
@@ -57,10 +70,12 @@ def forced():
     return json.loads(os.environ.get("SIMQ_TEST_MACHINE") or "{}")
 
 
+@functools.cache
 def ram_gb():
     if LINUX:
         return meminfo()["MemTotal"]
-    return number(r"(\d+)", output("sysctl", "-n", "hw.memsize"), 16 * 1024 ** 3) / 1024 ** 3
+    size = sysctl_number("hw.memsize") or number(r"(\d+)", output("sysctl", "-n", "hw.memsize"), 16 * 1024 ** 3)
+    return size / 1024 ** 3
 
 
 def laptop_power():
@@ -159,8 +174,30 @@ def busy_pct(before, after):
     return round(100.0 * (after[0] - before[0]) / (after[1] - before[1]), 1)
 
 
+def proc_table():
+    """processes() read from /proc, in this process: the leader looks every second while a job runs, and a `ps` each time is a process start."""
+    table = {}
+    boot = next(int(l.split()[1]) for l in Path("/proc/stat").read_text().splitlines() if l.startswith("btime"))
+    tick, page = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            f = Path(f"/proc/{name}/stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue   # it ended while we looked
+        if f[0] == "Z":
+            continue
+        table[int(name)] = {"ppid": int(f[1]), "pgid": int(f[2]), "rss_gb": int(f[21]) * page / 1024 ** 3,
+                            "start": time.ctime(boot + int(f[19]) / tick)}
+    return table or None
+
+
 def processes():
     """{pid: {ppid, pgid, rss_gb, start}} of everything alive, or None when ps says nothing: no news is not death."""
+    if LINUX:
+        with contextlib.suppress(OSError, ValueError, StopIteration):
+            return proc_table()
     table = {}
     for line in output("ps", "-axo", "pid=,ppid=,pgid=,stat=,rss=,lstart=", timeout=20).splitlines():
         f = line.split(None, 5)
@@ -183,6 +220,13 @@ def gone(pid, start):
 
 def started(pid):
     """When PID started, as ps words it, or '' if it is gone."""
+    if LINUX:
+        try:
+            boot = next(int(l.split()[1]) for l in Path("/proc/stat").read_text().splitlines() if l.startswith("btime"))
+            ticks = int(Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[19])
+            return time.ctime(boot + ticks / os.sysconf("SC_CLK_TCK"))
+        except (OSError, ValueError, IndexError, StopIteration):
+            return ""
     return output("ps", "-o", "lstart=", "-p", str(pid)).strip()
 
 

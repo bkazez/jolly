@@ -5987,6 +5987,9 @@ def _git_commit_exists(repo_dir: Path | None, sha: str) -> bool:
         return False
 
 
+_ANCESTORS: set[tuple[str, str, str]] = set()
+
+
 def _is_sha_ahead(
     repo_dir: Path | None,
     older_sha: str,
@@ -6008,6 +6011,8 @@ def _is_sha_ahead(
     key = (old_s[:12], new_s[:12])
     if cache is not None and key in cache:
         return cache[key]
+    if (str(repo_dir), *key) in _ANCESTORS:  # history does not change: a yes stays a yes, and the page asks at every refresh
+        return True
     ok = False
     try:
         r = subprocess.run(
@@ -6017,6 +6022,8 @@ def _is_sha_ahead(
         ok = r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         ok = False
+    if ok:
+        _ANCESTORS.add((str(repo_dir), *key))
     if cache is not None:
         cache[key] = ok
     return ok

@@ -109,6 +109,7 @@ job_counts = _lazy('job_counts')
 mix_ci = _lazy('mix_ci')
 simq_machine = _lazy('simq_machine')
 simq_store = _lazy('simq_store')
+simq_view = _lazy('simq_view')
 mix_showcase = _lazy('mix_showcase')
 mix_steps = _lazy('mix_steps')
 net_resume = _lazy('net_resume')
@@ -1644,6 +1645,13 @@ def detect_current_session(payload: dict | None = None, *, env: dict | None = No
         if val:
             return "claude", val
     return "", ""
+
+
+def refuse_overlord_voice(author: str, host: str) -> None:
+    """#553: a stood-down overlord on another computer answered an agent as overlord, with a wrong instruction."""
+    if watchdog.is_overlord_name(author) and not watchdog.may_start_overlord(host):
+        sys.exit(f"board: only the overlord on homebase speaks as overlord; this computer is {os.uname().nodename.split('.')[0]} (#553). "
+                 "Post under your own name, or forward the message to homebase's overlord.")
 
 
 def detect_meta(author_arg: str | None) -> tuple[str, str, str, str]:
@@ -5537,6 +5545,8 @@ def cmd_watchdog(args) -> int:
         def _nudge_overlord(unanswered: list[dict]) -> dict:
             ids = ", ".join(f"#{p['id']} ({p['age_min']:.0f}m)" for p in unanswered[:8])
             msg = f"[WATCHDOG] Unanswered @ben post(s) waiting: {ids}. Answer immediately."
+            if not watchdog.may_start_overlord(local_host()):
+                return {"ok": False, "skipped": "only homebase has an overlord to prompt"}
             try:
                 send_to_tmux_worker("overlord", msg)
                 return {"ok": True}
@@ -5550,6 +5560,8 @@ def cmd_watchdog(args) -> int:
             )
             msg = (f"[WATCHDOG] The forecast is out of date on Order {bits}. An ETA is a forecast, not a deadline: set a new one "
                    "with `board order eta`, or --clear it when nobody is working on the order. Do not post to @ben about it.")
+            if not watchdog.may_start_overlord(local_host()):
+                return {"ok": False, "skipped": "only homebase has an overlord to prompt"}
             try:
                 send_to_tmux_worker("overlord", msg)
                 return {"ok": True}
@@ -6913,7 +6925,30 @@ def tail_tmux_worker(name: str, lines: int = 40) -> str:
     res = _tmux("capture-pane", "-e", "-p", "-J", "-S", f"-{max(1, int(lines))}", "-t", sess)
     if res.returncode != 0:
         raise KeyError(f"worker {sess} not running")
-    return TERMINAL_STYLE_RE.sub("", PROMPT_SUGGESTION_RE.sub(r"\1", res.stdout))
+    return _clean_pane(res.stdout)
+
+
+def _clean_pane(text: str) -> str:
+    return TERMINAL_STYLE_RE.sub("", PROMPT_SUGGESTION_RE.sub(r"\1", text))
+
+
+def _tmux_panes(sessions: list[str], lines: int) -> dict[str, str]:
+    """The screens of all these sessions from ONE tmux call (a capture-pane per worker is a new process each, at every refresh of the page).
+    Empty when anything is off, and the caller then asks one by one."""
+    if not sessions:
+        return {}
+    end = f"@@pane-end-{secrets.token_hex(8)}@@"  # new each time: a screen may show this very code
+    args: list[str] = []
+    for sess in sessions:
+        args += ["capture-pane", "-e", "-p", "-J", "-S", f"-{max(1, int(lines))}", "-t", sess, ";", "display-message", "-p", end, ";"]
+    try:
+        res = _tmux(*args[:-1])
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    parts = res.stdout.split(end + "\n")
+    if res.returncode != 0 or len(parts) != len(sessions) + 1:
+        return {}
+    return {sess: _clean_pane(text) for sess, text in zip(sessions, parts)}
 
 
 def repaint_if_host_notice(sess: str, pane: str) -> bool:
@@ -6965,8 +7000,31 @@ WORKER_HANDOFF_DONE_RE = re.compile(
 BARE_SHELL_NAMES = frozenset({"sh", "zsh", "bash", "fish"})
 
 
+def _proc_children_and_args() -> dict[int, tuple[str, bool]]:
+    """The same table from /proc, without starting a `ps`."""
+    args_by_pid: dict[int, str] = {}
+    has_child: set[int] = set()
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            ppid = int(Path(f"/proc/{name}/stat").read_text().rsplit(")", 1)[1].split()[1])
+            cmdline = Path(f"/proc/{name}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except (OSError, IndexError, ValueError):
+            continue
+        if not cmdline:
+            continue  # a kernel thread: ps shows it in brackets, and nothing here looks for it
+        args_by_pid[int(name)] = cmdline
+        if ppid > 1:
+            has_child.add(ppid)
+    return {pid: (args_s, pid in has_child) for pid, args_s in args_by_pid.items()}
+
+
 def _ps_children_and_args() -> dict[int, tuple[str, bool]]:
     """Return {pid: (args_str, has_child)} in one fast ps scan."""
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(OSError, ValueError):
+            return _proc_children_and_args()
     try:
         res = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=SLOW_MAC_SECONDS)
     except (OSError, subprocess.SubprocessError):
@@ -7270,6 +7328,7 @@ def list_tmux_workers(
         if nc:
             cwd_counts[nc] = cwd_counts.get(nc, 0) + 1
     workers = []
+    panes = _tmux_panes([p[0] for p in raw_rows], max(35, int(tail_lines or 0)))
     for parts in raw_rows:
         sess, cwd, created, activity, attached = parts[0], parts[1], int(parts[2] or 0), int(parts[3] or 0), parts[4] != "0"
         pane_dead = parts[5] if len(parts) > 5 else "0"
@@ -7282,7 +7341,7 @@ def list_tmux_workers(
         tail_text = ""
         pane_lines: list[str] = []
         with contextlib.suppress(KeyError, OSError, subprocess.SubprocessError):
-            pane = tail_tmux_worker(short, lines=max(35, int(tail_lines or 0)))
+            pane = panes[sess] if sess in panes else tail_tmux_worker(short, lines=max(35, int(tail_lines or 0)))
             repaint_if_host_notice(sess, pane)
             pane_lines = pane.splitlines()
             nonempty = [
@@ -8438,10 +8497,15 @@ def collect_simq_snapshot() -> dict:
     if not simq_bin:
         return _disk_fallback()
     try:
-        res = subprocess.run([simq_bin, "ls", "--json"], capture_output=True, text=True, timeout=8.0)
-        if res.returncode != 0 or not res.stdout.strip():
-            return _disk_fallback()
-        parsed = json.loads(res.stdout)
+        try:
+            if os.environ.get("BOARD_SIMQ_BIN"):
+                raise OSError("a simq program was named: ask that one")
+            parsed = simq_view.ls_json()  # answered here: a new process for it costs a whole Python start, at every refresh of the page
+        except Exception:
+            res = subprocess.run([simq_bin, "ls", "--json"], capture_output=True, text=True, timeout=8.0)
+            if res.returncode != 0 or not res.stdout.strip():
+                return _disk_fallback()
+            parsed = json.loads(res.stdout)
         raw_jobs = parsed.get("jobs", []) if isinstance(parsed, dict) else parsed
         jobs_norm = _normalize_simq_jobs(raw_jobs) if isinstance(raw_jobs, list) else []
         waiting = sum(1 for j in jobs_norm if j.get("state") == "waiting")
@@ -10638,6 +10702,8 @@ def spawn_tmux_worker(
 ) -> dict:
     short = _worker_short_name(name)
     sess = f"w-{short}"
+    if watchdog.is_overlord_name(short) and not watchdog.may_start_overlord(local_host()):
+        raise ValueError(f"the overlord starts on homebase only; this computer is {os.uname().nodename.split('.')[0]} (declared {local_host()})")
     if order_id is not None:
         refuse_overlord_task(sess, order_id)
         order_waits.refuse_start(conn, order_id)
@@ -12118,6 +12184,7 @@ def cmd_post(args) -> int:
     conn = connect()
     refuse_removed_room(conn, args.board, args.reply)
     author, project, host, session_id = detect_meta(args.author)
+    refuse_overlord_voice(author, host)
     refuse_claimed_approval(author, title, body, *map(file_names, attach_paths))
     refuse_sycophancy(author, title, body)
     args.tags = ask_ben_once(conn, args, args.to, title, body, author, args.tags)
@@ -12859,6 +12926,7 @@ def refuse_bare_blind_note(is_blind: bool, author: str, to_val: str | None, note
 def cmd_share(args) -> int:
     conn = connect()
     author, project, host, session_id = detect_meta(args.author)
+    refuse_overlord_voice(author, host)
     to_val = args.to if args.to is not None else USER
     is_blind = bool(getattr(args, "blind", False))
     is_ab = is_blind or bool(getattr(args, "ab", False))
@@ -13547,6 +13615,7 @@ def cmd_forward(args) -> int:
         sys.exit("board forward: pass at least one post ID or --chat")
     conn = connect()
     author, project, host, session_id = detect_meta(args.author)
+    refuse_overlord_voice(author, host)
     rows = []
     for pid in args.ids:
         r = conn.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()

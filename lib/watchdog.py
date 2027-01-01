@@ -727,6 +727,16 @@ def _default_board_state_dir() -> Path:
     return Path.home() / ".local" / "state" / "board"
 
 
+def may_start_overlord(declared_host: str) -> bool:
+    """Only homebase ever starts an overlord (#423, #553). The name a process declares (BOARD_HOST) can be set by anything
+    that reaches it; the computer's own name cannot, so both must say homebase. Tests say so with BOARD_TEST_HOMEBASE=1."""
+    if not declared_host.lower().startswith("homebase"):
+        return False
+    if os.environ.get("BOARD_TEST_HOMEBASE") == "1":
+        return True
+    return os.uname().nodename.split(".")[0].lower().startswith("homebase")
+
+
 def overlord_handoff_path(state_dir: Path | None = None) -> Path:
     override = (os.environ.get("BOARD_OVERLORD_HANDOFF") or "").strip()
     if override and state_dir is None:
@@ -1085,7 +1095,7 @@ def check_overlord_health(
 
     # Each computer sees another's overlord only through a synced copy that is minutes old, so an overlord
     # that is restarting on homebase looks missing everywhere else. Only homebase may act on that (#423).
-    if act and not local_host.lower().startswith("homebase"):
+    if act and not may_start_overlord(local_host):
         if findings:
             actions.append({"action": "overlord_left_to_homebase", "host": local_host})
     elif act:
