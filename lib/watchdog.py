@@ -1079,7 +1079,12 @@ def check_overlord_health(
             "details": {"orders": overdue_etas[:10]},
         })
 
-    if act:
+    # Each computer sees another's overlord only through a synced copy that is minutes old, so an overlord
+    # that is restarting on homebase looks missing everywhere else. Only homebase may act on that (#423).
+    if act and not local_host.lower().startswith("homebase"):
+        if findings:
+            actions.append({"action": "overlord_left_to_homebase", "host": local_host})
+    elif act:
         last_relaunch_ts = float(wd_state.get("last_relaunch_ts") or 0.0)
         since_relaunch = now_ts - last_relaunch_ts
         should_relaunch = False

@@ -8031,6 +8031,30 @@ def test_watchdog(_wd_tmp_s):
             json.dumps(_ol_ok),
         )
 
+        # 1b) The same missing overlord, seen from any other computer -> reported, never started (#423)
+        _other_calls: list[str] = []
+        _ol_others = [
+            _wd29.check_overlord_health(
+                _oc,
+                now_dt=_now_wd,
+                local_host=_h,
+                workers=[],
+                act=True,
+                handoff_path=_ol_handoff,
+                state_path=_wd_tmp / f"overlord-wd-state-{_h}.json",
+                relaunch_fn=lambda p, r, u: (_other_calls.append(r), {"ok": True})[1],
+                nudge_fn=lambda u: (_other_calls.append("nudge"), {"ok": True})[1],
+            )
+            for _h in ("ops", "ops-burst-1", "Beethovens-MacBook-Pro")
+        ]
+        check(
+            "a missing overlord is started on homebase only: every other computer reports it and starts none",
+            _other_calls == []
+            and all([a["action"] for a in r["actions"]] == ["overlord_left_to_homebase"] for r in _ol_others)
+            and all(any(f["code"] == "overlord_missing" for f in r["findings"]) for r in _ol_others),
+            json.dumps({"calls": _other_calls, "actions": [r["actions"] for r in _ol_others]}),
+        )
+
         # 2) Missing overlord -> relaunches immediately from latest handoff, then enforces cooldown on immediate repeat
         _ol_miss = _wd29.check_overlord_health(
             _oc,
