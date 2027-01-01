@@ -39,7 +39,7 @@ const measure = () => {
 // The order's queue line stands in what a tap opens
 async function openOrder(page) {
   await page.waitForFunction(() => {
-    const row = [...document.querySelectorAll('#active-tasks [data-order]')].find((r) => r.textContent.includes('Health demo order'));
+    const row = [...document.querySelectorAll('#active-tasks [data-order]')].find((r) => r.textContent.includes('Show the health demo'));
     if (!row) return false;
     if (!simqUi.expandedOrders.has(row.dataset.order)) { simqUi.expandedOrders.add(row.dataset.order); renderWorkers(); }
     return !!document.querySelector('#active-tasks .order-detail-simq');
@@ -89,7 +89,7 @@ async function openOrder(page) {
     assert(sums.tab > 0 && sums.tab === sums.rows, `the tab and the rows agree: ${JSON.stringify(sums)}`);
 
     // A tap opens the job it names, and a question opens in its room
-    const real = await page.evaluate(() => ({ order: DATA.orders.find((o) => o.title === 'Health demo order').id, question: activePosts()[0].id, room: activePosts()[0].channel }));
+    const real = await page.evaluate(() => ({ order: DATA.orders.find((o) => o.title === 'Show the health demo').id, question: activePosts()[0].id, room: activePosts()[0].channel }));
     const tap = async (number) => {
       await page.evaluate((n) => { DATA.health = [n]; renderHealth(); document.querySelector('#health a').click(); }, { label: 'p95', text: '30 h', over: true, says: 'a', ...number });
     };

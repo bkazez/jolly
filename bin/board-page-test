@@ -216,7 +216,7 @@ PY
 page simq
 # A running Order with a live worker in its own directory; two simq jobs belong to it (one by directory, one by "#id" in the label)
 mkdir -p "$work/healthwt"
-health_oid=$("$root/bin/board" order add "Health demo order" --deliverable "Health check" --room team --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+health_oid=$("$root/bin/board" order add "Show the health demo" --deliverable "Health check" --room team --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 BOARD_WORKER_CMD="sh -c 'echo READY; sleep 600'" "$root/bin/board" worker spawn healthy --dir "$work/healthwt" --order "$health_oid" >/dev/null
 health_pids=$(python3 - "$work/healthwt" "$health_oid" <<'PY' | python3 "$root/test/queue_job.py" "$work/simq"
 import json, sys, time

@@ -12770,8 +12770,8 @@ def test_health_580(tmp):
     check("when none of them waits, the oldest is named", numbers([Job(5, "x", ago(30)), Job(6, "y", ago(31))])["p95"]["order"] == 6)
 
     env = board_env(tmp)
-    first = json.loads(run(env, "order", "add", "First", "--deliverable", "x", "--json").stdout)["id"]
-    run(env, "order", "add", "Second", "--deliverable", "x", "--after", str(first))
+    first = json.loads(run(env, "order", "add", "Ship the first part", "--deliverable", "x", "--json").stdout)["id"]
+    run(env, "order", "add", "Ship the second part", "--deliverable", "x", "--after", str(first))
     told = {n["key"]: n for n in json.loads(run(env, "health", "--json").stdout)}
     check("board health reads the orders", (told["growth"]["text"], told["growth"]["order"]) == ("+2", first), told)
     check("board health says it in a line for each number", "PAST LIMIT Growth +2" in (out := run(env, "health").stdout) and len(out.splitlines()) == 4, out)
