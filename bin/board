@@ -8062,9 +8062,11 @@ def simq_action(action: str, data: dict) -> dict:
         if rc != 0:
             raise RuntimeError(err or out or f"simq rm exited {rc}")
         if not target and not os.environ.get("BOARD_SIMQ_JSON", "").strip():
-            # Give a SIGTERM'd local running job a short grace window to exit so the returned queue is fresh.
-            until = time.monotonic() + 2.0
-            while any(j.get("id") == jid for j in list_simq_jobs()) and time.monotonic() < until:
+            # A running job ends a round or two of the queue's leader after this, later on a busy computer. Its lock
+            # says at once when it has; `simq ls` is slow enough there to use up the wait in one look.
+            base = Path(os.environ.get("SIMQ_DIR") or str(Path.home() / ".cache/simq")).expanduser()
+            until = time.monotonic() + 8.0
+            while (base / "jobs" / f"{jid}.json").exists() and simq_store.locked_elsewhere(base / "locks" / str(jid)) and time.monotonic() < until:
                 time.sleep(0.05)
             # If the cancelled job was driving an ops cloud run, refresh ops cache promptly.
             if _ops_status_cache_path().is_file():
