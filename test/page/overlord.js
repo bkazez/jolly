@@ -45,11 +45,8 @@ const check = (what, ok, detail) => {
       check(`${size}: the overlord stands above the heading, and "Agents with no task" is there only when there are any`,
         heads.first && /Agents with no task/i.test(heads.withOthers) && heads.alone.heads === 0 && heads.alone.rows === 1, heads);
       check(`${size}: it is not counted as an agent at work`, await page.evaluate(() => {
-        const o = DATA.workers.find((w) => w.name === 'overlord'), full = activeCount();
-        DATA.workers = DATA.workers.filter((w) => w !== o);
-        const without = activeCount();
-        DATA.workers.push(o);
-        return full === without;
+        const rows = [...document.querySelectorAll('#active-tasks .act-sec-count, #active-workers .act-sec-count')].reduce((n, e) => n + Number(e.textContent), 0);
+        return rows > 0 && Number(document.getElementById('active-count').textContent) === rows;
       }));
       await page.evaluate(() => document.querySelector('#active-workers .worker-btn[data-worker="overlord"]').click());
       const live = await page.waitForFunction(() => /OVERLORD SCREEN/.test(document.getElementById('worker-tail').innerText) && !document.getElementById('worker-view').hidden, { timeout: 8000 }).then(() => true, () => false);

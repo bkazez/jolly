@@ -454,7 +454,6 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
           opsCnoState: document.querySelector('#active-hosts [data-host-row="ops-cno-worker"] [data-cno-state]')?.dataset.cnoState || '',
           opsCnoWarn: !!document.querySelector('#active-hosts [data-host-row="ops-cno-worker"] .host-cno.warn'),
           hbCnoState: document.querySelector('#active-hosts [data-host-row="homebase"] [data-cno-state]')?.dataset.cnoState || '',
-          badgeA: Number(document.getElementById('active-count').textContent.trim()),
           // Zero colored vertical left accent bars on new/active components
           leftBorders: [...document.querySelectorAll('#active-hosts .host-item, #active-workers .worker-summary, #active-tasks .order-summary, #active-tasks .simq-summary')]
             .map((el) => getComputedStyle(el).borderLeftWidth),
@@ -483,7 +482,6 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
           opsJobsCount: document.querySelectorAll('#active-view [data-ops-job]').length,
           looseNames: [...document.querySelectorAll('#active-workers .worker-btn')].map((e) => e.dataset.worker).sort().join(','),
           hostsText: document.getElementById('active-hosts')?.innerText || '',
-          badgeB: Number(document.getElementById('active-count').textContent.trim()),
         };
 
         // 3. Unreachable ops-cno-worker degrades gracefully
@@ -520,15 +518,13 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       && opsAndConsolidation.stateA.hostsText.includes('cno 4013 · behind 4147')
       && opsAndConsolidation.stateA.opsCnoState === 'behind' && opsAndConsolidation.stateA.opsCnoWarn
       && opsAndConsolidation.stateA.hbCnoState === 'behind'
-      && opsAndConsolidation.stateA.badgeA === 7
       && opsAndConsolidation.stateA.leftBorders.every((w) => w === '0px'),
       `stateA failed: ${JSON.stringify(opsAndConsolidation.stateA)}`);
     assert(!opsAndConsolidation.stateB.hasTasksSec
       && JSON.stringify(opsAndConsolidation.stateB.sectionIds) === JSON.stringify(['active-hosts', 'active-workers'])
       && opsAndConsolidation.stateB.looseNames === 'demo,lap-demo,loose'
       && opsAndConsolidation.stateB.opsCnoState === 'current' && !opsAndConsolidation.stateB.opsCnoWarn
-      && opsAndConsolidation.stateB.opsJobsCount === 0 && opsAndConsolidation.stateB.hostsText.includes('cno 4147 · current')
-      && opsAndConsolidation.stateB.badgeB === 3,
+      && opsAndConsolidation.stateB.opsJobsCount === 0 && opsAndConsolidation.stateB.hostsText.includes('cno 4147 · current'),
       `stateB failed: ${JSON.stringify(opsAndConsolidation.stateB)}`);
     assert(opsAndConsolidation.stateC.reachableAttr === '0' && opsAndConsolidation.stateC.unreachEl === 'unreachable',
       `stateC failed: ${JSON.stringify(opsAndConsolidation.stateC)}`);

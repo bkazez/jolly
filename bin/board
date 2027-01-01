@@ -104,6 +104,7 @@ import continuo_review
 import deadlines
 import disk_hygiene
 import iterm_tab_title
+import job_counts
 import mix_ci
 import simq_machine
 import simq_store
@@ -5522,7 +5523,7 @@ def cmd_watchdog(args) -> int:
         aw["held_sessions"] = list_held_sessions() + [
             {**h, "host": hs["host"]} for hs in load_remote_host_states(conn) for h in hs.get("held_sessions") or []
         ]
-        maybe_record_active_metrics(conn, list_orders(conn, reconcile=False), aw)
+        maybe_record_active_metrics(conn, aw["counts"])
         me = local_host()
         for _h in aw.get("hosts") or []:
             _hl = _h.get("host_load")
@@ -9195,18 +9196,17 @@ def merged_active_work(
         collect_ops_worker_status(include_live=include_live),
         remote_states,
     )
+    merged = {"local_host": me, "subagents": subs, "simq": simq_merged, "ops_worker": ops_worker}
     return {
-        "subagents": subs,
-        "simq": simq_merged,
+        **merged,
+        "counts": {"ts": int(time.time()), **job_counts.job_counts(workers_for_eta, orders_for_eta, merged)},
         "host_load": local_hl,
         "load_cap": local_hl["load_cap"],
         "load_1m": local_hl["load_1m"],
         "cpus": local_hl["cpus"],
         "hosts_load": hosts_load,
-        "local_host": me,
         "hosts": hosts_summary,
         "workers": workers_for_eta,
-        "ops_worker": ops_worker,
         "next_eta": next_eta,
     }
 
@@ -15577,25 +15577,7 @@ def _find_ci_sentinel_audio_for_publisher(slug: str, mix_key: str, track: str = 
 ACTIVE_METRICS_MIN_GAP_SEC = 60
 ACTIVE_METRICS_KEEP_SEC = 7 * 86400
 ACTIVE_METRICS_WINDOW_SEC = 24 * 3600
-ACTIVE_METRICS_FIELDS = ("running", "queued", "blocked", "simq_running", "simq_waiting", "ops_running", "ops_queued")
-
-
-def active_metrics_counts(orders: list[dict], active_work: dict | None) -> dict[str, int]:
-    """Counts for one sample: order states, merged simq jobs, and ops cloud jobs."""
-    aw = active_work if isinstance(active_work, dict) else {}
-    simq = [j for j in (aw.get("simq") or []) if isinstance(j, dict)]
-    jobs = (((aw.get("ops_worker") or {}).get("jobs") or {}).get("active")) or []
-    jobs = [j for j in jobs if isinstance(j, dict)]
-    st = [str(o.get("effective_status") or o.get("status") or "") for o in orders if isinstance(o, dict)]
-    return {
-        "running": st.count("running"),
-        "queued": st.count("open"),
-        "blocked": st.count("blocked"),
-        "simq_running": sum(1 for j in simq if j.get("state") == "running"),
-        "simq_waiting": sum(1 for j in simq if j.get("state") == "waiting"),
-        "ops_running": sum(1 for j in jobs if j.get("state") == "running"),
-        "ops_queued": sum(1 for j in jobs if j.get("state") == "queued"),
-    }
+ACTIVE_METRICS_FIELDS = (*job_counts.LANES, "total")
 
 
 def record_active_metrics(conn: sqlite3.Connection, counts: dict[str, int], *, now: float | None = None) -> bool:
@@ -15614,7 +15596,7 @@ def record_active_metrics(conn: sqlite3.Connection, counts: dict[str, int], *, n
     return True
 
 
-def maybe_record_active_metrics(conn: sqlite3.Connection, orders: list[dict], active_work: dict | None) -> bool:
+def maybe_record_active_metrics(conn: sqlite3.Connection, counts: dict[str, int]) -> bool:
     """Throttled sampler usable from a read-only connection: opens its own writer only when a sample is due."""
     if os.environ.get("BOARD_NO_ACTIVE_METRICS") == "1":
         return False
@@ -15623,13 +15605,13 @@ def maybe_record_active_metrics(conn: sqlite3.Connection, orders: list[dict], ac
         if last is not None and 0 <= time.time() - int(last) < ACTIVE_METRICS_MIN_GAP_SEC:
             return False
         with contextlib.closing(connect()) as wc:
-            return record_active_metrics(wc, active_metrics_counts(orders, active_work))
+            return record_active_metrics(wc, counts)
     except (sqlite3.Error, OSError):
         return False
 
 
-def _backfill_active_metrics(conn: sqlite3.Connection, start: float, end: float, step: int = 900) -> list[list[int]]:
-    """Reconstruct running/queued history from order timestamps (blocked and simq are not recoverable: 0)."""
+def _backfill_active_metrics(conn: sqlite3.Connection, start: float, end: float, step: int = 900) -> list[list[int | None]]:
+    """Reconstruct running/queued history from order timestamps (what waited, and so the total, is not recoverable: None)."""
     spans: list[tuple[float, float, float]] = []
     for r in conn.execute(
         "SELECT created_at, started_at, delivered_at, status FROM orders WHERE status IN ('open','running','waiting','blocked','delivered')"
@@ -15640,7 +15622,7 @@ def _backfill_active_metrics(conn: sqlite3.Connection, start: float, end: float,
         if not created or (done and done < start):
             continue
         spans.append((created, started, done))
-    rows: list[list[int]] = []
+    rows: list[list[int | None]] = []
     t = int(start // step * step) + step
     while t <= end:
         run = que = 0
@@ -15651,13 +15633,13 @@ def _backfill_active_metrics(conn: sqlite3.Connection, start: float, end: float,
                 run += 1
             else:
                 que += 1
-        rows.append([t, run, que, 0, 0, 0, 0, 0])
+        rows.append([t, run, None, que, 0, None])
         t += step
     return rows
 
 
-def active_metrics_series(conn: sqlite3.Connection, *, now: float | None = None) -> list[list[int]]:
-    """Last 24h as [ts, running, queued, blocked, simq_running, simq_waiting, ops_running, ops_queued] rows.
+def active_metrics_series(conn: sqlite3.Connection, *, now: float | None = None) -> list[list[int | None]]:
+    """Last 24h as [ts, running, waiting, queued, blocked, total] rows; None where a sample from before #537 lacks a count.
 
     Older data is bucketed (10m beyond 6h, 2m from 1h to 6h, native in the last hour: ~320 points). Wherever sampling
     has not yet covered the 24h window, the earlier part is reconstructed from orders (running/queued only) and joined
@@ -15665,12 +15647,12 @@ def active_metrics_series(conn: sqlite3.Connection, *, now: float | None = None)
     end = time.time() if now is None else float(now)
     start = end - ACTIVE_METRICS_WINDOW_SEC
     try:
-        raw = [list(map(int, r)) for r in conn.execute(
+        raw = [list(r) for r in conn.execute(
             f"SELECT ts, {', '.join(ACTIVE_METRICS_FIELDS)} FROM active_metrics WHERE ts >= ? ORDER BY ts", (int(start),))]
     except sqlite3.Error:
         raw = []
-    out: list[list[int]] = []
-    buckets: dict[tuple[int, int], list[int]] = {}
+    out: list[list[int | None]] = []
+    buckets: dict[tuple[int, int], list[int | None]] = {}
     for row in raw:
         age = end - row[0]
         size = 600 if age > 6 * 3600 else (120 if age > 3600 else 0)
@@ -15679,7 +15661,7 @@ def active_metrics_series(conn: sqlite3.Connection, *, now: float | None = None)
             continue
         key = (size, int(row[0] // size))
         cur = buckets.get(key)
-        buckets[key] = list(row) if cur is None else [row[0]] + [max(a, b) for a, b in zip(cur[1:], row[1:])]
+        buckets[key] = list(row) if cur is None else [row[0]] + [max((v for v in pair if v is not None), default=None) for pair in zip(cur[1:], row[1:])]
     out = sorted(out + list(buckets.values()), key=lambda r: r[0])
     first = out[0][0] if out else end
     if first > start + 900:
@@ -15723,7 +15705,7 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
     active_work = merged_active_work(conn, local_workers=local_w, workers=workers, include_live=include_os_scan)
     orders_enriched = enrich_orders_with_est_eta(conn, list_orders(conn, reconcile=False), workers=workers)
     if include_os_scan:
-        maybe_record_active_metrics(conn, orders_enriched, active_work)
+        maybe_record_active_metrics(conn, active_work["counts"])
     return {
         "user": USER, "display_name": NAME,
         "generated_at": now_utc(),
