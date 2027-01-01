@@ -9,8 +9,8 @@
   runs/ID.json      {pgid, start}: the process group the job's command runs in, written by its simq
   requests/*.json   what people ask of a job: {id, set: {...}} or {id, rm: true}. The leader applies and deletes them
   ended/ID.json     {started, ended, pgid, code}: kept until the simulators of its time are down
-  learned.json      the most memory each kind of command has used
-  learned_cores.json  the cores each kind of command has used in the busiest minutes of a run"""
+  learned.json      the most memory each of the last runs of a kind of command used, GB
+  learned_cores.json  the cores each of them used, its mean over the run"""
 import contextlib
 import fcntl
 import json

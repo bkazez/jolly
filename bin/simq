@@ -8,8 +8,8 @@
       --due SPEC          a deadline ("22:00 CET", "+90m", ISO-8601) the place in line allows for
       --heavy             CPU work (a build, tests, a mix): runs under `nice`, is allowed on battery
       --cores N --ram GB  what CMD gets for its whole run (heavy 4 and 4, else 1 and 1.5; memory is learned). Its thread
-                          counts follow N. It books fewer cores in the queue when its kind is known to use fewer, or
-                          once it has run three minutes and used fewer
+                          counts follow N. In the queue it books the cores its kind is known to use (never seen: N,
+                          or 2 where N is the default), and after three minutes those it uses itself
       --max-ram GB        stop CMD above this
       --class NAME        heavy, mix, build or light: the default cores and memory
       --calm              a recording: runs alone, once half the CPU is idle over a minute; exit 76 if it
@@ -33,7 +33,8 @@
   ssh homebase '~/bin/simq run --heavy -- bash -c "cd ~/Projects/app && bin/test"'
 
 A job's place in line is the time it was queued less its head start, and never changes by waiting, so every job's turn
-comes. The first job without room gets a reservation; later ones run meanwhile only where they cannot delay it. No job
+comes. The first job without room gets a reservation; later ones run meanwhile only where they cannot delay it. Nothing
+starts beside other work while the CPU is busy, whatever is booked; a job held back by that for ten minutes is next. No job
 is ever paused or restarted for another. Wrap a whole sequence (build, install, launch) in one `simq run`: each step
 alone would wait behind other people's work. Simulators booted while a job ran are shut down when it ends.
 
@@ -78,7 +79,9 @@ HEAVY, RENDER, LIGHT = (4.0, 4.0), (2.0, 1.5), (1.0, 1.5)   # cores, GB
 CLASSES = {"heavy": HEAVY, "mix": HEAVY, "build": HEAVY, "light": LIGHT}
 SIGNATURES = {"cno:mix": HEAVY, "cno:render": RENDER, "cno:check": LIGHT, "bin/build": HEAVY, "cmake": HEAVY, "pytest": HEAVY}
 WRAPPERS = re.compile(r"bash|sh|zsh|env|nice|python[\d.]*|time|sleep", re.I)   # say nothing of what they run
-KNOWN_RUNS = 3   # fewer say too little about the cores a kind uses
+KNOWN_RUNS = 3          # fewer say too little about the cores a kind uses
+UNKNOWN_CORES = 2.0     # what a job books that nobody has seen run and nobody gave a number of cores
+MEMORY_MARGIN = 1.15    # over the most any recent run of the kind used
 THREAD_ENV = ("CNO_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
               "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS", "CMAKE_BUILD_PARALLEL_LEVEL", "NINJA_JOBS", "CARGO_BUILD_JOBS")
 # Holds the command back until its process group is on disk: a simq killed in between would leave a command nobody knows.
@@ -147,25 +150,28 @@ def signature(argv):
     return None
 
 
-def usual(path, sig, least=1):
-    """What nine in ten runs of the kind SIG stayed within, by the record at PATH, or None after fewer than LEAST runs."""
-    runs = sorted(store.read_json(path, {}).get(sig, []))
-    return runs[math.ceil(0.9 * len(runs)) - 1] if len(runs) >= least else None
+def repository():
+    """The name of the repository this runs in, the same in all its worktrees, or ''."""
+    git = machine.output("git", "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    return Path(git.removesuffix("/.git")).name.removesuffix(".git")
 
 
 def reservation(argv, opts):
     """What the job gets for its whole run: asked for, or the default and the memory its kind has needed before. It books
-    only the cores its kind has used, and keeps the thread counts of what it gets: a smaller booking slows no build."""
-    sig = signature(argv)
-    cores, ram = CLASSES.get(opts["class"]) or SIGNATURES.get(sig) or (HEAVY if opts["kind"] == "heavy" else LIGHT)
-    ram = max(ram, usual(store.LEARNED, sig) or 0.0)
+    only the cores its kind uses, and keeps the thread counts of what it gets: a smaller booking slows no build. Two
+    repositories' scripts of one name are two kinds; memory learned before they were told apart still counts for both."""
+    kind = signature(argv)
+    sig = f"{repo}:{kind}" if kind and (repo := repository()) else kind
+    cores, ram = CLASSES.get(opts["class"]) or SIGNATURES.get(kind) or (HEAVY if opts["kind"] == "heavy" else LIGHT)
+    peaks, runs = store.read_json(store.LEARNED, {}), store.read_json(store.LEARNED_CORES, {}).get(sig, [])
+    ram = max(ram, MEMORY_MARGIN * max(peaks.get(sig) or peaks.get(kind) or [0.0]))
     asked = opts["cores"] or cores, opts["ram"] or ram
     most = machine.full_budget(machine.read())
     held = tuple(min(a, m) for a, m in zip(asked, most))
     if (opts["cores"] or opts["ram"]) and held != asked:
         say(f"asked for {asked[0]:g} cores and {asked[1]:.1f} GB; this machine gives {held[0]:g} and {held[1]:.1f}")
-    known = usual(store.LEARNED_CORES, sig, KNOWN_RUNS)
-    booked = held[0] if known is None else min(held[0], max(known, simq_lead.LEAST_CORES))
+    known = round(max(simq_lead.LEAST_CORES, sum(runs) / len(runs)), 2) if len(runs) >= KNOWN_RUNS else None
+    booked = min(held[0], known or opts["cores"] or UNKNOWN_CORES)
     return {"sig": sig, "cores": held[0], "known_cores": known, "req_cores": booked, "req_ram_gb": round(held[1], 2)}
 
 
@@ -477,8 +483,9 @@ def hold(args):
         sys.exit(0 if os.read(told, 1) else REMOVED)
     os.close(told)
     os.setsid()
+    room = reservation([], opts)
     job = {"pid": pid, "holder": os.getpid(), "held": True, "priority": opts["priority"], "kind": opts["kind"], "session": "", "cwd": None,
-           "label": opts["label"] or f"pid {pid}", **reservation(["hold"], opts)}
+           "label": opts["label"] or f"pid {pid}", **room, "req_cores": room["cores"]}   # what runs in it is not measured
     lock = publish(job)
     if not wait_for_room(job, still_wanted=lambda: not machine.gone(pid, start)):
         os._exit(0)

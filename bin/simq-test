@@ -71,8 +71,9 @@ def ids(jobs):
     return [j["id"] for j in jobs]
 
 
-def simulate(rng, budget, count):
-    """Runs COUNT random jobs through the scheduler; what went wrong, or ''."""
+def simulate(rng, budget, count, measured=False):
+    """Runs COUNT random jobs through the scheduler; what went wrong, or ''. MEASURED: the CPU is as busy as it likes, and
+    nobody is promised a time."""
     arrivals, now = [], 0.0
     for i in range(1, count + 1):
         now += rng.expovariate(1 / 400)
@@ -99,11 +100,11 @@ def simulate(rng, budget, count):
         going = [j for j in going if started[j["id"]] + took[j["id"]] > now + 1e-6]
         for j in going:
             j["ran"] = now - started[j["id"]]
-        start, why = sched.plan(waiting, going, budget, now)
+        start, why = sched.plan(waiting, going, budget, now, free=rng.uniform(-2, budget[0]) if measured else math.inf)
         for j in start:
             started[j["id"]] = now
             waiting.remove(j)
-            if now > promised.get(j["id"], math.inf) + 1e-3:
+            if not measured and now > promised.get(j["id"], math.inf) + 1e-3:
                 return f"#{j['id']} started after the time it was promised"
         going += start
         if set(why) != set(ids(waiting)):
@@ -119,7 +120,7 @@ def simulate(rng, budget, count):
         if line and "checkout" not in why[line[0]["id"]]:
             first = line[0]
             when, _ = sched.opening(first, going, budget, now)
-            if when > promised.get(first["id"], math.inf) + 1e-3:
+            if not measured and when > promised.get(first["id"], math.inf) + 1e-3:
                 return f"#{first['id']} was promised {promised[first['id']]:.0f}, now {when:.0f}"
             promised[first["id"]] = min(when, promised.get(first["id"], math.inf))
         elif line:
@@ -131,6 +132,8 @@ def case_simulation(_):
     for name, budget in (("homebase", (6.0, 44.8)), ("a 2-core, 8 GB machine", (2.0, 5.6)), ("a big machine", (30.0, 90.0))):
         wrong = next((f"seed {s}: {w}" for s in range(120) if (w := simulate(random.Random(s), budget, 60))), "")
         check(f"random queues on {name}: never over budget, no promise broken, every job starts", not wrong, wrong)
+        wrong = next((f"seed {s}: {w}" for s in range(60) if (w := simulate(random.Random(s), budget, 60, True))), "")
+        check(f"and on {name} with a busy CPU: never over budget, every job starts", not wrong, wrong)
 
 
 def case_scheduler(_):
@@ -189,6 +192,21 @@ def case_scheduler(_):
             break
     else:
         check("any move puts jobs exactly where asked", True)
+
+
+def case_busy_cpu(_):
+    big, now = (8.0, 44.8), 1e6
+    run = lambda waiting, free, running=(job(9),): sched.plan(waiting, list(running), big, now, free=free)
+    two = [job(1, 1, 2, enqueued=now - 30), job(2, 2, 1, enqueued=now - 10)]
+    check("jobs start until the idle cores are given out", ids(run([job(i, i, 1) for i in range(1, 6)], 3.0)[0]) == [1, 2, 3])
+    start, why = run(two, 1.5)
+    check("one that books more than is idle waits, a smaller one passes it", ids(start) == [2] and "1.5 cores idle" in why[1], str(why))
+    two[0]["enqueued"] = now - sched.PATIENCE_SEC
+    start, why = run(two, 1.5)
+    check("after ten minutes nothing passes it", not start and "kept for #1" in why[2], str(why))
+    check("with nothing running a job starts on any machine", ids(run(two, -5.0, ())[0]) == [1])
+    check("memory a job took past its booking is not given out again",
+          "memory" in sched.misfit([job(1, ram=4, now_gb=40), job(2, ram=8)], big))
 
 
 def case_slow_pass(_):
@@ -354,22 +372,42 @@ def case_meter(_):
         check(f"the CPU of {name} is counted once", 0.85 * true < total < 1.1 * true + 0.1, f"{total:.2f} s read, {true:.2f} s used")
 
 
+def lead_after(uses, **more):
+    """(the leader, the job) after the job used USES cores in each ten seconds of its run."""
+    lead, one = simq_lead.Leader(), {"id": 1, "cores": 4.0, "req_cores": 4.0, "known_cores": None, **more}
+    total = iter(itertools.accumulate((u * 10 for u in uses), initial=0.0))
+    lead.meters[1] = type("Meter", (), {"read": lambda *_: next(total)})()
+    for sec in range(0, 10 * len(uses) + 1, 10):
+        lead.book(one, float(sec), set(), {})
+        one["ran"] = float(sec)
+    return lead, one
+
+
 def case_booking(_):
-    def after(uses, **more):
-        """What a job books after using USES cores in each minute of its run."""
-        lead, one = simq_lead.Leader(), {"id": 1, "cores": 4.0, "req_cores": 4.0, "known_cores": None, **more}
-        total = iter(itertools.accumulate((u * 10 for u in uses for _ in range(6)), initial=0.0))
-        lead.meters[1] = type("Meter", (), {"read": lambda *_: next(total)})()
-        for sec in range(0, 60 * len(uses) + 1, 10):
-            lead.book(one := {**one, "busiest_cores": None}, float(sec), set(), {})   # a pass reads the job anew
-        return one["req_cores"]
+    after = lambda minutes, **more: lead_after([u for u in minutes for _ in range(6)], **more)[1]["req_cores"]
     check("a job just started keeps its booking", after([0, 0]) == 4)
     check("one that waits gives its cores back", after([0, 0, 0]) == simq_lead.LEAST_CORES)
     check("one thread books one core", after([1] * 5) == 1)
     check("a quiet job that bursts books them again", after([0] * 5 + [4] * 3) == 4)
-    check("and keeps them when it goes quiet", after([0] * 5 + [4] * 3 + [0] * 9) == 4)
+    check("once it is quiet again it books its mean", after([0] * 5 + [4] * 3 + [0] * 4) == 1)
     check("never more than it was given", after([9] * 5) == 4)
-    check("a kind known to burst is not trusted to stay quiet", after([0] * 5, known_cores=3.0, req_cores=3.0) == 3)
+    check("a kind known to use three keeps them through a quiet start", after([0] * 5, known_cores=3.0, req_cores=3.0) == 3)
+
+
+def case_coming(_):
+    """What a job booked and the 30-second CPU reading does not show yet."""
+    coming = lambda uses, sec=30.0, **more: round(lead_after(uses, **more)[0].coming(lead_after(uses, **more)[1], sec), 2)
+    check("a job that has just started has all of it coming", coming([]) == 4)
+    check("one busy for ten of the thirty seconds has two thirds of it coming", coming([4]) == 2.67)
+    check("one busy for all thirty has none", coming([4] * 3) == 0)
+    check("one still quiet has all of it, within its first minute", coming([0] * 5) == 4 and coming([0] * 6) == 0)
+    lead = simq_lead.Leader()
+    lead.machine = {**MACHINE, "cpus": 10}
+    lead.stretch.extend([(0.0, (0, 0)), (30.0, (400, 1000))])
+    check("ten cores, four busy and two booked a moment ago: three more may start",
+          round(lead.idle_cores([{"id": 1, "req_cores": 2.0}]), 2) == 3)
+    lead.stretch[0] = (0.0, None)
+    check("without a reading the bookings alone decide", lead.idle_cores([]) == math.inf)
 
 
 def case_learned_cores(q):
@@ -392,8 +430,8 @@ def case_learned_cores(q):
 
 
 def case_idle_booking(q):
-    """A kind never seen books what it is given, until it has shown what it uses."""
-    q.machine["busiest_sec"] = 3
+    """A job books what it uses once it has been watched a while."""
+    q.machine.update(settled_sec=3, taught_sec=3)
     quiet = q.run("--heavy", "--cores", "4", sh=f"until [ -e {q.root}/go ]; do sleep 0.5; done")
     q.is_running(quiet)
     after = q.run("--heavy", "--cores", "3", sh="exit 0")
@@ -412,9 +450,26 @@ def case_crowded(q):
     first = q.run("--cores", "1", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
     check("a job alone runs on a busy machine", bool(q.is_running(first)))
     after = q.run("--cores", "1", sh="exit 0")
-    check("nothing starts beside it while the CPU has no room", "95% busy" in q.why(after), q.why(after))
+    check("nothing starts beside it while the CPU has no room", "CPU has 0.0 cores idle" in (why := q.why(after)), why)
     (q.root / "go").touch()
     check("it runs once the other is done", [q.end(p)[0] for p in (first, after)] == [0, 0])
+
+
+def case_unknown(q):
+    """What a job books before anybody knows its kind, and how kinds are told apart."""
+    told = lambda *opts, **how: q.end(q.run("--heavy", *opts, **how))[1]
+    check("a heavy job of no known kind gets four cores and books two", "4 cores (2 booked)" in (said := told(sh="exit 0")), said)
+    check("one that names a number books that", "3 cores (3 booked)" in (said := told("--cores", "3", sh="exit 0")), said)
+    q.tool("odd", "exit 0")
+    subprocess.run(["git", "init", "-q", q.root / "app"], check=True)
+    subprocess.run(["git", "-C", q.root / "app", "-c", "user.name=t", "-c", "user.email=t", "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    subprocess.run(["git", "-C", q.root / "app", "worktree", "add", "-q", q.root / "tree"], check=True, capture_output=True)
+    (q.dir / "learned_cores.json").write_text(json.dumps({"app:odd": [1, 1, 2.5]}))
+    (q.dir / "learned.json").write_text(json.dumps({"odd": [6.0]}))
+    check("a kind is known by its repository in every worktree, and books the mean of its runs",
+          "(1.5 booked)" in (said := told(cmd=["odd"], cwd=q.root / "tree")), said)
+    check("memory learned before repositories were told apart still counts, with a margin", "and 6.9 GB" in said, said)
+    check("another repository's script of that name is another kind", "(2 booked)" in (said := told(cmd=["odd"])), said)
 
 
 def case_processes(q):
@@ -662,7 +717,7 @@ def case_hold(q):
 
 def case_urgent(q):
     """Urgent is a place in line, never room."""
-    first = q.run("--cores", "2", "--ram", "4", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
+    first = q.run("--cores", "3", "--ram", "4", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
     q.is_running(first)
     normal = q.run("--heavy", sh="exit 0")
     urgent = q.run("--heavy", "--priority", "urgent", sh="exit 0")

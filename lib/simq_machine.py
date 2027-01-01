@@ -17,7 +17,6 @@ RAM_SHARE = 0.70
 DISK_FLOOR_GB = 10 if LINUX else 20
 LOW_BATTERY_PCT = 20
 IN_USE_SEC = 300
-CROWDED_PCT = 90           # a machine this busy over the last minute has no CPU for one more job, whatever is booked
 PROCESS_SHARE = 0.5        # of the processes one user may have: past it nothing starts, for at the limit nothing on the machine can
 CRITICAL = 3   # kern.memorystatus_vm_pressure_level is 1, 2 or 4; homebase sits at 2 for hours with 44% free
 
@@ -106,6 +105,12 @@ def full_budget(m):
     return float(max(2, m["cpus"] - 2)), m["ram_gb"] * RAM_SHARE
 
 
+def cores_to_fill(m):
+    """How many cores may be busy before nothing more starts beside what runs: one more than is booked out, for a booking
+    is an estimate and a busy core is a fact."""
+    return min(float(m["cpus"]), full_budget(m)[0] + 1)
+
+
 def policy(m):
     """What the machine allows now: mode and reason for people, the budget, the lowest priority that may start, and
     a reason to start nothing beside what already runs."""
@@ -125,8 +130,6 @@ def policy(m):
         stop = f"disk has {m['disk_free_gb']:g} GB free, under {DISK_FLOOR_GB} GB"
     elif m.get("process_limit") and m["processes"] > PROCESS_SHARE * m["process_limit"]:
         stop = f"{m['processes']} processes run, of the {m['process_limit']} allowed"
-    elif (m.get("busy_minute_pct") or 0) >= CROWDED_PCT:
-        stop = f"the CPU was {m['busy_minute_pct']:.0f}% busy over the last minute"
     cores, ram = full_budget(m)
     return {"mode": mode, "reason": reason, "budget": (max(1.0, cores * share), ram * share), "floor": floor, "stop": stop}
 

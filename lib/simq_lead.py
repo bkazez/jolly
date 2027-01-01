@@ -3,6 +3,7 @@ nothing: every simq checks once a second that there is one, and the next one rea
 import collections
 import contextlib
 import fcntl
+import math
 import os
 import signal
 import subprocess
@@ -25,11 +26,12 @@ EMPTY_SEC = machine.forced().get("empty_sec", 60.0)
 READ_MACHINE_SEC = 15.0
 TIDY_SEC = 600.0
 KEEP_LOCKS = 200
-KEEP_PEAKS = 50
-BUSIEST_SEC = machine.forced().get("busiest_sec", 180.0)   # a job books what it used over its busiest stretch this long
+KEEP_RUNS = 50
+SETTLED_SEC = machine.forced().get("settled_sec", 180.0)   # a job that has run this long books what it uses
 TAUGHT_SEC = machine.forced().get("taught_sec", 10.0)      # a run shorter than this says nothing about its kind
 LEAST_CORES = 0.5
-MINUTE = 60.0
+BUSY_SEC = 30.0            # how long a stretch the busy CPU is measured over
+YOUNG_SEC = 60.0           # a job younger than this may be about to use what it booked
 RUNAWAY_SHARE = 0.75       # of the processes one user may have
 RANK = ("low", "normal", "high", "urgent")
 SOURCES = [store.SCRIPT, *sorted(Path(__file__).resolve().parent.glob("simq_*.py"))]
@@ -70,14 +72,13 @@ class Leader:
         self.clocks = {}      # (id, what) -> seconds counted
         self.peaks = {}       # id -> most memory seen, GB
         self.meters = {}      # id -> the CPU seconds it has used
-        self.used = {}        # id -> [(seconds run, CPU seconds used)] over the last BUSIEST_SEC
-        self.busiest = {}     # id -> the cores it used over its busiest stretch
+        self.used = {}        # id -> [(seconds run, CPU seconds used)] over the last SETTLED_SEC
         self.unsaved = {}     # id -> a job the full disk would not take
         self.last = time.monotonic()
         self.gap = 0.0
         self.machine, self.machine_at = None, -READ_MACHINE_SEC
         self.ticks = None
-        self.minute = collections.deque()   # (time, CPU ticks) over the last minute
+        self.stretch = collections.deque()   # (time, CPU ticks) over the last BUSY_SEC
         self.busy = None
         self.tidied = -TIDY_SEC
         self.table = None
@@ -108,37 +109,57 @@ class Leader:
         store.job_path(jid).unlink(missing_ok=True)
         (store.RUNS / f"{jid}.json").unlink(missing_ok=True)
         self.clocks = {k: v for k, v in self.clocks.items() if k[0] != jid}
-        for kept in (self.peaks, self.meters, self.used, self.busiest):
+        for kept in (self.peaks, self.meters, self.used):
             kept.pop(jid, None)
         self.unsaved.pop(jid, None)
 
     def learn(self, job):
         if not job.get("sig"):
             return
-        cores, used = self.busiest.get(job["id"], job.get("busiest_cores")), self.used.get(job["id"])
-        if cores is None and used and used[-1][0] >= TAUGHT_SEC:
-            cores = used[-1][1] / used[-1][0]
+        ran, cpu_sec = self.used.get(job["id"], [(job.get("ran") or 0.0, job.get("cpu_sec") or 0.0)])[-1]
+        cores = cpu_sec / ran if ran >= TAUGHT_SEC else None
         peak = max(self.peaks.get(job["id"], 0.0), float(job.get("peak_gb") or 0.0))
         for path, seen in ((store.LEARNED, peak or None), (store.LEARNED_CORES, cores)):
             if seen is not None:
                 learned = store.read_json(path, {})
-                learned[job["sig"]] = [*learned.get(job["sig"], []), round(seen, 2)][-KEEP_PEAKS:]
+                learned[job["sig"]] = [*learned.get(job["sig"], []), round(seen, 2)][-KEEP_RUNS:]
                 store.write_json(path, learned)
 
     def book(self, job, ran, pids, table):
-        """Once JOB has run for BUSIEST_SEC it books the cores it used over its busiest stretch, never less than its kind
-        is known to use nor more than it was given. Until then it may only be starting, and keeps what it booked."""
+        """Once JOB has been watched for SETTLED_SEC it books the cores it uses: the most of its mean, its mean of late and
+        what its kind is known to use, within what it was given. Until then it may only be starting, and keeps its booking."""
+        meter = self.meters.get(job["id"])
+        if meter is None:
+            meter = self.meters[job["id"]] = machine.CpuMeter()
+            meter.read(pids, table)
+            meter.total = max(meter.total, job.get("cpu_sec") or 0.0)   # a leader before this one saw children now gone
         used = self.used.setdefault(job["id"], collections.deque())
-        used.append((ran, self.meters.setdefault(job["id"], machine.CpuMeter()).read(pids, table)))
-        while len(used) > 1 and ran - used[1][0] >= BUSIEST_SEC:
+        used.append((ran, meter.read(pids, table)))
+        while len(used) > 1 and ran - used[1][0] >= SETTLED_SEC:
             used.popleft()
-        sec = ran - used[0][0]
-        busiest = self.busiest.get(job["id"], job.get("busiest_cores"))
-        if sec >= BUSIEST_SEC:
-            busiest = max(round((used[-1][1] - used[0][1]) / sec, 2), busiest or 0.0)
-        if busiest is not None and job.get("cores"):
-            self.busiest[job["id"]] = job["busiest_cores"] = busiest
-            job["req_cores"] = min(job["cores"], max(busiest, job.get("known_cores") or 0.0, LEAST_CORES))
+        (since, before), (_, total) = used[0], used[-1]
+        job["cpu_sec"] = round(total, 1)
+        if ran - since >= SETTLED_SEC:
+            uses = max(total / ran, (total - before) / (ran - since), job.get("known_cores") or 0.0, LEAST_CORES)
+            job["req_cores"] = round(min(job.setdefault("cores", job["req_cores"]), uses), 2)
+
+    def coming(self, job, sec):
+        """The cores JOB has booked and the CPU reading over the last SEC seconds does not show yet: it has only started."""
+        ran = float(job.get("ran") or 0.0)
+        if ran >= YOUNG_SEC:
+            return 0.0
+        used = self.used.get(job["id"], [(0.0, 0.0)])
+        before = next((cpu for at, cpu in reversed(used) if at <= ran - sec), 0.0)
+        return max(0.0, job["req_cores"] - (used[-1][1] - before) / max(sec, PASS_SEC))
+
+    def idle_cores(self, running):
+        """How many more cores may be put to work, by what the machine does and what it was just given to do."""
+        sec = self.stretch[-1][0] - self.stretch[0][0]
+        busy = machine.busy_pct(self.stretch[0][1], self.stretch[-1][1])
+        if busy is None:
+            return math.inf
+        self.machine["cores_busy"] = round(busy / 100 * self.machine["cpus"], 1)
+        return machine.cores_to_fill(self.machine) - self.machine["cores_busy"] - sum(self.coming(j, sec) for j in running)
 
     def stop(self, job, why, text):
         """Marks JOB to be stopped. The mark is on disk before any signal, so its simq always knows why it ended."""
@@ -262,11 +283,9 @@ class Leader:
             self.machine["memory_pressure"] = machine.forced().get("memory_pressure") or machine.memory_pressure()
         ticks = machine.cpu_ticks()
         self.busy, self.ticks = machine.busy_pct(self.ticks, ticks) or self.busy, ticks
-        self.minute.append((now, ticks))
-        while len(self.minute) > 1 and now - self.minute[1][0] >= MINUTE:
-            self.minute.popleft()
-        whole = now - self.minute[0][0] >= MINUTE or "cpu_busy_pct" in machine.forced()
-        self.machine["busy_minute_pct"] = machine.busy_pct(self.minute[0][1], ticks) if whole else None
+        self.stretch.append((now, ticks))
+        while len(self.stretch) > 1 and now - self.stretch[1][0] >= BUSY_SEC:
+            self.stretch.popleft()
         self.machine["processes"], self.machine["process_limit"] = machine.process_count()
 
         jobs = {j["id"]: self.unsaved.get(j["id"], j) for j in store.read_jobs()}
@@ -293,7 +312,8 @@ class Leader:
         running = [j for j in running if store.job_path(j["id"]).exists()]
         rules = machine.policy(self.machine)
         barred = {j["id"]: rules["reason"] for j in waiting if RANK.index(j["priority"]) < RANK.index(rules["floor"])}
-        start, why = sched.plan(waiting, running, rules["budget"], time.time(), barred, rules["stop"])
+        start, why = sched.plan(waiting, running, rules["budget"], time.time(), barred, rules["stop"],
+                                self.idle_cores(running))
         if not unread:
             for j in start:
                 j.update(state="running", started=time.time())

@@ -1,6 +1,7 @@
 """Which waiting jobs start now. Pure: no clock, files or processes, so the tests can run years of queue in seconds.
 
-A job is a dict: id, at, req_cores, req_ram_gb, timeout_min (absent for a held slot), ran, calm, cwd.
+A job is a dict: id, at, enqueued, req_cores, req_ram_gb, now_gb (once it runs), timeout_min (absent for a held slot), ran,
+calm, cwd.
 A budget is (cores, ram_gb)."""
 import math
 
@@ -8,6 +9,7 @@ HOUR = 3600.0
 HEAD_START = {"urgent": 7 * 24 * HOUR, "high": 6 * HOUR, "normal": 0.0, "low": -6 * HOUR}
 DEADLINE_MARGIN = 12 * HOUR
 LONG_SEC = HOUR
+PATIENCE_SEC = 600.0      # a job the busy CPU has held back this long is the next to get any
 SHORT_LANE = (4.0, 8.0)   # cores and GB that long jobs together leave to short ones
 
 
@@ -55,7 +57,7 @@ def ends(job, now):
 
 
 def used(jobs):
-    return sum(j["req_cores"] for j in jobs), sum(j["req_ram_gb"] for j in jobs)
+    return sum(j["req_cores"] for j in jobs), sum(max(j["req_ram_gb"], j.get("now_gb") or 0.0) for j in jobs)
 
 
 def misfit(jobs, budget):
@@ -86,13 +88,15 @@ def opening(job, running, budget, now):
     return when, left
 
 
-def plan(waiting, running, budget, now, barred=None, stop=""):
+def plan(waiting, running, budget, now, barred=None, stop="", free=math.inf):
     """(jobs to start now, {id: why it waits}). BARRED gives a job's own reason to wait, such as a low battery; STOP
     is a reason to start nothing beside what runs. The first job short of room gets a reservation, the time it is sure
-    to fit; a later one may start only if it cannot delay that."""
+    to fit; a later one may start only if it cannot delay that.
+    FREE is how many cores the machine has idle, whatever is booked. When they will be idle nobody can know, so a job short
+    of them reserves nothing and others pass it, until it has waited PATIENCE_SEC: then it is the next to start."""
     barred = barred or {}
     going, start, why = list(running), [], {}
-    first = when = None
+    first = when = patient = None
     beside = []
     for job in in_line(waiting):
         reason = barred.get(job["id"], "")
@@ -112,11 +116,18 @@ def plan(waiting, running, budget, now, barred=None, stop=""):
             clear = not misfit([*beside, first, job], budget) and not (job.get("cwd") and job["cwd"] == first.get("cwd"))
             if not in_time and not clear:
                 reason = f"it would delay #{first['id']}, ahead of it"
-            elif not in_time:
-                beside.append(job)
+        if not reason and going and patient:
+            reason = f"CPU is kept for #{patient['id']}, which has waited longer"
+        elif not reason and going and job["req_cores"] > free:
+            reason = f"CPU has {max(0.0, free):.1f} cores idle, it books {job['req_cores']:.2g}"
+            if now - job.get("enqueued", now) >= PATIENCE_SEC:
+                patient = job
         if reason:
             why[job["id"]] = reason
             continue
+        if first is not None and ends(job, now) > when:
+            beside.append(job)
+        free -= job["req_cores"]
         going.append(job)
         start.append(job)
     return start, why
