@@ -141,7 +141,9 @@ async function openGraphOrder(page) {
 
     // Range toggle changes the window; 15m shows each minute
     const before = await page.$eval('.ag-lane[data-s="running"] .ag-line', (e) => e.getAttribute('d'));
-    await page.click('[data-ag-range="3600"]');
+    // Found and pressed in one step: the graph redraws by itself, and a button found before a redraw is gone after it.
+    const choose = (range) => page.$eval(`[data-ag-range="${range}"]`, (b) => b.click());
+    await choose(3600);
     const after = await page.$eval('.ag-lane[data-s="running"] .ag-line', (e) => e.getAttribute('d'));
     assert(before !== after && (await page.$eval('[data-ag-range="3600"]', (e) => e.getAttribute('aria-pressed'))) === 'true', 'range toggle must redraw');
     // A peak of a single sample shows at full height in every range that holds it
@@ -167,7 +169,7 @@ async function openGraphOrder(page) {
       return { never: look(21600, () => 0), longAgo1h: look(3600, (age) => (age > 7200 ? 1 : 0)), longAgo6h: look(21600, (age) => (age > 7200 ? 1 : 0)), now: look(900, (age) => (age < 90 ? 1 : 0)) };
     });
     assert.deepStrictEqual(blocked, { never: 'true false 3 108', longAgo1h: 'true false 3 108', longAgo6h: 'true true 4 144', now: 'true true 4 144' }, 'the blocked lane shows only when something was blocked');
-    await page.click('[data-ag-range="900"]');
+    await choose(900);
     const quarter = await page.$eval('#active-graph', (e) => Number(e.dataset.points));
     assert(quarter === 15, `15m draws a step a minute: ${quarter}`);
     // No sample for longer than the range (the sampler slept): the last counts hold, and the buttons stay to choose another
@@ -176,7 +178,7 @@ async function openGraphOrder(page) {
       return { hidden: g.hidden, buttons: g.querySelectorAll('[data-ag-range]').length, line: g.querySelector('.ag-line')?.getAttribute('d') || '' };
     }));
     assert(!stale.hidden && stale.buttons === 4 && /H1000$/.test(stale.line), `a range without samples keeps its graph and buttons: ${JSON.stringify(stale)}`);
-    await page.click('[data-ag-range="86400"]');
+    await choose(86400);
 
     // Backfilled 24h curve: with order history only (older than the 3h of samples) the range still has a curve
     assert((await page.$eval('.ag-xaxis', (e) => e.textContent)).includes('Now'), 'x axis ends at Now');
