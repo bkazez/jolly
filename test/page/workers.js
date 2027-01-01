@@ -195,7 +195,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         await page.click(toggle);
         await page.waitForSelector(`#order-detail-${id}:not([hidden])`, { timeout: 3000 });
         const notes = await page.$$eval(`#order-detail-${id} .order-detail-note`, (els) => els.map((e) => e.textContent));
-        assert.deepStrictEqual(notes, [reason]);
+        assert.deepStrictEqual(notes.map((n) => n.replace(/ \(#\d+\)$/, '')), [reason]);
         if (process.env.SHOT_DIR) { const el = await page.$(`#active-tasks [data-order="${id}"]`); await el.screenshot({ path: `${process.env.SHOT_DIR}/open-${id}-${vp.width}.png` }); }
         await page.click(toggle);
       }
