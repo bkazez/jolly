@@ -777,9 +777,9 @@ h1 {
 .att-item .mix-play span { width: 30px; height: 30px; }
 .att-item .lt-card { max-width: none; padding: 0; border: 0; border-radius: 0; }
 .att-item .att-audio .mix, .att-item .lt-card .mix:first-child:last-child { padding: 0; }
-.att-item .att-actions { flex-wrap: nowrap; align-items: flex-start; }
+.att-actions.att-answer { flex-wrap: nowrap; align-items: flex-start; }
 /* With nothing before it, the reply arrow itself starts on the text's edge, not its padding. */
-.att-item .att-actions > .att-icon-btn:first-child { margin-left: calc((16px - var(--icon-btn, 36px)) / 2); }
+.att-answer > .att-icon-btn:first-child { margin-left: calc((16px - var(--icon-btn, 36px)) / 2); }
 .att-picks { display: flex; flex-wrap: wrap; gap: inherit; min-width: 0; }
 .att-title {
   margin: 0;
@@ -967,7 +967,7 @@ h1 {
     justify-content: center;
   }
   .att-actions { gap: 16px; margin-top: 0; }
-  .att-item { --icon-btn: 44px; }
+  .att-answer { --icon-btn: 44px; }
   .att-choice-btn, .att-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
   .att-open { display: inline-block; min-width: 44px; padding-block: 13px; margin-block: -13px; }
 }
@@ -2856,8 +2856,8 @@ button.act-row:hover { background: var(--hover); }
   .att-actions, .att-reply-row { gap: 16px; }
   .att-choice-btn, .att-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
   /* Prefer A, Prefer B, Same and the two icons share one 390px row. */
-  .att-item .att-choice-btn { padding-inline: 9px; }
-  .att-item .att-actions .att-icon-btn { padding-inline: 0; }
+  .att-answer .att-choice-btn { padding-inline: 9px; }
+  .att-answer .att-icon-btn { padding-inline: 0; }
   .att-reply-input { min-height: 44px; }
   .att-media-ctx { padding: 2px 4px 2px 10px; gap: 12px; }
   .att-media-ctx-dismiss { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
@@ -4092,9 +4092,6 @@ function renderAttachments(atts, asked, postId, opts = {}) {
     if (!opts.inAttention && postId > 0) {
       const openAtt = findOpenAttentionForPost(postId);
       const attPayload = (openAtt && typeof openAtt.payload === 'object' && openAtt.payload) ? openAtt.payload : {};
-      const choices = (LIVE && openAtt && !hasBlind && Array.isArray(attPayload.choices))
-        ? attPayload.choices.map((c) => String(c || '').trim()).filter((c) => c && !isUselessAttentionChoice(c))
-        : [];
       const extUrl = String(attPayload.url || '').trim();
       const reviewHref = /^https?:\/\//i.test(extUrl)
         ? extUrl
@@ -4106,8 +4103,7 @@ function renderAttachments(atts, asked, postId, opts = {}) {
       const reviewBtn = reviewHref
         ? `<a class="aud-btn is-main" href="${esc(reviewHref)}" target="_blank" rel="noopener noreferrer">Review on Continuo</a>`
         : '';
-      const choiceBtns2 = choices.map((c) => `<button type="button" class="aud-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(openAtt.uid)}">${esc(c)}</button>`).join('');
-      if (reviewBtn || fileBtns || choiceBtns2) reviewRow = `<div class="aud-actions">${choiceBtns2}${reviewBtn}${fileBtns}</div>`;
+      if (reviewBtn || fileBtns) reviewRow = `<div class="aud-actions">${reviewBtn}${fileBtns}</div>`;
     }
     // One compact card per share (like continuo.fm's): a count and one link in the head, every test a row of one grid.
     const tests = groups.length;
@@ -5192,6 +5188,23 @@ function isUselessAttentionChoice(label) {
 const wordsOf = (text) => String(text || '').replace(/(^|\s)@[\w.-]+/g, ' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
 const saysAll = (shown, text) => { const has = new Set(wordsOf(shown)); return wordsOf(text).every((w) => has.has(w)); };
 
+// The one row that answers a question, in the needs-reply list and under the message itself in every other list.
+// `voted`: its blind test already shows the answers, in the player.
+function answerRowHtml(it, replyAttrs, voted) {
+  if (!LIVE) return '';
+  const choices = voted ? [] : (it.choices || []).filter((c) => !isUselessAttentionChoice(c));
+  // The checkmark stands only on a plain yes or done: it is the word beside it, and that is what it sends.
+  const check = it.payload?.choices?.length ? '' : YES_SVG;
+  const choiceBtnsHtml = choices.length
+    ? `<div class="att-picks">${choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${check}${esc(c)}</button>`).join('')}</div>`
+    : '';
+  return `<div class="att-actions att-answer">
+        ${choiceBtnsHtml}
+        <button type="button" class="att-btn att-btn-quiet att-icon-btn" ${replyAttrs} title="Reply" aria-label="Reply">${REPLY_SVG}</button>
+        <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-dismiss="${esc(it.uid)}" title="Dismiss" aria-label="Dismiss">${CLOSE_X_SVG}</button>
+      </div>`;
+}
+
 function attentionItemHtml(it, byId) {
   const payload = (it && typeof it.payload === 'object' && it.payload) ? it.payload : {};
   const postId = linkedPostIdForAttention(it);
@@ -5207,13 +5220,6 @@ function attentionItemHtml(it, byId) {
   const showSummary = rawSummary && ((author && opensWithTitle) || !saysAll(titleText, rawSummary));
   // A title with no space in it is a share's file name.
   const showTitle = !showSummary || (/\s/.test(titleText) && !opensWithTitle);
-
-  const choices = (it.choices || []).filter((c) => !isUselessAttentionChoice(c));
-  // The checkmark stands only on a plain yes or done: it is the word beside it, and that is what it sends.
-  const check = payload.choices?.length ? '' : YES_SVG;
-  const choiceBtnsHtml = (LIVE && choices.length)
-    ? `<div class="att-picks">${choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${check}${esc(c)}</button>`).join('')}</div>`
-    : '';
 
   const hasTrackAudio = Array.isArray(payload.tracks) && payload.tracks.some((t) => t && (t.stream_path || t.stream_url || t.url));
   const inlineAudioHtml = hasTrackAudio ? renderAttentionAudio(it, payload, titleText, rawSummary) : '';
@@ -5237,11 +5243,7 @@ function attentionItemHtml(it, byId) {
     : opens(titleHtml);
 
   const actionsHtml = LIVE
-    ? `<div class="att-actions">
-        ${choiceBtnsHtml}
-        <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-reply-toggle="${esc(it.uid)}" title="Reply" aria-label="Reply">${REPLY_SVG}</button>
-        <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-dismiss="${esc(it.uid)}" title="Dismiss" aria-label="Dismiss">${CLOSE_X_SVG}</button>
-      </div>
+    ? `${answerRowHtml(it, `data-att-reply-toggle="${esc(it.uid)}"`, !payload.choices?.length && postHasBlindAttachment(linkedPost))}
       <form class="att-reply-form" data-att-reply-form="${esc(it.uid)}"${postId ? ` data-att-post-id="${postId}"` : ''} hidden>
         <div class="att-media-ctx" hidden><span class="att-media-ctx-text"><span>About:</span><span class="att-media-ctx-clip"></span><span class="att-media-ctx-at"></span></span><button type="button" class="att-media-ctx-dismiss" data-att-media-dismiss="${esc(it.uid)}" aria-label="Clear audio context" title="Clear audio context">${CLOSE_X_SVG}</button></div>
         <textarea class="att-reply-input" rows="2" placeholder="Reply…" aria-label="Reply to ${esc(titleText)}"></textarea>
@@ -5399,8 +5401,11 @@ function messageHtml(p, byId, showRoom, unread = false) {
   const delivGem = delivered ? `<span class="delivered-gem" title="${esc(delivTip)}" aria-label="Finished deliverable">${DELIVERED_GEM_SVG}<span>Done</span></span>` : '';
   const replyRef = parent ? `<span class="dim msg-re">re ${shortName(parent.author)}</span>` : '';
   const fyiMark = showRoom && isPostFyi(p) ? '<span class="dim msg-re msg-fyi">FYI</span>' : '';
-  const replyBtn = LIVE ? `<button type="button" class="msg-reply-btn" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}" title="Reply" aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button>` : '';
-  const bottomReply = LIVE ? `<div class="msg-foot" hidden><button type="button" class="msg-reply-btn msg-reply-bottom" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}" title="Reply" aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button></div>` : '';
+  // What waits for him looks the same in every list (#531): marked, and answered in the row under it.
+  const asks = waits(p) ? findOpenAttentionForPost(p.id) : null;
+  const asksMark = asks ? '<span class="msg-re needs-ben">Needs reply</span>' : '';
+  const replyBtn = LIVE && !asks ? `<button type="button" class="msg-reply-btn" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}" title="Reply" aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button>` : '';
+  const bottomReply = LIVE && !asks ? `<div class="msg-foot" hidden><button type="button" class="msg-reply-btn msg-reply-bottom" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}" title="Reply" aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button></div>` : '';
   const unreadDot = unread ? '<span class="dot unread-dot" title="Unread" aria-label="Unread"></span>' : '';
   const { text, asked } = takeQuestions(p.body, (p.attachments || []).flatMap((a) => a.files || []));
   const hasBlind = postHasBlindAttachment(p);
@@ -5412,11 +5417,12 @@ function messageHtml(p, byId, showRoom, unread = false) {
   return `<li class="msg${delivered ? ' is-delivered' : ''}" data-id="${p.id}">
       <div class="msg-head">
         <span class="msg-who"><span class="msg-author">${shortName(p.author)}</span>${delivGem}
-        ${replyRef}${fyiMark}${showRoom ? `<button type="button" class="msg-room msg-re" data-go="${p.id}" title="Open in its room">#${esc(p.channel)}</button>` : ''}</span>
+        ${asksMark}${replyRef}${fyiMark}${showRoom ? `<button type="button" class="msg-room msg-re" data-go="${p.id}" title="Open in its room">#${esc(p.channel)}</button>` : ''}</span>
         <span class="msg-right">${replyBtn}<span class="msg-time-wrap">${unreadDot}<span class="msg-time">${fmtTime(p.created_at)}</span></span></span>
       </div>
       ${bodyDisplay ? `<div class="msg-body">${renderMarkdown(bodyDisplay)}</div>` : ''}
       ${renderAttachments(p.attachments, asked, p.id, { bodyHasPrompt })}
+      ${asks ? answerRowHtml(asks, `data-reply-id="${p.id}" data-reply-author="${esc(p.author)}"`, hasBlind) : ''}
       ${bottomReply}
     </li>`;
 }
