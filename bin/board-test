@@ -13651,7 +13651,7 @@ def test_final_message_440(tmp):
     # A blind test that is still out.
     eight = add("Eight", "w-blind", "--from-post", str(ask("Which hall?")))
     clip = json.loads(run(as_worker("sid-blind", "w-blind"), "reply", str(order(eight)["post_id"]), "@ben Which one sounds better?", "--needs-reply", "--json").stdout)["id"]
-    rows("UPDATE attention_items SET payload_json = json_set(payload_json, '$.blind', json('true')) WHERE source_ref = ?", f"post:{clip}")
+    rows("UPDATE attention_items SET status = 'open', kind = 'audio_review', payload_json = json_set(payload_json, '$.blind', json('true'), '$.has_audio', json('true')) WHERE source_ref = ?", f"post:{clip}")
     claude("sid-blind", told("go"), works("m1"))
     run(as_worker("sid-blind", "w-blind"), "order", "done", str(eight))
     claude("sid-blind", said("m2", "A is the new hall."), ended)
@@ -16114,6 +16114,135 @@ def test_answer_carried_535(tmp):
     conn.close()
 
 
+def test_questions_close_517(tmp):
+    """Order #517: one function says which questions are open, and an answered or replaced one closes by itself."""
+    import datetime as _dt
+    bmod = load_board_module()
+    att = bmod.attention
+    env = board_env(tmp)
+    run(env, "boards")
+    conn = sqlite3.connect(env["BOARD_DB"])
+    conn.row_factory = sqlite3.Row
+    bmod._deliver_worker_directive = lambda *_a, **_k: "queued:ops"
+    bmod.trigger_bg_sync = lambda *a, **k: None
+
+    def post(body, author="w-a", *, title="", tags="needs-reply", reply=None, sid="", hours=0):
+        row = bmod.create_post_record(conn, board="team", title=title, body=body, author=author, to=None, tags=tags, reply_id=reply,
+                                      project="p", host="ops", session_id=sid)
+        att.open_from_post(conn, row)
+        if hours:
+            old = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            with conn:
+                conn.execute("UPDATE posts SET created_at = ? WHERE id = ?", (old, row["id"]))
+                conn.execute("UPDATE attention_items SET created_at = ? WHERE source_ref = ?", (old, f"post:{row['id']}"))
+        return int(row["id"])
+
+    def order(worker="", after="", status="waiting", sid=""):
+        oid = json.loads(run(env, "order", "add", f"Made for {after or worker}", "--deliverable", "x", "--json").stdout)["id"]
+        with conn:
+            conn.execute("UPDATE orders SET status = ?, worker = ?, worker_session_id = ?, after_ids = ?, started_at = created_at WHERE id = ?", (status, worker, sid, after, oid))
+        return oid
+
+    item = lambda pid: conn.execute("SELECT * FROM attention_items WHERE source_ref = ?", (f"post:{pid}",)).fetchone()
+    status = lambda pid: item(pid)["status"]
+    shown = lambda: att.open_question_ids(conn)
+    row_of = lambda oid: conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
+
+    # Ben puts a question away
+    held, free = post("@ben Shall I rent the second server?"), post("@ben Do you want the dark theme?", "w-b")
+    o = order("w-a", f"ben:{held}")
+    for pid in (held, free):
+        att.withdraw_item(conn, item(pid)["uid"], actor="ben")
+    check("dismissing a question that an order waits for leaves it open, and another one closes",
+          status(held) == "open" and status(free) == "withdrawn" and held in shown() and free not in shown(), f"{status(held)} {status(free)}")
+
+    # Its author writes again in the thread
+    plain = post("@ben Which of the two fonts shall I take?", "w-b")
+    post("Still building.", "w-b", tags="fyi", reply=plain)
+    post("Still building.", "w-a", tags="fyi", reply=held)
+    check("an update by the same author closes a question nothing waits for, and only that one", plain not in shown() and held in shown(), f"{status(plain)} {status(held)}")
+    att.resolve_for_thread(conn, int(conn.execute("SELECT thread_id FROM posts WHERE id = ?", (held,)).fetchone()[0]), actor="overlord", reason="done")
+    check("`board resolve` does not close a question an order waits for", held in shown(), status(held))
+
+    # The same asked again
+    same = ["VMII's Gusto 2026 W-2 tasks are due Sat Jan 2 and Sun Jan 3 (payroll-tax filing deadlines).",
+            "VMII's two Gusto 2026 W-2 tasks are due Sat Jan 2 and Sun Jan 3 (3 days left, payroll-tax filing cutoffs).",
+            "VMII's two Gusto 2026 W-2 tasks are due in 2 days (Sat Jan 2 & Sun Jan 3, payroll-tax cutoffs).",
+            "VMII's two Gusto 2026 W-2 tasks are due tomorrow (Sat Jan 2) and Sun Jan 3 (payroll-tax filing cutoffs)."]
+    w2 = [post(f"@ben {t} Shall I file them?", "manager", title=t) for t in same]
+    tracks = [post("@ben Shall I?", "manager", title=f"Cut the long applause after track {n}?") for n in (3, 4)]
+    other = post("@ben Shall I?", "w-c", title=same[-1])
+    now = shown()
+    check("the same reminder sent four times is one question, the newest", set(w2) & now == {w2[-1]} and status(w2[0]) == "superseded", repr([status(p) for p in w2]))
+    check("another track, and the same words from another author, are questions of their own", set(tracks) <= now and other in now, repr(now))
+
+    asked = post("@ben Shall I?", "w-d", title="Move the piano microphones closer for the recital")
+    od = order("w-d", f"ben:{asked}")
+    newer = post("@ben Shall I?", "w-d", title="Move the piano microphones closer for the recital tomorrow")
+    now = shown()
+    check("an order whose question was asked again points at the newer one", asked not in now and att.question_now(conn, asked, now) == newer, f"{now} {att.question_now(conn, asked, now)}")
+    enriched = bmod.enrich_orders_with_est_eta(conn, [dict(row_of(od)), dict(row_of(o))])
+    check("the row of each order names its open question", [e["question"] for e in enriched] == [newer, held], repr([e["question"] for e in enriched]))
+    check("the list for the page is the same list", {int(r["id"]) for r in bmod.waiting_for_ben(conn)} == shown())
+
+    # A vote, on the page and on continuo.fm
+    blind = "blind,needs-reply,review,share"
+    first = post("@ben Hugo one. Which sounds better?", "w-h", tags=blind)
+    second = post("@ben Hugo two. Which sounds better?", "w-h", tags=blind, reply=first)
+    with conn:
+        for pid in (first, second):
+            conn.execute("UPDATE attention_items SET status = 'open', kind = 'audio_review', payload_json = json_set(payload_json, '$.blind', json('true'), '$.has_audio', json('true')) WHERE source_ref = ?", (f"post:{pid}",))
+    cites = post(f"@ben Will you listen and vote: board:post:{first}?", "overlord")
+    bmod.create_external_reply(conn, post_id=first, body="Prefer A \u2014 2 (B: 1)", external_reply_id="h1")
+    now = shown()
+    check("a vote closes its test and the reminder that cites it, and leaves the second test in the thread",
+          first not in now and cites not in now and second in now and status(first) == "answered", f"{status(first)} {status(cites)} {status(second)}")
+
+    # Posts that ask nothing
+    quiet = {}
+    for name, hours, waits in (("old", 30, False), ("young", 0, False), ("held", 30, True)):
+        pid = quiet[name] = post(f"@ben May I go on with {name}?", f"w-q{name}", hours=hours)
+        with conn:
+            conn.execute("UPDATE posts SET body = 'All pushed.', title = 'All pushed.', tags = '' WHERE id = ?", (pid,))
+        if waits:
+            order(f"w-q{name}", f"ben:{pid}")
+    now = shown()
+    check("what asks nothing is hidden, closes after a day, and stays while an order waits for it",
+          [status(quiet[n]) for n in quiet] == ["expired", "open", "open"] and quiet["young"] not in now and quiet["held"] in now,
+          repr({n: (status(p), p in now) for n, p in quiet.items()}))
+
+    # An order that is delivered or cancelled
+    before = post("@ben Something from before the order?", "w-e", hours=5)
+    oe = order("w-e", status="running", sid="sid-e")
+    during = post("@ben Blue or green for the button?", "jolly/room", sid="sid-e")
+    test = post("@ben Which sounds better?", "w-e", tags=blind)
+    with conn:
+        conn.execute("UPDATE attention_items SET kind = 'audio_review' WHERE source_ref = ?", (f"post:{test}",))
+        was = row_of(oe)
+        conn.execute("UPDATE orders SET status = 'delivered' WHERE id = ?", (oe,))
+    att.close_for_order(conn, was)
+    check("a delivered order closes what was asked for it, never an older question or a listening test",
+          status(during) == "expired" and status(before) == "open" and status(test) == "open", f"{status(during)} {status(before)} {status(test)}")
+    shared = post("@ben Shall both of them begin?", "overlord")
+    o1, o2 = order("w-f", f"ben:{shared}"), order("w-g", f"ben:{shared}")
+    run(env, "order", "cancel", str(o1))
+    one = status(shared)
+    run(env, "order", "cancel", str(o2))
+    check("a question closes with the last order that waits for it", (one, status(shared)) == ("open", "expired"), f"{one} {status(shared)}")
+
+    # A reader that may not write
+    stale = post("@ben Left or right side?", "w-r")
+    bmod.create_post_record(conn, board="team", title="", body="Done.", author="w-r", to=None, tags="", reply_id=stale, project="p", host="ops", session_id="")
+    ro = sqlite3.connect(f"file:{env['BOARD_DB']}?mode=ro", uri=True)
+    ro.row_factory = sqlite3.Row
+    hid = stale not in att.open_question_ids(ro)
+    ro.close()
+    was_open = status(stale) == "open"
+    check("a read-only reader hides a closed question and leaves the writing to the next one",
+          hid and was_open and stale not in shown() and status(stale) == "superseded", f"{hid} {was_open} {status(stale)}")
+    conn.close()
+
+
 GROUPS = {
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
@@ -16164,6 +16293,7 @@ GROUPS = {
     "waiting_status_359": test_waiting_status_359,
     "order_waits_427": test_order_waits_427,
     "answer_carried_535": test_answer_carried_535,
+    "questions_close_517": test_questions_close_517,
     "final_message_440": test_final_message_440,
     "own_session_451": test_own_session_451,
     "false_alarm_undo_428": test_false_alarm_undo_428,

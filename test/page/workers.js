@@ -170,11 +170,13 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     const q2 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Queued beta task', '--deliverable', 'Beta', '--room', 'team', '--json'], { encoding: 'utf8' })).id;
     // A closed row says only its state; what it waits for, its note and its queue line stand whole in what a tap opens (#463)
     const q3 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'A queued task with quite a long title that has to give way', '--deliverable', 'Gamma', '--room', 'team', '--note', 'then the vendored part', '--after', `${q1},${q2}`, '--json'], { encoding: 'utf8' })).id;
-    const q4 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'A short task', '--deliverable', 'Delta', '--room', 'team', '--after', 'ben', '--json'], { encoding: 'utf8' })).id;
+    const ask = await page.evaluate(async () => (await (await fetch('/api/posts', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ board: 'team', author: 'cy', to: 'ben', tags: 'needs-reply', body: '@ben May the short task begin?' }) })).json()).id);
+    const q4 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'A short task', '--deliverable', 'Delta', '--room', 'team', '--after', `ben:${ask}`, '--json'], { encoding: 'utf8' })).id;
     for (const vp of [{ width: 375, height: 812, hasTouch: true, isMobile: true }, { width: 1280, height: 800, hasTouch: false, isMobile: false }]) {
       await page.setViewport(vp);
       await page.evaluate(() => refreshActive({ force: true }));
-      for (const [id, state, reason] of [[q3, 'waiting', `waits for #${q1}, #${q2}: then the vendored part`], [q4, 'needs you', 'waits for Ben']]) {
+      for (const [id, state, reason] of [[q3, 'waiting', `waits for #${q1}, #${q2}: then the vendored part`], [q4, 'needs reply', 'waits for Ben']]) {
         const toggle = `#active-tasks [data-order="${id}"] [data-order-toggle]`;
         await page.waitForSelector(toggle, { visible: true, timeout: 5000 });
         const closed = await page.evaluate((oid) => {
@@ -186,11 +188,14 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
           const r = words.getBoundingClientRect();
           const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
           return { text: row.innerText, html: row.outerHTML, state: st.innerText.trim(), st: box(words), title: box(title), row: box(row),
-            taps: !!hit?.closest('[data-order-toggle], .order-summary-row'), onToggle: !!hit?.closest('[data-order-toggle]'), wide: document.documentElement.scrollWidth > innerWidth };
+            link: hit?.closest('a')?.getAttribute('href') || '', linkH: st.getBoundingClientRect().height, titleH: row.querySelector('[data-order-toggle]').getBoundingClientRect().height, clipped: st.scrollWidth > st.clientWidth, onToggle: !!hit?.closest('[data-order-toggle]'), wide: document.documentElement.scrollWidth > innerWidth };
         }, id);
         assert(closed.state === state && !/waits for|vendored|simq \d/.test(closed.html) && !closed.wide
           && closed.st.t >= closed.row.t && closed.st.b <= closed.row.b, JSON.stringify(closed));
-        if (vp.width === 375) assert(closed.onToggle && closed.st.t >= closed.title.b - 1 && Math.abs(closed.st.l - closed.title.l) <= 1, `the state stands under the title, in its button: ${JSON.stringify(closed)}`);
+        const asks = id === q4;
+        assert(closed.link === (asks ? `#${ask}` : '') && !closed.clipped, `only the words that ask are a link: ${JSON.stringify(closed)}`);
+        if (asks && vp.width === 375) assert(closed.linkH >= 44 && closed.titleH >= 44, `the title and the question are 44px each: ${JSON.stringify(closed)}`);
+        if (vp.width === 375) assert(closed.onToggle === !asks && closed.st.t >= closed.title.b - 1 && Math.abs(closed.st.l - closed.title.l) <= 1, `the state stands under the title, in its button: ${JSON.stringify(closed)}`);
         if (process.env.SHOT_DIR) { const el = await page.$(`#active-tasks [data-order="${id}"]`); await el.screenshot({ path: `${process.env.SHOT_DIR}/closed-${id}-${vp.width}.png` }); }
         await page.click(toggle);
         await page.waitForSelector(`#order-detail-${id}:not([hidden])`, { timeout: 3000 });
@@ -199,7 +204,30 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         if (process.env.SHOT_DIR) { const el = await page.$(`#active-tasks [data-order="${id}"]`); await el.screenshot({ path: `${process.env.SHOT_DIR}/open-${id}-${vp.width}.png` }); }
         await page.click(toggle);
       }
+      // One tap on the words opens the post that asks, and Back returns to the list (#517)
+      await page.click(`#active-tasks [data-order="${q4}"] a.needs-ben`);
+      await page.waitForFunction((id) => {
+        const r = document.querySelector(`#msgs .msg[data-id="${id}"]`)?.getBoundingClientRect();
+        return document.getElementById('active-view').hidden && r && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight;
+      }, { timeout: 20000 }, ask);
+      await page.goBack();
+      await page.waitForSelector(`#active-tasks [data-order="${q4}"] a.needs-ben`, { visible: true, timeout: 20000 });
     }
+    // An agent's own page says it with the same link, and an answer takes the words away
+    const meta = await page.evaluate((id) => {
+      const saved = { worker: state.worker, workers: DATA.workers, orders: DATA.orders };
+      try {
+        DATA.orders = DATA.orders.map((o) => (o.id === id ? { ...o, worker: 'w-asks517' } : o));
+        DATA.workers = [{ name: 'asks517', session: 'w-asks517', host: 'homebase', cwd: '/tmp', created_at: new Date().toISOString(), state: 'waiting', waiting: true, order: id }];
+        state.worker = 'asks517';
+        renderWorkerMeta();
+        const a = document.querySelector('#worker-meta a.needs-ben');
+        return a && { text: a.textContent, href: a.getAttribute('href') };
+      } finally { Object.assign(DATA, { orders: saved.orders, workers: saved.workers }); state.worker = saved.worker; renderWorkerMeta(); }
+    }, q4);
+    assert.deepStrictEqual(meta, { text: 'needs reply', href: `#${ask}` });
+    await page.evaluate(async (id) => { await fetch('/api/posts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ board: 'team', author: 'ben', parent_id: id, reply_id: id, body: 'Not yet, wait for the hall' }) }); await refreshActive({ force: true }); }, ask);
+    await page.waitForFunction((id) => { const r = document.querySelector(`#active-tasks [data-order="${id}"]`); return r && !r.querySelector('.needs-ben'); }, { timeout: 20000 }, q4);
     // The same for an agent's row, and for a running order whose note says what it waits for
     const quiet = await page.evaluate(() => {
       const saved = { orders: DATA.orders, workers: DATA.workers, work: DATA.active_work, worker: state.worker, busy: simqUi.busy }, at = new Date().toISOString();
