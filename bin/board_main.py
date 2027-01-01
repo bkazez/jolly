@@ -2716,7 +2716,7 @@ def cited_numbers(conn: sqlite3.Connection, text: str) -> tuple[list[int], list[
 
 BOARD_HANDOFF_CMD_RE = re.compile(r"\b(?:~?/bin/)?board\s+(?:post|reply|order\s+add)\b")
 BOARD_AGENT_TARGET_RE = re.compile(rf"(?:--to\s+\S+|@(?!{re.escape(USER)}\b)[A-Za-z0-9_/-]+)")
-BEN_PARAPHRASE_CUE_RE = re.compile(rf"\b(?:{OPERATOR_RE}|feedback|asked|wants|said|reported|heard)\b", re.IGNORECASE)
+BEN_PARAPHRASE_CUE_RE = re.compile(rf"\b{OPERATOR_RE}\b", re.IGNORECASE)
 
 
 def is_chat_post(row) -> bool:
@@ -3827,7 +3827,7 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                         if not isinstance(payload, dict):
                             raise ValueError("invalid action payload")
                         if kind == "worker_send":
-                            sess = send_to_tmux_worker(str(payload.get("name") or ""), str(payload.get("text") or ""))
+                            sess = message_worker(conn, str(payload.get("name") or ""), str(payload.get("text") or ""), sender=str(payload.get("from") or ""))[0]
                             if payload.get("from_ben"):
                                 ben_writing.note(conn, sess)
                             result = {"ok": True, "session": sess, "host": local_host()}
@@ -9743,6 +9743,25 @@ def send_to_tmux_worker(name: str, text: str) -> str:
     return sess
 
 
+def agent_sender() -> str:
+    """Name of the agent that runs this command; '' for a person at a shell."""
+    if worker := _detect_current_worker_session():
+        return worker
+    return detect_meta(None)[0] if detect_current_session()[1] else ""
+
+
+def message_worker(conn: sqlite3.Connection, name: str, text: str, *, sender: str = "") -> tuple[str, sqlite3.Row | None]:
+    """Give w-<name> a message. One from an agent never lands in the middle of what Ben is typing there: it becomes a post to w-<name>.
+    Returns (session, that post or None)."""
+    sess = _worker_session(name)
+    if sender and sess in (tmux_worker_names() or set()) and ben_writing.unsent_text(sess):
+        return sess, create_post_record(
+            conn, board="agent-ops", title="", body=text, author=sender, to=sess, tags="fyi", reply_id=None,
+            project="", host=local_host(), session_id="", touch=False,
+        )
+    return send_to_tmux_worker(name, text), None
+
+
 def _other_board_env() -> dict[str, str]:
     """The BOARD_* settings of a caller that uses another board than this computer's own: its worker must stay on that board."""
     if "BOARD_DB" not in os.environ:
@@ -11643,27 +11662,26 @@ def cmd_worker(args) -> int:
         except ValueError as exc:
             sys.exit(f"board worker tail: {exc}")
     if action == "send":
-        text = read_body(args.text)
-        try:
-            sess = send_to_tmux_worker(args.name, text)
-            print(f"sent to {sess}")
-            return 0
-        except KeyError:
-            with contextlib.closing(connect()) as conn:
-                remote = find_remote_worker(conn, args.name)
-                if remote:
-                    _, rhost, _ = remote
-                    short = _worker_short_name(args.name)
-                    clean = text.rstrip("\r\n")
-                    if not clean:
-                        sys.exit("board worker send: message text is required")
-                    enqueue_remote_action(conn, rhost, "worker_send", {"name": short, "text": clean})
-                    trigger_bg_sync()
-                    print(f"queued for w-{short} on {rhost}")
-                    return 0
-            sys.exit(f"board worker send: worker {_worker_session(args.name)} not running")
-        except (ValueError, RuntimeError) as exc:
-            sys.exit(f"board worker send: {exc}")
+        text = read_body(args.text).rstrip("\r\n")
+        if not text:
+            sys.exit("board worker send: message text is required")
+        sender = agent_sender()
+        if sender and not text.startswith("/"):  # a slash command must stay one
+            text += f" (from {sender}, an agent)"
+        with contextlib.closing(connect()) as conn:
+            try:
+                sess, post = message_worker(conn, args.name, text, sender=sender)
+                print(f"posted to {sess} as #{post['id']}: {NAME} is typing in its prompt" if post else f"sent to {sess}")
+                return 0
+            except KeyError:
+                if not (remote := find_remote_worker(conn, args.name)):
+                    sys.exit(f"board worker send: worker {_worker_session(args.name)} not running")
+                enqueue_remote_action(conn, remote[1], "worker_send", {"name": _worker_short_name(args.name), "text": text, "from": sender})
+                trigger_bg_sync()
+                print(f"queued for {_worker_session(args.name)} on {remote[1]}")
+                return 0
+            except (ValueError, RuntimeError) as exc:
+                sys.exit(f"board worker send: {exc}")
     if action == "attach":
         try:
             sess = _worker_session(args.name)
@@ -14279,7 +14297,8 @@ def cmd_hook(args) -> int:
             max_id = (conn.execute("SELECT MAX(arrived) FROM posts").fetchone()[0] or 0)
             last_seen = int(seen.get("last_checked_id") or 0)
             if max_id > last_seen:
-                handles = {h for h in (os.environ.get("BOARD_AGENT", "").lower().lstrip("@"), project, repo) if h}
+                own_worker = _detect_current_worker_session(seen=seen, session_id=session_id).lower()
+                handles = {h for h in (os.environ.get("BOARD_AGENT", "").lower().lstrip("@"), project, repo, own_worker, own_worker.removeprefix("w-")) if h}
                 watched = {r[0].lower() for r in conn.execute("SELECT board FROM subscriptions WHERE session_id = ?", (session_id,))} if session_id else set()
                 if session_id:
                     for r in conn.execute("SELECT handle, project, board FROM presence WHERE session_id = ?", (session_id,)):
