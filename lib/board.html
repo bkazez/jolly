@@ -494,7 +494,6 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
     padding-inline: var(--side-pad);
   }
   .active-view {
-    padding-top: 16px;
     gap: 24px;
   }
   .active-body {
@@ -1838,7 +1837,7 @@ button.media-ctx-pill:hover { color: var(--fg); }
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 14px 24px 28px;
+  padding: var(--view-top) 24px 28px;
   display: flex;
   flex-direction: column;
   gap: 20px;
@@ -1862,7 +1861,7 @@ button.media-ctx-pill:hover { color: var(--fg); }
   overflow-y: auto;
   overflow-x: hidden;
   overflow-anchor: none;
-  padding: 14px 24px 28px;
+  padding: var(--view-top) 24px 28px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1870,6 +1869,14 @@ button.media-ctx-pill:hover { color: var(--fg); }
   max-width: 100%;
 }
 .ci-view[hidden] { display: none; }
+/* A list's column headers stay at the top of the tab while its rows pass under them. Sticky measures from inside the tab's top padding, so the offset takes that padding back. */
+.active-view, .ci-view { --view-top: 14px; scroll-padding-top: 52px; isolation: isolate; }
+.simq-col-head, .act-sec-head:has(+ ul) {
+  position: sticky;
+  top: calc(-1 * var(--view-top));
+  z-index: 1;
+  background: var(--bg);
+}
 /* Active and CI: one compact font size (the small token: 12px desktop, 13px phone) for every line (#331, #339). Weight and color carry the hierarchy. */
 .active-view, .ci-view { font-size: var(--font-size-sm); }
 .active-view *, .ci-view * { font-size: inherit !important; }
@@ -2029,10 +2036,6 @@ button.media-ctx-pill:hover { color: var(--fg); }
   border-bottom: 1px solid var(--line);
   min-width: 0;
   max-width: 100%;
-}
-.act-sec-head:has(+ .simq-col-head) {
-  padding-bottom: 0;
-  border-bottom: 0;
 }
 .act-sec-count {
   font-variant-numeric: lining-nums tabular-nums;
@@ -2904,7 +2907,7 @@ button.act-row:hover { background: var(--hover); }
   .att-reply-input { min-height: 44px; }
   .att-media-ctx { padding: 2px 4px 2px 10px; gap: 12px; }
   .att-media-ctx-dismiss { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
-  .active-view, .ci-view { padding: 12px 16px 24px; gap: 14px; }
+  .active-view, .ci-view { --view-top: 12px; padding: var(--view-top) 16px 24px; gap: 14px; }
   .ci-takes-open, .ci-takes .mix-take { min-height: 44px; }
   .ci-takes .mix-take { min-width: 120px; }
   .act-top .act-ctx, .act-ctx-tok { display: none; }
@@ -3269,13 +3272,11 @@ button.act-row:hover { background: var(--hover); }
 }
 .act-sec { gap: 0; }
 .act-sec-head, .simq-col-head {
-  padding: 0 6px 6px;
+  padding: 6px;
   font-weight: 600;
   color: var(--dim);
   border-bottom: 1px solid var(--line);
 }
-.act-sec-head:has(+ .simq-col-head) { padding: 0; border-bottom: 0; }
-.simq-col-head { padding-top: 0; }
 .act-item:last-child { border-bottom: 0; }
 .worker-col-main { gap: 2px; }
 .worker-col-main, .worker-col-top, .worker-col-sub-row { overflow: visible; }
@@ -3320,6 +3321,7 @@ button.act-row:hover { background: var(--hover); }
   #active-tasks .order-summary-lead { min-height: 0; }
   #active-tasks .order-row:not([data-status="open"]) .order-summary-main { padding-bottom: calc(12px + var(--queue-line-height)); }
   .act-sec-head, .simq-col-head { padding-inline: 2px; }
+  .simq-col-head:has(.simq-sort-btn) { padding-block: 0; }
   .worker-summary { padding-block: 12px; min-height: 44px; }
   #active-workers .simq-col-head, .worker-summary, button.act-row.worker-summary { grid-template-columns: minmax(0, 1fr) 62px 64px; gap: 16px; }
   #active-workers .simq-sort-btn:first-child { white-space: normal; text-align: left; }
@@ -6002,7 +6004,7 @@ function focusLinkedOrder() {
   if (!row) return;
   if (state.focusOrder) {
     const at = row.getBoundingClientRect();
-    view.scrollTop += at.top - view.getBoundingClientRect().top - Math.max(12, (view.clientHeight - at.height) / 2);
+    view.scrollTop += at.top - view.getBoundingClientRect().top - Math.max(parseFloat(getComputedStyle(view).scrollPaddingTop), (view.clientHeight - at.height) / 2);
     if (!simqUi.litUntil) {
       simqUi.litUntil = Date.now() + 2400;
       setTimeout(() => document.querySelectorAll('.order-row.is-linked').forEach((e) => e.classList.remove('is-linked')), 2400);

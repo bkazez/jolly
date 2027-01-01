@@ -301,6 +301,9 @@ c.commit(); c.close()
 PY
 page ci
 webkit_check ci 390x844 webkit-ci.js
+page sticky
+webkit_check sticky 390x844 sticky-checks.js
+webkit_check sticky 1280x800 sticky-checks.js
 if want order-link; then
 "$root/bin/board" post -b team --from cy --to "" "Orders of every kind" >/dev/null
 # A list long enough to scroll, with one Order of each status in it; the demo worker's is the running one.
