@@ -32,11 +32,36 @@ CLOUD_USER, CLOUD_HOME = "bkazez", "/srv/ops-home"
 CLOUD_WRAP = ["sudo", "-H", "-u", CLOUD_USER, "env", f"HOME={CLOUD_HOME}",
               f"PATH={CLOUD_HOME}/.local/bin:{CLOUD_HOME}/bin:/usr/local/bin:/usr/bin:/bin"]
 MAC_PATH = "$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin"
+# What a job may ask for by name, and what each computer offers. The one table: a job goes only to a computer that offers all it
+# needs, and a name not here is refused. A job that names none may run on any computer.
+NEEDS = {
+    "macos": "a Mac: its tools, folders and session audio",
+    "xcode": "Xcode and the Swift toolchain",
+    "simulator": "the iOS simulators",
+    "metal": "a Metal GPU",
+    "coreaudio": "CoreAudio devices",
+    "au": "Audio Unit plug-ins",
+    "linux": "Linux",
+}
+MAC_OFFERS = ("macos", "xcode", "simulator", "metal", "coreaudio", "au")
 DEFAULT_HOSTS = [
-    {"name": "homebase", "os": "macos"},
-    {"name": "ops", "os": "linux", "cloud": True},
-    {"name": "ops-burst", "os": "linux", "cloud": True},
+    {"name": "homebase", "os": "macos", "offers": list(MAC_OFFERS)},
+    {"name": "ops", "os": "linux", "cloud": True, "offers": ["linux"]},
+    {"name": "ops-burst", "os": "linux", "cloud": True, "offers": ["linux"]},
 ]
+
+
+def known_needs(text):
+    """The names in TEXT (comma-separated), or ValueError that lists what is known."""
+    names = [n.strip().lower() for n in str(text).split(",") if n.strip()]
+    bad = [n for n in names if n not in NEEDS]
+    if bad or not names:
+        raise ValueError(f"no such need {', '.join(bad) or repr(text)}; known: " + ", ".join(f"{k} ({v})" for k, v in NEEDS.items()))
+    return sorted(set(names))
+
+
+def offers(h):
+    return set(h.get("offers") or (MAC_OFFERS if h.get("os") == "macos" else ("linux",)))
 CACHE, CACHE_LOCK = store.DIR / "hosts.json", store.DIR / "hosts.lock"
 
 # What only a Mac has: the tools, the folders and the plug-ins. Read in the command and in the script it runs.
@@ -44,6 +69,13 @@ MAC_WORDS = re.compile(
     r"\b(xcodebuild|xcrun|simctl|swiftc|osascript|afplay|sips|hdiutil|launchctl|codesign|plutil|pmset|diskutil|auval|xctest|"
     r"TestFlight|CoreAudio|AudioUnit|install-app|iphonesimulator)\b|\bswift\s+(build|test|run|package)\b|Music/Recordings|"
     r"/Users/|From Agents|\.app/Contents|Continuo\.app", re.I)
+WORD_NEEDS = (   # what in a command or script says which of the names it needs
+    (r"\b(xcodebuild|xcrun|swiftc|xctest|TestFlight|install-app)\b|\bswift\s+(build|test|run|package)\b", "xcode"),
+    (r"\b(simctl|iphonesimulator)\b", "simulator"),
+    (r"\bauval\b|\bAudioUnit\b|\bAU:", "au"),
+    (r"\bCoreAudio\b", "coreaudio"),
+    (r"--device\s+mps|\bMetal\b|\bMPS\b", "metal"),
+)
 MAC_REPO = re.compile(r"(?:^|/)(?:arc-ios|[^/]+-ios|wavelength|facing|legato|arc-build)(?:-|/|$)", re.I)
 SECRET = re.compile(r"(^|/)(\.env(\..*)?|.*\.(pem|key|p12|p8|mobileprovision|keychain)|id_(rsa|ed25519|ecdsa)(\.pub)?|"
                     r"credentials(\..*)?|.*secret.*|\.netrc|\.npmrc|\.pypirc|\.ssh|\.aws)$", re.I)
@@ -87,34 +119,47 @@ def head(path, limit=256 * 1024):
 
 
 def marker(text):
-    """What a script says of itself with a line `# simq: macos` or `# simq: portable`, or ''."""
+    """What a script says of itself with a line `# simq: needs NAME,...` (or `macos`, `portable`), as names, or None."""
     for line in text.splitlines()[:100]:
-        if (m := re.fullmatch(r"\s*#\s*simq:\s*(macos|portable)\s*", line)):
-            return m[1]
-    return ""
+        if (m := re.fullmatch(r"\s*#\s*simq:\s*(?:needs\s+)?([\w,\s-]+?)\s*", line)) and m[1].split(",")[0].strip() in (*NEEDS, "portable"):
+            return [] if m[1].strip() == "portable" else known_needs(m[1])
+    return None
 
 
 def needs(argv, cwd, *, asked=None, calm=False, program_path=None):
-    """{'os': 'macos' | 'any', 'why': reason, 'stay': reason the job may not leave at all, or ''}. The default is what the job
-    is: a Mac tool, a Mac folder or a simulator needs a Mac; a script that says so (`# simq: macos`) or was told (--needs) does."""
+    """{'names': what it needs, 'os': 'macos' | 'any', 'why': reason, 'stay': reason it may not leave at all, or ''}. The default is
+    what the job is: a Mac tool, a Mac folder or a GPU flag name their needs; a script says so (`# simq: needs au`) or the caller
+    does (--needs). A job that needs nothing named may run anywhere."""
     text = " ".join(argv)
     script = head(program_path) if program_path else ""
     mark = marker(script)
-    found = MAC_WORDS.search(text) or MAC_WORDS.search(script)
-    top = toplevel(cwd) if cwd else None
-    if asked == "macos" or mark == "macos":
-        return {"os": "macos", "why": "asked for macOS" if asked else "the script says # simq: macos", "stay": ""}
+    names, why = set(), ""
+    if asked:
+        names, why = set(asked), "asked for " + ", ".join(asked)
+    elif mark is not None:
+        names, why = set(mark), ("the script says it is portable" if not mark else "the script says it needs " + ", ".join(mark))
+    else:
+        for body in (text, script):
+            for pattern, name in WORD_NEEDS:
+                if (m := re.search(pattern, body, re.I)):
+                    names.add(name)
+                    why = why or f"uses {m.group(0).strip()}"
+            if not names and (m := MAC_WORDS.search(body)):
+                names.add("macos")
+                why = f"uses {m.group(0).strip()}"
     if calm:
-        return {"os": "macos", "why": "a recording runs alone on the machine it is typed on", "stay": ""}
-    if found and asked != "any" and mark != "portable":
-        return {"os": "macos", "why": f"uses {found.group(0).strip()}", "stay": ""}
+        names, why = {"macos"}, "a recording runs alone on the machine it is typed on"
+    if names & set(MAC_OFFERS) or names == {"macos"}:
+        names.add("macos")
+    top = toplevel(cwd) if cwd else None
+    result = {"names": sorted(names), "os": "macos" if names else "any", "why": why, "stay": ""}
     if top is None:
-        return {"os": "any", "why": "", "stay": "not in a git checkout, nothing to copy"}
+        return {**result, "stay": "not in a git checkout, nothing to copy"}
     if is_guarded(top.name):
-        return {"os": "any", "why": "", "stay": f"{top.name} is a guarded repo: its secrets stay where they are"}
-    if MAC_REPO.search(str(top) + "/"):
-        return {"os": "macos", "why": f"{top.name} is a macOS project", "stay": ""}
-    return {"os": "any", "why": "", "stay": ""}
+        return {**result, "stay": f"{top.name} is a guarded repo: its secrets stay where they are"}
+    if not names and MAC_REPO.search(str(top) + "/"):
+        return {**result, "names": ["macos"], "os": "macos", "why": f"{top.name} is a macOS project"}
+    return result
 
 
 def tree(top):
@@ -257,8 +302,8 @@ def choose(job, need, hs, statuses, taken=None):
         return None, f"stays here: {need['stay']}"
     reasons, best = [], None
     for h in hs:
-        if need["os"] == "macos" and h.get("os") != "macos":
-            reasons.append(f"{h['name']}: no macOS")
+        if (missing := [n for n in need.get("names", []) if n not in offers(h)]):
+            reasons.append(f"{h['name']}: no {', '.join(missing)}")
         elif h["name"] in (job.get("refused") or []):
             reasons.append(f"{h['name']}: lacks a command")
         elif (why := room(statuses.get(h["name"]), job, taken.get(h["name"], (0.0, 0.0)))):
@@ -270,8 +315,8 @@ def choose(job, need, hs, statuses, taken=None):
                 best = (free, h)
     if best:
         return best[1], f"{best[1]['name']} has {best[0]:.1f} idle cores; here it waits"
-    if need["os"] == "macos":
-        return None, f"stays here: needs macOS ({need['why']})" + ("" if not reasons else "")
+    if need.get("names"):
+        return None, f"stays here: needs {', '.join(need['names'])} ({need['why']}); " + "; ".join(reasons)
     return None, "stays here: " + "; ".join(reasons) if reasons else "stays here: no other computer"
 
 

@@ -1071,10 +1071,27 @@ def case_needs(q):
     check("a script that calls xcodebuild needs macOS, and says why", got(["bash", "x.sh"])["os"] == "macos"
           and "xcodebuild" in got(["bash", "x.sh"])["why"], str(got(["bash", "x.sh"])))
     check("a script may say it needs macOS itself", got(["bash", "m.sh"])["os"] == "macos")
-    check("--needs macos wins", got(["bash", "t.sh"], asked="macos")["os"] == "macos")
+    check("--needs macos wins", got(["bash", "t.sh"], asked=["macos"])["os"] == "macos")
     check("a job that boots a simulator needs macOS", place.needs(["xcrun", "simctl", "boot", "x"], here)["os"] == "macos")
     check("a recording stays where it is typed", got(["bash", "t.sh"], calm=True)["os"] == "macos")
     check("outside a git checkout nothing can be copied", place.needs(["bash", "t.sh"], q.root)["stay"])
+    check("Metal is named from the command", place.needs(["cno", "mix", "--device", "mps"], here)["names"] == ["macos", "metal"], str(place.needs(["cno", "mix", "--device", "mps"], here)))
+    check("a script may name what it needs", place.needs(["bash", "t.sh"], here, program_path=str(here / "au.sh"))["names"] == ["au", "macos"]
+          if (here / "au.sh").write_text("#!/bin/bash\n# simq: needs au\n") else False)
+    try:
+        place.known_needs("metall")
+        bad = ""
+    except ValueError as e:
+        bad = str(e)
+    check("an unknown need is refused with the known ones", "metall" in bad and "coreaudio" in bad and "metal (" in bad, bad)
+    code, out = q.ask("run", "--needs", "gpu", "--", "true")
+    check("simq run refuses it too", code != 0 and "known:" in out, out)
+    hosts_ = [{"name": "homebase", "os": "macos", "offers": ["macos", "metal"]}, {"name": "ops", "os": "linux", "offers": ["linux"]}]
+    job_ = {"req_cores": 0.5, "req_ram_gb": 1}
+    host, why = place.choose(job_, {"names": ["metal"], "os": "macos", "why": "asked", "stay": ""}, hosts_, {"homebase": status(), "ops": status()})
+    check("a job that needs Metal goes only to a computer that offers it", host and host["name"] == "homebase", why)
+    host, why = place.choose(job_, {"names": ["au"], "os": "macos", "why": "asked", "stay": ""}, hosts_, {"homebase": status(), "ops": status()})
+    check("and stays when none does, saying which lacks what", host is None and "no au" in why, why)
     guarded = repo(q.root / "billing")
     check("a guarded repo never leaves", place.needs(["true"], guarded)["stay"], str(place.needs(["true"], guarded)))
 
@@ -1092,8 +1109,8 @@ def case_choice(_):
     check("nobody has room: it stays, and says what keeps each", host is None and "ops:" in why and "idle cores" in why, why)
     host, why = place.choose(job_, any_, hs, {"ops": status(waiting=3), "ops-burst": None, "homebase": None})
     check("a computer with a line of its own is not taken", host is None and "already wait" in why, why)
-    host, why = place.choose(job_, {"os": "macos", "why": "uses xcodebuild", "stay": ""}, hs, {"ops": status(), "ops-burst": status(), "homebase": None})
-    check("a macOS job goes to no Linux computer, and says so", host is None and "needs macOS (uses xcodebuild)" in why, why)
+    host, why = place.choose(job_, {"names": ["macos", "xcode"], "os": "macos", "why": "uses xcodebuild", "stay": ""}, hs, {"ops": status(), "ops-burst": status(), "homebase": None})
+    check("a macOS job goes to no Linux computer, and says so", host is None and "needs macos, xcode (uses xcodebuild)" in why, why)
     host, why = place.choose({**job_, "req_cores": 4}, any_, hs, {"ops": status(busy=90.0), "ops-burst": None, "homebase": None})
     check("a job that books more than is idle does not go", host is None, why)
     host, _ = place.choose({**job_, "refused": ["ops-burst"]}, any_, hs, {"ops": full, "ops-burst": status(), "homebase": None})
@@ -1187,10 +1204,10 @@ def case_stays(q):
         here = repo(q.root / "work", {"x.sh": "#!/bin/bash\nxcodebuild -version\n"})
         blocker = jam(q)
         p = q.run("--cores", "1", cwd=here, cmd=["bash", "-c", "true # xcodebuild"])
-        check("a macOS job waits here and says why", until(lambda: "needs macOS" in (q.job(p).get("placement") or "")) and
+        check("a macOS job waits here and says why", until(lambda: "needs macos" in (q.job(p).get("placement") or "")) and
               q.job(p)["state"] == "waiting", str(q.job(p)))
         out = q.ask("ls")[1]
-        check("ls shows the reason", "needs macOS" in out and "uses xcodebuild" in out, out)
+        check("ls shows the reason and the needs", "needs macos, xcode" in out and "uses xcodebuild" in out and "{needs macos, xcode}" in out, out)
         secret = repo(q.root / "secrets")
         s = q.run("--cores", "1", cwd=secret, sh="true")
         check("a guarded repo waits here and says why", until(lambda: "guarded" in (q.job(s).get("placement") or "")), str(q.job(s)))

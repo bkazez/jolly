@@ -501,7 +501,7 @@ OPTIONS = {   # flag: (name, how to read its value, what it is) or (name, the va
     "--class": ("class", one_of(CLASSES), f"one of {', '.join(CLASSES)}"),
     "--kind": ("kind", one_of(("sim", "heavy")), "sim or heavy"),
     "--calm-minutes": ("calm", amount, "a number of minutes"), "--ops-slug": ("ops_slug", str, "a slug"),
-    "--needs": ("needs", one_of(("any", "macos")), "any or macos"),
+    "--needs": ("needs", place.known_needs, "names from: " + ", ".join(place.NEEDS)),
     "--heavy": ("kind", "heavy"), "--calm": ("calm", CALM_MINUTES), "--no-auto-offload": ("no_auto_offload", True),
     "--reads-only": ("reads_only", True)}
 
@@ -527,8 +527,10 @@ def parse(argv, verb="run"):
             continue
         try:
             opts[name] = how[0](argv.pop(0))
-        except (ValueError, IndexError):
+        except IndexError:
             sys.exit(f"simq {verb}: {flag} is {how[1]}")
+        except ValueError as e:
+            sys.exit(f"simq {verb}: {flag}: {e}" if how[0] is place.known_needs else f"simq {verb}: {flag} is {how[1]}")
     return opts, argv
 
 
@@ -634,13 +636,15 @@ def ls(args):
     print(usage_text(running, line))
     for j in placed_jobs():
         p = j.get("placed") or {}
-        print(f"{describe(j)}  [placed on {p.get('host')} for {span(time.time() - p.get('since', time.time()))}: {p.get('why', '')}]  in {j.get('cwd')}")
+        names = (j.get("needs") or {}).get("names")
+        print(f"{describe(j)}{' {needs ' + ', '.join(names) + '}' if names else ''}  [placed on {p.get('host')} for {span(time.time() - p.get('since', time.time()))}: {p.get('why', '')}]  in {j.get('cwd')}")
     for j in running:
         print(f"{describe(j)}  [running {span(time.time() - j['started'])}, {j['req_cores']:.2g} cores, {j['req_ram_gb']:g} GB]  in {j.get('cwd')}")
     for j in waiting:
         why = line["why"].get(str(j["id"]))
         where = j.get("placement") or (j.get("needs") or {}).get("stay") or ""
-        print(f"{describe(j)}  [waiting {span(time.time() - j['enqueued'])}{': ' + why if why else ''}"
+        names = (j.get("needs") or {}).get("names")
+        print(f"{describe(j)}{' {needs ' + ', '.join(names) + '}' if names else ''}  [waiting {span(time.time() - j['enqueued'])}{': ' + why if why else ''}"
               f"{'; ' + where if where else ''}]  in {j.get('cwd')}")
     if not running and not waiting and not placed_jobs():
         print("nothing running or waiting")
