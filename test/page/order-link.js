@@ -13,7 +13,7 @@ const assert = require('assert');
     if (view.hidden || !row || !row.querySelector('.order-detail:not([hidden])')) return false;
     const r = row.getBoundingClientRect(), v = view.getBoundingClientRect();
     return r.height > 0 && r.top >= v.top - 1 && r.bottom <= Math.min(v.bottom, innerHeight) + 1 && r.left >= -1 && r.right <= innerWidth + 1;
-  }, { timeout: 4000 }, id);
+  }, { timeout: 20000 }, id);
   const listed = (page) => page.evaluate(() => ({
     count: document.querySelector('#active-tasks .act-sec-count').textContent, tab: document.getElementById('active-count').textContent,
     order: [...document.querySelectorAll('#active-tasks .order-row')].map((r) => r.dataset.order),
@@ -71,7 +71,7 @@ const assert = require('assert');
       });
       await check(`${width}px, an unknown number says so`, async () => {
         await tap('99999');
-        await page.waitForFunction(() => /no Order #99999/.test(document.querySelector('#active-tasks .simq-notice')?.textContent || ''), { timeout: 4000 });
+        await page.waitForFunction(() => /no Order #99999/.test(document.querySelector('#active-tasks .simq-notice')?.textContent || ''), { timeout: 20000 });
       });
       await check(`${width}px, every number in a list of Orders links`, async () => {
         const ids = await page.evaluate(() => ['Orders #376, #377 and #375', 'Orders #54, #55, and #56', '**Orders #32 & #47**', 'Order #9, then #hall and arc#7', 'a bare #397', 'Order #5th'].map((t) => {

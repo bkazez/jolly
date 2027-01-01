@@ -1977,35 +1977,7 @@ def tidy_inactive_rooms(
         )
         if str(r["board"] or "").strip()
     }
-    # Protect any room with an unanswered @ben --plan/--review/--needs-reply post (regardless of age; ignore fyi/--no-reply)
-    unanswered_ben_rooms = {
-        norm_board(str(r["channel"]))
-        for r in conn.execute(
-            """SELECT DISTINCT p.channel FROM posts p
-               WHERE (',' || p.tags || ',' LIKE '%,plan,%'
-                      OR ',' || p.tags || ',' LIKE '%,review,%'
-                      OR ',' || p.tags || ',' LIKE '%,needs-reply,%')
-                 AND ',' || p.tags || ',' NOT LIKE '%,fyi,%'
-                 AND (instr(',' || LOWER(p.to_agent) || ',', ',' || ? || ',') > 0
-                      OR (p.parent_id IS NOT NULL AND EXISTS (
-                          SELECT 1 FROM posts up WHERE up.id = p.parent_id AND LOWER(up.author) = ?
-                      )))
-                 AND p.status = 'open' AND LOWER(p.author) != ?
-                 AND NOT EXISTS (
-                     SELECT 1 FROM posts b
-                     WHERE b.parent_id = p.id
-                       AND (LOWER(b.author) = ? OR ',' || b.tags || ',' LIKE '%,withdrawn,%')
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1 FROM posts b
-                     WHERE b.thread_id = p.thread_id AND b.arrived > p.arrived AND b.author = p.author
-                       AND (',' || b.tags || ',' LIKE '%,plan,%'
-                            OR ',' || b.tags || ',' LIKE '%,review,%'
-                            OR ',' || b.tags || ',' LIKE '%,needs-reply,%')
-                       AND ',' || b.tags || ',' NOT LIKE '%,fyi,%'
-                 )""", (USER, USER, USER, USER),
-        )
-    }
+    unanswered_ben_rooms = {norm_board(str(r["channel"])) for r in waiting_for_ben(conn)}
     # Also protect any room with unread @ben mentions past Ben's read cursor (when a cursor exists)
     ben_cur = conn.execute("SELECT last_seen_id FROM read_cursors WHERE LOWER(handle) = ?", (USER,)).fetchone()
     if ben_cur and int(ben_cur["last_seen_id"] or 0) > 0:
@@ -2523,6 +2495,8 @@ def create_post_record(
     norm_t = norm_tags(tags or "")
     created_at = now_utc()
     uid = uid or f"{host}-{uuid.uuid4().hex[:12]}"
+    answers = author.lower() == USER and parent_id is not None
+    still_open = attention.open_question_ids(conn) if answers else set()  # his reply closes the others in the thread
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         ensure_board(conn, channel, created_by=author)
@@ -2538,8 +2512,8 @@ def create_post_record(
         if touch:
             touch_presence(conn, author, project=project, board=channel, host=host, session_id=session_id)
     row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
-    if author.lower() == USER and parent_id is not None:
-        carry_answer(conn, row)
+    if answers:
+        carry_answer(conn, row, still_open)
     return row
 
 
@@ -2623,29 +2597,9 @@ def ask_ben_once(conn: sqlite3.Connection, args, to: str | None, title: str, bod
     return _merge_post_tags(tags, *(kinds[:1]), *([reply_tag] if reply_tag else ()), drop=drop_tags)
 
 
-WAITING_SQL = """
-    SELECT p.* FROM posts p WHERE (
-        ',' || p.tags || ',' LIKE '%,plan,%'
-        OR ',' || p.tags || ',' LIKE '%,review,%'
-        OR ',' || p.tags || ',' LIKE '%,needs-reply,%'
-    )
-    AND ',' || p.tags || ',' NOT LIKE '%,fyi,%'
-    AND (instr(',' || LOWER(p.to_agent) || ',', ',' || ? || ',') > 0
-         OR (p.parent_id IS NOT NULL AND EXISTS (SELECT 1 FROM posts up WHERE up.id = p.parent_id AND LOWER(up.author) = ?)))
-    AND p.status = 'open' AND LOWER(p.author) != ?
-    AND p.channel NOT IN (SELECT name FROM boards WHERE archived = 1)
-    AND p.created_at BETWEEN ? AND ?
-    AND NOT EXISTS (SELECT 1 FROM posts b WHERE b.parent_id = p.id AND (LOWER(b.author) = ? OR ',' || b.tags || ',' LIKE '%,withdrawn,%'))
-    AND NOT EXISTS (SELECT 1 FROM posts b WHERE b.thread_id = p.thread_id AND b.arrived > p.arrived AND b.author = p.author
-        AND (',' || b.tags || ',' LIKE '%,plan,%' OR ',' || b.tags || ',' LIKE '%,review,%' OR ',' || b.tags || ',' LIKE '%,needs-reply,%')
-        AND ',' || b.tags || ',' NOT LIKE '%,fyi,%')
-    ORDER BY p.arrived"""
-
-
 def waiting_for_ben(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    stamp = lambda ago: (datetime.now(timezone.utc) - ago).strftime("%Y-%m-%dT%H:%M:%SZ")
-    rows = conn.execute(WAITING_SQL, (USER, USER, USER, stamp(timedelta(days=14)), stamp(timedelta()), USER)).fetchall()
-    return [r for r in rows if attention.post_needs_answer(conn, r)]
+    ids = attention.open_question_ids(conn)
+    return conn.execute(f"SELECT * FROM posts WHERE id IN ({','.join('?' * len(ids))}) ORDER BY arrived", list(ids)).fetchall()
 
 
 # ---- Formatting & FTS5 search
@@ -5047,20 +5001,21 @@ def _asking_worker(conn: sqlite3.Connection, question: sqlite3.Row) -> str:
     return worker if worker.startswith("w-") and not watchdog.is_overlord_name(worker) else ""
 
 
-def carry_answer(conn: sqlite3.Connection, reply: sqlite3.Row) -> None:
+def carry_answer(conn: sqlite3.Connection, reply: sqlite3.Row, still_open: set[int]) -> None:
     """Take Ben's answer to the running worker that asked, and open the orders that waited for it.
+    STILL_OPEN holds the questions that were open when he wrote it.
 
     Every way he can answer (the page, continuo.fm, the command line) writes its post through create_post_record,
     which calls this."""
     question = attention.question_answered_by(conn, reply)
     if not question:
         return
-    asker, still_open = _asking_worker(conn, question), attention.open_question_ids(conn) - {question["id"]}
+    asker, now_open = _asking_worker(conn, question), still_open | {question["id"]}
     waiting = []
     for o in conn.execute("SELECT * FROM orders WHERE after_ids LIKE '%ben%' AND status NOT IN ('delivered', 'cancelled')").fetchall():
         asked = order_waits.question_of(o)
-        # A question that closed without his answer was asked again: the worker's newer one stands in for it.
-        if order_waits.waits_for_ben(o) and (asked == question["id"] or (asker and o["worker"] == asker and asked not in still_open)):
+        # A question that closed without his answer was asked again: the newer one stands in for it.
+        if order_waits.waits_for_ben(o) and (attention.question_now(conn, asked, now_open) == question["id"] or (asker and o["worker"] == asker and asked not in still_open)):
             waiting.append(o)
     freed = []
     if waiting and attention.is_decision(conn, question, reply["body"]):
@@ -6743,6 +6698,7 @@ def cmd_order(args) -> int:
             old_worker = (row["worker"] or "").strip()
             with conn:
                 conn.execute("UPDATE orders SET status = 'cancelled', worker = '', after_ids = '', migrate_to = '', note = ?, updated_at = ? WHERE id = ?", (note, now_utc(), oid))
+            attention.close_for_order(conn, row)
             tell_cancelled_wait(conn, oid)
             if old_worker:
                 with contextlib.suppress(ValueError, OSError):
@@ -6830,6 +6786,7 @@ def cmd_order(args) -> int:
                     (done_tool, done_sid, software_posts, delivery_pid, ts, _next_order_updated_at(str(row["updated_at"] or ""), ts), oid),
                 )
                 freed = settle_order_waits(conn)
+            attention.close_for_order(conn, row)
             if by_worker:
                 owe_final_message(caller_sid, caller_tool, row_worker, oid, ts)
             freed_lines = announce_freed_orders(conn, freed)
@@ -9421,6 +9378,8 @@ def enrich_orders_with_est_eta(
     now_ts = time.time() if now is None else float(now)
     global_med, room_meds = order_median_duration_sec(conn)
     by_host_sess, by_sess = _worker_maps(workers)
+    asks = any(isinstance(o, dict) and order_waits.waits_for_ben({"after_ids": "", **o}) for o in orders)
+    questions = attention.open_question_ids(conn) if asks else set()
     out: list[dict] = []
     for o in orders:
         if not isinstance(o, dict):
@@ -9443,6 +9402,7 @@ def enrich_orders_with_est_eta(
             is_waiting = False
             wait_reason = ""
         item["waits_for"] = order_waits.label({"after_ids": "", **item})
+        item["question"] = attention.question_now(conn, order_waits.question_of({"after_ids": "", **item}), questions)
         item["worker_parked"] = is_parked
         item["worker_waiting"] = w_waiting
         item["waiting"] = is_waiting
@@ -11348,7 +11308,7 @@ def run_worker(
             if action == "rollover":
                 with conn:
                     prev_rows = conn.execute(
-                        "SELECT id, host FROM orders WHERE worker = ? AND status IN ('open', 'running', 'waiting')",
+                        "SELECT * FROM orders WHERE worker = ? AND status IN ('open', 'running', 'waiting')",
                         (sess,),
                     ).fetchall()
                     for pr in prev_rows:
@@ -11358,6 +11318,9 @@ def run_worker(
                                 "UPDATE orders SET status = 'cancelled', worker = '', after_ids = '', migrate_to = '', note = ?, updated_at = ? WHERE id = ?",
                                 (f"Superseded by rollover ({decision['reason']})", ts, int(pr["id"])),
                             )
+                for pr in prev_rows:
+                    if int(pr["id"]) in superseded_orders:
+                        attention.close_for_order(conn, pr)
                 for gone in superseded_orders:
                     tell_cancelled_wait(conn, gone)
             uid = f"{me}-{uuid.uuid4().hex[:12]}"
@@ -12298,6 +12261,7 @@ def create_external_reply(
                 (ext_id, int(row["id"]), source, now_utc()),
             )
     if author.lower() == USER:
+        attention.resolve_for_ben_reply(conn, parent_id=int(post_id), thread_id=row["thread_id"], reply_post_id=row["id"], body=body)
         maybe_route_mix_feedback(conn, row)
     return row, True
 
