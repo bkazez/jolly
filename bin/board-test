@@ -7010,7 +7010,7 @@ def test_same_recording(tmp):
     run(env, "order", "assign", str(brian), "w-album")
     reverb, told = add("Hugo recital: raise the reverb predelay")
     voc, _ = add("Laurens CD voc: shorter predelay in the hall")
-    vln, _ = add("Automixer boom prep: protect resonances + advance laurens-cd vln to Stage C export")
+    vln, _ = add("Automixer boom prep: advance laurens-cd vln to Stage C export")
     check("a new task that will change a running album's sound says so at once, on stderr",
           quiet == "" and f"Hugo: #{album} (" in told and "is running, and" in told
           and f"#{reverb} (Hugo recital: raise the reverb predelay) would make it be done again" in told, told)
@@ -13954,6 +13954,34 @@ def test_zero_sec_dead_jobs_363(tmp):
         c_ci.close()
 
 
+def test_one_result_per_task(tmp: str):
+    """Order #388: a task's title names one result; one that joins two is refused and says to split it."""
+    env = board_env(tmp)
+    two = (
+        "Fix the popup menu and ship the app to TestFlight",
+        "Fix the popup menu & remove its title",
+        "Persistent sentinel approval (<=0.1 dB / hash) + full album delivery to continuo.fm",
+        "Ben's mix feedback starts its agent on any computer, and its mixes queue below ranked work",
+        "The goal states how far a singer may swell; the mixer's default goes back to what it was",
+        "Tourn\u00e9e: move Settings to top right, add Today at bottom left, and badge Todo with the count",
+    )
+    one = (
+        "CI page looks designed, on phone and desktop (#9184)",
+        "Find and fix the click at 0:42",
+        "Builds and installs on homebase take their cores through the job queue, so no compile runs outside the limits",
+        "Mary Lemmer and Karen McCarthy episode shows both people, from the raw Riverside tracks",
+        "Agents' posts to Ben say what they changed and how, in their own words",
+        "Swipe sideways to move between @, #, Jobs and CI on the board",
+        "Keep listening tests & Mix CI sentinels out of continuo.fm user shares",
+        "Carnitas: how to keep them warm at a party and how to reheat them",
+    )
+    res = {t: run(env, "order", "add", t, "--deliverable", "x", expect_ok=False) for t in two + one}
+    check("a title that joins two results is refused with a line saying to split it",
+          all(res[t].returncode != 0 and "Split it" in res[t].stderr for t in two), json.dumps({t: res[t].stderr for t in two}))
+    check("a title that names one result passes, whatever lists it holds",
+          all(res[t].returncode == 0 for t in one), json.dumps({t: res[t].stderr for t in one}))
+
+
 def ben_ranks_urgent(env: dict) -> list[str]:
     """Order options for a task that Ben himself put ahead of the rest."""
     said = "This is high priority."
@@ -14441,7 +14469,8 @@ def test_ui_worker_expand_367(tmp):
     run(env, "order", "assign", str(o_run["id"]), "w-demo-expand")
     o_blk = json.loads(run(env, "order", "add", "Blocked task waiting on approval",
                            "--deliverable", "Ship after thumbs up",
-                           "--room", "agent-ops", *ben_ranks_urgent(env), "--json").stdout)
+                           "--room", "agent-ops", "--json").stdout)
+    run(env, "order", "priority", str(o_blk["id"]), "urgent", *ben_ranks_urgent(env)[:4])
     run(env, "order", "block", str(o_blk["id"]), "Awaiting Ben's approval before shipping")
     run(env, "order", "add", "Second queued task for reorderable grip alignment",
         "--deliverable", "Second queued deliverable", "--room", "agent-ops")
@@ -14853,6 +14882,7 @@ GROUPS = {
     "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,
     "order_priority_dnd_361": test_order_priority_dnd_361,
     "urgent_needs_ben": test_urgent_needs_ben,
+    "one_result_per_task": test_one_result_per_task,
     "ui_worker_expand_367": test_ui_worker_expand_367,
     "usage_auto_tool": test_usage_auto_tool,
 }

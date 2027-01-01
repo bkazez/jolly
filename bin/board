@@ -119,6 +119,7 @@ from worker_launch import (
     combine_prompt as _combine_prompt,
     validate_tool,
 )
+from order_title import joins_two_results
 from publish import Publisher
 
 sys.path.insert(0, str(TEMPLATE_PATH.parent.parent / "front"))
@@ -5971,6 +5972,9 @@ def cmd_order(args) -> int:
     conn = connect()
     try:
         if action == "add":
+            if joint := joins_two_results(args.title):
+                sys.exit(f"board order add: this title joins two results at \"{joint}\". Split it: one `board order add` for each result, "
+                         "both with the same --from-post. If it is one result, name only that result")
             ben_words = post_text = ""
             requested_room = norm_board(args.room) if args.room else ""
             post_channel = ""
