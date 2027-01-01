@@ -6,12 +6,6 @@ const assert = require('assert');
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => { throw e; });
-    // The job's controls are drawn again as its clock ticks: a press that meets the old ones goes to the new
-    const press = async (sel) => {
-      for (let tries = 5; ; tries--) {
-        try { return await page.click(sel); } catch (e) { if (!tries || !/detached|No element found|not clickable/.test(e.message)) throw e; }
-      }
-    };
     await page.setViewport({ width: 1280, height: 800 });
     await page.goto(process.argv[2], { waitUntil: 'load' });
     await Promise.all([
@@ -418,7 +412,7 @@ const assert = require('assert');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
-      press('#worker-meta [data-simq-bump="103"]'),
+      page.click('#worker-meta [data-simq-bump="103"]'),
     ]);
     await page.waitForFunction(() => {
       const sel = document.querySelector('#worker-meta select[data-simq-priority="103"]');
@@ -430,13 +424,13 @@ const assert = require('assert');
     await backToJobs();
     await openJobRow('102');
     await page.waitForSelector('#worker-meta [data-simq-due-edit="102"]', { timeout: 3000 });
-    await press('#worker-meta [data-simq-due-edit="102"]');
+    await page.click('#worker-meta [data-simq-due-edit="102"]');
     await page.waitForSelector('#worker-meta form[data-simq-due-form="102"] .simq-due-input', { timeout: 3000 });
     await page.type('#worker-meta form[data-simq-due-form="102"] .simq-due-input', '+90m');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 200),
-      press('#worker-meta form[data-simq-due-form="102"] button[type="submit"]'),
+      page.click('#worker-meta form[data-simq-due-form="102"] button[type="submit"]'),
     ]);
     await page.waitForFunction(() => {
       const pill = document.querySelector('#worker-meta [data-simq-due-edit="102"].simq-due-pill');
@@ -447,7 +441,7 @@ const assert = require('assert');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 200),
-      press('#worker-meta [data-simq-due-clear="102"]'),
+      page.click('#worker-meta [data-simq-due-clear="102"]'),
     ]);
     await page.waitForFunction(() => {
       return !document.querySelector('#worker-meta [data-simq-due-edit="102"].simq-due-pill')
@@ -455,16 +449,16 @@ const assert = require('assert');
     }, { timeout: 3000 });
 
     // Invalid deadline surfaces inline error and cancel closes form
-    await press('#worker-meta [data-simq-due-edit="102"]');
+    await page.click('#worker-meta [data-simq-due-edit="102"]');
     await page.waitForSelector('#worker-meta form[data-simq-due-form="102"] .simq-due-input', { timeout: 3000 });
     await page.type('#worker-meta form[data-simq-due-form="102"] .simq-due-input', 'not-a-real-time');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 400),
-      press('#worker-meta form[data-simq-due-form="102"] button[type="submit"]'),
+      page.click('#worker-meta form[data-simq-due-form="102"] button[type="submit"]'),
     ]);
     await page.waitForFunction(() => !!document.querySelector('#worker-meta .simq-err')?.textContent.trim(), { timeout: 3000 });
-    await press('#worker-meta [data-simq-due-cancel]');
+    await page.click('#worker-meta [data-simq-due-cancel]');
     await page.waitForFunction(() => !document.querySelector('#worker-meta .simq-due-form'), { timeout: 3000 });
 
     // Cancel waiting job #103
@@ -473,7 +467,7 @@ const assert = require('assert');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
-      press('#worker-meta [data-simq-rm="103"]'),
+      page.click('#worker-meta [data-simq-rm="103"]'),
     ]);
     await page.waitForFunction(() => !document.querySelector('#worker-meta .simq-bar'), { timeout: 3000 });
     await backToJobs();
@@ -513,7 +507,7 @@ const assert = require('assert');
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
-      press('#worker-meta [data-simq-rm="101"]'),
+      page.click('#worker-meta [data-simq-rm="101"]'),
     ]);
     await backToJobs();
     await page.waitForFunction(() => {

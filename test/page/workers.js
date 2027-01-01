@@ -16,12 +16,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => { throw e; });
-    // The Active list re-renders on every live poll, so retry a click that lands on a node that was just replaced
-    const press = async (selector) => {
-      for (let attempt = 0; ; attempt++) {
-        try { await page.waitForSelector(selector, { visible: true, timeout: 5000 }); await page.click(selector); return; } catch (e) { if (attempt >= 3) throw e; }
-      }
-    };
+    const press = async (selector) => { await page.waitForSelector(selector, { visible: true, timeout: 5000 }); await page.click(selector); };
     // Open a worker from the Active view the way a person does: an attached worker lives inside its Order (expand it, then
     // click the worker link); a loose worker is its own row under "Agents with no task".
     const openWorker = async (name) => {
