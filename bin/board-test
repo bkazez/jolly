@@ -12145,7 +12145,7 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
       await page.goto(base + "/", {{ waitUntil: "networkidle0" }});
       return await page.evaluate(() => {{
         const host = document.createElement("div");
-        host.style.cssText = "position:absolute;top:0;left:0;width:" + (window.innerWidth - 32) + "px;padding:0 16px";
+        host.style.cssText = "position:absolute;top:0;left:0;width:" + (window.innerWidth - 32) + "px;padding:0 16px;box-sizing:content-box";
         host.innerHTML = '<div class="att-audio lt-card"><div class="aud-actions"><a class="btn main" href="#">Review on Continuo</a><a class="btn" href="#">Open</a><a class="btn" href="#">Download</a></div></div>';
         document.body.appendChild(host);
         const bs = [...host.querySelectorAll(".aud-actions .btn")].map((b) => b.getBoundingClientRect());
