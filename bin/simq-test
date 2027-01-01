@@ -1092,6 +1092,14 @@ def case_needs(q):
     check("a job that needs Metal goes only to a computer that offers it", host and host["name"] == "homebase", why)
     host, why = place.choose(job_, {"names": ["au"], "os": "macos", "why": "asked", "stay": ""}, hosts_, {"homebase": status(), "ops": status()})
     check("and stays when none does, saying which lacks what", host is None and "no au" in why, why)
+    (here / "fixture-test").write_text("#!/usr/bin/env python3\nFIXTURE = 'xcodebuild -version; xcrun simctl boot x; /Users/ben/Music/Recordings'\n")
+    (here / "echo-test").write_text("#!/bin/bash\n# xcodebuild would need a Mac\necho 'xcodebuild'\ncat <<EOF\nxcrun simctl\nEOF\nx=$(true)\n")
+    (here / "run-test").write_text("#!/bin/bash\nset -e\nif true; then\n  sudo xcrun simctl list\nfi\n")
+    for n, want in (("fixture-test", []), ("echo-test", []), ("run-test", ["macos", "simulator", "xcode"])):
+        got_ = place.needs(["bash", n], here, program_path=str(here / n))["names"]
+        check(f"{n}: needs come from what it runs, not from its text", got_ == want, str(got_))
+    mine = place.needs([sys.executable, str(ROOT / "bin/simq-test")], ROOT, program_path=str(ROOT / "bin/simq-test"))
+    check("the simq suite, whose text names xcrun, needs nothing from a Mac", mine["names"] == [], str(mine))
     guarded = repo(q.root / "billing")
     check("a guarded repo never leaves", place.needs(["true"], guarded)["stay"], str(place.needs(["true"], guarded)))
 
@@ -1193,6 +1201,28 @@ def case_placed_ls(q):
         check("it ends", q.end(p2)[0] == 0)
         (q.root / "go").touch()
         q.end(blocker)
+    finally:
+        far.close()
+
+
+def case_suite_placed(q):
+    """A plain Python suite that only mentions Mac tools in its text goes to the other computer; one that runs them stays."""
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work", {"suite-test": "#!/usr/bin/env python3\nprint('xcodebuild xcrun simctl')\nopen('made.txt', 'w').write('x')\n",
+                                      "mac-test": "#!/bin/bash\nxcodebuild -version\n"})
+        blocker = jam(q)
+        p = q.run("--cores", "1", cwd=here, cmd=["python3", "suite-test"])
+        code, out = q.end(p)
+        check("a suite that names Mac tools in its text is placed on the other computer", code == 0 and (here / "made.txt").exists()
+              and "placed on far-ops" in out, f"{code} {out[-300:]}")
+        m = q.run("--cores", "1", cwd=here, cmd=["bash", "mac-test"])
+        check("one that runs xcodebuild stays, and says so", until(lambda: "needs macos, xcode (runs xcodebuild)" in (q.job(m).get("placement") or "")),
+              str(q.job(m).get("placement")))
+        (q.root / "go").touch()
+        q.end(blocker)
+        q.ask("rm", m.id)
     finally:
         far.close()
 
