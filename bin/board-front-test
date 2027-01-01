@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# simq: reads-only
 """The page's server (front/front.py) with a throwaway board behind it: who gets in, what reaches it, and what
 happens to Ben's words when homebase is away."""
 import hashlib

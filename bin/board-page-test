@@ -1,4 +1,5 @@
 #!/bin/bash
+# simq: reads-only
 # The board's page in a real browser: questions beside their files, takes that trade places mid-note, and the @ben room, and the microphone.
 set -euo pipefail
 ONLY=("$@")

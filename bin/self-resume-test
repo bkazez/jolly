@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# simq: reads-only
 """Unit tests for bin/self-resume."""
 from __future__ import annotations
 
