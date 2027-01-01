@@ -1559,10 +1559,13 @@ def is_post_still_pending(conn: sqlite3.Connection, post_id: int) -> bool:
     if replied is not None:
         return False
     # If the corresponding attention item was answered/withdrawn/superseded on board, it is no longer pending.
+    # A board item that handed over to the post's own continuo.fm review is not closed: that review is the question
+    # now, and counting the hand-over as an answer marked every blind test done a minute after it was filed.
     try:
         closed_att = conn.execute(
             """SELECT 1 FROM attention_items
                WHERE status IN ('answered', 'withdrawn', 'superseded')
+                 AND NOT (status = 'superseded' AND superseded_by LIKE 'cnt-%')
                  AND (source_ref = ? OR subject_key IN (?, ?))
                LIMIT 1""",
             (f"post:{pid}", f"board:post:{pid}", f"post:{pid}"),

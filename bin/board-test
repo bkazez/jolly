@@ -12832,6 +12832,16 @@ def test_continuo_two_way_sync(tmp):
         check("is_post_still_pending true before listen/answer",
               crmod.is_post_still_pending(conn, p1["id"]) and crmod.is_post_still_pending(conn, p2["id"]))
 
+        # 0. The board's own item hands over to the continuo.fm review (102) of the same post: still unanswered (#517).
+        conn.executemany(
+            """INSERT INTO attention_items (uid, source_system, source_ref, kind, status, superseded_by, title, owner, subject_key, created_at, updated_at)
+               VALUES (?, ?, ?, 'audio_review', ?, ?, 'Audio test 2', 'agent', ?, '2026-12-30T18:00:00Z', '2026-12-30T18:00:00Z')""",
+            [("att-handed-over", "jolly", f"post:{p2['id']}", "superseded", "cnt-rv-102", "share:audio-test-2"),
+             ("cnt-rv-102", "continuo.fm", "review:102", "open", "", f"board:post:{p2['id']}")],
+        )
+        check("a listening test handed over to its continuo.fm review still waits for the vote",
+              crmod.is_post_still_pending(conn, p2["id"]))
+
         # 1. Recording audio-heard:post:<p1> clears p1 immediately in is_post_still_pending.
         conn.execute(
             "INSERT INTO read_items (item_key, read_at, source) VALUES (?, '2026-12-30T18:00:00Z', 'web-audio')",
