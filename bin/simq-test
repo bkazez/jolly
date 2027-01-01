@@ -15,6 +15,7 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import shutil
 import signal
@@ -1527,6 +1528,13 @@ def case_image(q):
         check("the job ran in the image, whose id is said", code == 4 and "ran in image img:1 sha256:beef" in out, f"{code} {out[-400:]}")
         check("and its files came back", (here / "out.txt").read_text() == "in the box\n")
         check("with a home it can write to", "-e HOME=/tmp" in (q.root / "docker.log").read_text(), (q.root / "docker.log").read_text())
+        (here / "killed.sh").write_text("#!/bin/bash\n# simq: portable\nkill -9 $$\n")
+        p = q.run("--cores", "1", "--ram", "0.5", cwd=here, cmd=["bash", "killed.sh"])
+        code, out = q.end(p)
+        limit = re.findall(r"--memory (\S+)g ", (q.root / "docker.log").read_text())[-1]
+        check("a job may grow past what it booked there too, to the ceiling it has outside the image",
+              float(limit) == round(simq_lead.ceiling_gb({"req_ram_gb": 0.5}), 2) > 0.5, limit)
+        check("one killed there says what the limit was", code == 137 and f"its memory limit there is {limit} GB" in out, f"{code} {out[-400:]}")
         far.far.tool("docker", "exit 1")
         p = q.run("--cores", "1", cwd=here, sh="exit 0")
         code, out = q.end(p)

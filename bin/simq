@@ -436,7 +436,7 @@ def contained(job, argv):
 
 def job_env(job):
     """The environment for CMD, every thread count in it at most the cores the job was given."""
-    env, most = {**os.environ, "SIMQ_JOB": str(job["id"])}, max(1, round(given(job)))
+    env, most = {**os.environ, "SIMQ_JOB": str(job["id"]), "SIMQ_CEILING_GB": f"{simq_lead.ceiling_gb(job):.2f}"}, max(1, round(given(job)))
     for key in THREAD_ENV:
         asked = env.get(key, "").strip()
         env[key] = str(min(int(asked), most) if asked.isdigit() and int(asked) else most)

@@ -475,15 +475,20 @@ def remote_command(h, job, argv, rel, dest, origin_id, portable=False):
     if not image:
         return (f"cd {shlex.quote(cwd)} && {{ command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; }} && "
                 f"SIMQ_NO_PLACE=1 exec simq run {shlex.join(opts)} -- {shlex.join(argv)}")
-    # In the image, with the cores and memory the job was given, as the user who owns the copy. The image's id is printed after:
-    # it is what the result was made with. A computer without the image runs the job as it is.
+    # In the image, with the cores the job was given, as the user who owns the copy. It may grow to the same memory ceiling as
+    # outside one, which that computer's simq puts in the environment. The image's id is printed after: it is what the result
+    # was made with. A computer without the image runs the job as it is.
     inner = f'command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; exec "$@"'
     boxed = shlex.join(["docker", "run", "--rm", "--network", "none" if job.get("offline") else "bridge",
                         "--cpus", f"{job['cores'] if job.get('cores') else job['req_cores']:g}",
-                        "--memory", f"{max(job['req_ram_gb'], float(job.get('max_ram_gb') or 0)):g}g", "--user", "$(id -u):$(id -g)",
+                        "--memory", "${SIMQ_CEILING_GB}g", "--user", "$(id -u):$(id -g)",
                         "-e", "HOME=/tmp",   # the image knows no such user: its home would be /, closed to it
                         "-v", f"{dest}:/work", "-w", "/work" + (f"/{rel}" if rel not in ("", ".") else ""), image,
-                        "sh", "-c", inner, "sh", *argv]).replace("'$(id -u):$(id -g)'", "$(id -u):$(id -g)")
+                        "sh", "-c", inner, "sh", *argv])
+    for there in ("$(id -u):$(id -g)", "${SIMQ_CEILING_GB}g"):   # worked out on that computer
+        boxed = boxed.replace(f"'{there}'", there)
+    boxed += ('; c=$?; [ $c -ne 137 ] || echo "simq: killed in the image; its memory limit there is $SIMQ_CEILING_GB GB '
+              '(--max-ram sets it)" >&2; exit $c')
     bare = f"SIMQ_NO_PLACE=1 simq run {shlex.join(opts)} -- {shlex.join(argv)}"
     boxed = f"SIMQ_NO_PLACE=1 simq run {shlex.join(opts)} -- sh -c {shlex.quote(boxed)}"
     return (f"cd {shlex.quote(cwd)} && if docker image inspect {shlex.quote(image)} >/dev/null 2>&1; then {boxed}; c=$?; "
