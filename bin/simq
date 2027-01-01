@@ -36,7 +36,7 @@
 
 A job's place in line is the time it was queued less its head start, and never changes by waiting, so every job's turn
 comes. The first job without room gets a reservation; later ones run meanwhile only where they cannot delay it. Nothing
-starts beside other work while the CPU is busy, whatever is booked; a job held back by that for ten minutes is next. No job
+starts beside other work while the CPU is busy, whatever is booked, but a job that has waited ten minutes does. No job
 is ever paused or restarted for another. Wrap a whole sequence (build, install, launch) in one `simq run`: each step
 alone would wait behind other people's work. Simulators booted while a job ran are shut down when it ends.
 

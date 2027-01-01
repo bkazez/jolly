@@ -84,6 +84,7 @@ def simulate(rng, budget, count, measured=False):
         priority = rng.choice(("low", "normal", "normal", "normal", "high", "urgent"))
         j = job(i, sched.order_number(now, priority), min(cores, budget[0]), min(ram, budget[1]), minutes,
                 cwd=rng.choice((None, None, "a", "b", "c")), reads_only=rng.random() < 0.5, calm=not held and rng.random() < 0.04)
+        j["enqueued"] = now
         arrivals.append((now, j, (minutes or 60) * 60 * rng.choice((0.05, 0.3, 0.9, 1.0))))
     waiting, going, started, took, promised, now = [], [], {}, {}, {}, 0.0
     while arrivals or waiting or going:
@@ -107,6 +108,8 @@ def simulate(rng, budget, count, measured=False):
             waiting.remove(j)
             if not measured and now > promised.get(j["id"], math.inf) + 1e-3:
                 return f"#{j['id']} started after the time it was promised"
+        if late := [j["id"] for j in waiting if "idle" in why.get(j["id"], "") and now - j["enqueued"] >= sched.PATIENCE_SEC]:
+            return f"{late} still wait for idle CPU"
         going += start
         if set(why) != set(ids(waiting)):
             return "a waiting job has no reason, or a started one has"
@@ -205,8 +208,16 @@ def case_busy_cpu(_):
     start, why = run(two, 1.5)
     check("one that books more than is idle waits, a smaller one passes it", ids(start) == [2] and "1.5 cores idle" in why[1], str(why))
     two[0]["enqueued"] = now - sched.PATIENCE_SEC
-    start, why = run(two, 1.5)
-    check("after ten minutes nothing passes it", not start and "kept for #1" in why[2], str(why))
+    check("after ten minutes it starts, for a full CPU only slows work", ids(run(two, 1.5)[0]) == [1])
+    line = [job(6011, 1, 4, 8, enqueued=now - 840), job(6012, 2, 4, 8, enqueued=now - 780),
+            *(job(i, i, 0.8, 4, enqueued=now - 340) for i in (6013, 6015, 6025, 6026, 6027))]
+    start, why = run(line, 2.8, (job(6007, 0, 2, 8), job(6024, 0, 1, 4)))
+    check("the line of 31 December moves: the job that lacks idle CPU starts, and the next waits for booked cores only",
+          ids(start)[:1] == [6011] and "cores 11 of 8" in why[6012], str((ids(start), why)))
+    fresh = [{**line[0], "enqueued": now - 60}, *line[2:]]
+    check("and before its ten minutes the others pass it", ids(run(fresh, 2.8, (job(6007, 0, 2, 8),))[0]) == [6013, 6015, 6025])
+    check("memory and a stop hold it back however long it waited", not run(line[:1], 2.8, (job(1, 0, 1, 40),))[0]
+          and not sched.plan(line[:1], [job(9)], big, now, stop="1 process left", free=2.8)[0])
     check("with nothing running a job starts on any machine", ids(run(two, -5.0, ())[0]) == [1])
     check("memory a job took past its booking is not given out again",
           "memory" in sched.misfit([job(1, ram=4, now_gb=40), job(2, ram=8)], big))
@@ -479,10 +490,11 @@ def case_processes(q):
     used, limit = machine.process_count()
     check("this machine's processes and their limit are known", 10 < used < limit, f"{used} of {limit}")
     q.machine.update(processes=600, process_limit=1000)
-    first = q.run("--cores", "1", sh="sleep 4")
+    first = q.run("--cores", "1", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
     q.is_running(first)
     after = q.run("--cores", "1", sh="exit 0")
-    check("nothing starts beside work once half the processes are used", "600 processes" in q.why(after), q.why(after))
+    check("nothing starts beside work once half the processes are used", "600 processes" in (why := q.why(after)), why)
+    (q.root / "go").touch()
     check("both end well", [q.end(p)[0] for p in (first, after)] == [0, 0])
     q.empty()   # the leader that goes on would not read the new numbers
     q.machine.update(processes=40, process_limit=50)

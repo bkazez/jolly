@@ -9,7 +9,7 @@ HOUR = 3600.0
 HEAD_START = {"urgent": 7 * 24 * HOUR, "high": 6 * HOUR, "normal": 0.0, "low": -6 * HOUR}
 DEADLINE_MARGIN = 12 * HOUR
 LONG_SEC = HOUR
-PATIENCE_SEC = 600.0      # a job the busy CPU has held back this long is the next to get any
+PATIENCE_SEC = 600.0      # a job waits this long for idle CPU, then starts without: a full CPU only slows work
 SHORT_LANE = (4.0, 8.0)   # cores and GB that long jobs together leave to short ones
 
 
@@ -98,10 +98,11 @@ def plan(waiting, running, budget, now, barred=None, stop="", free=math.inf):
     is a reason to start nothing beside what runs. The first job short of room gets a reservation, the time it is sure
     to fit; a later one may start only if it cannot delay that.
     FREE is how many cores the machine has idle, whatever is booked. When they will be idle nobody can know, so a job short
-    of them reserves nothing and others pass it, until it has waited PATIENCE_SEC: then it is the next to start."""
+    of them reserves nothing and others pass it. Once it has waited PATIENCE_SEC its booking alone decides: kept for it
+    instead, the idle cores stood unused behind a job that needed more of them than ever came."""
     barred = barred or {}
     going, start, why = list(running), [], {}
-    first = when = patient = None
+    first = when = None
     beside = []
     for job in in_line(waiting):
         reason = barred.get(job["id"], "")
@@ -121,12 +122,8 @@ def plan(waiting, running, budget, now, barred=None, stop="", free=math.inf):
             clear = not misfit([*beside, first, job], budget) and not clash(job, first)
             if not in_time and not clear:
                 reason = f"it would delay #{first['id']}, ahead of it"
-        if not reason and going and patient:
-            reason = f"CPU is kept for #{patient['id']}, which has waited longer"
-        elif not reason and going and job["req_cores"] > free:
+        if not reason and going and job["req_cores"] > free and now - job.get("enqueued", now) < PATIENCE_SEC:
             reason = f"CPU has {max(0.0, free):.1f} cores idle, it books {job['req_cores']:.2g}"
-            if now - job.get("enqueued", now) >= PATIENCE_SEC:
-                patient = job
         if reason:
             why[job["id"]] = reason
             continue
