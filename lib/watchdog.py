@@ -89,7 +89,7 @@ DEFAULT_OVERLORD_BOOTSTRAP_PROMPT = (
     "1. Answer every unanswered `@ben` post immediately.\n"
     "2. Arm background `board wait --as overlord --orders --ben --workers --hosts --interval 5 --timeout 3600`.\n"
     "3. Coordinate active orders and respect homebase worker capacity.\n"
-    "4. **Queue priority & leverage**: Any order that improves the sound or efficiency of other items (upstream DSP/automixer fixes, performance speedups, CI/scheduler/tooling improvements) MUST be created or tagged with `--priority multiplier` (`--improves-others`) so it auto-enqueues at the top of the queue, strictly below `urgent` items and above individual-record/`normal`/`low` items.\n"
+    "4. **Queue priority & leverage**: Any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, performance speedups, CI/scheduler/tooling improvements) MUST be created or tagged with `--priority multiplier` (`--improves-others`) so it auto-enqueues at the top of the queue, strictly below `urgent` items and above individual-record/`normal`/`low` items.\n"
     "5. **Hourly worker/agent introspection**: During every hourly investigation and whenever anything looks slow, stalled, or messed up, introspect active workers and agents directly — inspect their tmux panes (`board worker tail <name>`), linked order specs (`board sql`), and running commands/processes (`simq ls`, `ps`) before reporting or deciding next steps."
 )
 

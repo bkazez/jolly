@@ -839,6 +839,7 @@ def test_workers(tmp):
                 told = args_file.read_text()
                 check("a worker is told to say what it changed, where and with what effect, in its own words (#413)",
                       all(t in told for t in ("the mix goal, a project setting or the code", "the effect you measured", "your own concrete words"))
+                      and "An answer to a listening test, or a remark on how a song sounds, is that listener's preference for that recording" in told
                       and "short plain-English sentences" not in told, told[-900:])
         finally:
             run(codex_env, "worker", "kill", "cx", expect_ok=False)
@@ -12705,7 +12706,8 @@ def test_mix_feedback_route(tmp):
         check("Leuven feedback forwards verbatim to the live leuven worker only; second call is idempotent",
               r1 and r1["action"].startswith("forwarded") and r1["target_worker"] == "leuvenfix"
               and len(sent) == 1 and sent[0][0] == "leuvenfix" and f"#{p1['id']}" in sent[0][1]
-              and "Leuven CD: not enough early refl on my voice" in sent[0][1] and r1b is None,
+              and "Leuven CD: not enough early refl on my voice" in sent[0][1] and r1b is None
+              and sent[0][1].endswith("(From the board, not Ben) " + bmod.mix_ci.MIX_PREFERENCE_RULE),
               json.dumps({"r1": r1, "sent": sent}))
         check("forwarded thread was lifted out of #agent-ops into #continuo-mix",
               conn.execute("SELECT channel FROM posts WHERE id=?", (p1["id"],)).fetchone()[0] == "continuo-mix")
@@ -12730,6 +12732,7 @@ def test_mix_feedback_route(tmp):
         prior_id = conn.execute("SELECT id FROM orders WHERE uid='u1'").fetchone()[0]
         check("no live worker: open #continuo-mix Order that names the post, copies none of it, and links the prior resumable order, no spawn by default",
               r3 and r3["action"] == "queued-order" and o3["status"] == "open" and o3["ben_words"] == "" and f"post #{p3['id']}" in o3["deliverable"]
+              and bmod.mix_ci.MIX_PREFERENCE_RULE in o3["deliverable"]
               and o3["room"] == "continuo-mix" and f"resume_order={prior_id}" in o3["note"] and f"from_post={p3['id']}" in o3["note"]
               and o3["post_id"] == p3["id"] and "SPAWN" not in sent)
         p3b = mk("Hugo: also less bass", reply=p3["id"])

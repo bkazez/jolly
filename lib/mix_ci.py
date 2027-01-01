@@ -43,6 +43,14 @@ load_host_capability_miss = node_caps.load_host_capability_miss
 clear_host_capability_miss = node_caps.clear_host_capability_miss
 ops_worker_capabilities = node_caps.ops_worker_capabilities
 
+# Handed to every agent that gets a listening answer or a remark on a mix.
+MIX_PREFERENCE_RULE = (
+    "An answer to a listening test, or a remark on how a song sounds, is that listener's preference for that "
+    "recording: write it in the project's goal (`cno goal set`), never in cno's code or defaults. Change the code "
+    "only when the goal cannot state the wish (add a goal field whose default leaves every other project's sound "
+    "unchanged) or when `cno mix` misses what the goal states."
+)
+
 CI_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS ci_projects (
     slug                  TEXT PRIMARY KEY,

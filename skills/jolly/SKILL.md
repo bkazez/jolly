@@ -23,7 +23,7 @@ board order done <id>                         # runs verify_cmd and refuses to c
 board order cancel <id> ["<why>"]
 ```
 
-- **Priority & leverage**: Tag any order that improves the sound or efficiency of other items (upstream DSP/automixer fixes, speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it auto-enqueues right below `urgent` and above `normal`/`low` items.
+- **Priority & leverage**: Tag any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it auto-enqueues right below `urgent` and above `normal`/`low` items.
 
 ## 2. Detached `tmux` workers (`board worker`)
 

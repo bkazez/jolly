@@ -4,7 +4,7 @@ Generic rules for autonomous coding agents coordinated through Jolly (`board`, `
 
 ## Orders & rooms
 - Every concrete deliverable owed to the owner lives in the `orders` ledger (`board order add ... --deliverable ... [--priority urgent|multiplier|normal|low | --improves-others] [--verify ...]`).
-- Tag any order that improves the sound or efficiency of other items (upstream DSP/automixer fixes, performance speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it auto-enqueues at the top of the queue, right below `urgent` items and above individual-record/`normal`/`low` items.
+- Tag any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, performance speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it auto-enqueues at the top of the queue, right below `urgent` items and above individual-record/`normal`/`low` items.
 - Keep one room per project (`board create <slug> "<purpose>"`). Search before posting (`board search "<term>"`) and reply in-thread instead of opening duplicates.
 - Split unrelated topics into separate threads in their matching rooms when a message mixes distinct domains, leaving a short pointer in the original thread.
 - Escalate to the human only when you need a real decision or when a deliverable is ready to review. Keep messages short (2–6 lines).

@@ -1028,7 +1028,7 @@ def refuse_hand_mixes(raw_paths: list[str], why: str | None) -> str:
             sys.exit(
                 "board: --not-a-mix cannot be used to ship a hand-mixed candidate (no clip has ARCM=cno mix):\n  "
                 + detail
-                + "\nFix cno mix upstream, re-render straight from cno mix, and only use --not-a-mix for genuine non-mix audio "
+                + "\nPut the change in the goal, re-render straight from cno mix, and only use --not-a-mix for genuine non-mix audio "
                   "(edit/join demos, raw baselines paired with a cno mix candidate, or diagnostic stems)."
             )
     return f"By hand: {clean_why}"
@@ -2357,7 +2357,7 @@ def route_mix_feedback(
         o = w.get("order") or {}
         if names_project(str(o.get("title") or ""), str(o.get("note") or ""), str(w.get("cwd") or ""), str(w.get("name") or "")):
             try:
-                how = send(w, f"Ben (#{pid}, mix feedback for {slug}): {text}")
+                how = send(w, f"Ben (#{pid}, mix feedback for {slug}): {text} (From the board, not Ben) {mix_ci.MIX_PREFERENCE_RULE}")
             except (KeyError, ValueError, RuntimeError):
                 continue
             return finish(f"forwarded:{how}", str(w.get("name") or ""), int(o["id"]) if o.get("id") else None)
@@ -2390,7 +2390,7 @@ def route_mix_feedback(
         conn,
         title=f"Mix feedback ({nm})",
         ben_words="",
-        deliverable=f"Apply {NAME}'s mix feedback (post #{pid}) to {nm} ({slug}), resuming the prior mix session, and verify with `board ci run --project {slug} --json`.",
+        deliverable=f"Apply {NAME}'s mix feedback (post #{pid}) to {nm} ({slug}), resuming the prior mix session, and verify with `board ci run --project {slug} --json`. {mix_ci.MIX_PREFERENCE_RULE}",
         verify_cmd=f"board ci run --project {slug} --json",
         room="continuo-mix",
         note=f"{dedupe} from_post={pid}" + (f" resume_order={prior['id']}" if prior else ""),
@@ -10064,7 +10064,7 @@ def spawn_tmux_worker(
             parts.append(
                 "Worker board etiquette:\n"
                 "- Live ETA: as soon as you know roughly when the ENTIRE remaining order will be delivered (including builds, tests, renders, rebase/push/ship, and the final board report — never just the next sub-step or current simq job), run `board worker eta \"+25m\"` (or `\"15:40 PST\"`) and refresh whenever a step shifts it. It is your honest estimate of final delivery, not a deadline.\n"
-                f"- Sharing audio with {NAME}: default to blind, loudness-matched A/B listening tests (`board share --blind` or `cno ask`) whenever {NAME}'s ears decide a real question — never attach intermediate steps or synthetic test clips that already passed deterministically. Never tell the listener what to listen for (zero priming): for blind A/B, `-m` must name the piece and the musical dimension being improved in plain words (e.g. \"Cathedral recital: testing vocal clarity and room warmth — which sounds better?\"; a bare \"Which sounds better?\" is refused) while A/B stays shuffled and unlabelled — never say which clip is which and hold DSP jargon until after he votes; give at most an unprimed timestamp cue if needed. Name source clips in plain English with zero DSP/internal jargon (e.g. `01-cathedral-before.wav`, `02-cathedral-after.wav`) so the reveal is clear after he votes, and keep any DSP explanation out of the prompt until after he decides.\n"
+                f"- Sharing audio with {NAME}: default to blind, loudness-matched A/B listening tests (`board share --blind` or `cno ask`) whenever {NAME}'s ears decide a real question — never attach intermediate steps or synthetic test clips that already passed deterministically. Never tell the listener what to listen for (zero priming): for blind A/B, `-m` must name the piece and the musical dimension being improved in plain words (e.g. \"Cathedral recital: testing vocal clarity and room warmth — which sounds better?\"; a bare \"Which sounds better?\" is refused) while A/B stays shuffled and unlabelled — never say which clip is which and hold DSP jargon until after he votes; give at most an unprimed timestamp cue if needed. Name source clips in plain English with zero DSP/internal jargon (e.g. `01-cathedral-before.wav`, `02-cathedral-after.wav`) so the reveal is clear after he votes, and keep any DSP explanation out of the prompt until after he decides. {mix_ci.MIX_PREFERENCE_RULE}\n"
                 f"- Delivery post to `@{USER}`: say what you changed and where (the mix goal, a project setting or the code), how it now works, and the effect you measured, with its numbers. Write it as you would in the commit message: your own concrete words, short, each term explained in plain English. {NAME} reads this text itself, and whoever passes it on quotes it instead of summarising it. In a blind A/B, hold the explanation until {NAME} has voted. Then run{ord_hint} so the board marks that post with the delivered gem."
             )
         return "\n\n".join(p.strip() for p in parts if p and p.strip())
@@ -11603,8 +11603,7 @@ def create_mix_ci_feedback_post(
                     ben_words=body_clean,
                     deliverable=(
                         f"Address {NAME}'s Mix CI listening feedback on {title_label} ({project_slug}), "
-                        f"update intent in .cno or fix cno mix upstream, push, and verify with "
-                        f"`board ci run --project {project_slug}`."
+                        f"push, and verify with `board ci run --project {project_slug}`. {mix_ci.MIX_PREFERENCE_RULE}"
                     ),
                     verify_cmd=f"board ci run --project {project_slug} --json",
                     room="continuo-mix",
