@@ -618,6 +618,24 @@ def _inspect_claude_process(pid: int) -> tuple[str, bool]:
     return "", False
 
 
+def running_session_holder(session_id: str) -> str:
+    """Name who runs a session on this computer now: its tmux session, or the process; empty when nobody does."""
+    for record in Path.home().glob(".claude*/sessions/*.json"):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            data = json.loads(record.read_text())
+            if data["sessionId"] != session_id:
+                continue
+            os.kill(int(data["pid"]), 0)
+            return str(data.get("tmux") or "").split(":")[0] or f"process {data['pid']}"
+    lock = agy_tokens.agy_brain_dir().parent / "presence" / f"{session_id}.lock"
+    if lock.is_file():
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            pids = subprocess.run(["lsof", "-t", str(lock)], capture_output=True, text=True, timeout=15.0).stdout.split()
+            if pids:
+                return f"process {pids[0]}"
+    return ""
+
+
 def inspect_tmux_worker(name: str, *, now: float | None = None) -> dict:
     """Inspect live tmux worker `w-<name>` for rollover decision inputs."""
     now_ts = time.time() if now is None else float(now)

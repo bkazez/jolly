@@ -4801,6 +4801,32 @@ def _resolve_worker_identity(
     return eff_tool, eff_sid
 
 
+def _is_workers_session(conn: sqlite3.Connection, worker: str, session_id: str, author: str = "") -> bool:
+    """Whether a post's session is the worker `w-<name>` itself: it signs with that name or with its worktree, `<repo>-<name>/<topic>`."""
+    short = (worker or "").strip().lower().removeprefix("w-")
+    if not short or not session_id or watchdog.is_overlord_name(worker):
+        return False
+    names = [author, *(r["handle"] for r in conn.execute("SELECT handle FROM presence WHERE session_id = ?", (session_id,)))]
+    signed = {str(n or "").strip().lower().split("/")[0] for n in names}
+    return any(n == short or n.endswith(f"-{short}") for n in signed)
+
+
+def _workers_post_session(conn: sqlite3.Connection, order: sqlite3.Row, post_id: int | None = None) -> str:
+    """The session behind an order's delivery post, when the order's own worker wrote it."""
+    post = conn.execute("SELECT author, session_id FROM posts WHERE id = ?", (post_id or order["delivery_post_id"],)).fetchone()
+    sid = str((post["session_id"] if post else "") or "").strip()
+    return sid if post and _is_workers_session(conn, order["worker"], sid, post["author"]) else ""
+
+
+def _session_held_by(conn: sqlite3.Connection, session_id: str, worker: str) -> str:
+    """Who else a session belongs to, so that it must not be resumed as somebody's worker: overlord, or whoever runs it now."""
+    names = conn.execute("SELECT handle FROM presence WHERE session_id = ? UNION SELECT author FROM posts WHERE session_id = ?", (session_id, session_id))
+    if any(watchdog.is_overlord_name(r["handle"]) for r in names):  # presence knows only its latest session
+        return "overlord"
+    holder = worker_rollover.running_session_holder(session_id)
+    return "" if holder == worker else holder
+
+
 def _record_order_worker_identity(
     conn: sqlite3.Connection,
     *,
@@ -4871,10 +4897,8 @@ def backfill_order_sessions(conn: sqlite3.Connection, *, dry_run: bool = False) 
 
         # 1. Exact linked delivery_post_id (100% deterministic)
         if not found_sid and r["delivery_post_id"]:
-            prow = conn.execute("SELECT id, session_id FROM posts WHERE id = ?", (int(r["delivery_post_id"]),)).fetchone()
-            if prow and str(prow["session_id"] or "").strip():
-                found_sid = str(prow["session_id"]).strip()
-                source = f"delivery_post #{prow['id']}"
+            if found_sid := _workers_post_session(conn, r):
+                source = f"delivery_post #{r['delivery_post_id']}"
 
         # 2. High-certainty post matches: explicit `Order #<id>` mention, direct reply to order.post_id, or exact worker author within order window
         if not found_sid:
@@ -4900,6 +4924,8 @@ def backfill_order_sessions(conn: sqlite3.Connection, *, dry_run: bool = False) 
                 q += " AND created_at <= ?"
                 params.append(end_at)
             cands = conn.execute(q + " ORDER BY id DESC LIMIT 200", params).fetchall()
+            if worker_short:  # others write about the order too
+                cands = [c for c in cands if _is_workers_session(conn, worker_raw, c["session_id"], c["author"])]
             for c in cands:
                 if ord_pat.search(str(c["body"] or "")):
                     found_sid = str(c["session_id"]).strip()
@@ -6464,8 +6490,9 @@ def cmd_order(args) -> int:
             next_mig = "" if (me.lower().startswith("homebase") and row["migrate_to"] == "homebase") else (row["migrate_to"] or "")
             ts = now_utc()
             det_tool, det_sid = _resolve_worker_identity(conn, worker_sess=sess, inspect_live=True)
-            eff_tool = det_tool or str(row["worker_tool"] or "")
-            eff_sid = det_sid or str(row["worker_session_id"] or "")
+            same_worker = sess == row["worker"]
+            eff_tool = det_tool or str((row["worker_tool"] if same_worker else "") or "")
+            eff_sid = det_sid or str((row["worker_session_id"] if same_worker else "") or "")
             with conn:
                 conn.execute(
                     "UPDATE orders SET status = ?, worker = ?, worker_tool = ?, worker_session_id = ?, worktree = ?, host = ?, migrate_to = ?, "
@@ -6662,13 +6689,10 @@ def cmd_order(args) -> int:
             done_sid = str(row["worker_session_id"] or "").strip()
             if by_worker:  # a worker that handed itself to a fresh session has another id than the order
                 done_tool, done_sid = caller_tool, caller_sid
-            if not done_sid and delivery_row is not None and str(delivery_row["session_id"] or "").strip():
-                done_sid = str(delivery_row["session_id"]).strip()
-            if (not done_sid or not done_tool) and caller_sid and (not row_worker or not caller_worker or caller_worker == row_worker):
-                done_sid = done_sid or caller_sid
-                done_tool = done_tool or caller_tool
+            if not done_sid and delivery_row is not None:  # whoever closes an order is often not its worker
+                done_sid = _workers_post_session(conn, row, delivery_pid)
             if (not done_sid or not done_tool) and row_worker:
-                det_tool, det_sid = _resolve_worker_identity(conn, worker_sess=row_worker, tool=done_tool, session_id=done_sid, inspect_live=True)
+                det_tool, det_sid = _resolve_worker_identity(conn, worker_sess=row_worker, tool=done_tool, session_id=done_sid, inspect_live=_is_local_host(row["host"]))
                 done_tool = done_tool or det_tool
                 done_sid = done_sid or det_sid
             if done_sid and not done_tool:
@@ -10078,8 +10102,7 @@ def _find_thread_prior_order(
         has_live = bool(cand["worker"] and str(cand["worker"]) in live_workers)
         has_dpost_sid = False
         if not has_sid and not has_live and cand["delivery_post_id"]:
-            dp = conn.execute("SELECT session_id FROM posts WHERE id = ?", (int(cand["delivery_post_id"]),)).fetchone()
-            has_dpost_sid = bool(dp and str(dp["session_id"] or "").strip())
+            has_dpost_sid = bool(_workers_post_session(conn, cand))
         if not (has_sid or has_live or has_dpost_sid):
             return False
         cand_repo = _repo_identity(str(cand["worktree"] or ""))
@@ -10479,6 +10502,31 @@ def format_repo_instructions_directive(target_dir: str | Path, *, nested_only: b
     )
 
 
+def _worker_worktree(repo: Path, path: Path, branch: str, ref: str) -> None:
+    """Make the worker's worktree, or take the one a killed worker of this name left, when it holds no work."""
+    def git(*args: str, at: Path = repo) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(at), *args], capture_output=True, text=True)
+
+    flag, tip = "-b", git("rev-parse", ref).stdout.strip()  # HEAD means another commit inside the worktree
+    if git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+        commits = git("rev-list", "--count", f"{ref}..refs/heads/{branch}").stdout.strip()
+        if commits != "0":
+            raise RuntimeError(f"branch {branch} already exists with {commits or 'unknown'} commit(s) that are not in {ref}; continue it with --dir, or choose another name")
+        if git("branch", "--show-current", at=path).stdout.strip() == branch and path.is_dir():
+            state = git("status", "--porcelain", at=path)
+            if state.returncode != 0 or state.stdout.strip():
+                raise RuntimeError(f"worktree {path} already exists with unsaved changes; continue it with --dir, or choose another name")
+            moved = git("merge", "--ff-only", "-q", tip, at=path)
+            if moved.returncode != 0:
+                raise RuntimeError(moved.stderr.strip() or f"could not bring {path} up to {ref}")
+            return
+        git("worktree", "prune")
+        flag = "-B"
+    made = git("worktree", "add", flag, branch, str(path), ref)
+    if made.returncode != 0:
+        raise RuntimeError(made.stderr.strip() or f"git worktree add failed for {path}")
+
+
 def spawn_tmux_worker(
     conn: sqlite3.Connection, *, name: str, directory: str = "", worktree_branch: str = "",
     order_id: int | None = None, tool: str | None = None, prompt: str = "", prompt_file: str = "",
@@ -10543,6 +10591,7 @@ def spawn_tmux_worker(
     prior_sid = (resume_session_id or "").strip()
     prior_worker = ""
     prior_dir = ""
+    live_state: dict | None = inspected_live_worker
     if resume_order is not None:
         prev_row = conn.execute("SELECT * FROM orders WHERE id = ?", (resume_order,)).fetchone()
         if not prev_row:
@@ -10554,18 +10603,15 @@ def spawn_tmux_worker(
             refuse_overlord_task(prior_worker, order_id)
         prior_dir = str(prev_row["worktree"] or "").strip()
         if not prior_sid and prev_row["delivery_post_id"]:
-            dpost = conn.execute("SELECT session_id FROM posts WHERE id = ?", (int(prev_row["delivery_post_id"]),)).fetchone()
-            if dpost and str(dpost["session_id"] or "").strip():
-                prior_sid = str(dpost["session_id"]).strip()
+            prior_sid = _workers_post_session(conn, prev_row)
         if not raw_dir and prior_dir:
             raw_dir = prior_dir
         if not tool_explicit and prior_tool in ("agy", "claude"):
             eff_tool = prior_tool
-        live_state: dict | None = inspected_live_worker
         if live_state is None and prior_worker and prior_worker in tmux_worker_names():
             live_state = worker_rollover.inspect_tmux_worker(prior_worker)
         if live_state and live_state.get("running"):
-            if not prior_sid and live_state.get("session_id"):
+            if live_state.get("session_id") and not (resume_session_id or "").strip():
                 prior_sid = str(live_state["session_id"]).strip()
             if not tool_explicit and live_state.get("tool") in ("agy", "claude"):
                 eff_tool = str(live_state["tool"]).strip().lower()
@@ -10608,6 +10654,11 @@ def spawn_tmux_worker(
             max_context_tokens=hard_cap,
             max_idle_sec=max_idle_sec,
         )
+    runs_in_prior_worker = bool(live_state and live_state.get("running") and live_state.get("session_id") == prior_sid)
+    if prior_sid and resume_decision and not runs_in_prior_worker and (holder := _session_held_by(conn, prior_sid, prior_worker or sess)):
+        resume_decision = {**resume_decision, "action": "spawn_fresh", "reason": "session_running_elsewhere", "transcript_path": "",
+                           "summary": f"session {prior_sid[:8]} belongs to {holder}, so it is not resumed; spawned fresh"}
+        prior_sid = ""
 
     def _build_full_prompt(*, fallback_note: str = "", target_dir: str | Path = "") -> str:
         parts = []
@@ -10726,9 +10777,7 @@ def spawn_tmux_worker(
                 subprocess.run(["git", "-C", str(repo_root), "fetch", "-q", "origin", "main"], capture_output=True, timeout=15)
         wt_path = repo_root.parent / f"{repo_root.name}-{short}"
         ref = "origin/main" if subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", "origin/main"], capture_output=True).returncode == 0 else "HEAD"
-        wt = subprocess.run(["git", "-C", str(repo_root), "worktree", "add", "-b", worktree_branch, str(wt_path), ref], capture_output=True, text=True)
-        if wt.returncode != 0:
-            raise RuntimeError(wt.stderr.strip() or f"git worktree add failed for {wt_path}")
+        _worker_worktree(repo_root, wt_path, worktree_branch, ref)
         work_dir = wt_path.resolve()
 
     if eff_tool == "agy" and sys.platform.startswith("linux") and not os.environ.get("BOARD_WORKER_CMD", "").strip():
@@ -10804,19 +10853,19 @@ def spawn_tmux_worker(
             if me.lower().startswith("homebase"):
                 conn.execute(
                     "UPDATE orders SET status = 'running', worker = ?, worker_tool = ?, "
-                    "worker_session_id = CASE WHEN ? != '' THEN ? ELSE worker_session_id END, "
+                    "worker_session_id = ?, "
                     "worktree = ?, host = ?, "
                     "migrate_to = CASE WHEN migrate_to = 'homebase' THEN '' ELSE migrate_to END, "
                     "started_at = CASE WHEN started_at = '' OR status != 'running' THEN ? ELSE started_at END, updated_at = ? WHERE id = ?",
-                    (sess, eff_tool, active_resume_sid, active_resume_sid, str(work_dir), me, ts, ts, order_id),
+                    (sess, eff_tool, active_resume_sid, str(work_dir), me, ts, ts, order_id),
                 )
             else:
                 conn.execute(
                     "UPDATE orders SET status = 'running', worker = ?, worker_tool = ?, "
-                    "worker_session_id = CASE WHEN ? != '' THEN ? ELSE worker_session_id END, "
+                    "worker_session_id = ?, "
                     "worktree = ?, host = ?, "
                     "started_at = CASE WHEN started_at = '' OR status != 'running' THEN ? ELSE started_at END, updated_at = ? WHERE id = ?",
-                    (sess, eff_tool, active_resume_sid, active_resume_sid, str(work_dir), me, ts, ts, order_id),
+                    (sess, eff_tool, active_resume_sid, str(work_dir), me, ts, ts, order_id),
                 )
     write_worker_migrate_marker(sess, "")
     write_worker_eta_marker(sess, "")
@@ -14436,7 +14485,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                     o_started = str(o.get("started_at") or "").strip()
                     o_wtool = str(o.get("worker_tool") or "").strip().lower()
                     o_wsid = str(o.get("worker_session_id") or "").strip()
-                    existing_o = conn.execute("SELECT id, updated_at, started_at, delivery_post_id, worker_tool, worker_session_id FROM orders WHERE uid = ?", (o_uid,)).fetchone()
+                    existing_o = conn.execute("SELECT id, updated_at, started_at, delivery_post_id, worker, worker_tool, worker_session_id FROM orders WHERE uid = ?", (o_uid,)).fetchone()
                     ours = str(existing_o["updated_at"] or "") if existing_o else ""
                     # A board of before 2027 does not send the list: keep ours. One that was just updated sends every
                     # list empty, under the time of our own row: between equal times only a list that names something counts.
@@ -14447,7 +14496,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             eff_started = o_started or str(existing_o["started_at"] or "") or (inc_upd if str(o.get("status") or "").lower() == "running" else "")
                             eff_dpid = resolved_dpid if resolved_dpid is not None else existing_o["delivery_post_id"]
                             eff_wtool = o_wtool or str(existing_o["worker_tool"] or "")
-                            eff_wsid = o_wsid or str(existing_o["worker_session_id"] or "")
+                            same_worker = str(o.get("worker") or "") == existing_o["worker"]
+                            eff_wsid = o_wsid or str((existing_o["worker_session_id"] if same_worker else "") or "")
                             conn.execute(
                                 """UPDATE orders SET post_id=?, title=?, ben_words=?, deliverable=?, verify_cmd=?,
                                    status=?, worker=?, worker_tool=?, worker_session_id=?, worktree=?, host=?, room=?, note=?, migrate_to=?, priority=?, sort_order=?, eta_at=?, started_at=?, delivery_post_id=?, updated_at=?, delivered_at=?

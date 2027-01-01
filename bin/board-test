@@ -13164,6 +13164,149 @@ def test_waiting_status_359(tmp):
           "missing waiting UI rules in lib/board.html")
 
 
+def test_own_session_451(tmp):
+    """Order #451: an order holds its own worker's session or none, and a spawn never resumes a session that is running under another name."""
+    home, repo = Path(tmp, "home"), Path(tmp, "repo")
+    records = home / ".claude" / "sessions"
+    records.mkdir(parents=True)
+    (home / ".claude" / "projects" / "-work").mkdir(parents=True)
+    repo.mkdir()
+    git = lambda *a, at=repo: subprocess.run(["git", "-C", str(at), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "start")
+    env = {**board_env(tmp), "HOME": str(home), "BOARD_HOST": "homebase", "BOARD_LOAD_GATE": "off",
+           "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; sleep 60'"}
+    env.pop("BOARD_NO_TMUX")
+    env.pop("CLAUDE_CODE_SESSION_ID")
+
+    def rows(sql, *args):
+        conn = sqlite3.connect(env["BOARD_DB"])
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        finally:
+            conn.close()
+
+    session = lambda oid: rows("SELECT worker_session_id AS s FROM orders WHERE id = ?", oid)[0]["s"]
+    by = lambda sid, agent: {**env, "CLAUDE_CODE_SESSION_ID": sid, "BOARD_AGENT": agent}
+    overlord = by("sid-overlord", "overlord")
+
+    def add(title, *more):
+        return json.loads(run(env, "order", "add", title, "--deliverable", title, "--room", "team", *more, "--json").stdout)["id"]
+
+    def reply(e, to, words):
+        return json.loads(run(e, "reply", str(to), "--from", e["BOARD_AGENT"], "--no-reply", words, "--json").stdout)["id"]
+
+    asked = json.loads(run(env, "post", "-b", "team", "--from", "ben", "--no-reply", "Fix the Python choice", "--json").stdout)["id"]
+
+    # Overlord closes an order whose worker was on another computer, with its own post: #444 as it happened.
+    one = add("Python choice", "--from-post", str(asked))
+    rows("UPDATE orders SET status = 'running', worker = 'w-py-444', host = 'homebase' WHERE id = ?", one)
+    told = reply(overlord, asked, f"Order #{one} is done")
+    run(overlord, "order", "done", str(one), "--post", str(told))
+    check("an order closed with overlord's post does not hold overlord's session (#451)", session(one) == "", session(one))
+    two = add("Closed from a plain terminal")
+    rows("UPDATE orders SET status = 'running', worker = 'w-py-445', host = 'ops' WHERE id = ?", two)
+    run(by("sid-plain", "jolly/main"), "order", "done", str(two))
+    check("an order closed by a session that is no worker does not hold that session (#451)", session(two) == "", session(two))
+    three = add("Its own post", "--from-post", str(asked))
+    rows("UPDATE orders SET status = 'running', worker = 'w-py-446', host = 'ops' WHERE id = ?", three)
+    own = reply(by("sid-own", "repo-py-446/choice"), asked, f"Order #{three}: fixed")
+    run(overlord, "order", "done", str(three), "--post", str(own))
+    check("CONTROL: an order closed with its own worker's post holds that worker's session (#451)", session(three) == "sid-own", session(three))
+    run(env, "order", "backfill-sessions")
+    check("the backfill does not take overlord's session from the delivery post either (#451)", (session(one), session(three)) == ("", "sid-own"), (session(one), session(three)))
+    four = add("Passed on")
+    rows("UPDATE orders SET worker = 'w-first', worker_session_id = 'sid-first', worker_tool = 'claude' WHERE id = ?", four)
+    run(env, "order", "assign", str(four), "w-second")
+    check("an order passed to another worker drops the first one's session (#451)", session(four) == "", session(four))
+    peer = {**by("sid-peer", "peer/main"), "BOARD_DB": str(Path(tmp, "peer.db")), "BOARD_HOST": "ops"}
+    run(peer, "import", stdin=run(env, "export").stdout)
+
+    def on_peer(oid, sid=None):
+        with contextlib.closing(sqlite3.connect(peer["BOARD_DB"])) as conn, conn:
+            if sid is not None:
+                conn.execute("UPDATE orders SET worker = 'w-second', worker_session_id = ? WHERE uid = (SELECT uid FROM orders WHERE id = ?)", (sid, oid))
+            return conn.execute("SELECT worker, worker_session_id FROM orders WHERE id = ?", (oid,)).fetchone()
+
+    on_peer(four, "sid-second")
+    rows("UPDATE orders SET note = 'newer', updated_at = '2099-01-01T00:00:00Z' WHERE id = ?", four)
+    run(peer, "import", stdin=run(env, "export").stdout)
+    check("CONTROL: a sync without a session keeps the one the other computer knows of the same worker", on_peer(four) == ("w-second", "sid-second"), on_peer(four))
+    rows("UPDATE orders SET worker = 'w-third', updated_at = '2099-01-02T00:00:00Z' WHERE id = ?", four)
+    run(peer, "import", stdin=run(env, "export").stdout)
+    check("a sync that names another worker drops the first one's session there too (#451)", on_peer(four) == ("w-third", ""), on_peer(four))
+    five = add("Started afresh")
+    rows("UPDATE orders SET worker = 'w-first', worker_session_id = 'sid-first', worker_tool = 'claude' WHERE id = ?", five)
+    run(env, "worker", "spawn", "fresh", "--dir", str(repo), "--order", str(five), "--json")
+    run(env, "worker", "kill", "fresh")
+    check("an order that a fresh worker takes drops the first one's session (#451)", session(five) == "", session(five))
+    rows("UPDATE orders SET status = 'cancelled', worker = '', worker_session_id = '' WHERE id IN (?, ?)", four, five)
+
+    # A spawn in the thread of an order that wrongly holds a session that is running now.
+    def transcript(sid):
+        rec = {"type": "assistant", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "message": {
+            "id": "m", "role": "assistant", "model": "claude", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Done."}],
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 60000, "cache_creation_input_tokens": 0, "output_tokens": 5}}}
+        (home / ".claude" / "projects" / "-work" / f"{sid}.jsonl").write_text(json.dumps(rec) + "\n")
+
+    def spawned(name, prior_sid, prior_worker):
+        rows("UPDATE orders SET worker_session_id = ?, worker = ?, worker_tool = 'claude', worktree = ? WHERE id = ?", prior_sid, prior_worker, str(repo), one)
+        rows("UPDATE orders SET worker_session_id = '' WHERE id IN (?, ?)", two, three)
+        rows("UPDATE orders SET delivery_post_id = NULL, post_id = NULL WHERE id = ?", three)
+        oid = add(f"Follow-up {name}", "--from-post", str(reply({**env, "BOARD_AGENT": "ben"}, told, f"One more thing {name}")))
+        info = json.loads(run(env, "worker", "spawn", name, "--dir", str(repo), "--order", str(oid), "--json").stdout)
+        run(env, "worker", "kill", name)
+        rows("UPDATE orders SET post_id = NULL, status = 'cancelled' WHERE id = ?", oid)
+        return info, session(oid)
+
+    transcript("sid-ended")
+    info, held = spawned("ended", "sid-ended", "w-py-444")
+    check("CONTROL: a session that has ended is resumed for the follow-up", info.get("resumed") is True and held == "sid-ended", info)
+    transcript("sid-overlord")
+    info, held = spawned("after-overlord", "sid-overlord", "w-py-444")
+    check("a spawn never resumes overlord's session, and starts fresh (#451)", info.get("resumed") is False and held == "", info)
+    reply(by("sid-overlord-next", "overlord"), asked, "Overlord handed itself to a fresh session")
+    info, held = spawned("after-old-overlord", "sid-overlord", "w-py-444")
+    check("nor an earlier session of overlord's, which only its posts still name (#451)", info.get("resumed") is False and held == "", info)
+    transcript("sid-busy")
+    running = subprocess.Popen(["sleep", "300"])
+    try:
+        (records / f"{running.pid}.json").write_text(json.dumps({"pid": running.pid, "sessionId": "sid-busy", "tmux": "w-other:@1.%1", "status": "busy"}))
+        info, held = spawned("beside", "sid-busy", "w-py-444")
+        check("a spawn never resumes a session that is running under another name, and says so (#451)",
+              info.get("resumed") is False and held == "" and info.get("resume_reason") == "session_running_elsewhere" and "w-other" in info.get("resume_summary", ""), info)
+    finally:
+        running.kill()
+        running.wait()
+    info, held = spawned("record-left", "sid-busy", "w-py-444")
+    check("CONTROL: the record of a process that has ended holds nothing back", info.get("resumed") is True and held == "sid-busy", info)
+
+    # A worker that was killed before it committed anything comes back in its own worktree.
+    tree = repo.parent / "repo-again"
+    spawn = lambda **kw: run(env, "worker", "spawn", "again", "--dir", str(repo), "--worktree", "again-branch", "--json", **kw)
+    spawn()
+    run(env, "worker", "kill", "again")
+    git("commit", "-q", "--allow-empty", "-m", "newer main")
+    back = spawn(expect_ok=False)
+    run(env, "worker", "kill", "again", expect_ok=False)
+    check("a worker killed and spawned again reuses its clean worktree, brought up to main (#451)",
+          back.returncode == 0 and git("rev-parse", "HEAD", at=tree) == git("rev-parse", "main"), back.stderr)
+    git("worktree", "remove", "--force", str(tree))
+    back = spawn(expect_ok=False)
+    run(env, "worker", "kill", "again", expect_ok=False)
+    check("a branch left without its worktree and without commits is used again (#451)", back.returncode == 0 and tree.is_dir(), back.stderr)
+    (tree / "draft.txt").write_text("unsaved work")
+    back = spawn(expect_ok=False)
+    check("a worktree with unsaved files is refused and left alone", back.returncode != 0 and (tree / "draft.txt").read_text() == "unsaved work", back.stderr)
+    git("add", "draft.txt", at=tree)
+    git("commit", "-q", "-m", "work", at=tree)
+    tip = git("rev-parse", "again-branch")
+    back = spawn(expect_ok=False)
+    check("a branch with commits of its own is refused and left alone", back.returncode != 0 and git("rev-parse", "again-branch") == tip, back.stderr)
+
+
 def test_final_message_440(tmp):
     """Order #440: the delivery of an order is its worker's final message, posted word for word by the board."""
     from datetime import datetime, timezone
@@ -15772,6 +15915,7 @@ GROUPS = {
     "waiting_status_359": test_waiting_status_359,
     "order_waits_427": test_order_waits_427,
     "final_message_440": test_final_message_440,
+    "own_session_451": test_own_session_451,
     "false_alarm_undo_428": test_false_alarm_undo_428,
     "false_alarm_names_429": test_false_alarm_names_429,
     "delivery_post_of_its_own_429": test_delivery_post_of_its_own_429,
