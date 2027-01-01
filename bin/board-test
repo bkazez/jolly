@@ -12299,7 +12299,7 @@ def test_ui_mobile_328(tmp):
     summaries = re.findall(r'<span class="simq-summary-title">[^\n]*?</span>', html)
     check("task summary rows never render the order number", not any("order-num" in x for x in summaries) and len(summaries) >= 2)
     check("Reply buttons are icon-only with aria-label and title",
-          'data-att-reply-toggle="${esc(it.uid)}" title="Reply" aria-label="Reply">${REPLY_SVG}</button>' in html
+          '${replyAttrs} title="Reply" aria-label="Reply">${REPLY_SVG}</button>' in html
           and 'aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button>' in html
           and "<span>Reply</span>" not in html)
     check("attention Send / Cancel / Dismiss are icon-only",
