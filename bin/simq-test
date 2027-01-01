@@ -1127,7 +1127,7 @@ def case_needs(q):
     check("an unknown need is refused with the known ones", "metall" in bad and "coreaudio" in bad and "metal (" in bad, bad)
     code, out = q.ask("run", "--needs", "gpu", "--", "true")
     check("simq run refuses it too", code != 0 and "known:" in out, out)
-    hosts_ = [{"name": "homebase", "os": "macos", "offers": ["macos", "metal"]}, {"name": "ops", "os": "linux", "offers": ["linux"]}]
+    hosts_ = [{"name": "homebase", "os": "macos", "offers": ["macos", "metal"], "rsh": "ssh"}, {"name": "ops", "os": "linux", "offers": ["linux"]}]
     job_ = {"req_cores": 0.5, "req_ram_gb": 1}
     host, why = place.choose(job_, {"names": ["metal"], "os": "macos", "why": "asked", "stay": ""}, hosts_, {"homebase": status(), "ops": status()})
     check("a job that needs Metal goes only to a computer that offers it", host and host["name"] == "homebase", why)
@@ -1145,6 +1145,19 @@ def case_needs(q):
     check("a command line with a Mac path stays on a Mac: it is sent as it is", fixed["names"] == ["macos"], str(fixed))
     guarded = repo(q.root / "billing")
     check("a guarded repo never leaves", place.needs(["true"], guarded)["stay"], str(place.needs(["true"], guarded)))
+
+
+def case_route(_):
+    here = machine.HOST
+    try:
+        machine.HOST = "ops"
+        hs = [{"name": "homebase", "os": "macos"}, {"name": "ops-burst", "os": "linux"}]
+        host, why = place.choose({"req_cores": 0.5, "req_ram_gb": 1}, {"names": [], "os": "any", "why": "", "stay": ""}, hs,
+                                 place.survey([]) | {"ops-burst": None})
+        check("ops says 'no route from here' for homebase, not 'unreachable'", "homebase: no route from here" in why and "homebase: unreachable" not in why, why)
+        check("and a burst machine that is down is 'unreachable'", "ops-burst: unreachable" in why, why)
+    finally:
+        machine.HOST = here
 
 
 def case_choice(_):

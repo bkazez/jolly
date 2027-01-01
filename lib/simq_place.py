@@ -222,6 +222,12 @@ def hosts():
     return [h for h in listed if h["name"].lower() != me]
 
 
+def no_route(h):
+    """True when this computer cannot reach H at all: the Mac is behind a home router and opens its doors to nobody, so only it
+    reaches out. That is a fact of the network, not a failure, and is said as such."""
+    return h.get("os") == "macos" and not h.get("rsh") and machine.HOST.lower().startswith("ops")
+
+
 def rsh(h):
     """The ssh-like command that reaches H, as one string that rsync -e takes too."""
     if h.get("rsh"):
@@ -271,6 +277,7 @@ def survey(hs, now=None):
     from concurrent.futures import ThreadPoolExecutor
     now = now or time.time()
     with cache_open() as data:
+        hs = [h for h in hs if not no_route(h)]
         stale = [h for h in hs if now - data.get(h["name"], {}).get("at", 0) >= PROBE_SEC and now >= data.get(h["name"], {}).get("down", 0)]
         with ThreadPoolExecutor(max(1, len(stale))) as pool:
             for h, st in zip(stale, pool.map(probe, stale)):
@@ -335,7 +342,9 @@ def choose(job, need, hs, statuses, taken=None):
         return None, f"stays here: {need['stay']}"
     reasons, best = [], None
     for h in hs:
-        if (missing := [n for n in need.get("names", []) if n not in offers(h)]):
+        if no_route(h):
+            reasons.append(f"{h['name']}: no route from here")
+        elif (missing := [n for n in need.get("names", []) if n not in offers(h)]):
             reasons.append(f"{h['name']}: no {', '.join(missing)}")
         elif h["name"] in (job.get("refused") or []):
             reasons.append(f"{h['name']}: lacks a command")
