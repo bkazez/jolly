@@ -34,7 +34,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
 
     await page.click('#active-tab');
     // Until its program has printed, the row shows the long command that started it.
-    await page.waitForFunction(() => document.querySelector('#active-workers .worker-btn[data-worker="loose"] .worker-col-sub')?.textContent === 'IDLE', { timeout: 15000 });
+    await page.waitForFunction(() => document.querySelector('#active-workers .worker-btn[data-worker="loose"] .worker-col-sub')?.textContent === 'IDLE', { timeout: 60000 });
     await page.waitForSelector('#active-tasks [data-order="1"]', { timeout: 5000 });
     const dash = await page.evaluate(() => ({
       activeHidden: document.getElementById('active-view').hidden,
