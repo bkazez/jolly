@@ -207,9 +207,13 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       // One tap on the words opens the post that asks, and Back returns to the list (#517)
       await page.click(`#active-tasks [data-order="${q4}"] a.needs-ben`);
       await page.waitForFunction((id) => {
+        const post = document.querySelector(`#msgs .msg[data-id="${id}"]`), r = post?.getBoundingClientRect();
+        // Beside the list on a computer, in its place on a phone: either way nothing covers the post.
+        return r && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight && post.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      }, { timeout: 20000 }, ask).catch(async () => assert.fail(`the tap did not bring the question into view: ${JSON.stringify(await page.evaluate((id) => {
         const r = document.querySelector(`#msgs .msg[data-id="${id}"]`)?.getBoundingClientRect();
-        return document.getElementById('active-view').hidden && r && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight;
-      }, { timeout: 20000 }, ask);
+        return { hash: location.hash, active: !document.getElementById('active-view').hidden, top: r?.top, bottom: r?.bottom, inner: innerHeight, width: innerWidth, room: state.room, posts: document.querySelectorAll('#msgs .msg').length };
+      }, ask))}`));
       await page.goBack();
       await page.waitForSelector(`#active-tasks [data-order="${q4}"] a.needs-ben`, { visible: true, timeout: 20000 });
     }
@@ -218,7 +222,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       const saved = { worker: state.worker, workers: DATA.workers, orders: DATA.orders };
       try {
         DATA.orders = DATA.orders.map((o) => (o.id === id ? { ...o, worker: 'w-asks517' } : o));
-        DATA.workers = [{ name: 'asks517', session: 'w-asks517', host: 'homebase', cwd: '/tmp', created_at: new Date().toISOString(), state: 'waiting', waiting: true, order: id }];
+        DATA.workers = [{ name: 'asks517', session: 'w-asks517', host: 'homebase', cwd: '/tmp', created_at: new Date().toISOString(), state: 'waiting', waiting: true, order: { id } }];
         state.worker = 'asks517';
         renderWorkerMeta();
         const a = document.querySelector('#worker-meta a.needs-ben');

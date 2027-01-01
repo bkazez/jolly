@@ -12976,6 +12976,19 @@ def test_continuo_two_way_sync(tmp):
               reconciled_ids == {101, 103} and pending_items[1]["status"] == "pending",
               json.dumps({"rec": rec, "pending": pending_items}))
 
+        # A post's number belongs to one computer: only the post itself says whether its review is over (#517).
+        p1_uid = conn.execute("SELECT uid FROM posts WHERE id = ?", (p1["id"],)).fetchone()[0]
+        for what, number, uid, over in (
+            ("a post that has not arrived here", 99999, "elsewhere-1", False),
+            ("a post that has not arrived here, filed without a uid", 99999, "", False),
+            ("another post here under the same number, already heard", p1["id"], "elsewhere-1", False),
+            ("the heard post under its number on another computer", 99999, p1_uid, True),
+        ):
+            pending_items.append({"id": 900, "source_id": f"board:post:{number}", "reply_context": {"post_uid": uid}, "status": "pending"})
+            crmod.reconcile_done(conn, cfg=cfg)
+            got = pending_items.pop()["status"]
+            check(f"continuo.fm review of {what}: {'closed' if over else 'stays open'}", got == ("done" if over else "pending"), got)
+
         # 3. Direct mark_source_done immediately clears p2 in one POST call.
         res_direct = crmod.mark_source_done(f"board:post:{p2['id']}", cfg=cfg)
         check("mark_source_done clears board:post immediately via dismiss-by-source",
