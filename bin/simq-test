@@ -1110,8 +1110,10 @@ def case_needs(q):
     for n, want in (("fixture-test", []), ("echo-test", []), ("run-test", ["macos", "simulator", "xcode"])):
         got_ = place.needs(["bash", n], here, program_path=str(here / n))["names"]
         check(f"{n}: needs come from what it runs, not from its text", got_ == want, str(got_))
-    mine = place.needs([sys.executable, str(ROOT / "bin/simq-test")], ROOT, program_path=str(ROOT / "bin/simq-test"))
+    mine = place.needs(["python3", "bin/simq-test"], ROOT, program_path=str(ROOT / "bin/simq-test"))
     check("the simq suite, whose text names xcrun, needs nothing from a Mac", mine["names"] == [], str(mine))
+    fixed = place.needs(["python3", "/Users/runner/work/bin/simq-test"], ROOT, program_path=str(ROOT / "bin/simq-test"))
+    check("a command line with a Mac path stays on a Mac: it is sent as it is", fixed["names"] == ["macos"], str(fixed))
     guarded = repo(q.root / "billing")
     check("a guarded repo never leaves", place.needs(["true"], guarded)["stay"], str(place.needs(["true"], guarded)))
 
