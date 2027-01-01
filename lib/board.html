@@ -1318,8 +1318,8 @@ button.media-ctx-pill:hover { color: var(--fg); }
 .msg-body.is-clamped {
   max-height: var(--clamp-h, 96px);
   overflow: hidden;
-  -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent);
-  mask-image: linear-gradient(to bottom, #000 62%, transparent);
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
 }
 .msg-more {
   align-self: flex-start;
@@ -1352,22 +1352,12 @@ button.media-ctx-pill:hover { color: var(--fg); }
   color: var(--dim);
 }
 .msg-body pre {
-  margin: 6px 0 8px;
-  padding: 9px 11px;
-  background: var(--hover);
-  border-radius: 6px;
-  overflow-x: auto;
-  color: var(--fg);
+  margin: 0 0 12px;
+  white-space: pre-wrap;
 }
 .msg-body code {
-  background: var(--hover);
-  padding: 1px 4px;
-  border-radius: 4px;
+  font-family: var(--font-mono);
   color: var(--fg);
-}
-.msg-body pre code {
-  background: none;
-  padding: 0;
 }
 .msg-body .md-table {
   margin: 8px 0 12px;
@@ -3576,12 +3566,11 @@ button.act-row:hover { background: var(--hover); }
   .settings #room-settings .btn, .settings .room-ask select { min-height: 44px; }
   .settings .box { height: 34px; }
   .room-form { margin: 4px 4px 0; }
-  /* Lines, code, tables and media run to the edges of the screen; only text keeps a margin. */
+  /* Lines, tables and media run to the edges of the screen; only text keeps a margin. */
   .stream { padding: 0; }
   .msg { padding: 12px 16px; gap: 3px; }
-  .msg-body pre, .att-block, .att-video { margin-inline: -16px; border-radius: 0; }
-  .msg-body pre, .att-block { padding-inline: 16px; }
-  .msg-body pre, .msg-body pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .att-block, .att-video { margin-inline: -16px; border-radius: 0; }
+  .att-block { padding-inline: 16px; }
   .msg-body .md-table :is(th, td) { white-space: normal; overflow-wrap: anywhere; }
   .att-video { width: calc(100% + 32px); max-width: none; }
   .msg-body .md-table { margin-inline: -16px; padding-inline: 16px; }
@@ -6000,9 +5989,20 @@ function patchMessages(list, htmls) {
 }
 
 const LONG_MSG_PX = 260;
-// A post taller than this folds to CLAMP_PX of its lead, with a quiet Read more under it.
-const COLLAPSE_AT_PX = 190;
+// A long post folds to its lead, with a quiet Read more under it, when that hides more than FOLD_MIN_PX.
 const CLAMP_PX = 96;
+const FOLD_MIN_PX = 94;
+const FADE_PX = 36;
+// Where a post folds: after its lead, or after the quoted code that starts there, which is never cut or faded.
+function foldHeight(body) {
+  const top = body.getBoundingClientRect().top;
+  let at = CLAMP_PX;
+  for (const pre of body.querySelectorAll('pre')) {
+    const box = pre.getBoundingClientRect();
+    if (box.top - top < at) at = Math.max(at, Math.ceil(box.bottom - top) + FADE_PX);
+  }
+  return at;
+}
 const expandedMsgs = new Set();
 let lastStreamWidth = 0;
 function syncLongMessages(root = $('msgs')) {
@@ -6021,11 +6021,12 @@ function syncLongMessages(root = $('msgs')) {
     // scrollHeight is the whole post even while it is folded.
     const full = body.scrollHeight;
     if (full > 0) {
-      const fold = full > COLLAPSE_AT_PX;
+      const foldAt = foldHeight(body);
+      const fold = full - foldAt > FOLD_MIN_PX;
       if (fold) {
         const open = expandedMsgs.has(id);
         body.classList.toggle('is-clamped', !open);
-        body.style.setProperty('--clamp-h', `${CLAMP_PX}px`);
+        body.style.setProperty('--clamp-h', `${foldAt}px`);
         let btn = more;
         if (!btn) {
           btn = document.createElement('button');
