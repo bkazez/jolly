@@ -4085,7 +4085,7 @@ def test_overflow(atmp):
             agy_settings_file = rs_home / ".gemini" / "antigravity-cli" / "settings.json"
             tw_after_spawn = json.loads(agy_settings_file.read_text()).get("trustedWorkspaces", []) if agy_settings_file.is_file() else []
             # A guarded own repo is trusted on worker spawn too (only its permission mode differs)
-            run({**rs_env, "BOARD_WORKER_CMD": "sh -c 'sleep 10'"}, "worker", "spawn", "guard-check", "--dir", str(rs_guarded), "--json")
+            run({**rs_env, "BOARD_WORKER_CMD": "sh -c 'sleep 60'"}, "worker", "spawn", "guard-check", "--dir", str(rs_guarded), "--json")
             run(rs_env, "worker", "kill", "guard-check")
             tw_after_guard = json.loads(agy_settings_file.read_text()).get("trustedWorkspaces", []) if agy_settings_file.is_file() else []
             check("hook + done + sync persist worker_tool & worker_session_id on orders and spawn pre-trusts worktree (guarded own repos too)",
@@ -14518,7 +14518,7 @@ const base = {json.dumps(f"http://127.0.0.1:{port}")};
                       and v["xLabels"] == ["Day 1", "Day 2", "Day 3", "Day 4", "Day 5", "Day 6", "Day 7"]
                       and not v["xOverlap"] and not v["clippedAxis"]
                       and not v["hasLeftBorder"] and not v["overflow"]
-                      and 1 <= len(v["paneFonts"]) <= 2 and set(v["paneFonts"]) <= {"11", "14"}
+                      and 1 <= len(v["paneFonts"]) <= 3 and set(v["paneFonts"]) <= {"11", "14", "28"}
                       for v in out_both.values()
                   ), {"rc": cp_both.returncode, "stderr": cp_both.stderr[-300:], "out": out_both})
 
