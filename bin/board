@@ -6941,11 +6941,11 @@ def list_tmux_workers(
     finished_by_worker: dict[str, dict] = {}
     if conn is not None:
         with contextlib.suppress(sqlite3.Error):
-            for r in conn.execute("SELECT id, title, deliverable, room, after_ids, status, note, worker, worktree, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"):
+            for r in conn.execute("SELECT id, title, deliverable, room, after_ids, status, note, worker, worktree, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY status = 'running' DESC, id DESC"):
                 d = row_to_dict(r)
                 wkey = d["worker"]
                 if d["status"] in ("running", "waiting", "blocked"):
-                    if wkey not in orders_by_worker or _is_local_host(d.get("host")):
+                    if wkey not in orders_by_worker or (_is_local_host(d.get("host")) and not _is_local_host(orders_by_worker[wkey].get("host"))):
                         orders_by_worker[wkey] = d
                 elif d["status"] in ("delivered", "cancelled"):
                     finished_by_worker.setdefault(wkey, d)
@@ -7086,7 +7086,7 @@ def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None
     pending_wm: dict[tuple[str, str], str] = {}
     killed_workers: dict[tuple[str, str], str] = {}
     with contextlib.suppress(sqlite3.Error):
-        for r in conn.execute("SELECT id, title, deliverable, room, after_ids, status, note, worker, worktree, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"):
+        for r in conn.execute("SELECT id, title, deliverable, room, after_ids, status, note, worker, worktree, host, ben_words, migrate_to, eta_at, worker_session_id, worker_tool, started_at, created_at, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY status = 'running' DESC, id DESC"):
             d = row_to_dict(r)
             if d["status"] in ("running", "waiting", "blocked"):
                 orders_by_worker.setdefault(d["worker"], d)
@@ -10034,7 +10034,7 @@ def run_network_auto_resume(
     with contextlib.suppress(sqlite3.Error):
         for r in conn.execute(
             "SELECT id, title, status, worker, host, room, updated_at, delivered_at "
-            "FROM orders WHERE worker != '' ORDER BY id DESC"
+            "FROM orders WHERE worker != '' ORDER BY status = 'running' DESC, id DESC"
         ):
             d = row_to_dict(r)
             wkey = str(d["worker"])

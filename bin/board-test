@@ -13122,6 +13122,19 @@ def test_waiting_status_359(tmp):
         w_rec_run = next((w for w in w_ls_run if w["name"] == "emma-wait"), None)
         o_rec_run = next((o for o in o_ls_run if o["id"] == o_emma["id"]), None)
 
+        # Its next order waits for the one it is on: the worker is judged by the order that runs (#427).
+        o_next = json.loads(run(env, "order", "add", "Next for the same worker", "--deliverable", "x", "--after", str(o_emma["id"]), "--json").stdout)
+        conn = sqlite3.connect(env["BOARD_DB"])
+        with conn:
+            conn.execute("UPDATE orders SET worker = 'w-emma-wait' WHERE id = ?", (o_next["id"],))
+        conn.close()
+        w_two = next((w for w in json.loads(run(env, "worker", "ls", "--json").stdout) if w["name"] == "emma-wait"), {})
+        o_two = {o["id"]: o for o in json.loads(run(env, "order", "ls", "--json").stdout)}
+        check("a worker with a running and a waiting order is active, and the running order does not wait for itself",
+              (w_two.get("state"), (w_two.get("order") or {}).get("id")) == ("active", o_emma["id"])
+              and o_two[o_emma["id"]]["effective_status"] == "running" and o_two[o_next["id"]]["waiting_reason"] == f"waits for #{o_emma['id']}",
+              json.dumps({"w": w_two, "o": o_two}))
+
         check("live tmux worker + simq waiting auto-classifies worker & linked running order as waiting and returns both to active/running once simq starts (#359)",
               w_rec_wait is not None and w_rec_wait["state"] == "waiting" and w_rec_wait["waiting"] is True
               and w_rec_wait["waiting_reason"] == "simq #5185 (waiting for slot)"
