@@ -566,6 +566,21 @@ def case_leader(q):
     check("the jobs never noticed", q.end(p)[0] == 5 and q.end(after)[0] == 6)
 
 
+def case_installed_leader(q):
+    """A simq run from some worktree leaves the machine's queue to the installed one."""
+    copy, q.dir = q.root / "installed", q.root / ".cache/simq"
+    shutil.copytree(ROOT / "lib", copy / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+    (copy / "bin").mkdir()
+    shutil.copy(ROOT / "bin/simq", copy / "bin/simq")
+    (q.root / "bin/simq").symlink_to(copy / "bin/simq")
+    p = q.run("--heavy", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
+    q.is_running(p)
+    command = machine.output("ps", "-ww", "-o", "command=", "-p", str(until(q.leader)))
+    check("the installed simq leads, whichever one queued the job", str(copy / "bin/simq") in command, command)
+    (q.root / "go").touch()
+    check("and the job ends well", q.end(p)[0] == 0)
+
+
 def case_runner_frozen(q):
     p = q.run("--cores", "4", sh="sleep 2")
     after = q.run("--cores", "4", sh="exit 0")

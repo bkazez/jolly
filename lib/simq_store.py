@@ -129,6 +129,13 @@ def ask(requests, wait=5.0):
     return True
 
 
+def leader_script():
+    """The simq the leader runs. The machine's own queue is led by the installed one: a leader started from a worktree
+    kept that worktree's code for hours after the worktree was deleted, and no update reached the queue."""
+    installed = HOME / "bin/simq"
+    return installed.resolve() if DIR == HOME / ".cache/simq" and installed.exists() else SCRIPT
+
+
 def ensure_leader():
     """Starts the leader if there is none, and replaces one that has stopped working: a frozen process keeps its lock."""
     global leaderless_since
@@ -149,7 +156,7 @@ def ensure_leader():
         env = {k: v for k, v in os.environ.items()
                if k in ("HOME", "PATH", "USER", "LANG", "TMPDIR") or k.startswith("SIMQ_") and k != "SIMQ_JOB"}
         with open(DIR / "leader.log", "a") as log:
-            subprocess.run([sys.executable, str(SCRIPT), "lead"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            subprocess.run([sys.executable, str(leader_script()), "lead"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                            env=env, cwd="/", start_new_session=True)
         until = time.monotonic() + SPAWN_SEC
         while not locked_elsewhere(LEADER) and time.monotonic() < until:
