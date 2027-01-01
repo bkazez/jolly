@@ -16172,6 +16172,19 @@ def test_questions_close_517(tmp):
     check("dismissing a question that an order waits for leaves it open, and another one closes",
           status(held) == "open" and status(free) == "withdrawn" and held in shown() and free not in shown(), f"{status(held)} {status(free)}")
 
+    # A source that drops a review and lists it again
+    review = {"uid": "cnt-rv-1", "title": "Blind pair", "kind": "audio_review", "source_ref": "review:1", "subject_key": "review:1"}
+    listed = lambda *items: att.sync_source(conn, source_system="continuo.fm", items=list(items), prune_missing=True)
+    state = lambda: conn.execute("SELECT status FROM attention_items WHERE uid = 'cnt-rv-1'").fetchone()[0]
+    seen = []
+    for items in ((review,), (), (review,)):
+        listed(*items)
+        seen.append(state())
+    att.withdraw_item(conn, "cnt-rv-1", actor="ben", reason="dismissed")
+    listed(review)
+    check("a review its source lists again waits for Ben again, and one he put away himself stays away",
+          seen == ["open", "withdrawn", "open"] and state() == "withdrawn", f"{seen} {state()}")
+
     # Its author writes again in the thread
     plain = post("@ben Which of the two fonts shall I take?", "w-b")
     post("Still building.", "w-b", tags="fyi", reply=plain)

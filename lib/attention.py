@@ -2116,6 +2116,7 @@ def sync_source(
     opened: list[dict] = []
     updated: list[dict] = []
     withdrawn: list[str] = []
+    gone = f"no longer open in {src}"
     seen_subjects: set[str] = set()
     seen_refs: set[str] = set()
 
@@ -2131,6 +2132,13 @@ def sync_source(
             seen_subjects.add(subj)
         if ref:
             seen_refs.add(ref)
+        # The source lists again what it had dropped: it waits for Ben again. What he closed himself stays closed.
+        with conn:
+            conn.execute(
+                """UPDATE attention_items SET status = 'open', resolution_json = '{}', resolved_by = '', resolved_at = ''
+                   WHERE uid = ? AND source_system = ? AND status = 'withdrawn' AND json_extract(resolution_json, '$.reason') = ?""",
+                (str(raw.get("uid") or ""), src, gone),
+            )
         res = open_item(
             conn,
             title=title,
@@ -2169,7 +2177,7 @@ def sync_source(
                     actor=actor,
                     actor_source=src,
                     allow_same_source=True,
-                    reason=f"no longer open in {src}",
+                    reason=gone,
                 )
                 withdrawn.append(str(r["uid"]))
 
