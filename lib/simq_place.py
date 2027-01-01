@@ -161,15 +161,15 @@ def executed_tools(script):
 def needs(argv, cwd, *, asked=None, calm=False, program_path=None):
     """{'names': what it needs, 'os': 'macos' | 'any', 'why': reason, 'stay': reason it may not leave at all, or ''}. The default is
     what the job is: a Mac tool, a Mac folder or a GPU flag name their needs; a script says so (`# simq: needs au`) or the caller
-    does (--needs). A job that needs nothing named may run anywhere."""
+    does (--needs). A job that needs nothing named may run anywhere; 'stated' is whether anybody said so, or it is a guess."""
     text = " ".join(argv)
     script = head(program_path) if program_path else ""
     mark = marker(script)
     names, why = set(), ""
     if asked:
         names, why = set(asked), "asked for " + ", ".join(asked)
-    elif mark is not None:
-        names, why = set(mark), ("the script says it is portable" if not mark else "the script says it needs " + ", ".join(mark))
+    elif mark:
+        names, why = set(mark), "the script says it needs " + ", ".join(mark)
     else:
         for pattern, name in WORD_NEEDS:   # the command line is what is executed: its words count
             if (m := re.search(pattern, text, re.I)):
@@ -178,7 +178,7 @@ def needs(argv, cwd, *, asked=None, calm=False, program_path=None):
         if not names and (m := MAC_WORDS.search(text)):
             names.add("macos")
             why = f"uses {m.group(0).strip()}"
-        for name, tool in executed_tools(script).items():   # a script counts only for the tools it runs
+        for name, tool in ({} if mark == [] else executed_tools(script)).items():   # a script counts only for the tools it runs
             names.add(name)
             why = why or f"runs {tool}"
     if calm:
@@ -186,7 +186,7 @@ def needs(argv, cwd, *, asked=None, calm=False, program_path=None):
     if names & set(MAC_OFFERS) or names == {"macos"}:
         names.add("macos")
     top = toplevel(cwd) if cwd else None
-    result = {"names": sorted(names), "os": "macos" if names else "any", "why": why, "stay": ""}
+    result = {"names": sorted(names), "os": "macos" if names else "any", "why": why, "stay": "", "stated": bool(asked) or mark is not None}
     if top is None:
         return {**result, "stay": "not in a git checkout, nothing to copy"}
     if is_guarded(top.name):
@@ -473,7 +473,7 @@ def remote_command(h, job, argv, rel, dest, origin_id, portable=False):
     cwd = f"{dest}/{rel}" if rel not in ("", ".") else dest
     image = h.get("image") if portable else None
     if not image:
-        return (f"command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; cd {shlex.quote(cwd)} && "
+        return (f"cd {shlex.quote(cwd)} && {{ command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; }} && "
                 f"SIMQ_NO_PLACE=1 exec simq run {shlex.join(opts)} -- {shlex.join(argv)}")
     # In the image, with the cores and memory the job was given, as the user who owns the copy. The image's id is printed after:
     # it is what the result was made with. A computer without the image runs the job as it is.
@@ -511,6 +511,8 @@ def execute(h, job, argv, *, spawn, say):
             raise Lost("the connection dropped")
         if code == MISSING:
             raise Unfit(f"{argv[0]} is not installed there")
+        if code and not (job.get("needs") or {}).get("stated"):   # it may have missed a tool nobody named: only a failure here is the job's own
+            raise Unfit(f"exit {code} there, and it does not say what it needs; `# simq: portable` in the script makes that final")
         if not job.get("reads_only"):
             rc, err = pull(h, top, dest)
             if rc:   # it ran: running it again here would be worse than leaving its files there

@@ -130,6 +130,7 @@ _build_worker_run_line = lambda *a, **k: worker_launch.build_command(*a, **k)
 _combine_prompt = lambda *a, **k: worker_launch.combine_prompt(*a, **k)
 validate_tool = lambda *a, **k: worker_launch.validate_tool(*a, **k)
 from order_title import joins_two_results
+import process_group
 publish = _lazy('publish')
 from rsync_bin import rsync_bin
 
@@ -15168,6 +15169,11 @@ def _peer_ssh_cmd(peer: str, remote_cmd: str) -> list[str]:
     return ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", peer, remote_cmd]
 
 
+def _run_on_peer(peer: str, remote_cmd: str, *, timeout: float, input: str | None = None, text: bool = False) -> subprocess.CompletedProcess:
+    """Runs REMOTE_CMD on PEER. gcloud puts an ssh and a tunnel under itself, which outlive it when it alone is killed."""
+    return process_group.run(_peer_ssh_cmd(peer, remote_cmd), timeout=timeout, input=input, text=text)
+
+
 def peer_reachable(peer: str) -> bool:
     if peer == "homebase":
         hb = Path.home() / "bin" / "homebase-up"
@@ -15312,13 +15318,12 @@ def _pull_cloud_peer_shares(
         f"found=\"\"; for s in {quoted}; do [ -e \"$s\" ] && found=\"$found $s\"; done; "
         f"[ -n \"$found\" ] && tar -cf - $found'"
     )
-    ssh_cmd = _peer_ssh_cmd(peer, remote_tar)
     pulled: list[str] = []
     with _try_rsync_lock() as got_lock:
         if not got_lock:
             return []
         with contextlib.suppress(subprocess.SubprocessError, OSError, ValueError):
-            res = subprocess.run(ssh_cmd, capture_output=True, timeout=max(timeout, 90.0))
+            res = _run_on_peer(peer, remote_tar, timeout=max(timeout, 90.0))
             if res.returncode == 0 and res.stdout:
                 pulled = _extract_tar_bytes_safely(res.stdout, root)
                 if pulled:
@@ -15386,9 +15391,8 @@ def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = No
                                 for slug, _, mtime_ns in pre:
                                     _PRE_RSYNCED_SLUGS[(peer, slug)] = mtime_ns
         remote_cmd = "/srv/ops-home/bin/board _sync-exchange" if cloud_peer else "~/bin/board _sync-exchange"
-        ssh_cmd = _peer_ssh_cmd(peer, remote_cmd)
         eff_timeout = max(timeout, 25.0) if cloud_peer else timeout
-        res = subprocess.run(ssh_cmd, input=payload, capture_output=True, text=True, timeout=eff_timeout)
+        res = _run_on_peer(peer, remote_cmd, timeout=eff_timeout, input=payload, text=True)
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or f"ssh to {peer} exited {res.returncode}")
         stats = import_jsonl(conn, res.stdout)
