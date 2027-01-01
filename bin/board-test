@@ -13470,6 +13470,7 @@ def test_final_message_440(tmp):
     check("the worker is woken once for the order it still holds", len(woken) == 1 and woken[0][0] == "w-many" and f"#{six} (Six)" in woken[0][1], repr(woken))
     claude("sid-many", told("[BOARD] go on"), works("m4"))
     check("its next turn may use every tool", not hook("git status"))
+    time.sleep(1.1)  # an order closes at a whole second, and the last turn must have ended before it
     run(many, "order", "done", str(six))
     claude("sid-many", said("m5", "Six is in."), ended)
     sweep()
