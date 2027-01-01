@@ -14282,6 +14282,31 @@ def test_held_turn(tmp: str):
               asked in json.loads(back)["hookSpecificOutput"]["additionalContext"], back)
         check("it brings it once", "Ship #12" not in hook(worker, prompt="next"))
 
+        # Claude Code puts a held prompt back into its input box; this stand-in does the same, and Ctrl-U clears one line of it.
+        box = Path(tmp) / "box.py"
+        box.write_text("""import sys, termios, tty
+tty.setraw(0)
+lines, sent = ["Ship #12 now.", "Then read the second line."], []
+while True:
+    sys.stdout.write("\\x1b[2J\\x1b[H" + "".join(f"SENT<{s}>\\r\\n" for s in sent) + "\u276f " + "\\r\\n  ".join(lines) + "\\r\\n")
+    sys.stdout.flush()
+    c = sys.stdin.read(1)
+    if c == "\\x15":
+        if lines[-1]: lines[-1] = ""
+        elif len(lines) > 1: lines.pop()
+    elif c == "\\r": sent, lines = sent + ["|".join(lines)], [""]
+    else: lines[-1] += c
+""")
+        hook({**worker, **full}, prompt=asked)
+        tmux("respawn-pane", "-k", "-t", "w-held", f"{sys.executable} {box}")
+        wait_until = time.monotonic() + 10
+        while "Ship #12" not in pane() and time.monotonic() < wait_until:
+            time.sleep(0.1)
+        sweep()
+        check("the held prompt that is still in the input box is cleared before the wake text is typed",
+              f"SENT<{bmod.HELD_TURN_WAKE}>" in pane(), pane())
+        hook(worker, prompt=bmod.HELD_TURN_WAKE)
+
         record = Path(tmp) / "held-turns" / "w-held.json"
         tmux("clear-history", "-t", "w-held"); tmux("respawn-pane", "-k", "-t", "w-held", "cat")
         hook({**worker, **full}, "PreToolUse", **bash("make all"))

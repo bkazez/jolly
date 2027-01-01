@@ -9164,6 +9164,20 @@ def _tmux_worker_liveness_error(sess: str) -> str | None:
     return None
 
 
+def _clear_held_prompt(sess: str) -> None:
+    """Claude Code puts a held prompt back into the input box, where the next message would be glued to it."""
+    left = "\n".join(_held_turn(sess).get("prompts") or [])
+    if not left:
+        return
+    # Ctrl-U clears one line, then its line break. Sent in one burst, Claude Code takes them for pasted text.
+    for _ in range(min(200, 2 * (left.count("\n") + len(left) // 40 + 1))):
+        pane = _tmux("capture-pane", "-p", "-t", sess).stdout.strip().splitlines()[-12:]
+        if any(line.strip() in ("❯", "›", ">") for line in pane):
+            return
+        _tmux("send-keys", "-t", sess, "C-u")
+        time.sleep(0.05)
+
+
 def send_to_tmux_worker(name: str, text: str) -> str:
     sess = _worker_session(name)
     if sess not in (tmux_worker_names() or set()):
@@ -9173,6 +9187,7 @@ def send_to_tmux_worker(name: str, text: str) -> str:
         raise ValueError("message text is required")
     if (liveness_err := _tmux_worker_liveness_error(sess)):
         raise RuntimeError(f"worker {sess} is not live ({liveness_err}); refusing to deliver message")
+    _clear_held_prompt(sess)
     r1 = _tmux("send-keys", "-l", "-t", sess, "--", clean)
     if r1.returncode != 0:
         raise RuntimeError(r1.stderr.strip() or f"failed sending to {sess}")
