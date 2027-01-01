@@ -708,7 +708,9 @@ def case_soak(q, seconds=15, seed=None):
                                       rng.choice(("low", "normal", "high")), "--", "bash", "-c",
                                       f"echo $$ >> {ran}/{n}; {leave}sleep {rng.uniform(0, 2):.2f}"]))
             p.n = n
-        busy = [j for i in q.ids() if (j := q.read(f"jobs/{i}.json")) and j.get("state") == "running"]
+        # Read twice: one job may end and the next start between two files. What runs in both ran together in between.
+        first, second = ({j["id"]: j for i in q.ids() if (j := q.read(f"jobs/{i}.json")) and j.get("state") == "running"} for _ in range(2))
+        busy = [j for i, j in second.items() if i in first]
         if reason := sched.misfit(busy, budget):
             wrong.append(f"{ids(busy)}: {reason}")
         if time.monotonic() < end and rng.random() < 0.25:
