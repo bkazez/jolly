@@ -170,7 +170,7 @@ const check = (what, ok, detail) => {
     const helpers = () => {
       window.seenText = (el) => [...(el?.querySelectorAll('.one-of > *') || [])].filter((x) => getComputedStyle(x).visibility === 'visible').map((x) => x.textContent).join(' ');
       // Where everything on the page stands, but for what the press is meant to show in the row itself.
-      window.places = () => new Map([...document.querySelectorAll('body *')].filter((el) => !el.closest('audio, .mix-time, svg, .ci-takes'))
+      window.places = () => new Map([...document.querySelectorAll('body *')].filter((el) => el.getClientRects().length && !el.closest('audio, .mix-time, svg, .ci-takes'))
         .map((el) => { const b = el.getBoundingClientRect(); return [el, [b.x, b.y, b.width, b.height].map((n) => Math.round(n * 10) / 10).join()]; }));
       window.movedSince = (was) => { const now = places(); return [...now].filter(([el, at]) => was.get(el) !== at).map(([el, at]) => `${el.tagName}.${el.className} ${was.get(el)} -> ${at}`).slice(0, 8); };
     };
@@ -212,6 +212,10 @@ const check = (what, ok, detail) => {
     page.on('request', onReq);
     // Three takes, as most real mixes have; the press, the sound, the pause and another take must each leave every other thing where it was.
     const inlineRow = (size) => page.evaluate(async () => {
+      // A live refresh would put the real single take back in the middle of the measurement.
+      await refreshCi();
+      const live = [refresh, refreshCi];
+      refresh = refreshCi = async () => {};
       const p = DATA.ci.projects.find((x) => x.slug === 'demo-guitar'), s0 = p.sentinels[0];
       s0.stem_lead_url = `${s0.audio_url}?solo`; s0.stem_residual_url = `${s0.audio_url}?rest`;
       renderCi();
@@ -245,6 +249,7 @@ const check = (what, ok, detail) => {
       row.querySelector('[data-ci-listen]').click();
       out.resumes = !all[1].paused && all[1].currentTime >= at;
       row.querySelector('[data-ci-listen]').click();
+      [refresh, refreshCi] = live;
       return out;
     }).then((o) => {
       check(`${size}: one press of Listen plays the first take in its own row, inside that press, and the same button pauses it and goes on from there (#416, #420)`,
