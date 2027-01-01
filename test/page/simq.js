@@ -196,7 +196,7 @@ const assert = require('assert');
       `job #103's screen should show its command and aligned controls: ${JSON.stringify(job103)}`);
     await backToJobs();
 
-    // Top-right nav: clean single-row Active + CI tabs side by side in .side-nav, with plain-text ETA (with space) separated right beside gear (#6872)
+    // Jobs and CI stand side by side in one row (#6872); on a computer the next result is a line at the top of the Jobs page, not in the bar (#571)
     const etaInit = await page.evaluate(() => {
       const tab = document.getElementById('active-tab');
       const badge = document.getElementById('active-dot');
@@ -205,12 +205,11 @@ const assert = require('assert');
       const val = document.getElementById('next-eta-val');
       const ciTab = document.getElementById('ci-tab');
       const ciCount = document.getElementById('ci-count');
-      const gear = document.getElementById('gear');
+      const line = document.getElementById('act-eta');
       const tr = tab.getBoundingClientRect();
-      const er = el.getBoundingClientRect();
+      const lr = line.getBoundingClientRect();
       const cr = ciTab.getBoundingClientRect();
       const br = badge.getBoundingClientRect();
-      const gr = gear.getBoundingClientRect();
       return {
         hidden: el.hidden,
         tagName: el.tagName,
@@ -225,7 +224,9 @@ const assert = require('assert');
         title: el.title,
         tabTitle: tab.title,
         tabsAdjacentSingleRow: tr.right <= cr.left + 1 && Math.abs(tr.top - cr.top) <= 1 && Math.round(tr.height) <= 36 && Math.round(cr.height) <= 36,
-        etaRightOfCi: cr.right < er.left && er.right <= gr.left + 1 && Math.round(er.height) <= 24,
+        inBar: el.getClientRects().length > 0,
+        line: line.textContent,
+        lineOnJobsPage: document.getElementById('active-view').contains(line) && lr.height > 0 && lr.height <= 24 && lr.top >= tr.bottom && line.title === el.title,
         countVariant: getComputedStyle(count).fontVariantNumeric,
         etaVariant: getComputedStyle(val).fontVariantNumeric,
         ciVariant: getComputedStyle(ciCount).fontVariantNumeric,
@@ -236,11 +237,11 @@ const assert = require('assert');
       && /^ETA \d+m$/.test(etaInit.etaText)
       && !etaInit.hasEtaIcon && etaInit.dotWorking && /^\d+$/.test(etaInit.countText)
       && /^\d+m$/.test(etaInit.val) && etaInit.title.includes('Render Chamber T4')
-      && etaInit.tabsAdjacentSingleRow && etaInit.etaRightOfCi
+      && etaInit.tabsAdjacentSingleRow && !etaInit.inBar && etaInit.lineOnJobsPage && etaInit.line === `Next result in ${etaInit.val}`
       && etaInit.countVariant.includes('lining-nums') && etaInit.countVariant.includes('tabular-nums')
       && etaInit.etaVariant.includes('lining-nums') && etaInit.etaVariant.includes('tabular-nums')
       && etaInit.ciVariant.includes('lining-nums') && etaInit.ciVariant.includes('tabular-nums'),
-      `expected single-row Active + CI tab group and right-aligned ETA beside gear (#6872): ${JSON.stringify(etaInit)}`);
+      `expected Jobs and CI in one row and the next result at the top of the Jobs page (#6872, #571): ${JSON.stringify(etaInit)}`);
 
     // Under 1m: uses unified 'Ns' format matching Running time and ticks live (#7348); anchored non-rolling estimate ticks down and shows honest '—'/overdue when past median (#5658); parked workers excluded; clearing all hides #next-eta
     const etaDynamic = await page.evaluate(async () => {
