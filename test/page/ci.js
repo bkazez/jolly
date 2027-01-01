@@ -674,8 +674,8 @@ c.commit()`, status, newest, mixRun]);
         && allClipped.length === 0,
         { allSizes, ciSizes: ciRes.ciSizes, chatSizes, allTextInputs, allClipped });
     };
-    await auditFontSizes('desktop 1440x900', { width: 1440, height: 900, hasTouch: false, isMobile: false }, '14px', ['14px', '17px', '11px']);
-    await auditFontSizes('mobile 390x844', { width: 390, height: 844, hasTouch: true, isMobile: true }, '14px', ['14px', '16px', '17px', '11px']);
+    await auditFontSizes('desktop 1440x900', { width: 1440, height: 900, hasTouch: false, isMobile: false }, '14px', ['14px', '17px', '11px', '28px']);
+    await auditFontSizes('mobile 390x844', { width: 390, height: 844, hasTouch: true, isMobile: true }, '14px', ['14px', '16px', '17px', '11px', '28px']);
 
     // 6. Bidirectional ETA grey color audit (header #next-eta, Workers/Tasks .simq-col-eta, CI fix ETA under its project's name) (#6266)
     await page.setViewport({ width: 1280, height: 800, hasTouch: false, isMobile: false });
@@ -873,8 +873,9 @@ c.commit()`, status, newest, mixRun]);
             rows: root.querySelectorAll('.ci-row, .act-item').length,
           };
         }, sel);
-        check(`#339 ${label} ${view}: compact scale (14px, 11px for badges), zero clipped/ellipsised text, no horizontal overflow, no nested boxes or left stripes${vp.width <= 780 ? ', all buttons >=44px' : ''}`,
-          m.hasText && m.rows > 0 && m.sizes.length <= 2 && m.fontPx === 14 && m.sizes.every((x) => x === '14px' || x === '11px')
+        const text = m.sizes.filter((x) => view !== 'Active' || x !== '28px'); // the health numbers
+        check(`#339 ${label} ${view}: compact scale (14px, 11px for badges, 28px for the health numbers), zero clipped/ellipsised text, no horizontal overflow, no nested boxes or left stripes${vp.width <= 780 ? ', all buttons >=44px' : ''}`,
+          m.hasText && m.rows > 0 && text.length <= 2 && m.fontPx === 14 && text.every((x) => x === '14px' || x === '11px')
           && !m.clipped.length && !m.ellipsis.length && !m.small.length && !m.boxClip.length && !m.nestedBoxes.length && !m.stripes.length
           && !m.docOverflow && !m.rootOverflow,
           m);

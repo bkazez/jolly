@@ -12666,10 +12666,10 @@ const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"]
         for key, v in out.items():
             n = len(v["sizes"])
             # Allowed intentional sizes: 14px standardized site UI, 17px navbar (#8886),
-            # 11px Jobs graph axes (#8876), 16px iOS-safe mobile form inputs only.
+            # 11px usage graph axes (#8876) and 28px health numbers (#580) on Jobs, 16px iOS-safe mobile form inputs only.
             allowed = {"14", "17"}
             if key.endswith(":active"):
-                allowed.add("11")
+                allowed |= {"11", "28"}
             if key.startswith("mobile:"):
                 allowed.add("16")
             unexpected = set(v["sizes"]) - allowed
@@ -12680,8 +12680,8 @@ const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"]
             check(f"{key}: planted 3rd font size is detected (control)", v["plantedCount"] == n + (0 if "19" in v["sizes"] else 1))
             if v["paneSizes"] is not None:
                 pn = len(v["paneSizes"])
-                max_pn = 2 if key.endswith(":active") else 1
-                check(f"{key}: Active/CI pane uses uniform font size (plus small graph axes on Active)",
+                max_pn = 3 if key.endswith(":active") else 1
+                check(f"{key}: Active/CI pane uses uniform font size (plus small graph axes and the health numbers on Active)",
                       1 <= pn <= max_pn, {"sizes": {k: x[:6] for k, x in v["paneSizes"].items()}})
                 check(f"{key}: planted 3rd font size inside the Active/CI pane is detected (control)", v["plantedPane"] == pn + 1)
     finally:
