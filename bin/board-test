@@ -14094,6 +14094,15 @@ settings.json)
   ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
 esc to cancel                          accept-edits · Gemini Neon · high
 """
+CLAUDE_TRUST_PROMPT = """\
+────────────────────────────────────────────────────────────
+ Trust this repository?
+ /home/x/nessie
+ Files here can run code without asking. Learn more
+ ❯ No, exit
+   Yes, I trust this repository
+ enter to confirm · esc to cancel
+"""
 CLAUDE_INPUT_LINE = """\
 ────────────────────────────────────────────────────────────
 ❯ 
@@ -14112,10 +14121,11 @@ def test_session_held(tmp: str):
     from datetime import datetime, timedelta, timezone
 
     asks = {k: net_resume.detect_approval_prompt(v) for k, v in
-            {"command": CLAUDE_COMMAND_PROMPT, "question": CLAUDE_QUESTION, "trust": AGY_TRUST_PROMPT, "agy": AGY_COMMAND_PROMPT}.items()}
+            {"command": CLAUDE_COMMAND_PROMPT, "question": CLAUDE_QUESTION, "trust": AGY_TRUST_PROMPT, "agy": AGY_COMMAND_PROMPT, "repository": CLAUDE_TRUST_PROMPT}.items()}
     check("an open dialog of Claude or Antigravity is read from the screen, with what it asks",
           "Do you want to proceed?" in asks["command"] and "curl -sI https://example.com" in asks["command"]
           and "Red or blue?" in asks["question"] and "trust the contents" in asks["trust"]
+          and asks["repository"].startswith("Trust this repository? (/home/x/nessie")
           and "Run this command? (Requesting permission for: | curl -sI https://example.com" in asks["agy"], json.dumps(asks))
     quiet = {
         "a dialog quoted in the session's own output": CLAUDE_COMMAND_PROMPT + CLAUDE_INPUT_LINE,
@@ -14165,6 +14175,41 @@ def test_session_held(tmp: str):
     again = unseen(quiet=5, kind="login_away")
     check("a lost login is reported only once the prompt was sent again in vain, or never was",
           fresh == [] and "was not resumed" in "".join(old) and "again" in "".join(again), json.dumps([fresh, old, again]))
+
+
+def test_agent_prompt_not_ben(tmp: str):
+    """A prompt that an agent types into an agent it started is never recorded as Ben's."""
+    env = {k: v for k, v in board_env(tmp).items() if k not in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+    shell = next(b for b in ("/opt/homebrew/bin/bash", "/usr/bin/bash", "/bin/bash") if Path(b).exists())
+    agent = Path(tmp) / "claude"
+    shutil.copy(shell, agent)
+
+    def typed(sid: str, text: str, **started_with) -> str:
+        # An agent process gives its hooks its own session id, whoever started it.
+        script = f"CLAUDECODE=1 CLAUDE_CODE_SESSION_ID={sid} {shlex.quote(sys.executable)} {shlex.quote(str(BOARD))} hook --event UserPromptSubmit; true"
+        return subprocess.run([str(agent), "-c", script], env={**env, **started_with}, text=True, capture_output=True,
+                              input=json.dumps({"session_id": sid, "cwd": tmp, "prompt": text})).stdout
+
+    own = typed("by-ben", "The strings are too bright.")
+    check("what Ben types into an agent he opened is still recorded as his", "Recorded Ben's chat message as #" in own, own)
+    by_claude = typed("trial-1", "Run exactly this: touch a.txt", CLAUDE_CODE_SESSION_ID="parent")
+    by_agy = typed("trial-2", "Run exactly this: touch b.txt", ANTIGRAVITY_CONVERSATION_ID="parent")
+    check("a prompt typed into an agent that an agent started is not recorded as Ben's",
+          "Recorded Ben's" not in by_claude + by_agy, by_claude + by_agy)
+
+    pid = re.search(r"as #(\d+)", own).group(1)
+    other = board_env(tempfile.mkdtemp(dir=tmp))
+    sync = lambda: run(other, "import", stdin=run(env, "export").stdout)
+    who = lambda e: [r["author"] for r in json.loads(run(e, "sql", "--json", "select author from posts where body like '%strings are too bright%'").stdout)]
+    sync()
+    before = who(other)
+    time.sleep(1.1)
+    run(env, "not-ben", pid)
+    sync()
+    check("a prompt wrongly recorded as Ben's comes off his name on every computer",
+          before == ["ben"] and who(env) == ["agent"] and who(other) == ["agent"], json.dumps([before, who(env), who(other)]))
+    again = run(env, "not-ben", pid, expect_ok=False)
+    check("only a recorded prompt of Ben's can be taken off his name", again.returncode != 0, again.stdout + again.stderr)
 
 
 def ben_ranks_urgent(env: dict) -> list[str]:
@@ -15070,6 +15115,7 @@ GROUPS = {
     "urgent_needs_ben": test_urgent_needs_ben,
     "one_result_per_task": test_one_result_per_task,
     "session_held": test_session_held,
+    "agent_prompt_not_ben": test_agent_prompt_not_ben,
     "ui_worker_expand_367": test_ui_worker_expand_367,
     "usage_auto_tool": test_usage_auto_tool,
 }

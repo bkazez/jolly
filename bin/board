@@ -16,6 +16,7 @@
   board resolve ID [NOTE...]    mark thread resolved (optionally posting a closing note)
   board reopen ID               mark thread open again
   board archive ID              hide thread from default listings
+  board not-ben ID...           an agent's prompt was recorded as the operator's: take it off their name
   board share PATH [PATH ...]   stage into ~/Desktop/From Agents/, post to board & refresh HTML
   board shares [filters]        list recent shared deliverables
   board move ID ROOM            put a thread in another room
@@ -2880,6 +2881,37 @@ def _in_tmux_worker() -> bool:
     return False
 
 
+AGENT_PROCESS_RE = re.compile(r"(?:^|/)(?:claude|antigravity|agy)$")
+PARENT_AGENT_ENV_RE = re.compile(r"(?:^|[\s\0])(?:CLAUDECODE|CLAUDE_CODE_SESSION_ID|ANTIGRAVITY_CONVERSATION_ID)=")
+
+
+def _started_by_an_agent() -> bool:
+    """True when the agent this hook runs for was itself started from another agent's shell.
+
+    An agent's shell holds its session's id, and whatever it starts inherits it, through tmux too. Every launcher
+    that opens a session for a person strips it (SCRUB_ENV_PREFIXES). The hook's own environment proves nothing:
+    each agent puts its own id there, so this reads what the agent process was started with.
+    """
+    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+        listed = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=SLOW_MAC_SECONDS).stdout
+        above = {int(f[0]): (int(f[1]), f[2]) for f in (ln.split(None, 2) for ln in listed.splitlines()) if len(f) == 3}
+        pid = os.getppid()
+        while pid in above and not AGENT_PROCESS_RE.search(above[pid][1].strip()):
+            pid = above[pid][0]
+        if pid not in above:
+            return False
+        environ = Path(f"/proc/{pid}/environ")
+        if environ.exists():
+            started_with = environ.read_text(errors="replace")
+        else:
+            # The Mac's ps puts the environment after the arguments, which may hold any text.
+            args, both = (subprocess.run(["ps", opt, "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                                         timeout=SLOW_MAC_SECONDS).stdout.rstrip("\n") for opt in ("-ww", "-Eww"))
+            started_with = both.removeprefix(args)
+        return bool(PARENT_AGENT_ENV_RE.search(started_with))
+    return False
+
+
 def capture_ben_chat_prompt(session_id: str, prompt_raw: str, *, project: str, repo: str) -> int | None:
     if os.environ.get("BOARD_CAPTURE_CHAT") == "0" or os.environ.get("CLAUDE_SUBAGENT") or _in_tmux_worker():
         return None
@@ -2887,6 +2919,8 @@ def capture_ben_chat_prompt(session_id: str, prompt_raw: str, *, project: str, r
     if not prompt or agy_tokens.is_synthetic_user_prompt(prompt):
         return None
     if session_id and agy_tokens.is_subagent_conversation(session_id):
+        return None
+    if _started_by_an_agent():
         return None
     try:
         conn = connect()
@@ -13061,6 +13095,24 @@ def cmd_search(args) -> int:
     return 0
 
 
+def cmd_not_ben(args) -> int:
+    """Take prompts that an agent typed off the operator's name, on every computer. Only a recorded chat prompt qualifies."""
+    conn = connect()
+    try:
+        rows = {i: conn.execute("SELECT id, author, tags FROM posts WHERE id = ?", (i,)).fetchone() for i in args.ids}
+        wrong = [i for i, r in rows.items() if not r or r["author"].lower() != USER or "chat" not in split_csv(r["tags"])]
+        if wrong:
+            raise SystemExit(f"error: not a recorded chat prompt of {NAME}'s: {', '.join(f'#{i}' for i in wrong)}")
+        with conn:
+            for i in args.ids:
+                conn.execute("UPDATE posts SET author = 'agent', updated_at = ? WHERE id = ?", (now_utc(), i))
+    finally:
+        conn.close()
+    trigger_bg_sync()
+    print(f"no longer {NAME}'s words: {', '.join(f'#{i}' for i in args.ids)}")
+    return 0
+
+
 def cmd_set_status(args, new_status: str) -> int:
     conn = connect()
     target = conn.execute("SELECT * FROM posts WHERE id = ?", (args.id,)).fetchone()
@@ -13854,12 +13906,12 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                     uid = p.get("uid") or f"{p.get('host') or 'remote'}-{p.get('id')}"
                     inc_upd = p.get("updated_at") or p.get("created_at") or now_utc()
                     if uid in uid_to_id:
-                        loc = conn.execute("SELECT id, status, channel, updated_at FROM posts WHERE uid = ?", (uid,)).fetchone()
+                        loc = conn.execute("SELECT id, status, channel, author, updated_at FROM posts WHERE uid = ?", (uid,)).fetchone()
                         if inc_upd <= (loc["updated_at"] or ""):
                             continue
-                        now_in = (p.get("status") or loc["status"], ensure_board(conn, p.get("channel") or loc["channel"]))
-                        if now_in != (loc["status"], loc["channel"]):
-                            conn.execute("UPDATE posts SET status = ?, channel = ?, updated_at = ? WHERE id = ?", (*now_in, inc_upd, loc["id"]))
+                        now_in = (p.get("status") or loc["status"], ensure_board(conn, p.get("channel") or loc["channel"]), p.get("author") or loc["author"])
+                        if now_in != (loc["status"], loc["channel"], loc["author"]):
+                            conn.execute("UPDATE posts SET status = ?, channel = ?, author = ?, updated_at = ? WHERE id = ?", (*now_in, inc_upd, loc["id"]))
                             updated_posts += 1
                         continue
                     ch = ensure_board(conn, p.get("channel") or HOME_ROOM, created_by=p.get("author") or "")
@@ -17123,6 +17175,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_remove.add_argument("room")
     p_remove.add_argument("--into", default="")
 
+    p_not_ben = sub.add_parser("not-ben", help=f"a prompt an agent typed was recorded as {NAME}'s: take it off {NAME}'s name")
+    p_not_ben.add_argument("ids", type=int, nargs="+")
     p_resolve = sub.add_parser("resolve", help="mark a thread resolved")
     p_resolve.add_argument("id", type=int)
     p_resolve.add_argument("--from", dest="author")
@@ -17747,6 +17801,8 @@ def main(argv: list[str] | None = None) -> int:
         trigger_bg_sync()
         print(f"removed #{norm_board(args.room)}; its {held} messages are " + (f"in #{norm_board(args.into)}" if args.into else "kept, hidden"))
         return 0
+    if args.cmd == "not-ben":
+        return cmd_not_ben(args)
     if args.cmd in ("resolve", "reopen", "archive"):
         return cmd_set_status(args, {"resolve": "resolved", "reopen": "open", "archive": "archived"}[args.cmd])
     if args.cmd in ("watch", "join", "leave", "unwatch"):

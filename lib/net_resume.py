@@ -224,8 +224,10 @@ def detect_approval_prompt(pane: Sequence[str] | str | None) -> str:
         return ""
     top = next((i for i in range(marked - 1, -1, -1) if re.fullmatch(r"[─━]{10,}", lines[i])), -1)
     asked = [ln for ln in lines[top + 1:marked] if not re.fullmatch(r"[─━═\-–—╌│┌┐└┘├┤┬┴┼\s]+", ln)]
-    # The question is the line above the choices; what it is about comes first.
-    about, question = " | ".join(asked[:-1]), asked[-1] if asked else ""
+    if not asked:
+        return ""
+    at = next((i for i in range(len(asked) - 1, -1, -1) if asked[i].endswith("?")), len(asked) - 1)
+    question, about = asked[at], " | ".join(asked[:at] + asked[at + 1:])
     return f"{question[:120]} ({about[:160]})" if about else question[:120]
 
 
