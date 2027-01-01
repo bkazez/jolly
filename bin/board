@@ -2719,7 +2719,30 @@ def fallback_fts_query(raw: str) -> str:
 
 # ---- Ben Source-of-Truth, verbatim notices & guards
 
-CITED_POST_RE = re.compile(r"(?<![A-Za-z0-9_/#])#(\d+)\b")
+_CITED_RUN_RE = re.compile(r"(?<![A-Za-z0-9_/#])#\d+\b(?:(?:\s*(?:,|/|&|\+|\band\b|\bor\b)\s*)+#\d+\b)*", re.I)
+_SAYS_ORDER_RE = re.compile(r"\border(?:s|\(s\))?\s*\(?$", re.I)
+_SAYS_POST_RE = re.compile(rf"(?:\b(?:post|thread|message|notice)(?:s|\(s\))?\s*\(?|\b(?:re|answers|board\s+(?:read|prompt))\s+|\b{OPERATOR_RE}(?:'s)?\s*\()$", re.I)
+
+
+def cited_numbers(conn: sqlite3.Connection, text: str) -> tuple[list[int], list[int]]:
+    """The posts and the orders that `text` cites, in order of first mention.
+
+    Posts and orders share the # sign. The word before a number, or before a list of numbers, decides;
+    a bare number that is an order's is the order, because every post numbered that low is long past."""
+    posts: list[int] = []
+    orders: list[int] = []
+    for run in _CITED_RUN_RE.finditer(text or ""):
+        before = text[max(0, run.start() - 40):run.start()]
+        for n in map(int, re.findall(r"#(\d+)", run.group())):
+            if _SAYS_ORDER_RE.search(before):
+                orders.append(n)
+            elif _SAYS_POST_RE.search(before) or conn.execute("SELECT 1 FROM orders WHERE id = ?", (n,)).fetchone() is None:
+                posts.append(n)
+            else:
+                orders.append(n)
+    return list(dict.fromkeys(posts)), list(dict.fromkeys(orders))
+
+
 BOARD_HANDOFF_CMD_RE = re.compile(r"\b(?:~?/bin/)?board\s+(?:post|reply|order\s+add)\b")
 BOARD_AGENT_TARGET_RE = re.compile(rf"(?:--to\s+\S+|@(?!{re.escape(USER)}\b)[A-Za-z0-9_/-]+)")
 BEN_PARAPHRASE_CUE_RE = re.compile(rf"\b(?:{OPERATOR_RE}|feedback|asked|wants|said|reported|heard)\b", re.IGNORECASE)
@@ -2741,19 +2764,20 @@ def expand_cited_posts(conn: sqlite3.Connection, r: sqlite3.Row, *, max_refs: in
     text = "\n".join(x for x in (r["title"], r["body"]) if x)
     already = {int(m) for m in (re.findall(r"=== FORWARDED VERBATIM FROM .*?\(#(\d+),", text) + re.findall(rf"(?m)^(?:{OPERATOR_RE}|[A-Za-z0-9_./-]+)\s+\(#(\d+)(?:[,)])", text))}
     skip = {int(r["id"])} | ({int(r["parent_id"])} if r["parent_id"] else set()) | already
-    cand_ids = list(dict.fromkeys(int(m) for m in CITED_POST_RE.findall(text) if int(m) not in skip))
-    if not cand_ids:
-        return ""
-    rows = conn.execute(f"SELECT id, author, created_at, title, body FROM posts WHERE id IN ({','.join('?' * len(cand_ids))}) AND status != 'archived'", tuple(cand_ids)).fetchall()
-    if not rows:
-        return ""
+    post_ids, order_ids = cited_numbers(conn, text)
+    cand_ids = [i for i in post_ids if i not in skip]
+    marks = lambda ids: ",".join("?" * len(ids))
+    rows = conn.execute(f"SELECT id, author, created_at, title, body FROM posts WHERE id IN ({marks(cand_ids)}) AND status != 'archived'", cand_ids).fetchall()
     rows.sort(key=lambda x: (str(x["author"] or "").lower() != USER, cand_ids.index(int(x["id"]))))
     out = []
     for c in rows[:max_refs]:
         raw = "\n".join(x for x in (c["title"], c["body"]) if x).strip()
         if len(raw) > 1200:
             raw = raw[:1200].rstrip() + f"… (`board read {c['id']}`)"
-        out.append(f"{NAME} (#{c['id']}): {raw}" if str(c["author"] or "").lower() == USER else f"{c['author']} (#{c['id']}, not {NAME}): {raw}")
+        when = short_ts(str(c["created_at"] or ""))
+        out.append(f"{NAME} (#{c['id']}, {when}): {raw}" if str(c["author"] or "").lower() == USER else f"{c['author']} (#{c['id']}, {when}, not {NAME}): {raw}")
+    orders = {int(o["id"]): o for o in conn.execute(f"SELECT id, title, status FROM orders WHERE id IN ({marks(order_ids)})", order_ids)}
+    out += [f"Order #{i} ({orders[i]['status']}): {orders[i]['title']}" for i in order_ids if i in orders][:max_refs]
     return ("\n" + "\n".join(out)) if out else ""
 
 
@@ -3053,13 +3077,13 @@ def _format_missing_ben_entries(entries: list[dict]) -> str:
 
 
 def _cited_ben_posts(handoff_text: str, dbp: Path | None = None) -> list[dict]:
-    ids = sorted({int(m) for m in re.findall(r"(?<!\d)#(\d+)(?!\d)", handoff_text or "")})
     target_db = dbp if dbp is not None else db_path()
-    if not ids or not target_db.exists():
+    if "#" not in (handoff_text or "") or not target_db.exists():
         return []
     out = []
     with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(f"file:{target_db}?mode=ro", uri=True, timeout=0.5)) as conn:
         conn.row_factory = sqlite3.Row
+        ids = sorted(cited_numbers(conn, handoff_text)[0])
         for r in conn.execute(f"SELECT id, created_at, body FROM posts WHERE id IN ({','.join('?' * len(ids))}) AND LOWER(author) = ? ORDER BY id ASC", [*ids, USER]):
             if (txt := (r["body"] or "").strip()):
                 out.append({"id": int(r["id"]), "created_at": str(r["created_at"] or ""), "text": txt})

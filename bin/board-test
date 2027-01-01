@@ -14201,6 +14201,42 @@ def test_session_held(tmp: str):
           fresh == [] and "was not resumed" in "".join(old) and "again" in "".join(again), json.dumps([fresh, old, again]))
 
 
+def test_order_number_is_not_a_post(tmp: str):
+    """Order #424: orders and posts share the # sign; an order's number never brings in the old post with that number."""
+    env = board_env(tmp)
+    words = {1: "60/40 is way better, try 55/45 now", 2: "the strings are far too bright here", 3: "make the piano a little warmer please"}
+    for text in words.values():
+        run(env, "post", "-b", "continuo", "--from", "ben", text)
+    for title in ("The hourly check raises no false alarms", "Nessie copy keeps its place"):
+        run(env, "order", "add", title, "--deliverable", "x")
+
+    def context(sid: str, body: str) -> str:
+        who = f"reader{sid}"
+        turn = lambda: run(dict(env, CLAUDE_CODE_SESSION_ID=who, BOARD_AGENT=who), "hook", "--event", "UserPromptSubmit",
+                           stdin=json.dumps({"session_id": who, "cwd": f"/tmp/{who}"})).stdout
+        turn()
+        run(env, "post", "-b", "continuo", "--from", "continuo/helper", f"@{who} {body}")
+        return turn()
+
+    def shown(ctx: str) -> tuple[set[int], set[int]]:
+        return {n for n, w in words.items() if w in ctx}, {int(n) for n in re.findall(r"Order #(\d+) \(open\): ", ctx)}
+
+    cases = {
+        "a": ("order #1 is done", set(), {1}),
+        "b": ("#1 is done, next is #2", set(), {1, 2}),
+        "c": ("Orders #1, #2 and #3 are next", set(), {1, 2}),
+        "d": ("see post #1 about it", {1}, set()),
+        "e": ("posts #1 and #2 say so", {1, 2}, set()),
+        "f": ("see #3 about it", {3}, set()),
+    }
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        got = dict(zip(cases, pool.map(lambda k: context(k, cases[k][0]), cases)))
+    check("every test message reached its reader", all(cases[k][0] in got[k] for k in cases), json.dumps(got))
+    for k, (body, posts, orders) in cases.items():
+        check(f"'{body}' shows posts {sorted(posts)} and orders {sorted(orders)}", shown(got[k]) == (posts, orders), got[k][-900:])
+    check("a quoted post carries its date", re.search(r"Ben \(#1, \d\d-\d\d \d\d:\d\dZ\): 60/40", got["d"]) is not None, got["d"][-500:])
+
+
 def test_agent_prompt_not_ben(tmp: str):
     """A prompt that an agent types into an agent it started is never recorded as Ben's."""
     env = {k: v for k, v in board_env(tmp).items() if k not in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")}
@@ -15140,6 +15176,7 @@ GROUPS = {
     "one_result_per_task": test_one_result_per_task,
     "session_held": test_session_held,
     "agent_prompt_not_ben": test_agent_prompt_not_ben,
+    "order_number_is_not_a_post": test_order_number_is_not_a_post,
     "ui_worker_expand_367": test_ui_worker_expand_367,
     "usage_auto_tool": test_usage_auto_tool,
 }
