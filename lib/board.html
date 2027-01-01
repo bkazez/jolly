@@ -6984,14 +6984,14 @@ function tickActiveTimes(nowMs = Date.now()) {
   }
 }
 
-const agUi = { range: 3600 * 24, focus: '', sig: '', scrubbing: false };
+const agUi = { range: 6 * 3600, focus: '', sig: '', scrubbing: false };
 const AG_SERIES = [
   { k: 'blocked', i: 3, label: 'Blocked' },
   { k: 'running', i: 1, label: 'Running' },
   { k: 'queued', i: 2, label: 'Queued' },
   { k: 'simq_waiting', i: 5, label: 'simq waiting' },
 ];
-const AG_RANGES = [[3600, '1h'], [6 * 3600, '6h'], [24 * 3600, '24h']];
+const AG_RANGES = [[15 * 60, '15m'], [3600, '1h'], [6 * 3600, '6h'], [24 * 3600, '24h']];
 
 function agWindow() {
   const rows = (DATA.active_metrics || []).filter((r) => Array.isArray(r) && r.length >= 6);
@@ -6999,8 +6999,8 @@ function agWindow() {
   const start = end - agUi.range;
   const pts = rows.filter((r) => r[0] >= start);
   const before = rows.filter((r) => r[0] < start).pop();
-  if (before && pts.length) pts.unshift([start, ...before.slice(1)]);
-  return { pts, start, end };
+  if (before) pts.unshift([start, ...before.slice(1)]);
+  return { pts, start, end, empty: rows.length < 2 };
 }
 
 function agTime(ts, withDay) {
@@ -7024,8 +7024,8 @@ function agPath(pts, i, start, end, max, H) {
 function renderActiveGraph() {
   const el = $('active-graph');
   if (!el || agUi.scrubbing) return;
-  const { pts, start, end } = agWindow();
-  el.hidden = pts.length < 2;
+  const { pts, start, end, empty } = agWindow();
+  el.hidden = empty;
   if (el.hidden) { el.innerHTML = ''; agUi.sig = ''; return; }
   const sig = `${agUi.range}|${agUi.focus}|${pts.length}|${pts[pts.length - 1].join(',')}`;
   if (sig === agUi.sig) return;

@@ -48,6 +48,8 @@ const measure = () => {
     await page.waitForSelector('#active-graph:not([hidden]) .ag-line', { timeout: 8000 });
     await page.waitForSelector('#active-tasks [data-order] .order-simq-inline', { timeout: 8000 });
 
+    const ranges = await page.$$eval('[data-ag-range]', (bs) => bs.map((b) => `${b.textContent}${b.getAttribute('aria-pressed') === 'true' ? '*' : ''}`).join(' '));
+    assert(ranges === '15m 1h 6h* 24h', `opens on 6h, with 15m, 1h and 24h to choose: ${ranges}`);
     const d = await page.evaluate(measure);
     assert(!d.hidden && d.points >= 6, `graph needs real points: ${JSON.stringify(d)}`);
     assert(d.paths.length === 4 && d.paths.every(([, n]) => n > 20), `four series must draw real paths: ${JSON.stringify(d.paths)}`);
@@ -91,6 +93,20 @@ const measure = () => {
     await page.click('[data-ag-range="3600"]');
     const after = await page.$eval('.ag-line[data-s="running"]', (e) => e.getAttribute('d'));
     assert(before !== after && (await page.$eval('[data-ag-range="3600"]', (e) => e.getAttribute('aria-pressed'))) === 'true', 'range toggle must redraw');
+    await page.click('[data-ag-range="900"]');
+    const quarter = await page.$eval('#active-graph', (e) => Number(e.dataset.points));
+    assert(quarter >= 12 && quarter <= 17, `15m draws every one-minute sample: ${quarter}`);
+    // No sample for longer than the range (the sampler slept): the last counts hold, and the buttons stay to choose another
+    const stale = await page.evaluate(() => {
+      const kept = DATA.active_metrics;
+      DATA.active_metrics = kept.filter((r) => r[0] < Date.now() / 1000 - 1200);
+      agUi.sig = ''; renderActiveGraph();
+      const g = document.getElementById('active-graph');
+      const out = { hidden: g.hidden, buttons: g.querySelectorAll('[data-ag-range]').length, line: g.querySelector('.ag-line')?.getAttribute('d') || '' };
+      DATA.active_metrics = kept; agUi.sig = ''; renderActiveGraph();
+      return out;
+    });
+    assert(!stale.hidden && stale.buttons === 4 && /H1000$/.test(stale.line), `a range without samples keeps its graph and buttons: ${JSON.stringify(stale)}`);
     await page.click('.ag-stat[data-k="blocked"]');
     const dim = await page.$$eval('.ag-line', (ls) => Object.fromEntries(ls.map((l) => [l.dataset.s, l.classList.contains('is-dim')])));
     assert(dim.blocked === false && dim.running === true && dim.queued === true, `focus dims others: ${JSON.stringify(dim)}`);
@@ -109,7 +125,7 @@ const measure = () => {
       const m = await page.evaluate(measure);
       assert(!m.docOverflow && !m.viewOverflow && !m.graphOverflow && !m.clipped.length, `${w}px overflow/clipping: ${JSON.stringify(m)}`);
       assert(m.sizes.length <= 2, `${w}px font sizes: ${m.sizes}`);
-      assert(m.small.length === 7 && m.small.every((b) => b.h >= 44 && b.w >= 44), `${w}px touch targets >= 44: ${JSON.stringify(m.small)}`);
+      assert(m.small.length === 8 && m.small.every((b) => b.h >= 44 && b.w >= 44), `${w}px touch targets >= 44: ${JSON.stringify(m.small)}`);
       assert(!m.ids.includes('104') && !m.ids.includes('105') && m.orderSimq.length === 1 && !m.orderSimqClipped, `${w}px dedup/clip: ${JSON.stringify(m)}`);
       if (shots) await page.screenshot({ path: `${shots}/phone-${w}-active.png` });
     }
