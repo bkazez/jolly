@@ -136,7 +136,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     const vidMobile = await page.evaluate(() => {
       const vids = [...document.querySelectorAll('video.att-video')];
       const srcEl = vids[0]?.querySelector('source');
-      const actions = document.querySelector('.att-actions');
+      const actions = document.querySelector('.att-actions:not(.att-answer)');
       const dl = actions?.querySelector('a[download]');
       const finder = actions?.querySelector('[data-open-finder]');
       const footDl = document.querySelector('.att-video-foot a[download]');

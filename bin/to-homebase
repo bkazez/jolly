@@ -247,7 +247,7 @@ def kill_local_worker_session(worker_sess, env=None):
         return False
     board_bin = board_bin_path()
     inside_self = iterm_tab_title.tmux_session(env) == worker_sess
-    unsent = ben_writing.unsent_text(worker_sess)
+    unsent = ben_writing.may_hold_text(worker_sess)
     if inside_self or unsent:
         delay = float(env.get("TO_HOMEBASE_KILL_DELAY", "2")) if inside_self else 0
         ben_writing.close_later(worker_sess, delay, then=(str(board_bin), "sync", "--quiet") if board_bin else ())

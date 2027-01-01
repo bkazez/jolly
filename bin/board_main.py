@@ -17605,7 +17605,8 @@ def cmd_serve(args) -> int:
     url = f"http://{shown_host}:{args.port}/"
     print(f"board serving {url} (Ctrl-C to stop)", flush=True)
     if not args.no_open:
-        open_in_browser(url, browser=args.browser)
+        # On its own thread: `open` waits for the browser, and nothing is answered before serve_forever().
+        threading.Thread(target=open_in_browser, args=(url, args.browser), daemon=True).start()
     try:
         if not os.environ.get("BOARD_DB"):
             me_file = Path(__file__).resolve()

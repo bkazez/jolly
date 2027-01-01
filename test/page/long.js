@@ -191,14 +191,15 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
     const inspectBottomReply = (idsObj) => page.evaluate(({ shortId, medId, longId, shareId }) => {
       const read = (id) => {
         const li = document.querySelector(`#msgs [data-id="${id}"]`);
-        const foot = li?.querySelector('.msg-foot');
-        const btn = foot?.querySelector('.msg-reply-bottom');
+        // A question for Ben is replied to in its answer row, which is always there (#531).
+        const foot = li?.querySelector('.msg-foot, .att-answer');
+        const btn = foot?.querySelector('[data-reply-id]');
         const body = li?.querySelector('.msg-body');
         const last = li?.querySelector('.att-list') || body;
         const br = btn ? btn.getBoundingClientRect() : null;
         const lr = last ? last.getBoundingClientRect() : null;
         const lir = li ? li.getBoundingClientRect() : null;
-        const icon = btn?.querySelector('.reply-icon')?.getBoundingClientRect();
+        const icon = btn?.querySelector('.reply-icon, svg')?.getBoundingClientRect();
         const label = btn?.querySelector('span:last-child')?.getBoundingClientRect();
         const cs = btn ? getComputedStyle(btn) : null;
         return {

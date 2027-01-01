@@ -16,23 +16,22 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => { throw e; });
+    // The Active list re-renders on every live poll, so retry a click that lands on a node that was just replaced
+    const press = async (selector) => {
+      for (let attempt = 0; ; attempt++) {
+        try { await page.waitForSelector(selector, { visible: true, timeout: 5000 }); await page.click(selector); return; } catch (e) { if (attempt >= 3) throw e; }
+      }
+    };
     // Open a worker from the Active view the way a person does: an attached worker lives inside its Order (expand it, then
     // click the worker link); a loose worker is its own row under "Agents with no task".
     const openWorker = async (name) => {
       const loose = `#active-workers .worker-btn[data-worker="${name}"]`;
       const orderId = await page.evaluate((n) => (DATA.orders.find((o) => o && o.worker === `w-${n}` && o.status === 'running') || {}).id || 0, name);
-      if (!orderId) {
-        await page.waitForSelector(loose, { timeout: 5000 });
-        await page.click(loose);
-        return;
-      }
+      if (!orderId) return press(loose);
       const link = `#active-tasks [data-order="${orderId}"] .act-link[data-worker="${name}"]`;
       await page.waitForSelector(`#active-tasks [data-order="${orderId}"] [data-order-toggle]`, { timeout: 5000 });
       if (!(await page.$(link))) await page.click(`#active-tasks [data-order="${orderId}"] [data-order-toggle]`);
-      // The Active list re-renders on every live poll, so retry a click that lands on a node that was just replaced
-      for (let attempt = 0; ; attempt++) {
-        try { await page.waitForSelector(link, { visible: true, timeout: 5000 }); await page.click(link); break; } catch (e) { if (attempt >= 3) throw e; }
-      }
+      await press(link);
     };
     await page.setViewport({ width: 1280, height: 800 });
     await page.goto(process.argv[2], { waitUntil: 'load' });

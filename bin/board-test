@@ -34,6 +34,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import unittest.mock
 import urllib.error
 import urllib.request
 import zipfile
@@ -2917,8 +2918,7 @@ def test_scripts(stmp):
     # uniform header/row mobile grid including button.act-row.worker-summary, --font-size-sm compact columns, >=44px sort headers,
     # live tickActiveTimes + worker-meta ETA/elapsed + running-order ETA support
     def _check_mobile_active_eta_css(src: str) -> dict:
-        mob_m = re.search(r"@media \(max-width: 780px\)[^{]*\{(.*?)^\}", src, re.DOTALL | re.MULTILINE)
-        mob_css = mob_m.group(1) if mob_m else ""
+        mob_css = "\n".join(re.findall(r"@media \(max-width: 780px\)[^{]*\{\n(.*?)^\}", src, re.DOTALL | re.MULTILINE))
         hides_cols = bool(re.search(r"\.simq-col-(?:elapsed|eta)\b[^{]*\{[^}]*display\s*:\s*none", mob_css))
         uniform_grid = bool(re.search(
             r"\.simq-col-head,\s*\.simq-summary,\s*\.order-summary,\s*\.worker-summary,\s*button\.act-row\.worker-summary\s*\{[^}]*grid-template-columns\s*:\s*minmax\(0,\s*1fr\)\s+\d+px\s+\d+px[^}]*padding-inline\s*:\s*2px",
@@ -2977,7 +2977,7 @@ def test_scripts(stmp):
         return {
             "filters_useless_choices": "isUselessAttentionChoice(" in src and "needs?" in src.lower(),
             "no_stacked_choices_row": '<div class="att-choices">' not in src,
-            "single_actions_row": "${choiceBtnsHtml}" in src and '<div class="att-actions">' in src,
+            "single_actions_row": "${choiceBtnsHtml}" in src and '<div class="att-actions att-answer">' in src,
         }
     att_ui_real = _check_barren_attention_src(board_html_src)
     att_ui_planted = _check_barren_attention_src('<div class="att-choices"></div><div class="att-actions"></div>')
@@ -12300,7 +12300,7 @@ def test_ui_mobile_328(tmp):
     summaries = re.findall(r'<span class="simq-summary-title">[^\n]*?</span>', html)
     check("task summary rows never render the order number", not any("order-num" in x for x in summaries) and len(summaries) >= 2)
     check("Reply buttons are icon-only with aria-label and title",
-          'data-att-reply-toggle="${esc(it.uid)}" title="Reply" aria-label="Reply">${REPLY_SVG}</button>' in html
+          '${replyAttrs} title="Reply" aria-label="Reply">${REPLY_SVG}</button>' in html
           and 'aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button>' in html
           and "<span>Reply</span>" not in html)
     check("attention Send / Cancel / Dismiss are icon-only",
@@ -16338,7 +16338,22 @@ def test_ben_writing_536(tmp):
                 now=time.time() + 3 * 3600, finished_order_ts={s: time.time() + 1 for s in names}, active_order_workers=set(), db_path=db)}
             check("the reaper ends only the agents he is not writing to", stale() == {"w-board", "w-quiet"}, stale())
             pids = {s: int(tmux("list-panes", "-t", f"={s}", "-F", "#{pane_pid}").stdout) for s in names}
-            check("the same answer is found from the agent's process", {s: ben_writing.reason_for_pid(p) for s, p in pids.items()} == why)
+            by_pid = {s: ben_writing.reason_for_pid(p) for s, p in pids.items()}
+            kind = lambda found: {s: re.sub(r"just now|\d+ min ago", "lately", w) for s, w in found.items()}
+            check("the same answer is found from the agent's process", kind(by_pid) == kind(why), (by_pid, why))
+            real_run = subprocess.run
+            for tool in ("tmux", "ps"):
+                def no_answer(cmd, *a, **kw):
+                    if Path(cmd[0]).name == tool:
+                        raise subprocess.TimeoutExpired(cmd, 10)
+                    return real_run(cmd, *a, **kw)
+                with unittest.mock.patch.object(ben_writing.subprocess, "run", no_answer):
+                    got = [ben_writing.reason_for_pid(pids["w-typed"])] + ([ben_writing.reason("w-typed"), tmux_reaper.end_session("w-typed", db), ben_writing.may_hold_text("w-typed")] if tool == "tmux" else [])
+                check(f"when {tool} does not answer in time, the agent lives", all(got) and alive("w-typed"), got)
+            with contextlib.closing(sqlite3.connect(Path(tmp, "broken.db"))) as c:
+                c.execute("CREATE TABLE ben_writing (x)")
+            check("nor does a database that cannot be read end one; a board without the table, or none at all, holds nothing",
+                  "did not answer" in ben_writing.reason("w-quiet", db_path=Path(tmp, "broken.db")) and not ben_writing.reason("w-quiet", db_path=Path(tmp, "none.db")))
             late = tmux_reaper.end_session("w-draft", db)
             check("the reaper asks again right before it ends one", "unsent message" in late and alive("w-draft"), late)
 
@@ -16377,7 +16392,11 @@ def test_ben_writing_536(tmp):
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
-        web = subprocess.Popen([str(BOARD), "serve", "--port", str(port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        slow = Path(tmp) / "slow browser"
+        slow.mkdir()
+        (slow / "open").write_text(f"#!/bin/sh\ntouch '{tmp}/opened'\nexec sleep 60\n")
+        (slow / "open").chmod(0o755)
+        web = subprocess.Popen([str(BOARD), "serve", "--port", str(port)], env={**env, "PATH": f"{slow}:{env['PATH']}"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             def call(path, body):
                 req = urllib.request.Request(f"http://127.0.0.1:{port}/api/workers/{path}", json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -16387,7 +16406,7 @@ def test_ben_writing_536(tmp):
             def up():
                 with contextlib.suppress(OSError):
                     return urllib.request.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=5).status == 200
-            until(up, 30)
+            check("the board answers while the browser it opened is still starting", until(up, 30) and (sys.platform != "darwin" or until(Path(tmp, "opened").exists)))
             call("quiet/draft", {"page": "p1", "draft": True})
             held = ben_writing.reason("w-quiet")
             call("quiet/draft", {"page": "p1", "draft": False})

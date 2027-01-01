@@ -92,7 +92,7 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
     // Explicit Reply click on "which hall?" targets that exact post, routes to #hall, and threads cleanly
     const hallAskId = await page.evaluate(() => {
       const p = activePosts().find((x) => /which hall/.test(x.body));
-      document.querySelector(`#msgs [data-id="${p.id}"] .msg-reply-btn`).click();
+      document.querySelector(`#msgs [data-id="${p.id}"] [data-reply-id]`).click();
       return p.id;
     });
     at = await look();
@@ -134,7 +134,7 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
     await open('For you');
     const teamAskId = await page.evaluate(() => {
       const p = activePosts().find((x) => /two pairs/.test(x.body));
-      document.querySelector(`#msgs [data-id="${p.id}"] .msg-reply-btn`).click();
+      document.querySelector(`#msgs [data-id="${p.id}"] [data-reply-id]`).click();
       return p.id;
     });
     await page.type('#msg-input', 'Closing the last ask');
@@ -703,6 +703,46 @@ const check = (what, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${wha
         && looks.every((b) => Math.abs(b.mid - looks[0].mid) <= 1 && (vp.width > 390 || (b.w >= 44 && b.h >= 44)))
         && yes.reply_post?.body === 'Yes' && yes.reply_post.parent_id === asked[0] && yes.item.status === 'answered'
         && away.item.status === 'withdrawn' && replies === 0, { looks, yes, away, replies });
+    }
+    // A question carries its mark and its answers in every list, not only in the needs-reply one (#531)
+    for (const vp of [{ width: 390, height: 844, hasTouch: true, isMobile: true }, { width: 1280, height: 800 }]) {
+      await page.setViewport(vp);
+      const [ask, news] = await page.evaluate(async (where) => {
+        const ids = [];
+        for (const [tags, body] of [['needs-reply', `@ben The jobs graph has a new ${where} design. Shall I put it live?`], ['fyi', `The ${where} build is green.`]]) {
+          ids.push((await (await fetch('/api/posts', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ board: 'team', author: 'cy', to: 'ben', tags, body }) })).json()).id);
+        }
+        state.benFilter = 'all';
+        return ids;
+      }, vp.isMobile ? 'phone' : 'computer');
+      const seen = {};
+      for (const room of ['For you', 'team']) {
+        await page.evaluate(async (r) => { openRoom(r, { type: false }); await refresh(false); render(true); }, room);
+        await page.waitForSelector(`#msgs > .msg[data-id="${news}"]`, { visible: true, timeout: 8000 });
+        seen[room] = await page.evaluate((a, n) => {
+          const look = (id) => {
+            const li = document.querySelector(`#msgs > .msg[data-id="${id}"]`), row = li.querySelector('.att-answer');
+            return { mark: li.querySelector('.msg-head .needs-ben')?.innerText || '', replies: li.querySelectorAll('[data-reply-id]').length,
+              row: row ? [...row.querySelectorAll('button')].map((b) => { const q = b.getBoundingClientRect(); return { says: b.innerText.trim() || b.getAttribute('aria-label'), w: q.width, h: q.height, mid: q.top + q.height / 2 }; }) : [] };
+          };
+          return { ask: look(a), news: look(n), wide: document.documentElement.scrollWidth > innerWidth + 1 };
+        }, ask, news);
+        if (process.env.SHOT_DIR) await (await page.$(`#msgs > .msg[data-id="${ask}"]`)).screenshot({ path: `${process.env.SHOT_DIR}/asks-${room === 'team' ? 'room' : 'ben'}-${vp.width}.png` });
+      }
+      // The yes is given from the room itself, and the message stays there without its mark.
+      const [answered] = await Promise.all([page.waitForResponse((x) => /\/api\/attention\/[^/]+\/resolve$/.test(x.url())), page.click(`#msgs > .msg[data-id="${ask}"] [data-att-choice="Yes"]`)]);
+      const yes = await answered.json();
+      const after = await page.evaluate(async (id) => {
+        await refresh(false);
+        const li = document.querySelector(`#msgs > .msg[data-id="${id}"]`);
+        return { there: !!li, mark: !!li?.querySelector('.needs-ben, .att-answer') };
+      }, ask);
+      check(`a question is marked and answered in every list it is in; a message that asks nothing is not (${vp.width}px, #531)`,
+        Object.values(seen).every(({ ask: q, news: x, wide }) => q.mark === 'Needs reply' && q.replies === 1 && !wide
+          && q.row.map((b) => b.says).join() === 'Yes,Reply,Dismiss' && q.row.every((b) => Math.abs(b.mid - q.row[0].mid) <= 1 && (vp.width > 390 || (b.w >= 44 && b.h >= 44)))
+          && !x.mark && !x.row.length)
+        && yes.reply_post?.body === 'Yes' && yes.reply_post.parent_id === ask && after.there && !after.mark, { seen, yes, after });
     }
   } finally { await browser.close(); }
   process.exit(failed);
