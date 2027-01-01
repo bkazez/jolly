@@ -26,6 +26,7 @@ from typing import Any, Callable
 import disk_hygiene
 import mix_ci
 import mix_steps
+import net_resume
 import subscription_usage
 
 WATCHDOG_SCHEMA_SQL = """
@@ -97,6 +98,10 @@ DEFAULT_OVERLORD_BOOTSTRAP_PROMPT = (
     "4. **Queue priority & leverage**: Any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, performance speedups, CI/scheduler/tooling improvements) MUST be created or tagged with `--priority multiplier` (`--improves-others`) so it auto-enqueues at the top of the queue, strictly below `urgent` items and above individual-record/`normal`/`low` items.\n"
     "5. **Hourly worker/agent introspection**: During every hourly investigation and whenever anything looks slow, stalled, or messed up, introspect active workers and agents directly — inspect their tmux panes (`board worker tail <name>`), linked order specs (`board sql`), and running commands/processes (`simq ls`, `ps`) before reporting or deciding next steps."
 )
+
+# The check runs every hour, so only what somebody is answering right now may wait for the next one.
+HELD_ATTENDED_MIN = 5.0
+HELD_LOGIN_UNRESENT_MIN = 30.0
 
 _SEV_RANK = {"ok": 0, "warn": 1, "degraded": 2}
 _PROFILE_IGNORE_KEYS = frozenset({"total_s", "wall_s", "elapsed_s", "span_s", "audio_s", "rtf"})
@@ -2033,6 +2038,35 @@ def introspect_active_workers(
     }
 
 
+def unseen_held_sessions(
+    conn: sqlite3.Connection, held: list[dict[str, Any]], *, now_dt: datetime,
+) -> list[dict[str, Any]]:
+    """The held sessions nobody is dealing with, each with `why` in words.
+
+    Hands-off sessions count too: this only reports. A lost login counts once the resend did not help, or when none
+    came (only workers get one).
+    """
+    out: list[dict[str, Any]] = []
+    for h in held:
+        active_at = _parse_iso(h.get("activity_at"))
+        quiet_min = (now_dt - active_at).total_seconds() / 60.0 if active_at else float("inf")
+        if h["kind"] == net_resume.LOGIN_AWAY:
+            row = conn.execute(
+                "SELECT attempts FROM worker_net_resumes WHERE worker_key = ?",
+                (net_resume.worker_state_key(h["host"], h["session"]),),
+            ).fetchone()
+            resent = int(row[0]) if row else 0
+            if not resent and quiet_min < HELD_LOGIN_UNRESENT_MIN:
+                continue
+            why = 'stopped at "Not logged in" ' + ("again after its prompt was sent again" if resent else "and was not resumed")
+        else:
+            if h.get("attached") and quiet_min < HELD_ATTENDED_MIN:
+                continue
+            why = f"waits at an approval prompt: {h['asks']}"
+        out.append({**h, "why": why})
+    return out
+
+
 def format_worker_introspection_brief(introspection: dict[str, Any] | None, *, max_workers: int = 8) -> str:
     """Format compact, deterministic worker/spec/tail/command introspection for alerts and fix-worker prompts."""
     if not isinstance(introspection, dict):
@@ -2113,6 +2147,8 @@ def plan_remediation_spawns(
     resolved.update({"overlord_missing", "ben_posts_unanswered", "order_eta_overdue"})
     # Only the overlord can hand its own task over.
     resolved.add("overlord_owns_task")
+    # A fixer must not answer another session's approval prompt.
+    resolved.add("session_held")
     recent = (
         dict(recent_spawn_keys)
         if recent_spawn_keys is not None
@@ -3060,6 +3096,16 @@ def run_watchdog(
                 "anomalies": worker_introspection["anomalies"][:10],
                 "workers": [w for w in worker_introspection["workers"] if w.get("flags")][:10],
             },
+        })
+
+    held = unseen_held_sessions(conn, aw.get("held_sessions") or [], now_dt=now)
+    if held:
+        findings.append({
+            "code": "session_held",
+            "severity": "degraded",
+            "summary": f"{len(held)} session(s) stopped until somebody answers: "
+                       + "; ".join(f"`{h['session']}@{h['host']}` {h['why']}" for h in held),
+            "details": {"sessions": held},
         })
 
     # 4. Safe deterministic auto-remediations (--act)

@@ -5119,6 +5119,9 @@ def cmd_watchdog(args) -> int:
             return 0 if ores["status"] == "ok" else 2
 
         aw = merged_active_work(conn, include_live=True)
+        aw["held_sessions"] = list_held_sessions() + [
+            {**h, "host": hs["host"]} for hs in load_remote_host_states(conn) for h in hs.get("held_sessions") or []
+        ]
         maybe_record_active_metrics(conn, list_orders(conn, reconcile=False), aw)
         me = local_host()
         for _h in aw.get("hosts") or []:
@@ -6800,6 +6803,42 @@ def list_tmux_workers(
         workers.append(wdict)
     workers.sort(key=lambda w: w["name"])
     return workers
+
+
+def list_held_sessions() -> list[dict]:
+    """This computer's tmux sessions, workers or not, whose screen waits at a dialog or a lost login."""
+    if os.environ.get("BOARD_NO_TMUX") == "1":
+        return []
+    try:
+        res = _tmux("list-sessions", "-F", "#{session_name}\t#{session_activity}\t#{session_attached}")
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+    held: list[dict] = []
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        sess, activity, attached = parts
+        try:
+            pane = _tmux("capture-pane", "-p", "-J", "-t", f"={sess}:")
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if pane.returncode != 0:
+            continue
+        asks = net_resume.detect_approval_prompt(pane.stdout)
+        if not asks and not net_resume.detect_login_away(pane.stdout):
+            continue
+        held.append({
+            "session": sess,
+            "host": local_host(),
+            "kind": "approval" if asks else net_resume.LOGIN_AWAY,
+            "asks": asks,
+            "activity_at": datetime.fromtimestamp(int(activity or 0), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "attached": attached != "0",
+        })
+    return held
 
 
 def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None = None) -> list[dict]:
@@ -13695,6 +13734,7 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
         "host": me,
         "updated_at": ts_now,
         "workers": local_w,
+        "held_sessions": list_held_sessions(),
         "active_workers": sum(1 for w in local_w if not w.get("parked") and not w.get("waiting")),
         "waiting_workers": sum(1 for w in local_w if w.get("waiting")),
         "parked_workers": sum(1 for w in local_w if w.get("parked")),

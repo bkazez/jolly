@@ -205,6 +205,30 @@ def detect_login_away(pane: Sequence[str] | str | None) -> dict[str, Any] | None
     return {"matched": True, "kind": LOGIN_AWAY, "error_id": "", "error_sig": LOGIN_AWAY, "excerpt": content[at]}
 
 
+_DIALOG_CHOICE_RE = re.compile(r"^[>❯›]\s+(?:\d+\.\s+\S|(?:Yes|No)\b)")
+_DIALOG_FOOTER_RE = re.compile(r"\besc to cancel\b|\benter (?:to )?(?:confirm|select)\b", re.I)
+
+
+def detect_approval_prompt(pane: Sequence[str] | str | None) -> str:
+    """What a session asks in the dialog that holds its screen, or "" when no dialog does.
+
+    An open dialog replaces the input line, so its marked choice is the last marked line on the screen; a dialog
+    quoted in the session's own output always has the input line below it. Its footer holds "esc to cancel", which
+    elsewhere on the screen means the session is at work.
+    """
+    lines = _to_lines(pane)
+    marked = next((i for i in range(len(lines) - 1, -1, -1) if re.match(r"^[>❯›](?:\s|$)", lines[i])), None)
+    if marked is None or not _DIALOG_CHOICE_RE.match(lines[marked]):
+        return ""
+    if not any(_DIALOG_FOOTER_RE.search(ln) for ln in lines[marked + 1:][-3:]):
+        return ""
+    top = next((i for i in range(marked - 1, -1, -1) if re.fullmatch(r"[─━]{10,}", lines[i])), -1)
+    asked = [ln for ln in lines[top + 1:marked] if not re.fullmatch(r"[─━═\-–—╌│┌┐└┘├┤┬┴┼\s]+", ln)]
+    # The question is the line above the choices; what it is about comes first.
+    about, question = " | ".join(asked[:-1]), asked[-1] if asked else ""
+    return f"{question[:120]} ({about[:160]})" if about else question[:120]
+
+
 def detect_network_disconnect(pane: Sequence[str] | str | None) -> dict[str, Any] | None:
     """Detect whether a pane is parked at an idle prompt immediately after a transient network error.
 

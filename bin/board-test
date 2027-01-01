@@ -14036,6 +14036,137 @@ def test_one_result_per_task(tmp: str):
           all(res[t].returncode == 0 for t in one), json.dumps({t: res[t].stderr for t in one}))
 
 
+CLAUDE_COMMAND_PROMPT = """\
+⏺ Sending HEAD request to example.com, writing output to out.txt
+  ⎿  $ curl -sI https://example.com -o out.txt
+
+────────────────────────────────────────────────────────────
+ Bash command
+
+ Send HEAD request to example.com, writing output to out.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ curl -sI https://example.com -o out.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: curl *
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+"""
+CLAUDE_QUESTION = """\
+────────────────────────────────────────────────────────────
+  Ask · Color
+
+  Red or blue?
+
+  ❯ 1. Red
+       Pick red
+    2. Blue
+       Pick blue
+    3. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel
+"""
+AGY_TRUST_PROMPT = """\
+Accessing workspace:
+/private/tmp/dlg
+Do you trust the contents of this project?
+Antigravity CLI requires permission to read, edit, and execute files here.
+> Yes, I trust this folder
+  No, exit
+  ↑/↓ Navigate · enter Confirm
+                                          auto · Gemini Neon · high
+"""
+AGY_COMMAND_PROMPT = """\
+● Ran (curl -sI https://example.com -o agy.txt) (ctrl+o to expand)
+Command
+────────────────────────────────────────────────────────────
+Requesting permission for:
+   curl -sI https://example.com -o agy.txt
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'curl -sI https://example.com -o agy.txt'
+  3. Yes, and always allow for commands that start with 'curl -sI https://example.com -o agy.txt' (Persist to
+settings.json)
+  4. No, cancel
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                          accept-edits · Gemini Neon · high
+"""
+CLAUDE_INPUT_LINE = """\
+────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt
+"""
+LOGIN_LOST = "❯ go on\n  ⎿  Not logged in · Please run /login\n" + CLAUDE_INPUT_LINE.replace(" · esc to interrupt", "")
+
+
+def test_session_held(tmp: str):
+    """Order #389: the hourly check names every session stopped at an approval prompt or a lost login."""
+    env = {**board_env(tmp), "BOARD_NO_TMUX": "0"}
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+    import net_resume
+    import watchdog as wd
+    from datetime import datetime, timedelta, timezone
+
+    asks = {k: net_resume.detect_approval_prompt(v) for k, v in
+            {"command": CLAUDE_COMMAND_PROMPT, "question": CLAUDE_QUESTION, "trust": AGY_TRUST_PROMPT, "agy": AGY_COMMAND_PROMPT}.items()}
+    check("an open dialog of Claude or Antigravity is read from the screen, with what it asks",
+          "Do you want to proceed?" in asks["command"] and "curl -sI https://example.com" in asks["command"]
+          and "Red or blue?" in asks["question"] and "trust the contents" in asks["trust"]
+          and "Run this command? (Requesting permission for: | curl -sI https://example.com" in asks["agy"], json.dumps(asks))
+    quiet = {
+        "a dialog quoted in the session's own output": CLAUDE_COMMAND_PROMPT + CLAUDE_INPUT_LINE,
+        "Antigravity at work": "> Yes, go on\n● Editing...\n────────────\n>\n────────────\nesc to cancel      auto · Gemini Neon · high\n",
+        "an answer being typed": "⏺ Which one?\n────────────\n❯ 1. the first\n────────────\n  ? for shortcuts\n",
+        "an empty screen": "",
+    }
+    wrong = {k: net_resume.detect_approval_prompt(v) for k, v in quiet.items() if net_resume.detect_approval_prompt(v)}
+    check("a session that only shows such words is not taken for a stopped one", not wrong, json.dumps(wrong))
+
+    def show(sess: str, screen: str) -> None:
+        f = Path(tmp) / f"{sess}.txt"
+        f.write_text(screen)
+        subprocess.run(["tmux", "new-session", "-d", "-x", "150", "-y", "45", "-s", sess, f"cat '{f}'; exec sleep 600"], env=env, check=True)
+
+    for sess, screen in (("w-nessie-archive", CLAUDE_COMMAND_PROMPT), ("hb-drive-copy", CLAUDE_QUESTION),
+                         ("w-busy", CLAUDE_COMMAND_PROMPT + CLAUDE_INPUT_LINE), ("w-login", LOGIN_LOST)):
+        show(sess, screen)
+    try:
+        time.sleep(1.0)
+        res = json.loads(run(env, "watchdog", "--json", "--no-record", "--no-alert", "--exit-zero").stdout)
+        sent = [json.loads(ln) for ln in run(env, "export").stdout.splitlines() if '"host_state"' in ln]
+    finally:
+        subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+    found = [f for f in res["findings"] if f["code"] == "session_held"]
+    names = [h["session"] for h in found[0]["details"]["sessions"]] if found else []
+    check("the hourly check names each session stopped at a prompt, hands-off ones and ones that are no worker too",
+          sorted(names) == ["hb-drive-copy", "w-nessie-archive"] and "Do you want to proceed?" in found[0]["summary"], json.dumps(found))
+    check("each computer tells the others which of its sessions are stopped",
+          sorted(h["session"] for h in sent[0].get("held_sessions", [])) == ["hb-drive-copy", "w-login", "w-nessie-archive"], json.dumps(sent[0].get("held_sessions")))
+    check("no fixer starts for a session stopped at a prompt",
+          bool(found) and wd.plan_remediation_spawns(found, active_work={}) == ([], []), json.dumps(found))
+
+    now = datetime.now(timezone.utc)
+    conn = sqlite3.connect(":memory:")
+    net_resume.ensure_net_resume_schema(conn)
+
+    def unseen(**over) -> list[str]:
+        h = {"session": "w-x", "host": "homebase", "kind": "approval", "asks": "Do you want to proceed?",
+             "activity_at": (now - timedelta(minutes=over.pop("quiet"))).strftime("%Y-%m-%dT%H:%M:%SZ"), "attached": False, **over}
+        return [x["why"] for x in wd.unseen_held_sessions(conn, [h], now_dt=now)]
+
+    check("a prompt somebody has open right now is left alone, one left open is reported",
+          unseen(quiet=1, attached=True) == [] and len(unseen(quiet=20, attached=True)) == 1 and len(unseen(quiet=1)) == 1)
+    fresh, old = unseen(quiet=5, kind="login_away"), unseen(quiet=40, kind="login_away")
+    conn.execute("INSERT INTO worker_net_resumes (worker_key, host, worker, attempts, updated_at) VALUES ('homebase:w-x', 'homebase', 'w-x', 1, '')")
+    again = unseen(quiet=5, kind="login_away")
+    check("a lost login is reported only once the prompt was sent again in vain, or never was",
+          fresh == [] and "was not resumed" in "".join(old) and "again" in "".join(again), json.dumps([fresh, old, again]))
+
+
 def ben_ranks_urgent(env: dict) -> list[str]:
     """Order options for a task that Ben himself put ahead of the rest."""
     said = "This is high priority."
@@ -14938,6 +15069,7 @@ GROUPS = {
     "order_priority_dnd_361": test_order_priority_dnd_361,
     "urgent_needs_ben": test_urgent_needs_ben,
     "one_result_per_task": test_one_result_per_task,
+    "session_held": test_session_held,
     "ui_worker_expand_367": test_ui_worker_expand_367,
     "usage_auto_tool": test_usage_auto_tool,
 }
