@@ -104,6 +104,7 @@ import deadlines
 import disk_hygiene
 import iterm_tab_title
 import mix_ci
+import simq_machine
 import simq_store
 import mix_showcase
 import mix_steps
@@ -3143,62 +3144,16 @@ def manage(*args: str, timeout: float = 5.0) -> dict | None:
     return None
 
 
-def _quick_cpu_busy_pct() -> float | None:
-    """Fast real CPU busy % (0..100) for hook load gating; avoids false alarms from macOS I/O load spikes."""
-    override = os.environ.get("BOARD_TEST_CPU_BUSY_PCT", "").strip()
-    if override:
-        with contextlib.suppress(ValueError):
-            return round(max(0.0, min(100.0, float(override))), 1)
-    if sys.platform.startswith("linux"):
-        # Real CPU busy from /proc/stat over a short window (iowait counts as idle: blocked I/O is not CPU load).
-        def _linux_ticks() -> tuple[int, int] | None:
-            try:
-                with open("/proc/stat", "r", encoding="utf-8") as fh:
-                    v = [int(x) for x in fh.readline().split()[1:]]
-                idle = v[3] + (v[4] if len(v) > 4 else 0)
-                return sum(v[:8]), idle
-            except (OSError, ValueError, IndexError):
-                return None
-        a = _linux_ticks()
-        if a is None:
-            return None
-        time.sleep(0.15)
-        b = _linux_ticks()
-        if b is None or b[0] <= a[0]:
-            return None
-        return round(max(0.0, min(100.0, 100.0 * (1.0 - (b[1] - a[1]) / (b[0] - a[0])))), 1)
-    if sys.platform != "darwin":
+def _quick_cpu_busy_pct(over_sec: float = 0.15) -> float | None:
+    """How busy the CPU is (0..100), measured over the next `over_sec` seconds; None when it cannot be read."""
+    before = simq_machine.cpu_ticks()
+    time.sleep(over_sec)
+    if (override := os.environ.get("BOARD_TEST_CPU_BUSY_PCT", "").strip()):
+        return float(override)
+    after = simq_machine.cpu_ticks()
+    if before is None or after is None or after[1] <= before[1]:
         return None
-    try:
-        import ctypes
-
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-
-        class _HostCpuLoadInfo(ctypes.Structure):
-            _fields_ = [("cpu_ticks", ctypes.c_uint * 4)]
-
-        def _ticks() -> list[int] | None:
-            info = _HostCpuLoadInfo()
-            count = ctypes.c_uint(4)
-            if libc.host_statistics(libc.mach_host_self(), 3, ctypes.byref(info), ctypes.byref(count)) != 0:
-                return None
-            return [int(x) for x in info.cpu_ticks]
-
-        def _busy(a: list[int], b: list[int]) -> float | None:
-            deltas = [(int(y) - int(x)) & 0xFFFFFFFF for x, y in zip(a, b)]
-            total = sum(deltas)
-            if total <= 0:
-                return None
-            return round(max(0.0, min(100.0, 100.0 * (1.0 - deltas[2] / total))), 1)
-
-        cur = _ticks()
-        if cur is None:
-            return None
-        time.sleep(0.1)
-        cur2 = _ticks()
-        return _busy(cur, cur2) if cur2 is not None else None
-    except Exception:
-        return None
+    return round(max(0.0, min(100.0, 100.0 * (after[0] - before[0]) / (after[1] - before[1]))), 1)
 
 
 def _is_cloud_linux_host() -> bool:
@@ -3209,7 +3164,28 @@ def _is_cloud_linux_host() -> bool:
     return sys.platform.startswith("linux")
 
 
-def host_resources() -> dict:
+def _used_up(res: dict, *, load_cap: float, load_cap_forced: bool, cpu_full_pct: float) -> list[str]:
+    """What this machine has really run out of: memory, or CPU.
+
+    The load average counts processes that wait, so it alone proves nothing: three simulators starting took it
+    from 19 to 873 (#403). A busy CPU alone proves nothing either: one build fills it while everything else still
+    answers. Full is a long queue and a busy CPU together. Load by itself counts only against a cap set by hand."""
+    load_1m = float(res.get("load_1m", 0.0))
+    if load_cap_forced:
+        return [f"load {load_1m} > {load_cap:g}"] if load_1m > load_cap else []
+    reasons = []
+    if int(res.get("memory_pressure") or 1) >= simq_machine.CRITICAL:
+        reasons.append("memory is used up")
+    if res.get("cloud") or load_1m > load_cap:
+        if res.get("cpu_busy_pct") is None:
+            res["cpu_busy_pct"] = _quick_cpu_busy_pct()
+        cpu = res["cpu_busy_pct"]
+        if cpu is not None and cpu >= cpu_full_pct:
+            reasons.append(f"cpu {cpu:.0f}% >= {cpu_full_pct:g}%" + ("" if res.get("cloud") else f", load {load_1m} > {load_cap:g}"))
+    return reasons
+
+
+def host_resources(cpu_busy_pct: float | None = None) -> dict:
     cpus = os.cpu_count() or 4
     cloud = _is_cloud_linux_host()
     test_load = os.environ.get("BOARD_TEST_LOAD_1M", "").strip()
@@ -3228,49 +3204,35 @@ def host_resources() -> dict:
     disk_free_gb = 999.0 if free is None else free
     explicit_cap = os.environ.get("DISPATCH_LOAD_CAP")
     load_cap = float(explicit_cap) if explicit_cap is not None else float(cpus * 5.0)
-    hard_load_cap = float(cpus * 8.0)
     disk_min_gb = float(os.environ.get("DISPATCH_DISK_MIN_GB", "15" if cloud else "20"))
-    cpu_busy_pct: float | None = None
-    reasons = []
-    if os.environ.get("DISPATCH_IGNORE_LOAD") != "1":
-        if cloud and explicit_cap is None:
-            # Linux cloud VM: blocked-I/O tasks inflate load_1m while cores idle, so only measured CPU
-            # saturation gates spawns. An unreadable CPU sample never blocks.
-            cpu_busy_pct = _quick_cpu_busy_pct()
-            if cpu_busy_pct is not None and cpu_busy_pct >= 90.0:
-                reasons.append(f"cpu {cpu_busy_pct:.0f}% >= 90%")
-        elif load_1m > load_cap:
-            if explicit_cap is not None:
-                reasons.append(f"load {load_1m} > {load_cap:g}")
-            else:
-                cpu_busy_pct = _quick_cpu_busy_pct()
-                if cpu_busy_pct is None or cpu_busy_pct >= 90.0 or load_1m > hard_load_cap:
-                    if cpu_busy_pct is not None and cpu_busy_pct >= 90.0:
-                        reasons.append(f"cpu {cpu_busy_pct:.0f}% >= 90%, load {load_1m} > {load_cap:g}")
-                    else:
-                        reasons.append(f"load {load_1m} > {load_cap:g}")
-        if disk_free_gb < disk_min_gb:
-            reasons.append(f"free disk {disk_free_gb} GB < {disk_min_gb:g} GB")
-    return {
+    res = {
         "cpus": cpus,
         "load_1m": load_1m,
         "load_cap": load_cap,
         "cpu_busy_pct": cpu_busy_pct,
+        "memory_pressure": int(os.environ.get("BOARD_TEST_MEMORY_PRESSURE") or simq_machine.memory_pressure()),
         "disk_free_gb": disk_free_gb,
         "disk_min_gb": disk_min_gb,
         "cloud": cloud,
-        "spawn_blocked_reason": "; ".join(reasons),
     }
+    reasons = []
+    if os.environ.get("DISPATCH_IGNORE_LOAD") != "1":
+        reasons = _used_up(res, load_cap=load_cap, load_cap_forced=explicit_cap is not None, cpu_full_pct=90.0)
+        if disk_free_gb < disk_min_gb:
+            reasons.append(f"free disk {disk_free_gb} GB < {disk_min_gb:g} GB")
+    return {**res, "spawn_blocked_reason": "; ".join(reasons)}
 
 
 _LIGHTWEIGHT_CMD_RE = re.compile(
     r"^(?:"
     r"board|simq\s+(?:ls|status)|mergeq\s+ls"
-    r"|git\s+(?:status|log|diff|show|branch|rev-parse)"
-    r"|ls|cat|head|tail|wc|grep|rg|df|du|stat|uptime|vm_stat|ps|hostname|date"
+    r"|git\s+(?:-C\s+\S+\s+)?(?:status|log|diff|show|branch|rev-parse|add)"
+    r"|cd|pwd|ls|cat|head|tail|wc|grep|rg|sed|awk|jq|cut|sort|uniq|tr|diff|echo|printf|test|true|sleep"
+    r"|basename|dirname|realpath|readlink|which|df|du|stat|uptime|vm_stat|ps|hostname|date"
     r"|tmux\s+(?:ls|list-sessions|list-panes|capture-pane)"
-    r")\b"
+    r")(?=\s|$)"
 )
+_HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1([^\n]*)\n.*?^[ \t]*\2[ \t]*$", re.S | re.M)
 _DISK_RECLAIM_CMD_RE = re.compile(
     r"^(?:"
     r"rm|rmdir|homebase-janitor|tmp-clean"
@@ -3290,7 +3252,10 @@ def _is_lightweight_tool_call(payload: dict | None, *, disk_blocked: bool = Fals
     if name in ("Bash", "run_command"):
         t_in = payload.get("tool_input") or {}
         cmd = str(t_in.get("command") or t_in.get("CommandLine") or "").strip()
-        if _LIGHTWEIGHT_CMD_RE.match(cmd):
+        # A file number in a redirection (2>&1) would read as a command of its own.
+        plain = re.sub(r"\d*>&\d", "", _HEREDOC_RE.sub(r"\3", cmd))
+        parts = [" ".join(seg) for seg in _split_shell_segments(plain)]
+        if parts and all(_LIGHTWEIGHT_CMD_RE.match(part) for part in parts):
             return True
         if disk_blocked and _DISK_RECLAIM_CMD_RE.match(cmd):
             return True
@@ -3310,27 +3275,8 @@ def _turn_host_blocked_reason(res: dict) -> str:
     cpus = int(res.get("cpus") or (os.cpu_count() or 4))
     explicit_cap = os.environ.get("BOARD_TURN_LOAD_CAP") or os.environ.get("DISPATCH_LOAD_CAP")
     turn_cap = float(explicit_cap) if explicit_cap is not None else float(cpus * 10.0)
-    hard_turn_cap = float(cpus * 15.0)
-    reasons = []
-    load_1m = float(res.get("load_1m", 0.0))
-    if res.get("cloud") and explicit_cap is None:
-        cpu_busy = res.get("cpu_busy_pct")
-        if cpu_busy is None:
-            cpu_busy = _quick_cpu_busy_pct()
-        if not _is_overlord_process() and cpu_busy is not None and float(cpu_busy) >= 95.0:
-            reasons.append(f"cpu {float(cpu_busy):.0f}% >= 95%")
-    elif not _is_overlord_process() and load_1m > turn_cap:
-        if explicit_cap is not None:
-            reasons.append(f"load {res['load_1m']} > {turn_cap:g}")
-        else:
-            cpu_busy = res.get("cpu_busy_pct")
-            if cpu_busy is None:
-                cpu_busy = _quick_cpu_busy_pct()
-            if cpu_busy is None or float(cpu_busy) >= 95.0 or load_1m > hard_turn_cap:
-                if cpu_busy is not None and float(cpu_busy) >= 95.0:
-                    reasons.append(f"cpu {float(cpu_busy):.0f}% >= 95%, load {res['load_1m']} > {turn_cap:g}")
-                else:
-                    reasons.append(f"load {res['load_1m']} > {turn_cap:g}")
+    reasons = [] if _is_overlord_process() else _used_up(
+        res, load_cap=turn_cap, load_cap_forced=explicit_cap is not None, cpu_full_pct=95.0)
     if float(res.get("disk_free_gb", 999.0)) < float(res.get("disk_min_gb", 20.0)):
         reasons.append(f"free disk {res['disk_free_gb']} GB < {res['disk_min_gb']:g} GB")
     return "; ".join(reasons)
@@ -3395,16 +3341,92 @@ def wait_for_host_room(cwd: str, event: str, payload: dict | None = None) -> str
         reason = _turn_host_blocked_reason(res)
         if not reason:
             return ""
-    wait_sec = float(os.environ.get("BOARD_LOAD_WAIT_SEC", "60"))
+    # Each step measures the CPU over the whole step, so only a machine that stays full all the way holds a turn.
+    # The hook itself is stopped after 150 s (settings.json).
+    wait_sec = float(os.environ.get("BOARD_LOAD_WAIT_SEC", "100"))
     poll_sec = max(0.01, float(os.environ.get("BOARD_LOAD_POLL_SEC", "5")))
     deadline = time.monotonic() + max(0.0, wait_sec)
-    while time.monotonic() < deadline:
-        step = min(poll_sec, max(0.01, deadline - time.monotonic()))
-        time.sleep(min(step * (0.85 + 0.3 * ((os.getpid() % 17) / 16.0)), max(0.01, deadline - time.monotonic())))
-        reason = _turn_host_blocked_reason(host_resources())
+    while (left := deadline - time.monotonic()) > 0:
+        # Waiting sessions start at different moments: each process has its own step length.
+        step = poll_sec * (0.85 + 0.3 * ((os.getpid() % 17) / 16.0))
+        reason = _turn_host_blocked_reason(host_resources(_quick_cpu_busy_pct(min(step, left))))
         if not reason:
             return ""
     return reason
+
+
+# ---- Held turns: a worker that this machine had no room for starts again by itself
+
+HELD_TURN_WAKE = "[LOAD] This machine has room again. Carry on with your work."
+HELD_TURN_REWAKE_SEC = 180.0
+HELD_TOOL_IDLE_SEC = 90.0
+
+
+def held_turns_dir() -> Path:
+    return state_dir() / "held-turns"
+
+
+def _held_turn(worker: str) -> dict:
+    with contextlib.suppress(OSError, ValueError):
+        held = json.loads((held_turns_dir() / f"{worker}.json").read_text())
+        if isinstance(held, dict):
+            return held
+    return {}
+
+
+def hold_turn(worker: str, prompt: str) -> None:
+    """Note that `worker` was held. A held prompt is kept word for word, because the agent never saw it."""
+    held = _held_turn(worker)
+    prompts = list(held.get("prompts") or [])
+    if prompt.strip() and prompt.strip() != HELD_TURN_WAKE and prompt not in prompts:
+        prompts.append(prompt)
+    held_turns_dir().mkdir(parents=True, exist_ok=True)
+    atomic_write_json(held_turns_dir() / f"{worker}.json",
+                      {"worker": worker, "since": held.get("since") or time.time(), "at": time.time(),
+                       "woken_at": held.get("woken_at") or 0, "prompts": prompts})
+
+
+def release_held_turn(worker: str, *, starts_turn: bool) -> str:
+    """`worker` is running again: forget the hold, and return the messages it never got."""
+    held = _held_turn(worker)
+    if not held or (held["prompts"] and not starts_turn):
+        return ""
+    (held_turns_dir() / f"{worker}.json").unlink(missing_ok=True)
+    if not held["prompts"]:
+        return ""
+    return ("[LOAD] These messages to you were held while this machine was full. You have not seen them yet. "
+            "Act on them now:\n" + "\n---\n".join(held["prompts"]))
+
+
+def wake_held_turn() -> str:
+    """When there is room, start the worker that was held the longest. One at a time: the next one waits for a new look."""
+    if os.environ.get("BOARD_NO_TMUX") == "1" or not held_turns_dir().is_dir():
+        return ""
+    with open(held_turns_dir() / ".lock", "a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return ""
+        alive = tmux_worker_names()
+        if alive is None:
+            return ""
+        now, due = time.time(), []
+        for path in held_turns_dir().glob("w-*.json"):
+            held = _held_turn(path.stem)
+            if path.stem not in alive:
+                path.unlink(missing_ok=True)
+            elif held and now - held["woken_at"] >= HELD_TURN_REWAKE_SEC and (held["prompts"] or now - held["at"] >= HELD_TOOL_IDLE_SEC):
+                due.append(held)
+        if not due or _turn_host_blocked_reason(host_resources()):
+            return ""
+        for held in sorted(due, key=lambda h: h["since"]):
+            pane = _tmux("capture-pane", "-p", "-t", held["worker"]).stdout.strip().splitlines()[-12:]
+            if any(WORKER_ACTIVE_SIGNAL_RE.search(line) for line in pane):
+                continue
+            atomic_write_json(held_turns_dir() / f"{held['worker']}.json", {**held, "woken_at": now})
+            with contextlib.suppress(KeyError, RuntimeError, OSError, subprocess.SubprocessError):
+                return send_to_tmux_worker(held["worker"], HELD_TURN_WAKE)
+    return ""
 
 
 def load_notice(cwd: str) -> str:
@@ -13715,13 +13737,23 @@ def cmd_hook(args) -> int:
                         dirty = True
 
     blocked_load = wait_for_host_room(cwd, event, payload)
+    starts_turn = event in ("UserPromptSubmit", "PreInvocation")
+    gated = starts_turn or event == "PreToolUse"
+    worker = _detect_current_worker_session(seen=seen, session_id=session_id) if gated and (blocked_load or any(held_turns_dir().glob("w-*.json"))) else ""
     if blocked_load:
         msg = load_notice(cwd) or f"[LOAD] {local_host()} is full ({blocked_load})."
+        if worker:
+            hold_turn(worker, str(payload.get("prompt") or "") if starts_turn else "")
         if event == "PreToolUse":
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": f"{msg} Proceed only once machine load drops below cap."}}))
-        else:
-            print(json.dumps({"decision": "block", "reason": f"{msg} Turn held until machine load drops below cap."}))
-        return 0
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": f"{msg} This command did not run. Run it again: each try waits up to two minutes for room."}}))
+            return 0
+        if worker:
+            print(json.dumps({"decision": "block", "reason": f"{msg} This turn is held, and starts again by itself when there is room."}))
+            return 0
+        # Nothing can restart a session outside tmux, so its turn starts; what it runs still waits for room.
+        notices.append(msg)
+    elif worker and (missed := release_held_turn(worker, starts_turn=starts_turn)):
+        notices.append(missed)
 
     if seen_file is not None and time.time() - seen.get("load_told", 0) >= LOAD_NOTICE_SECONDS and (full := load_notice(cwd)):
         notices.append(full)
@@ -14779,6 +14811,8 @@ def cmd_sync_exchange(args) -> int:
         maybe_tidy_rooms(conn)
         with contextlib.suppress(Exception):
             maybe_auto_resume_network_workers(conn, trigger_sync=False)
+        with contextlib.suppress(Exception):
+            wake_held_turn()
         sys.stdout.write(export_jsonl(conn, since=stats.get("req_since")) + json.dumps({"kind": "missing", "slugs": stats.get("missing_slugs") or []}) + "\n")
     return 0
 
@@ -16973,6 +17007,14 @@ def cmd_serve(args) -> int:
 
             threading.Thread(target=_bg_burst_tick, daemon=True).start()
         if os.environ.get("BOARD_NO_AUTO_RESUME") != "1" and (not os.environ.get("BOARD_DB") or os.environ.get("BOARD_SERVE_NET_RESUME") == "1"):
+            def _bg_wake_held():
+                while True:
+                    time.sleep(10.0)
+                    with contextlib.suppress(Exception):
+                        wake_held_turn()
+
+            threading.Thread(target=_bg_wake_held, daemon=True).start()
+
             def _bg_net_resume():
                 try:
                     nr_interval = max(15.0, float(os.environ.get("BOARD_NET_RESUME_SWEEP_INTERVAL_SEC", "60")))

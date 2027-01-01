@@ -322,6 +322,7 @@ assert not continuo_review.should_sync_share("ben", "review")
     turn = lambda e, sid, cwd, ev="UserPromptSubmit": run(e, "hook", "--event", ev, stdin=json.dumps({"session_id": sid, "cwd": cwd})).stdout
     for sid in ("load-top", "load-other", "load-room"):
         turn(env, sid, "/tmp/x")
+    full["BOARD_WORKER"] = "w-load"
     first = json.loads(turn(full, "load-top", "/tmp/continuo"))
     other = json.loads(turn(full, "load-other", "/tmp/tournee"))
     check("on a full Mac the pre-turn hook blocks and says whose work goes first",
@@ -3301,13 +3302,14 @@ def test_scripts(stmp):
         hr_cloud = bmod.host_resources()
         os.environ["BOARD_TEST_PLATFORM"] = "darwin"
         hr_mac = bmod.host_resources()
-        os.environ["BOARD_TEST_PLATFORM"] = "linux"
         os.environ["BOARD_TEST_CPU_BUSY_PCT"] = "99"
+        hr_mac_sat = bmod.host_resources()
+        os.environ["BOARD_TEST_PLATFORM"] = "linux"
         hr_cloud_sat = bmod.host_resources()
-        check("cloud Linux spawn/turn gate ignores load_1m 900 at 6% real CPU (Mac with the same numbers still blocks)",
-              hr_cloud["spawn_blocked_reason"] == "" and bmod._turn_host_blocked_reason(hr_cloud) == ""
-              and hr_mac["spawn_blocked_reason"] != "" and bmod._turn_host_blocked_reason(hr_mac) != "",
-              json.dumps({"cloud": hr_cloud, "mac": hr_mac}))
+        check("load 900 at 6% real CPU holds nothing, on cloud Linux or on a Mac; at 99% the Mac is full",
+              all(h["spawn_blocked_reason"] == "" and bmod._turn_host_blocked_reason(h) == "" for h in (hr_cloud, hr_mac))
+              and "cpu 99%" in hr_mac_sat["spawn_blocked_reason"] and "cpu 99%" in bmod._turn_host_blocked_reason(hr_mac_sat),
+              json.dumps({"cloud": hr_cloud, "mac": hr_mac, "mac_sat": hr_mac_sat}))
         check("cloud Linux still blocks when real CPU is saturated",
               "cpu 99%" in hr_cloud_sat["spawn_blocked_reason"] and bmod._turn_host_blocked_reason(hr_cloud_sat) != "")
     finally:
@@ -14201,6 +14203,101 @@ def test_session_held(tmp: str):
           fresh == [] and "was not resumed" in "".join(old) and "again" in "".join(again), json.dumps([fresh, old, again]))
 
 
+def test_held_turn(tmp: str):
+    """Order #403: a simulator starting up holds no worker; a full machine does, and the held turn starts again by itself."""
+    env = {k: v for k, v in board_env(tmp).items() if k not in ("DISPATCH_LOAD_CAP", "BOARD_TURN_LOAD_CAP", "BOARD_AGENT", "BOARD_NO_TMUX", "TMUX", "BOARD_LOAD_GATE")}
+    env.update(BOARD_TEST_PLATFORM="darwin", DISPATCH_IGNORE_LOAD="0", DISPATCH_DISK_MIN_GB="0", BOARD_LOAD_WAIT_SEC="0.05",
+               BOARD_LOAD_POLL_SEC="0.01", BOARD_TEST_LOAD_1M="2000", BOARD_TEST_CPU_BUSY_PCT="60", BOARD_TEST_MEMORY_PRESSURE="1")
+    worker = dict(env, BOARD_WORKER="w-held")
+    full = {"BOARD_TEST_CPU_BUSY_PCT": "100"}
+
+    def hook(e: dict, event: str = "UserPromptSubmit", **payload) -> str:
+        return run(e, "hook", "--event", event, stdin=json.dumps({"session_id": "held-sess", "cwd": tmp, **payload})).stdout
+
+    hook(worker, prompt="hello")
+    held = lambda out: '"block"' in out or '"deny"' in out
+    bash = lambda cmd: dict(tool_name="Bash", tool_input={"command": cmd})
+    check("a simulator start (load 2000, CPU 60%) holds no turn and no command",
+          not held(hook(worker, prompt="go on")) and not held(hook(worker, "PreToolUse", **bash("python3 a.py"))))
+    check("a busy CPU without a queue (load 14, CPU 100%) is not full",
+          not held(hook({**worker, **full, "BOARD_TEST_LOAD_1M": "14"}, prompt="go on")))
+    check("used-up memory holds a turn even at low load",
+          "memory is used up" in hook({**worker, "BOARD_TEST_LOAD_1M": "2", "BOARD_TEST_MEMORY_PRESSURE": "4"}, prompt="go on"))
+    shutil.rmtree(Path(tmp) / "held-turns", ignore_errors=True)
+
+    bmod = load_board_module()
+    was = dict(os.environ)
+    try:
+        for k in ("DISPATCH_LOAD_CAP", "BOARD_TURN_LOAD_CAP", "BOARD_AGENT", "BOARD_WORKER", "BOARD_LOAD_GATE"):
+            os.environ.pop(k, None)
+        os.environ.update({k: env[k] for k in ("BOARD_TEST_PLATFORM", "DISPATCH_IGNORE_LOAD", "DISPATCH_DISK_MIN_GB", "BOARD_TEST_LOAD_1M", "BOARD_TEST_MEMORY_PRESSURE")})
+        os.environ.update(BOARD_LOAD_WAIT_SEC="0.6", BOARD_LOAD_POLL_SEC="0.1")
+        seen: list[float] = []
+
+        def sampler(values):
+            it = iter(values)
+            def sample(over_sec: float = 0.0) -> float:
+                time.sleep(over_sec)
+                seen.append(next(it))
+                return seen[-1]
+            return sample
+
+        bmod._quick_cpu_busy_pct = sampler([100.0, 100.0, 100.0, 80.0])
+        passing = bmod.wait_for_host_room(tmp, "UserPromptSubmit", {})
+        looked = len(seen)
+        bmod._quick_cpu_busy_pct = sampler([100.0] * 1000)
+        lasting = bmod.wait_for_host_room(tmp, "UserPromptSubmit", {})
+        check("a CPU that is full for a moment passes within the wait; one that stays full is held",
+              passing == "" and looked == 4 and "cpu 100%" in lasting, repr((passing, looked, lasting)))
+    finally:
+        os.environ.clear()
+        os.environ.update(was)
+
+    light = ("cd /tmp/x && sed -n 1,20p a.py", "cd /tmp/x && grep -n foo a.py 2>&1 | head -5; git -C /tmp/x status",
+             "cat > /tmp/x/a.md <<'E'\nit's text; make all\nE", "awk '{print $1}' a.txt | sort | uniq -c")
+    heavy = ("cd /tmp/x && python3 a.py", "ls; make all", "cat a.txt | xargs make", "cat > a.sh <<E\nls\nE\nmake all", "sedation x")
+    got = {c: held(hook({**worker, **full}, "PreToolUse", **bash(c))) for c in light + heavy}
+    check("on a full machine reading and editing go through, also after cd; anything else waits",
+          not any(got[c] for c in light) and all(got[c] for c in heavy), json.dumps(got))
+    shutil.rmtree(Path(tmp) / "held-turns", ignore_errors=True)
+
+    tmux = lambda *a: subprocess.run(["tmux", *a], env=env, capture_output=True, text=True).stdout
+    sweep = lambda **e: run({**env, **e}, "_sync-exchange", stdin="")
+    pane = lambda: tmux("capture-pane", "-p", "-t", "w-held")
+    wake = "This machine has room again"
+    tmux("-f", "/dev/null", "new-session", "-d", "-s", "w-held", "-x", "200", "-y", "50", "cat")
+    try:
+        asked = "Ship #12 now.\nThen read the second line."
+        out = json.loads(hook({**worker, **full}, prompt=asked))
+        check("a full machine holds the turn and says that it starts again by itself",
+              out.get("decision") == "block" and "starts again by itself" in out["reason"], json.dumps(out))
+        sweep(**full)
+        check("a held turn stays held while the machine is full", wake not in pane(), pane())
+        sweep()
+        check("a held turn starts again by itself when there is room", wake in pane(), pane())
+        sweep()
+        check("a worker is woken once, not at every look", pane().count(wake) <= 2, pane())
+        back = hook(worker, prompt="[LOAD] This machine has room again. Carry on with your work.")
+        check("the turn that starts again brings the held message, word for word",
+              asked in json.loads(back)["hookSpecificOutput"]["additionalContext"], back)
+        check("it brings it once", "Ship #12" not in hook(worker, prompt="next"))
+
+        record = Path(tmp) / "held-turns" / "w-held.json"
+        tmux("clear-history", "-t", "w-held"); tmux("respawn-pane", "-k", "-t", "w-held", "cat")
+        hook({**worker, **full}, "PreToolUse", **bash("make all"))
+        sweep()
+        early = wake in pane()
+        record.write_text(json.dumps({**json.loads(record.read_text()), "at": time.time() - 100}))
+        sweep()
+        check("a worker that gave up after a held command is woken too, but not while it is still at work", not early and wake in pane(), pane())
+        hook(worker, "PreToolUse", **bash("ls"))
+        check("a worker that works again is no longer on the list", not record.exists())
+    finally:
+        tmux("kill-server")
+    check("a session that nothing can restart is never held: its turn starts, and it is told that the machine is full",
+          "[LOAD]" in (alone := hook({**env, **full}, prompt="from Ben")) and not held(alone), alone)
+
+
 def test_order_number_is_not_a_post(tmp: str):
     """Order #424: orders and posts share the # sign; an order's number never brings in the old post with that number."""
     env = board_env(tmp)
@@ -15177,6 +15274,7 @@ GROUPS = {
     "session_held": test_session_held,
     "agent_prompt_not_ben": test_agent_prompt_not_ben,
     "order_number_is_not_a_post": test_order_number_is_not_a_post,
+    "held_turn": test_held_turn,
     "ui_worker_expand_367": test_ui_worker_expand_367,
     "usage_auto_tool": test_usage_auto_tool,
 }
