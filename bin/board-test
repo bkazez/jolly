@@ -13304,6 +13304,48 @@ def test_order_waits_427(tmp):
     conn.close()
 
 
+def test_false_alarm_undo_428(tmp):
+    """Order #428: a false alarm recorded by mistake is taken back, on every computer."""
+    import watchdog as wd
+    from datetime import datetime, timezone
+    env, other = board_env(tmp), board_env(str(Path(tmp, "other").mkdir() or Path(tmp, "other")))
+    other["BOARD_HOST"] = "otherbox"
+    finding = {"code": "orders_stalled", "summary": "2 orders stalled", "details": {"orders": [{"id": 11}, {"id": 12}]}}
+
+    def silenced(e):
+        conn = sqlite3.connect(e["BOARD_DB"])
+        conn.row_factory = sqlite3.Row
+        try:
+            return {x["subject"] for x in wd.leave_out_judged_false([finding], wd.false_alarm_judgments(conn, now_dt=datetime.now(timezone.utc)))[1]}
+        finally:
+            conn.close()
+
+    run(env, "post", "-b", "team", "--from", "ann", "the board exists")
+    run(other, "post", "-b", "team", "--from", "ann", "so that its posts have other numbers")
+    run(other, "post", "-b", "team", "--from", "ann", "one more")
+    conn = sqlite3.connect(env["BOARD_DB"])
+    with conn:
+        conn.execute("INSERT INTO watchdog_runs (uid, host, status, checked_at, findings_json) VALUES ('r1', 'testhost', 'degraded', '2026-12-31T00:00:00Z', ?)", (json.dumps([finding]),))
+    conn.close()
+    sync = lambda: run(other, "import", stdin=run(env, "export").stdout)
+    alarm = lambda *more: int(re.search(r"^#(\d+):", run(env, "watchdog", "--false-alarm", "orders_stalled", "--why", "proof", *more).stdout).group(1))
+
+    both, one = alarm(), alarm("--item", "11")
+    sync()
+    check("a false alarm is left out on every computer", silenced(env) == silenced(other) == {"orders_stalled 11", "orders_stalled 12"}, f"{silenced(env)} {silenced(other)}")
+    out = run(env, "watchdog", "--undo", f"#{both}").stdout
+    sync()
+    check("--undo takes it back on every computer, except what another post still silences, and says so",
+          silenced(env) == silenced(other) == {"orders_stalled 11"} and "orders_stalled 12: checked again" in out and f"orders_stalled 11: still left out by #{one}" in out, out)
+    for what, post in (("a post taken back before", both), ("a post that is no false alarm", 1)):
+        res = run(env, "watchdog", "--undo", str(post), expect_ok=False)
+        check(f"--undo refuses {what} and names those that silence", res.returncode != 0 and f"these posts do: #{one}" in res.stderr + res.stdout, res.stderr)
+    run(env, "watchdog", "--undo", str(one))
+    check("the next hourly check reports the finding whole again", silenced(env) == set())
+    alarm()
+    check("the same finding can be judged false again later", silenced(env) == {"orders_stalled 11", "orders_stalled 12"})
+
+
 def test_bare_cmd_output_362(tmp):
     """Order #362: tee bare simq command output to per-job logs, simq log CLI, /api/job-log (+ops), and live UI view."""
     import re
@@ -15426,6 +15468,7 @@ GROUPS = {
     "mix_feedback_route": test_mix_feedback_route,
     "waiting_status_359": test_waiting_status_359,
     "order_waits_427": test_order_waits_427,
+    "false_alarm_undo_428": test_false_alarm_undo_428,
     "bare_cmd_output_362": test_bare_cmd_output_362,
     "jobs_usage_364": test_jobs_usage_364,
     "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,

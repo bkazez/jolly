@@ -5198,6 +5198,22 @@ def cmd_watchdog(args) -> int:
                 )
             return 0
 
+        if args.undo is not None:
+            silencing = watchdog.false_alarm_posts(conn, now_dt=datetime.now(timezone.utc))
+            if args.undo not in silencing:
+                raise ValueError(f"#{args.undo} silences nothing now; these posts do: " + (", ".join(f"#{i}" for i in silencing) or "none"))
+            create_post_record(
+                conn, board=None, title="", body="Taken back: the hourly check looks at these again." + (f" {args.why.strip()}" if args.why.strip() else ""),
+                author=detect_meta(None)[0], to=None, tags=f"watchdog,{watchdog.FALSE_ALARM_UNDONE_TAG}", reply_id=args.undo, project="agent-ops",
+                host=local_host(), session_id="", touch=False,
+            )
+            trigger_bg_sync()
+            left = watchdog.false_alarm_judgments(conn, now_dt=datetime.now(timezone.utc))
+            print(f"#{args.undo} is taken back")
+            for s in silencing[args.undo]:
+                print(f"  {s}: " + (f"still left out by #{left[s]}" if s in left else "checked again"))
+            return 0
+
         if args.false_alarm:
             if not args.why.strip():
                 raise ValueError("say what proves it false: --why \"...\"")
@@ -17911,6 +17927,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wd.add_argument("--false-alarm", dest="false_alarm", default="", metavar="CODE", help="record that a finding of the hourly check is false, so it is left out and starts no worker for 72 hours (needs --why)")
     p_wd.add_argument("--item", action="append", default=[], help="with --false-alarm: only the run, project, worker or order of this name (repeatable; default: all the finding names)")
     p_wd.add_argument("--why", default="", help="with --false-alarm: the proof")
+    p_wd.add_argument("--undo", type=lambda x: int(str(x).lstrip("#")), default=None, metavar="POST_ID", help="take a --false-alarm back, on every computer, by the post it wrote")
     p_wd.add_argument("--history", type=int, default=None, help="show the last N recorded watchdog runs")
     p_wd.add_argument("--budget-s", dest="budget_s", type=float, default=watchdog.DEFAULT_CI_STAGE_A_BUDGET_S, help="Stage A Mix CI mixing-time budget in seconds, without the wait in line (default 120)")
     p_wd.add_argument("--no-record", dest="no_record", action="store_true", help="do not insert a snapshot row into watchdog_runs")

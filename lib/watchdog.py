@@ -2551,7 +2551,7 @@ def plan_remediation_spawns(
         tool = subscription_usage.preferred_spawn_tool() if host_arg.lower() == "homebase" else ""
         full_prompt = spec["prompt"] + "".join(
             f"\nIf `{c}` is a false alarm, record it, or the next check starts another worker for it: "
-            f"`board watchdog --false-alarm {c} --why \"<the proof>\"` (`--item NAME` when only part of it is false)."
+            f"`board watchdog --false-alarm {c} --why \"<the proof>\"` (`--item NAME` when only part of it is false; `--undo POST_ID` takes it back)."
             for c in spec["finding_codes"]
         )
         if introspection_brief:
@@ -3333,6 +3333,7 @@ def finding_subjects(finding: dict[str, Any]) -> dict[str, Any]:
 
 _SUBJECT_KEYS = ("uid", "slug", "worker", "session", "host", "kind", "id", "order_id", "pid", "album")
 FALSE_ALARM_TAG = "false-alarm"
+FALSE_ALARM_UNDONE_TAG = "false-alarm-undone"
 # As long as the Mix CI window: after that the same thing still being there is worth a new look.
 FALSE_ALARM_HOURS = 72.0
 
@@ -3342,14 +3343,19 @@ def false_alarm_body(subjects: list[str], why: str) -> str:
                       "", *(f"- `{s}`" for s in subjects)])
 
 
-def false_alarm_judgments(conn: sqlite3.Connection, *, now_dt: datetime) -> dict[str, int]:
-    """{subject: post id} for what somebody judged a false alarm. Posts hold it because posts reach every computer."""
+def false_alarm_posts(conn: sqlite3.Connection, *, now_dt: datetime) -> dict[int, list[str]]:
+    """{post id: subjects} for what somebody judged a false alarm. Posts hold it because posts reach every computer;
+    a reply tagged FALSE_ALARM_UNDONE_TAG takes the post it answers back."""
     since = (now_dt - timedelta(hours=FALSE_ALARM_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    found: dict[str, int] = {}
-    for r in conn.execute("SELECT id, tags, body FROM posts WHERE tags LIKE ? AND created_at >= ? ORDER BY id", (f"%{FALSE_ALARM_TAG}%", since)):
-        if FALSE_ALARM_TAG in re.split(r"[,\s]+", r["tags"]):
-            found.update(dict.fromkeys(re.findall(r"^- `(.+)`$", r["body"], re.M), int(r["id"])))
-    return found
+    rows = [(r, re.split(r"[,\s]+", r["tags"])) for r in conn.execute(
+        "SELECT id, uid, parent_uid, tags, body FROM posts WHERE tags LIKE ? AND created_at >= ? ORDER BY id", (f"%{FALSE_ALARM_TAG}%", since))]
+    undone = {r["parent_uid"] for r, tags in rows if FALSE_ALARM_UNDONE_TAG in tags}
+    return {int(r["id"]): re.findall(r"^- `(.+)`$", r["body"], re.M) for r, tags in rows if FALSE_ALARM_TAG in tags and r["uid"] not in undone}
+
+
+def false_alarm_judgments(conn: sqlite3.Connection, *, now_dt: datetime) -> dict[str, int]:
+    """{subject: post id of the newest judgment about it}."""
+    return {s: post_id for post_id, subjects in false_alarm_posts(conn, now_dt=now_dt).items() for s in subjects}
 
 
 def leave_out_judged_false(
