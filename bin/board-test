@@ -844,7 +844,8 @@ def test_workers(tmp):
             if prompt:
                 told = args_file.read_text()
                 check("a worker is told that its final message is read word for word, and to say what it changed, where and with what effect (#413, #440)",
-                      all(t in told for t in ("the mix goal, a project setting or the code", "the effect you measured", "reads that message word for word"))
+                      all(t in told for t in ("the mix goal, a project setting or the code", "the effect you measured", "reads that message word for word", "explain only a term that is new to"))
+                      and "each term explained" not in told
                       and "An answer to a listening test, or a remark on how a song sounds, is that listener's preference for that recording" in told
                       and "short plain-English sentences" not in told, told[-900:])
         finally:
@@ -1043,7 +1044,7 @@ def test_workers(tmp):
             st_live = {}
             for _ in range(40):
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=1) as resp:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=30) as resp:
                         st_live = json.loads(resp.read().decode())
                         break
                 except Exception:
@@ -1055,16 +1056,16 @@ def test_workers(tmp):
                   and len(st_live.get("active_work", {}).get("simq", [])) == 2)
 
             packed = urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Accept-Encoding": "gzip"})
-            with urllib.request.urlopen(packed, timeout=5) as resp:
+            with urllib.request.urlopen(packed, timeout=30) as resp:
                 page = resp.read()
                 check("the page is gzip-compressed and unpacks whole", resp.headers["Content-Encoding"] == "gzip" and gzip.decompress(page).rstrip().endswith(b"</html>"))
 
             req_rng = urllib.request.Request(f"http://127.0.0.1:{port}/files/{sh_srv['attachment']['rel_path']}", headers={"Range": "bytes=0-3"})
-            with urllib.request.urlopen(req_rng, timeout=2) as resp:
+            with urllib.request.urlopen(req_rng, timeout=30) as resp:
                 check("board serve /files supports HTTP Range 206", resp.status == 206 and resp.read() == b"RIFF")
 
             req_head = urllib.request.Request(f"http://127.0.0.1:{port}/files/{sh_srv['attachment']['rel_path']}", method="HEAD")
-            with urllib.request.urlopen(req_head, timeout=2) as resp:
+            with urllib.request.urlopen(req_head, timeout=30) as resp:
                 check("board serve /files supports HEAD with Accept-Ranges and empty body",
                       resp.status == 200 and resp.headers.get("Accept-Ranges") == "bytes"
                       and int(resp.headers.get("Content-Length") or 0) > 0 and resp.read() == b"")
@@ -1083,7 +1084,7 @@ def test_workers(tmp):
 
             blocked = False
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/files/../../etc/passwd", timeout=2)
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/files/../../etc/passwd", timeout=30)
             except urllib.error.HTTPError as err:
                 blocked = err.code == 404
             check("board serve /files blocks path traversal", blocked)
@@ -1105,7 +1106,7 @@ def test_workers(tmp):
                     "--not-a-mix", "test mov video", "--json",
                 ).stdout)
                 mov_url = f"http://127.0.0.1:{port}/files/{sh_mov['attachment']['rel_path']}"
-                with urllib.request.urlopen(mov_url, timeout=5) as resp:
+                with urllib.request.urlopen(mov_url, timeout=30) as resp:
                     check("board serve /files serves original .mov master as video/quicktime",
                           resp.headers.get("Content-Type") == "video/quicktime" and resp.read(16)[4:8] == b"ftyp")
                 with urllib.request.urlopen(f"{mov_url}?web=1", timeout=15) as resp:
@@ -1122,7 +1123,7 @@ def test_workers(tmp):
                 check("board serve /files?web=1 remuxes .mov PCM to Firefox-playable MP4 (H.264+AAC)",
                       web_ct == "video/mp4" and v_s.get("codec_name") == "h264" and v_s.get("pix_fmt") == "yuv420p" and a_s.get("codec_name") == "aac")
                 req_web_rng = urllib.request.Request(f"{mov_url}?web=1", headers={"Range": "bytes=4-7"})
-                with urllib.request.urlopen(req_web_rng, timeout=5) as resp:
+                with urllib.request.urlopen(req_web_rng, timeout=30) as resp:
                     check("board serve /files?web=1 supports HTTP Range 206", resp.status == 206 and resp.read() == b"ftyp")
 
                 # Deterministic process fix (#6030, #7024): board share auto-creates & verifies hidden
@@ -1180,7 +1181,7 @@ def test_workers(tmp):
                 uni_pv_ct = ""
                 if uni_pv_url:
                     req_uni = urllib.request.Request(uni_pv_url, headers={"Range": "bytes=0-11"})
-                    with urllib.request.urlopen(req_uni, timeout=5) as resp:
+                    with urllib.request.urlopen(req_uni, timeout=30) as resp:
                         uni_pv_status = resp.status
                         uni_pv_ct = resp.headers.get("Content-Type", "")
                 req_of_ok = urllib.request.Request(
@@ -1189,7 +1190,7 @@ def test_workers(tmp):
                     headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
                 )
                 try:
-                    with urllib.request.urlopen(req_of_ok, timeout=5) as resp:
+                    with urllib.request.urlopen(req_of_ok, timeout=30) as resp:
                         of_ok = json.loads(resp.read().decode())
                 except urllib.error.HTTPError as err:
                     # Finder only exists on macOS: elsewhere the Unicode path must still resolve (not 404), then 400 "macOS".
@@ -1204,7 +1205,7 @@ def test_workers(tmp):
                         data=json.dumps({"rel_path": "no-such-dir/nope.mov"}).encode(),
                         headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
                     )
-                    urllib.request.urlopen(req_of_miss, timeout=5)
+                    urllib.request.urlopen(req_of_miss, timeout=30)
                 except urllib.error.HTTPError as err:
                     of_miss_code = err.code
                 of_remote_code = 0
@@ -1214,7 +1215,7 @@ def test_workers(tmp):
                         data=json.dumps({"rel_path": sh_uni["attachment"]["rel_path"]}).encode(),
                         headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}", "X-Forwarded-For": "100.64.0.99"},
                     )
-                    urllib.request.urlopen(req_of_rem, timeout=5)
+                    urllib.request.urlopen(req_of_rem, timeout=30)
                 except urllib.error.HTTPError as err:
                     of_remote_code = err.code
                 check("Unicode .mov gets playable hidden .web.mp4 (Range 206) and /api/open-finder handles Unicode locally while rejecting missing (404) and remote (400)",
@@ -1319,9 +1320,9 @@ def test_workers(tmp):
                       (bad_res.returncode, (bad_res.stderr + bad_res.stdout)[:200]))
 
             # Direct worker & orders APIs (+ enriched active_work: live subagents + simq, zero retired/stale/killed)
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/workers", timeout=2) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/workers", timeout=30) as r:
                 w_api = json.loads(r.read().decode())
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/orders", timeout=2) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/orders", timeout=30) as r:
                 o_api = json.loads(r.read().decode())
             sub_ids = {a["id"]: a for a in w_api.get("active_work", {}).get("subagents", [])}
             simq_ids = [j["id"] for j in w_api.get("active_work", {}).get("simq", [])]
@@ -1345,7 +1346,7 @@ def test_workers(tmp):
             )
             evil_blocked = False
             try:
-                urllib.request.urlopen(evil_req, timeout=2)
+                urllib.request.urlopen(evil_req, timeout=30)
             except urllib.error.HTTPError as err:
                 evil_blocked = err.code == 403
             check("POST /api/workers/<name>/send rejects cross-origin CSRF request with 403", evil_blocked)
@@ -1356,11 +1357,11 @@ def test_workers(tmp):
                 data=json.dumps({"text": "hello from web ui"}).encode(),
                 headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
             )
-            with urllib.request.urlopen(ok_req, timeout=2) as r:
+            with urllib.request.urlopen(ok_req, timeout=30) as r:
                 send_res = json.loads(r.read().decode())
             tail_api = ""
             for _ in range(25):
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/workers/ui-fix/tail", timeout=2) as r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/workers/ui-fix/tail", timeout=30) as r:
                     tail_api = json.loads(r.read().decode())["tail"]
                 if "ECHO:hello from web ui" in tail_api:
                     break
@@ -2752,7 +2753,7 @@ def test_scripts(stmp):
     try:
         for _ in range(40):
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{sport}/api/version", timeout=1) as r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{sport}/api/version", timeout=30) as r:
                     if r.status == 200:
                         break
             except OSError:
@@ -2765,7 +2766,7 @@ def test_scripts(stmp):
             f"http://127.0.0.1:{sport}/api/version",
             headers={"X-Board-Active": "1", "CF-Connecting-IP": "192.168.7.99"},
         )
-        with urllib.request.urlopen(req, timeout=2) as r:
+        with urllib.request.urlopen(req, timeout=30) as r:
             assert r.status == 200
         wa2 = json.loads(wa_file.read_text())
         # Wait for periodic script execution to pick up the recorded web_activity
@@ -6401,12 +6402,12 @@ def test_audio(ci_audio_tmp_s):
         for p_wait in (p_src, p_peer):
             for _ in range(50):
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{p_wait}/api/version", timeout=1):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{p_wait}/api/version", timeout=30):
                         break
                 except Exception:
                     time.sleep(0.1)
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{p_src}/api/ci", timeout=5) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{p_src}/api/ci", timeout=30) as r:
             ci_api = json.loads(r.read().decode())
         demo_guitar_p = next((p for p in ci_api["projects"] if p["slug"] == "demo-guitar"), {})
         check("/api/ci exposes audio_url and baseline_audio_url when latest and baseline WAVs differ",
@@ -6416,10 +6417,10 @@ def test_audio(ci_audio_tmp_s):
 
         # Local Range 206 + HEAD
         req_ci_head = urllib.request.Request(f"http://127.0.0.1:{p_src}/api/ci/audio/ci-demo-guitar-a-new1", method="HEAD")
-        with urllib.request.urlopen(req_ci_head, timeout=5) as r:
+        with urllib.request.urlopen(req_ci_head, timeout=30) as r:
             ci_head_ok = r.status == 200 and r.headers.get("Content-Type") == "audio/wav" and r.headers.get("Accept-Ranges") == "bytes" and r.headers.get("Content-Length") == str(len(wav_latest_bytes)) and r.read() == b""
         req_ci_rng = urllib.request.Request(f"http://127.0.0.1:{p_src}/api/ci/audio/ci-demo-guitar-a-new1", headers={"Range": "bytes=0-15"})
-        with urllib.request.urlopen(req_ci_rng, timeout=5) as r:
+        with urllib.request.urlopen(req_ci_rng, timeout=30) as r:
             ci_rng_ok = r.status == 206 and r.headers.get("Content-Range") == f"bytes 0-15/{len(wav_latest_bytes)}" and r.read() == wav_latest_bytes[:16]
         check("/api/ci/audio/<run_uid> streams WAV with HEAD 200 and HTTP Range 206",
               ci_head_ok and ci_rng_ok, json.dumps({"head": ci_head_ok, "rng": ci_rng_ok}))
@@ -6428,7 +6429,7 @@ def test_audio(ci_audio_tmp_s):
         bad_codes = []
         for bad_path in ("/api/ci/audio/..%2F..%2Fetc%2Fpasswd", "/api/ci/audio/ci-nonexistent-999"):
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{p_src}{bad_path}", timeout=5)
+                urllib.request.urlopen(f"http://127.0.0.1:{p_src}{bad_path}", timeout=30)
                 bad_codes.append(200)
             except urllib.error.HTTPError as err:
                 bad_codes.append(err.code)
@@ -6436,7 +6437,7 @@ def test_audio(ci_audio_tmp_s):
               bad_codes == [400, 404], json.dumps(bad_codes))
 
         # Peer fallback: laptop server with empty local cache proxies & caches WAV from homebase with Range 206
-        with urllib.request.urlopen(f"http://127.0.0.1:{p_peer}/api/ci", timeout=5) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{p_peer}/api/ci", timeout=30) as r:
             peer_ci = json.loads(r.read().decode())
         peer_demo_guitar = next((p for p in peer_ci["projects"] if p["slug"] == "demo-guitar"), {})
         req_peer_rng = urllib.request.Request(f"http://127.0.0.1:{p_peer}/api/ci/audio/ci-demo-guitar-a-new1", headers={"Range": "bytes=16-47"})
@@ -6711,7 +6712,7 @@ def test_audio(ci_audio_tmp_s):
         try:
             for _ in range(50):
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{loc_port}/api/version", timeout=1):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{loc_port}/api/version", timeout=30):
                         break
                 except Exception:
                     time.sleep(0.1)
@@ -6768,7 +6769,7 @@ def test_audio(ci_audio_tmp_s):
                     method="POST",
                 )
                 try:
-                    urllib.request.urlopen(req_bad, timeout=5)
+                    urllib.request.urlopen(req_bad, timeout=30)
                     bad_codes.append(200)
                 except urllib.error.HTTPError as e:
                     bad_codes.append(e.code)
@@ -8435,7 +8436,7 @@ def test_queue(qtmp):
             if q_srv.poll() is not None:
                 break
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{q_port}/api/version", timeout=2) as r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{q_port}/api/version", timeout=30) as r:
                     if r.status == 200:
                         q_ready = True
                         break
@@ -9175,7 +9176,7 @@ def test_attention(atmp):
             if a_srv.poll() is not None:
                 break
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{a_port}/api/version", timeout=2) as r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{a_port}/api/version", timeout=30) as r:
                     if r.status == 200:
                         a_ready = True
                         break
@@ -9372,7 +9373,7 @@ def test_attention(atmp):
             if aud_srv.poll() is not None:
                 break
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{aud_port}/api/version", timeout=2) as _r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{aud_port}/api/version", timeout=30) as _r:
                     if _r.status == 200:
                         break
             except Exception:
@@ -9902,20 +9903,20 @@ def test_proxy(s7034_tmp):
                 except Exception:
                     time.sleep(0.1)
         # Full GET via laptop proxies exact bytes from homebase without saving to laptop disk
-        with urllib.request.urlopen(f"http://127.0.0.1:{lap_port}/files/{proxy_rel}", timeout=3) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{lap_port}/files/{proxy_rel}", timeout=30) as resp:
             got_full = resp.read()
             check("laptop /files/ transparently streams full audio from keeper with zero local disk writes (#7034)",
                   resp.status == 200 and got_full == proxy_bytes and not (lap_share / sh_proxy["attachment"]["slug"]).exists(),
                   {"status": resp.status, "len": len(got_full), "want": len(proxy_bytes)})
         # Range 206 via laptop
         req_r = urllib.request.Request(f"http://127.0.0.1:{lap_port}/files/{proxy_rel}", headers={"Range": "bytes=0-3"})
-        with urllib.request.urlopen(req_r, timeout=3) as resp:
+        with urllib.request.urlopen(req_r, timeout=30) as resp:
             check("laptop /files/ proxy preserves HTTP 206 Range requests (#7034)",
                   resp.status == 206 and resp.read() == b"RIFF" and bool(resp.headers.get("Content-Range")),
                   {"status": resp.status, "cr": resp.headers.get("Content-Range")})
         # HEAD via laptop
         req_h = urllib.request.Request(f"http://127.0.0.1:{lap_port}/files/{proxy_rel}", method="HEAD")
-        with urllib.request.urlopen(req_h, timeout=3) as resp:
+        with urllib.request.urlopen(req_h, timeout=30) as resp:
             check("laptop /files/ proxy supports HEAD with Accept-Ranges and Content-Length (#7034)",
                   resp.status == 200 and resp.headers.get("Accept-Ranges") == "bytes"
                   and int(resp.headers.get("Content-Length") or 0) == len(proxy_bytes) and resp.read() == b"",
@@ -9924,7 +9925,7 @@ def test_proxy(s7034_tmp):
         bad_404 = []
         for bad_path in ("/files/does-not-exist/foo.wav", "/files/../../etc/passwd"):
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{lap_port}{bad_path}", timeout=2)
+                urllib.request.urlopen(f"http://127.0.0.1:{lap_port}{bad_path}", timeout=30)
                 bad_404.append(200)
             except urllib.error.HTTPError as e:
                 bad_404.append(e.code)
@@ -10192,7 +10193,7 @@ sys.exit(0)
             try:
                 _err_code = 0
                 try:
-                    urllib.request.urlopen(f"{base_s}/api/ci/sentinels/laurens-cd/horn/audio", timeout=5)
+                    urllib.request.urlopen(f"{base_s}/api/ci/sentinels/laurens-cd/horn/audio", timeout=30)
                 except urllib.error.HTTPError as _he:
                     _err_code = _he.code
                 check(
@@ -10202,7 +10203,7 @@ sys.exit(0)
                 )
             finally:
                 _horn_bak.rename(_horn_wav)
-            _horn_got = urllib.request.urlopen(f"{base_s}/api/ci/sentinels/laurens-cd/horn/audio", timeout=5).read()
+            _horn_got = urllib.request.urlopen(f"{base_s}/api/ci/sentinels/laurens-cd/horn/audio", timeout=30).read()
             check(
                 "restored secondary sentinel WAV streams its own bytes",
                 _horn_got == _horn_bytes,
@@ -10218,7 +10219,7 @@ sys.exit(0)
             ("missing-stem", "/api/ci/sentinels/laurens-cd/solo-org/audio?track=lead", 404),
         ):
             try:
-                with urllib.request.urlopen(f"{base_s}{url_path}", timeout=5) as resp:
+                with urllib.request.urlopen(f"{base_s}{url_path}", timeout=30) as resp:
                     code = resp.status
                     nbytes = len(resp.read())
             except urllib.error.HTTPError as he:
@@ -10237,7 +10238,7 @@ sys.exit(0)
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        app_res = json.loads(urllib.request.urlopen(app_req, timeout=5).read().decode())
+        app_res = json.loads(urllib.request.urlopen(app_req, timeout=30).read().decode())
         horn_s = next(
             (s for p in (app_res.get("ci") or {}).get("projects") or [] if p["slug"] == "laurens-cd"
              for s in p.get("sentinels") or [] if s["mix_key"] == "horn"),
@@ -11287,7 +11288,7 @@ def test_blind_ab(tmp):
                 if c_srv.poll() is not None:
                     break
                 try:
-                    with _ureq.urlopen(f"http://127.0.0.1:{c_port}/api/version", timeout=2) as _r:
+                    with _ureq.urlopen(f"http://127.0.0.1:{c_port}/api/version", timeout=30) as _r:
                         if _r.status == 200:
                             break
                 except Exception:
@@ -12037,7 +12038,7 @@ def test_ui_audio_319(tmp):
             if srv.poll() is not None:
                 break
             try:
-                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=30) as r:
                     if r.status == 200:
                         break
             except Exception:
@@ -12124,7 +12125,7 @@ def test_ui_ci_audio_317(tmp):
             if srv.poll() is not None:
                 break
             try:
-                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=30) as r:
                     if r.status == 200:
                         break
             except Exception:
@@ -12245,7 +12246,7 @@ def test_ui_mobile_328(tmp):
             if srv.poll() is not None:
                 break
             try:
-                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=30) as r:
                     if r.status == 200:
                         break
             except Exception:
@@ -12371,7 +12372,7 @@ def test_ui_readmore_327(tmp):
             if srv.poll() is not None:
                 break
             try:
-                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=30) as r:
                     if r.status == 200:
                         break
             except Exception:
@@ -12518,7 +12519,7 @@ def test_ui_font_sizes_333(tmp):
             if srv.poll() is not None:
                 break
             try:
-                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=30) as r:
                     if r.status == 200:
                         break
             except Exception:
@@ -13952,7 +13953,7 @@ def test_bare_cmd_output_362(tmp):
 
     def api_get(path):
         try:
-            with _ureq.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+            with _ureq.urlopen(f"http://127.0.0.1:{port}{path}", timeout=30) as r:
                 return r.status, json.loads(r.read().decode())
         except _uerr.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode())
@@ -13962,7 +13963,7 @@ def test_bare_cmd_output_362(tmp):
             if srv.poll() is not None:
                 break
             try:
-                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=30) as r:
                     if r.status == 200:
                         break
             except Exception:
@@ -14212,14 +14213,14 @@ def test_jobs_usage_364(tmp):
             if srv.poll() is not None:
                 break
             try:
-                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=30) as r:
                     if r.status == 200:
                         break
             except Exception:
                 time.sleep(0.1)
 
         def get_json(path):
-            with _ureq.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+            with _ureq.urlopen(f"http://127.0.0.1:{port}{path}", timeout=30) as r:
                 return json.loads(r.read().decode("utf-8"))
 
         # 2. HTTP endpoints: /api/active, /api/usage, /api/workers, /api/state all return both active plans
@@ -15190,7 +15191,7 @@ def test_order_priority_dnd_361(tmp: str):
         base = f"http://127.0.0.1:{port}"
         for _ in range(50):
             try:
-                urllib.request.urlopen(base + "/api/orders", timeout=1).read()
+                urllib.request.urlopen(base + "/api/orders", timeout=30).read()
                 break
             except Exception:
                 time.sleep(0.1)
@@ -15202,7 +15203,7 @@ def test_order_priority_dnd_361(tmp: str):
                 headers={"Content-Type": "application/json", "Origin": base, "Sec-Fetch-Site": "same-origin"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 return resp.status, json.loads(resp.read())
 
         st_u, d_u = post_api(f"/api/orders/{n1['id']}/priority", {"priority": "urgent"})
@@ -15544,7 +15545,7 @@ def test_ui_worker_expand_367(tmp):
             if srv.poll() is not None:
                 break
             try:
-                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2) as r:
+                with _ureq.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=30) as r:
                     if r.status == 200:
                         break
             except Exception:

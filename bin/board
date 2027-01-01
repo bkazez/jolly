@@ -993,8 +993,7 @@ def refuse_jargon_audio_names(raw_paths: list[str], author: str) -> None:
         sys.exit(
             "board: audio filenames must be plain English describing what the listener hears (no DSP/internal jargon):\n  "
             + "\n  ".join(bad)
-            + '\nRename clips in plain English (e.g. "01-cathedral-cut-before.wav", "02-cathedral-cut-after.wav") '
-            + "and explain any relevant DSP in plain English inside the message text."
+            + '\nRename clips in plain English (e.g. "01-cathedral-cut-before.wav", "02-cathedral-cut-after.wav").'
         )
 
 
@@ -10689,7 +10688,7 @@ def spawn_tmux_worker(
                 "Worker board etiquette:\n"
                 "- Live ETA: as soon as you know roughly when the ENTIRE remaining order will be delivered (including builds, tests, renders, rebase/push/ship, and the final board report — never just the next sub-step or current simq job), run `board worker eta \"+25m\"` (or `\"15:40 PST\"`) and refresh whenever a step shifts it. It is your honest estimate of final delivery, not a deadline.\n"
                 f"- Sharing audio with {NAME}: default to blind, loudness-matched A/B listening tests (`board share --blind` or `cno ask`) whenever {NAME}'s ears decide a real question — never attach intermediate steps or synthetic test clips that already passed deterministically. Never tell the listener what to listen for (zero priming): for blind A/B, `-m` must name the piece and the musical dimension being improved in plain words (e.g. \"Cathedral recital: testing vocal clarity and room warmth — which sounds better?\"; a bare \"Which sounds better?\" is refused) while A/B stays shuffled and unlabelled — never say which clip is which and hold DSP jargon until after he votes; give at most an unprimed timestamp cue if needed. Name source clips in plain English with zero DSP/internal jargon (e.g. `01-cathedral-before.wav`, `02-cathedral-after.wav`) so the reveal is clear after he votes, and keep any DSP explanation out of the prompt until after he decides. {mix_ci.MIX_PREFERENCE_RULE}\n"
-                f"- Delivery: finish everything, clean-up too, then run `board order done {order_id if order_id is not None else '<ID>'}` as your last command and write your final message. {NAME} reads that message word for word: say what you changed and where (the mix goal, a project setting or the code), how it now works, and the effect you measured, with its numbers, each term explained in plain English."
+                f"- Delivery: finish everything, clean-up too, then run `board order done {order_id if order_id is not None else '<ID>'}` as your last command and write your final message. {NAME} reads that message word for word: say what you changed and where (the mix goal, a project setting or the code), how it now works, and the effect you measured, with its numbers; explain only a term that is new to {NAME}, never a word {NAME} has used or an everyday mixing word."
             )
         return "\n\n".join(p.strip() for p in parts if p and p.strip())
 
