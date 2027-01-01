@@ -3496,6 +3496,13 @@ def local_disk_free_gb() -> float | None:
         return None
 
 
+def pushed_workers(conn: sqlite3.Connection | None = None) -> dict[str, float]:
+    """Agents here with no open Order whose screen ends with PUSHED, and when that was first seen."""
+    with contextlib.suppress(sqlite3.Error), (contextlib.nullcontext(conn) if conn is not None else contextlib.closing(connect())) as c:
+        return {w["session"]: float(w["pushed_since"]) for w in list_tmux_workers(c, include_finished=True) if w["pushed_since"]}
+    return {}
+
+
 def maybe_reap_stale_tmux(conn: sqlite3.Connection | None = None, *, min_interval_sec: float | None = None) -> dict | None:
     """Rate-limited automatic stale tmux reaper for board serve / sync hooks (no manual babysitting)."""
     if os.environ.get("BOARD_NO_TMUX") == "1" or os.environ.get("BOARD_NO_AUTO_REAP") == "1":
@@ -3521,7 +3528,7 @@ def maybe_reap_stale_tmux(conn: sqlite3.Connection | None = None, *, min_interva
                     with contextlib.suppress(OSError):
                         if now_ts - stamp.stat().st_mtime < min_interval_sec:
                             return None
-                res = tmux_reaper.reap_stale_tmux_sessions(db_path=db_path())
+                res = tmux_reaper.reap_stale_tmux_sessions(db_path=db_path(), pushed_since=pushed_workers(conn))
                 with contextlib.suppress(OSError):
                     stamp.write_text(f"{res['checked_at']} killed={len(res['killed'])}\n")
                 if any(str(k.get("session") or "").startswith("w-") for k in res.get("killed") or ()):
@@ -6516,17 +6523,53 @@ def tmux_worker_names() -> set[str] | None:
 
 def tail_tmux_worker(name: str, lines: int = 40) -> str:
     sess = _worker_session(name)
-    res = _tmux("capture-pane", "-p", "-J", "-S", f"-{max(1, int(lines))}", "-t", sess)
+    res = _tmux("capture-pane", "-e", "-p", "-J", "-S", f"-{max(1, int(lines))}", "-t", sess)
     if res.returncode != 0:
         raise KeyError(f"worker {sess} not running")
-    return res.stdout
+    return TERMINAL_STYLE_RE.sub("", PROMPT_SUGGESTION_RE.sub(r"\1", res.stdout))
+
+
+def repaint_if_host_notice(sess: str, pane: str) -> bool:
+    """Linux prints reboot notices straight over an agent's screen, and an idle agent never draws it again by itself.
+    One column more or less makes it redraw; the next read of the screen sees what the agent last said."""
+    if not HOST_NOTICE_RE.search(pane):
+        return False
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        width, attached = _tmux("display-message", "-p", "-t", sess, "#{window_width} #{session_attached}").stdout.split()
+        if attached == "0":
+            _tmux("resize-window", "-t", sess, "-x", str(int(width) + (1 if int(width) % 2 == 0 else -1)),
+                  ";", "set-option", "-w", "-u", "-t", sess, "window-size")
+            return True
+    return False
+
+
+def said_above_prompt(pane_lines: list[str]) -> list[str]:
+    """The screen's lines above the empty prompt box, without the agent's own footers; nothing when no box is there."""
+    lines = [ln.strip() for ln in pane_lines if ln.strip()]
+    prompt = next((i for i in range(len(lines) - 1, -1, -1) if WORKER_IDLE_PROMPT_RE.match(lines[i])), 0)
+    return [ln for ln in lines[:prompt] if not BOX_RULE_RE.fullmatch(ln) and not AGENT_FOOTER_RE.search(ln)]
+
+
+def screen_ends_with_pushed(pane_lines: list[str]) -> bool:
+    """True when the last thing said above the prompt box is the PUSHED line, alone or with its emoji under it."""
+    said = said_above_prompt(pane_lines)
+    if said and not re.search(r"\w", said[-1]) and not PUSHED_LINE_RE.fullmatch(said[-1]):
+        said.pop()
+    return bool(said) and bool(PUSHED_LINE_RE.fullmatch(said[-1]))
 
 
 WORKER_NOISE_LINE_RE = re.compile(
-    r"^(?:[\s─━═\-–—│┌┐└┘├┤┬┴┼]+|how's the cli experience so far\?|\[1\]\s*good\b|\?\s*for shortcuts\b)"
+    r"^(?:[\s─━═\-–—│┌┐└┘├┤┬┴┼]+|broadcast message from\b|the system will (?:reboot|power off|halt)\b|how's the cli experience so far\?|\[1\]\s*good\b|\?\s*for shortcuts\b)"
     r"|\b(?:esc to cancel|shift\+tab to cycle|auto\s*·)\b",
     re.I,
 )
+TERMINAL_STYLE_RE = re.compile(r"\x1b\[[0-9;:]*m|\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)|[\x0e\x0f]")
+# Claude Code offers a next message in dim text inside an empty prompt: nobody typed it.
+PROMPT_SUGGESTION_RE = re.compile(r"^((?:\x1b\[[0-9;:]*m)*❯\s*)(?:\x1b\[[0-9;:]*m)*\x1b\[(?:0;)?2m[^\n]*", re.M)
+HOST_NOTICE_RE = re.compile(r"^(?:Broadcast message from \S+@|The system will (?:reboot|power off|halt) )", re.M)
+BOX_RULE_RE = re.compile(r"[─━═\-–—│┌┐└┘├┤┬┴┼\s]+")
+AGENT_FOOTER_RE = re.compile(r"^(?:new task\? /clear\b|✘ Auto-update failed|[^\w\s] \w+ for (?:\d+[hms]\s*)+(?:·|$))")
+PUSHED_LINE_RE = re.compile(r"(?:[●⏺]\s*)?(?:\*\*\*)?PUSHED(?:\*\*\*)?")
 WORKER_HANDOFF_DONE_RE = re.compile(
     r"Transferred\s+(?:agy|claude)\s+session\s+\S+\s+->\s+\S+\s+tmux:"
     r"|self-resume:\s+handed\s+off\s+\S+\s+session\s+to\s+homebase\b",
@@ -6571,7 +6614,8 @@ WORKER_ACTIVE_SIGNAL_RE = re.compile(
 WORKER_IDLE_PROMPT_RE = re.compile(
     r"^[>❯›](?:\s*(?:Auto mode:.*|Try\s+\".*\"))?$",
 )
-WORKER_IDLE_HINT_RE = re.compile(r"\?\s*for shortcuts\b", re.I)
+# Claude Code adds to its mode line while anything runs (`· 1 shell`, `· esc to interrupt`), so only the bare line is idle.
+WORKER_IDLE_HINT_RE = re.compile(r"\?\s*for shortcuts\b|^\s*⏵⏵ [\w ]+ on \(shift\+tab to cycle\)\s*$", re.I)
 WORKER_SIMQ_WAIT_ID_RE = re.compile(r"\bsimq\s+#(\d+)\b[^\n]*\b(?:waiting|queued)\b", re.I)
 WORKER_SIMQ_WAIT_SLOT_RE = re.compile(r"\b(?:waiting\s+for\s+(?:simq\s+)?slot|queued\s+behind)\b", re.I)
 WORKER_CLOUD_WAIT_RE = re.compile(r"\b(?:audio-route|ops-cno-worker)\b[^\n]*\b(?:queued|waiting)\b", re.I)
@@ -6808,7 +6852,7 @@ def list_tmux_workers(
     try:
         res = _tmux(
             "list-sessions", "-F",
-            "#{session_name}\t#{pane_current_path}\t#{session_created}\t#{session_activity}\t#{session_attached}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
+            "#{session_name}\t#{pane_current_path}\t#{session_created}\t#{session_activity}\t#{session_attached}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{@pushed_since}",
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -6852,9 +6896,10 @@ def list_tmux_workers(
         pane_lines: list[str] = []
         with contextlib.suppress(KeyError, OSError, subprocess.SubprocessError):
             pane = tail_tmux_worker(short, lines=max(35, int(tail_lines or 0)))
+            repaint_if_host_notice(sess, pane)
             pane_lines = pane.splitlines()
             nonempty = [
-                ln.strip() for ln in pane_lines
+                ln.strip() for ln in (said_above_prompt(pane_lines) or pane_lines)
                 if ln.strip() and not WORKER_NOISE_LINE_RE.search(ln.strip())
             ]
             last_line = nonempty[-1][:160] if nonempty else ""
@@ -6879,6 +6924,18 @@ def list_tmux_workers(
             worker_host=me,
             unique_cwd=(cwd_counts.get(norm_c, 0) == 1),
         )
+        pushed = (
+            ord_rec is None and (w_state, w_reason) == ("parked", "waiting at prompt")
+            and not _is_overlord_worker(sess) and screen_ends_with_pushed(pane_lines)
+        )
+        pushed_since = int(parts[8]) if len(parts) > 8 and parts[8].isdigit() else 0
+        if pushed and not pushed_since:
+            pushed_since = int(time.time())
+            _tmux("set-option", "-t", sess, "@pushed_since", str(pushed_since))
+        elif pushed_since and not pushed:
+            _tmux("set-option", "-u", "-t", sess, "@pushed_since")
+        if pushed and not include_finished:
+            continue
         wdict = {
             "name": short,
             "session": sess,
@@ -6901,6 +6958,7 @@ def list_tmux_workers(
         if include_finished:
             wdict["exited"] = exited
             wdict["order_finished"] = ord_done
+            wdict["pushed_since"] = pushed_since if pushed else 0
         if tail_lines > 0:
             wdict["tail"] = tail_text
         workers.append(wdict)
@@ -6980,7 +7038,7 @@ def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None
     def consider(raw_w: dict, host_name: str, hs_updated_at: str = "", host_simq: list[dict] | None = None) -> None:
         if not isinstance(raw_w, dict) or not raw_w.get("name"):
             return
-        if raw_w.get("exited") or raw_w.get("order_finished"):
+        if raw_w.get("exited") or raw_w.get("order_finished") or raw_w.get("pushed_since"):
             return
         short = str(raw_w["name"])
         h_low = host_name.lower()
@@ -13358,6 +13416,7 @@ def cmd_tidy_tmux(args) -> int:
         stale_ttl_sec=ttl_sec,
         exited_grace_sec=exited_grace,
         db_path=db_path(),
+        pushed_since=pushed_workers(),
     )
     if not args.dry_run and any(str(k.get("session") or "").startswith("w-") for k in res.get("killed") or ()):
         with contextlib.suppress(sqlite3.Error), contextlib.closing(connect()) as conn:

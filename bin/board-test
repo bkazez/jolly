@@ -3443,6 +3443,48 @@ def test_overflow(atmp):
               and not ({"board-stale", "rs-stale", "w-dead-shell"} & after_tmux),
               json.dumps({"dry": sorted(dry_names), "reaped": sorted(reap_names), "after": sorted(after_tmux)}))
 
+        # An agent that ends its last answer with PUSHED leaves the list at once and ends by itself; the others stay (#404)
+        mode_line = "  ⏵⏵ auto mode on (shift+tab to cycle)"
+        notice = "Broadcast message from root@ops (Thu 2026-12-31 16:00:00 PST):\n\nThe system will reboot at Fri 2027-01-01 04:00:00 PST!"
+        screens = {
+            "pushed-claude": f"Hugo is queued behind it.\nPUSHED\n😌\n   new task? /clear to save 174.7k tokens\n────\n❯ \x1b[2mRun it again\x1b[0m\n────\n  statusline\n{mode_line}",
+            "pushed-agy": "All live.\n***PUSHED***\n🎯\n────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────\n? for shortcuts",
+            "pushed-order": f"PUSHED\n────\n❯\n────\n{mode_line}",
+            "pushed-busy": f"PUSHED\n────\n❯\n────\n{mode_line} · 1 shell",
+            "pushed-typed": f"PUSHED\n────\n❯ one more thing\n────\n{mode_line}",
+            "pushed-then-more": f"PUSHED\n🎯\n● CI is red, looking now.\n────\n❯\n────\n{mode_line}",
+            "holding": f"Standing by until told to go on. Nothing PUSHED yet.\n────\n❯\n────\n{mode_line}",
+        }
+        for nm, text in screens.items():
+            scr = atmp_p / f"{nm}.txt"
+            scr.write_text(text + "\n")
+            subprocess.run(["tmux", "new-session", "-d", "-s", f"w-{nm}", "sh", "-c", f"cat {scr}; exec cat >/dev/null"], env=hb_env, check=True)
+        # Redraws itself whenever its window changes size, as an agent does.
+        (atmp_p / "notice.sh").write_text(f"trap 'printf \"\\033[2J\\033[H\"; cat {atmp_p / 'pushed-agy.txt'}' WINCH\ncat <<'N'\n{notice}\nN\nwhile :; do sleep 0.1; done\n")
+        subprocess.run(["tmux", "new-session", "-d", "-s", "w-pushed-notice", "sh", str(atmp_p / "notice.sh")], env=hb_env, check=True)
+        held = str(json.loads(run(hb_env, "order", "add", "Waits on Ben", "--deliverable", "x", "--json").stdout)["id"])
+        run(hb_env, "order", "assign", held, "w-pushed-order")
+        run(hb_env, "order", "wait", held, "Ben's yes")
+        time.sleep(0.5)
+        listed = lambda: {w["name"]: w for w in json.loads(run(hb_env, "worker", "ls", "--json").stdout) if w["name"] in screens or w["name"] == "pushed-notice"}
+        first = listed()
+        time.sleep(1)
+        second = listed()
+        stay = {"pushed-order", "pushed-busy", "pushed-typed", "pushed-then-more", "holding"}
+        check("an agent that pushed its work leaves the list; one with an Order, a running command, a typed message, more to say or no PUSHED line stays",
+              set(second) == stay and second["holding"]["parked"] and second["holding"]["last_line"].startswith("Standing by"),
+              json.dumps({"first": sorted(first), "second": {k: (v["state"], v["last_line"]) for k, v in second.items()}}))
+        check("a reboot notice written over an agent's screen is never its last word, and the agent is made to draw its screen again",
+              "pushed-notice" in first and "Broadcast" not in first["pushed-notice"]["last_line"] and "reboot" not in first["pushed-notice"]["last_line"],
+              json.dumps(first.get("pushed-notice")))
+        gone = {"w-pushed-claude", "w-pushed-agy", "w-pushed-notice"}
+        tidy = lambda ttl: {c["session"] for c in json.loads(run({**hb_env, "BOARD_TMUX_FINISHED_TTL_SEC": ttl}, "tidy-tmux", "--json").stdout)["killed"]}
+        too_soon, later = tidy("600"), tidy("0")
+        check("it ends by itself once its wait is over, not before, and nobody else is ended", not too_soon and later == gone,
+              json.dumps({"too_soon": sorted(too_soon), "later": sorted(later)}))
+        for nm in stay:
+            subprocess.run(["tmux", "kill-session", "-t", f"=w-{nm}"], env=hb_env)
+
         # 2) Active-vs-parked live worker ls & board status
         subprocess.run(["tmux", "new-session", "-d", "-s", "w-parked-live", "sh", "-c", "printf 'Standing by\\n>\\n? for shortcuts\\n'; cat >/dev/null"], env=hb_env, check=True)
         subprocess.run(["tmux", "new-session", "-d", "-s", "w-busy-live", "sh", "-c", "printf 'Running command...\\nesc to cancel\\n'; cat >/dev/null"], env=hb_env, check=True)
@@ -10880,7 +10922,7 @@ def test_ab_card(tmp):
     # #7514 / #7518: Order #NNN deep links and the task-first /#active view.
     check("board.html links Order #NNN to #active/NNN", "function linkifyOrders" in html and 'href="#active/${id}"' in html and "data-order-link" in html)
     check("board.html Active view lists tasks first and shows assigned workers inside a task",
-          'class="order-workers"' in html and "Other workers" in html and "includes('id=\"active-workers\"')" in html)
+          'class="order-workers"' in html and "Agents with no task" in html and "includes('id=\"active-workers\"')" in html)
     import re as _re
     _style_stripped = (
         html.split("</style>")[0]

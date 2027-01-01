@@ -17,7 +17,7 @@ from pathlib import Path
 
 DEFAULT_STALE_TTL_SEC = 12 * 3600       # 12h idle & unattached for board-* / rs-*
 DEFAULT_EXITED_GRACE_SEC = 300          # 5m grace for exited w-* sessions
-DEFAULT_FINISHED_TTL_SEC = 3600         # 1h grace for w-* whose order delivered/cancelled
+DEFAULT_FINISHED_TTL_SEC = 1800         # 30m after a w-* delivered its order or pushed: long enough for CI on main to turn red and wake it
 
 STALE_IDLE_PREFIXES = ("board-", "rs-")
 PROTECTED_PREFIXES = ("hb-", "manage-", "rc-")
@@ -150,7 +150,7 @@ def load_worker_order_maps(db_path: Path | str | None = None) -> tuple[set[str],
                 if not w:
                     continue
                 st = str(r["status"] or "").lower()
-                if st in ("running", "blocked"):
+                if st in ("running", "waiting", "blocked"):
                     active.add(w)
                 elif st in ("delivered", "cancelled") and w not in finished:
                     ts = _parse_iso_ts(str(r["delivered_at"] or r["updated_at"] or ""))
@@ -167,13 +167,14 @@ def classify_session(
     finished_ttl_sec: float = DEFAULT_FINISHED_TTL_SEC,
     active_order_workers: set[str] | frozenset[str] = frozenset(),
     finished_order_ts: dict[str, float] | None = None,
+    pushed_since: dict[str, float] | None = None,
 ) -> str | None:
     """Return a plain-English reap reason if `sess` should be killed, or None to preserve it.
 
     Never kills:
       - attached sessions
       - hb-*, manage-*, rc-*, remote, or custom user-named sessions
-      - non-exited w-* workers with live processes (active OR parked) unless their order finished past finished_ttl_sec
+      - non-exited w-* workers with live processes (active OR parked) unless their work finished more than finished_ttl_sec ago
     """
     name = str(sess.get("session") or "").strip()
     if not name:
@@ -200,10 +201,17 @@ def classify_session(
             return None
         if name in active_order_workers:
             return None
+        # tmux never updates an unattached session's activity, so time is counted from when the work finished.
         fin_ts = (finished_order_ts or {}).get(name)
         if fin_ts is not None and (not created or created <= fin_ts):
-            if idle_sec >= float(finished_ttl_sec):
-                return f"finished-order worker idle {idle_sec / 3600:.1f}h (unattached)"
+            since = now_ts - max(fin_ts, last_ts)
+            if since >= float(finished_ttl_sec):
+                return f"worker delivered its order {int(since // 60)}m ago (unattached)"
+        done_ts = (pushed_since or {}).get(name)
+        if done_ts:
+            since = now_ts - max(float(done_ts), last_ts)
+            if since >= float(finished_ttl_sec):
+                return f"worker pushed its work {int(since // 60)}m ago and has no order (unattached)"
         return None
 
     return None
@@ -218,6 +226,7 @@ def find_stale_tmux_sessions(
     finished_ttl_sec: float | None = None,
     active_order_workers: set[str] | None = None,
     finished_order_ts: dict[str, float] | None = None,
+    pushed_since: dict[str, float] | None = None,
     db_path: Path | str | None = None,
 ) -> list[dict]:
     """Return list of {session, reason, idle_sec, exited} for all stale tmux sessions."""
@@ -256,6 +265,7 @@ def find_stale_tmux_sessions(
             finished_ttl_sec=finished_ttl_sec,
             active_order_workers=active_order_workers,
             finished_order_ts=finished_order_ts,
+            pushed_since=pushed_since,
         )
         if reason:
             last_ts = max(float(s.get("created") or 0), float(s.get("activity") or 0))
@@ -279,6 +289,7 @@ def reap_stale_tmux_sessions(
     finished_ttl_sec: float | None = None,
     active_order_workers: set[str] | None = None,
     finished_order_ts: dict[str, float] | None = None,
+    pushed_since: dict[str, float] | None = None,
     db_path: Path | str | None = None,
 ) -> dict:
     """Find and kill stale unattached tmux sessions (unless dry_run=True)."""
@@ -290,6 +301,7 @@ def reap_stale_tmux_sessions(
         finished_ttl_sec=finished_ttl_sec,
         active_order_workers=active_order_workers,
         finished_order_ts=finished_order_ts,
+        pushed_since=pushed_since,
         db_path=db_path,
     )
     killed: list[dict] = []

@@ -26,9 +26,24 @@ const check = (what, ok, detail) => {
         seen.push(await list());
       }
       check(`${size}: the overlord is the first worker under every sort, though it owns a running Order`,
-        seen.every((s) => s.names[0] === 'overlord' && s.names.includes('aardvark') && s.count === s.names.length), seen);
+        seen.every((s) => s.names[0] === 'overlord' && s.names.includes('aardvark') && s.count === s.names.length - 1), seen);
       check(`${size}: it is never marked as waiting on a job in the queue it prints, and cannot be deleted`,
         seen.every((s) => s.waiting === '0' && !/waiting/i.test(s.text) && !s.del), seen[0]);
+      const heads = await page.evaluate(() => {
+        const sec = () => document.getElementById('active-workers');
+        const first = sec().firstElementChild.querySelector('[data-worker="overlord"]');
+        const withOthers = sec().querySelector('.simq-col-head').innerText;
+        const saved = { workers: DATA.workers, aw: DATA.active_work };
+        DATA.workers = DATA.workers.filter((w) => w.name === 'overlord');
+        DATA.active_work = { ...DATA.active_work, subagents: [] };
+        renderWorkers();
+        const alone = { heads: sec().querySelectorAll('.simq-col-head').length, rows: sec().querySelectorAll('.worker-btn').length };
+        DATA.workers = saved.workers; DATA.active_work = saved.aw;
+        renderWorkers();
+        return { first: !!first, withOthers, alone };
+      });
+      check(`${size}: the overlord stands above the heading, and "Agents with no task" is there only when there are any`,
+        heads.first && /Agents with no task/i.test(heads.withOthers) && heads.alone.heads === 0 && heads.alone.rows === 1, heads);
       check(`${size}: its Order is not counted twice on the tab`, await page.evaluate(() => {
         const o = DATA.workers.find((w) => w.name === 'overlord'), full = activeCount();
         DATA.workers = DATA.workers.filter((w) => w !== o);

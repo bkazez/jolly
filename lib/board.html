@@ -558,8 +558,9 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
 .act-item.has-del > .worker-del { min-width: 44px; padding: 0; opacity: .5; }
 .act-item.has-del:hover > .worker-del, .act-item.has-del > .worker-del:focus-visible, .act-item.has-del > .worker-del.confirming { opacity: 1; }
 .act-item.has-del > .worker-del.confirming { padding: 0 12px; }
-/* Every Other-workers row reserves the 44px delete column (rows without a delete button leave it empty), so Running/ETA stay under their headers */
+/* Every row here reserves the 44px delete column (rows without a delete button leave it empty), so Running/ETA stay under their headers */
 #active-workers .simq-col-head { padding-right: 50px; }
+#active-workers .act-list + .simq-col-head { margin-top: 24px; }
 #active-workers .act-item:not(.has-del) > .act-row { margin-right: 44px; }
 @media (hover: none) { .act-item.has-del > .worker-del { opacity: .7; } }
 .subbar h1 {
@@ -7220,8 +7221,7 @@ function renderWorkers() {
   };
 
   // 1. Single unified Workers list (tmux workers + standalone live subagents)
-  const workerCount = listedWorkers.length + subs.length;
-  if (workerCount > 0) {
+  if (listedWorkers.length + subs.length > 0) {
     const workerItems = [
       ...listedWorkers.map((w) => {
         const owned = ownedByWorker.get(w) || { orders: [], simq: [], subs: [] };
@@ -7256,14 +7256,13 @@ function renderWorkers() {
         return 0;
       });
     }
-    workerItems.sort((a, b) => isOverlord(b.w?.name) - isOverlord(a.w?.name));
     const wSortBtn = (col, label, isNum = false) => {
       const active = simqUi.workerSortCol === col;
       const ariaSort = active ? (simqUi.workerSortDir === 'desc' ? 'descending' : 'ascending') : 'none';
       const arrow = active ? `<span class="simq-sort-dir" aria-hidden="true">${simqUi.workerSortDir === 'desc' ? '↓' : '↑'}</span>` : '';
       return `<button type="button" class="simq-sort-btn${isNum ? ' num' : ''}${active ? ' is-sorted' : ''}" data-worker-sort="${col}" aria-sort="${ariaSort}">${label}${arrow}</button>`;
     };
-    const rows = workerItems.map((item) => {
+    const rowHtml = (item) => {
       if (item.kind === 'subagent') {
         const a = item.a;
         const isRun = a.state === 'running';
@@ -7334,14 +7333,18 @@ function renderWorkers() {
         <span class="simq-col-elapsed ${wElapsedCls}"${elSinceAttr} title="${esc(wElapsedTip)}">${esc(wElapsedTxt)}</span>
         <span class="simq-col-eta"${etaLiveAttr} title="${esc(wEtaTip)}">${esc(wEtaCell)}</span>
       </button>${canDel ? `<button type="button" class="worker-del" data-worker-delete="${esc(w.name)}" data-host="${esc(wHost)}" aria-label="Delete ${esc(w.session || `w-${w.name}`)}" title="Delete worker"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.6 8.2a1 1 0 0 0 1 .8h4.8a1 1 0 0 0 1-.8l.6-8.2M6.7 7v3.7M9.3 7v3.7"/></svg></button>` : ''}</li>`;
-    }).join('');
-    sections.push(`<section class="act-sec" id="active-workers" aria-label="Workers">
-      <div class="simq-col-head" role="row">
-        ${wSortBtn('name', `Other workers <span class="act-sec-count">${workerCount}</span>`, false)}
+    };
+    const overlord = workerItems.filter((item) => isOverlord(item.w?.name));
+    const noTask = workerItems.filter((item) => !isOverlord(item.w?.name));
+    const list = (items) => `<ul class="act-list">${items.map(rowHtml).join('')}</ul>`;
+    sections.push(`<section class="act-sec" id="active-workers" aria-label="Agents">
+      ${overlord.length ? list(overlord) : ''}
+      ${noTask.length ? `<div class="simq-col-head" role="row">
+        ${wSortBtn('name', `Agents with no task <span class="act-sec-count">${noTask.length}</span>`, false)}
         ${wSortBtn('elapsed', 'Running', true)}
         ${wSortBtn('eta', 'ETA', true)}
       </div>
-      <ul class="act-list">${rows}</ul>
+      ${list(noTask)}` : ''}
     </section>`);
   }
 

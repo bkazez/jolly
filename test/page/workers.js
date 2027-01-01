@@ -6,8 +6,8 @@ const path = require('path');
 const boardBin = path.resolve(__dirname, '../../bin/board');
 (async () => {
   // The unified Active view (#339): Orders sit at the top of #active-tasks with their live attached workers inside
-  // (expand the Order to reach them); only workers with NO running Order appear under "Other workers" in #active-workers.
-  // `loose` is a real tmux worker with no Order, so it is the "Other workers" row; `demo` (Order #1) and `lap-demo`
+  // (expand the Order to reach them); only workers with NO running Order appear under "Agents with no task" in #active-workers.
+  // `loose` is a real tmux worker with no Order, so it is the "Agents with no task" row; `demo` (Order #1) and `lap-demo`
   // (synced from peer-laptop, Order #88) are attached.
   execFileSync(boardBin, ['worker', 'spawn', 'loose', '--dir', require('os').tmpdir()], {
     env: { ...process.env, BOARD_WORKER_CMD: "sh -c 'echo IDLE; while IFS= read -r line; do echo ECHO:$line; done'" },
@@ -17,7 +17,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     const page = await browser.newPage();
     page.on('pageerror', (e) => { throw e; });
     // Open a worker from the Active view the way a person does: an attached worker lives inside its Order (expand it, then
-    // click the worker link); a loose worker is its own row under "Other workers".
+    // click the worker link); a loose worker is its own row under "Agents with no task".
     const openWorker = async (name) => {
       const loose = `#active-workers .worker-btn[data-worker="${name}"]`;
       const orderId = await page.evaluate((n) => (DATA.orders.find((o) => o && o.worker === `w-${n}` && o.status === 'running') || {}).id || 0, name);
@@ -57,9 +57,9 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     assert(!dash.activeHidden && !dash.streamHidden, JSON.stringify(dash));
     assert(!dash.hasTalkGraph, `communication graph must be removed: ${JSON.stringify(dash)}`);
     assert.deepStrictEqual(dash.sectionIds, ['active-tasks', 'active-hosts', 'active-workers'], JSON.stringify(dash));
-    // Orders lead the view; each running Order owns its live attached worker (no duplicate worker rows) and the loose worker is an "Other workers" row
-    assert(dash.workersText.includes('Other workers') && dash.workersText.includes('w-loose') && !dash.workersText.includes('w-demo') && !dash.workersText.includes('w-lap-demo'),
-      `only workers without an Order belong under Other workers: ${JSON.stringify(dash)}`);
+    // Orders lead the view; each running Order owns its live attached worker (no duplicate worker rows) and the loose worker is an "Agents with no task" row
+    assert(dash.workersText.includes('Agents with no task') && dash.workersText.includes('w-loose') && !dash.workersText.includes('w-demo') && !dash.workersText.includes('w-lap-demo'),
+      `only workers without an Order belong under Agents with no task: ${JSON.stringify(dash)}`);
     assert(dash.tasksText.includes('Demo deliverable') && dash.tasksText.includes('Laptop Remote Order') && dash.tasksText.includes('Queued Laptop Order'), JSON.stringify(dash));
     assert(dash.ordersIds.join(',') === '88,1,90' || (dash.ordersIds.slice(0, 2).sort().join(',') === '1,88' && dash.ordersIds[2] === '90'),
       `running Orders (own workers) come before queued ones in #active-tasks: ${JSON.stringify(dash.ordersIds)}`);
@@ -334,8 +334,8 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         const looseW = DATA.workers.find((w) => w.name === 'loose');
         if (looseW) looseW.session_id = 'sid-demo-1';
 
-        // 1. Owned simq job + owned subagent attach inline onto the Order-less w-loose ("Other workers"); a job owned by w-demo (attached to Order #1)
-        //    shows inside that Order; unowned ones stay in Tasks/Other workers; blocked order stays in Tasks
+        // 1. Owned simq job + owned subagent attach inline onto the Order-less w-loose ("Agents with no task"); a job owned by w-demo (attached to Order #1)
+        //    shows inside that Order; unowned ones stay in Tasks/Agents with no task; blocked order stays in Tasks
         DATA.orders = [
           ...savedOrders.filter((o) => o.id !== 90),
           { id: 901, title: 'Blocked mix review', status: 'blocked', note: 'Needs Ben pick', host: 'homebase', room: 'team', created_at: nowIso },
@@ -397,7 +397,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
             .map((el) => getComputedStyle(el).borderLeftWidth),
         };
 
-        // 2. With no Orders at all, the Tasks section collapses completely and every live worker is an "Other workers" row + ops-cno-worker current/idle state
+        // 2. With no Orders at all, the Tasks section collapses completely and every live worker is an "Agents with no task" row + ops-cno-worker current/idle state
         DATA.orders = [];
         DATA.workers.forEach((w) => { w.order = null; });
         DATA.active_work = {
@@ -496,7 +496,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
             if (demoW.order) demoW.order.started_at = longAgoIso;
           }
           const demoOrd = DATA.orders.find((o) => o && (o.worker === 'w-demo' || o.id === demoW?.order?.id));
-          // The Order-less worker's own row (under "Other workers") carries the same timing columns
+          // The Order-less worker's own row (under "Agents with no task") carries the same timing columns
           const looseW = DATA.workers.find((w) => w.name === 'loose');
           if (looseW) { looseW.created_at = longAgoIso; looseW.eta_at = futureLongIso; }
           if (demoOrd) demoOrd.started_at = longAgoIso;
@@ -940,7 +940,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       && hFwd3.view === 'ci' && !hFwd3.ciHidden,
       `browser Back/Forward history failed: ${JSON.stringify({ hBack1, hBack2, hBack3, hFwd1, hFwd2, hFwd3 })}`);
 
-    // A worker with no Order is its own "Other workers" row: it opens to its live tail and 1:1 chat just like an attached one
+    // A worker with no Order is its own "Agents with no task" row: it opens to its live tail and 1:1 chat just like an attached one
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/workers') && r.status() === 200),
       page.click('#active-tab'),
@@ -956,7 +956,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     await page.click('#worker-back');
     await page.waitForSelector('#active-workers .worker-btn[data-worker="loose"]', { timeout: 5000 });
 
-    // Giving that worker an Order moves it out of "Other workers" and into the Order; taking the Order away moves it back (no duplicate rows either way)
+    // Giving that worker an Order moves it out of "Agents with no task" and into the Order; taking the Order away moves it back (no duplicate rows either way)
     const moved = await page.evaluate(() => {
       const snap = () => ({
         other: !!document.querySelector('#active-workers .worker-btn[data-worker="loose"]'),
@@ -980,7 +980,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       && !moved.attached.other && moved.attached.inOrder && moved.attached.link === 1 && moved.attached.rows === 1
       && moved.attached.badge === moved.before.badge
       && moved.after.other && moved.after.rows === 1 && !moved.after.inOrder && moved.after.badge === moved.before.badge,
-      `worker must move between Other workers and its Order without duplicating: ${JSON.stringify(moved)}`);
+      `worker must move between Agents with no task and its Order without duplicating: ${JSON.stringify(moved)}`);
 
     console.log('ok   Active view shows live workers, live agy subagents (zero retired), and orders; clicking a worker opens 1:1 live tail & chat; browser Back/Forward works across all views');
   } finally {
