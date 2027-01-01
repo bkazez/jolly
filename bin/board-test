@@ -673,7 +673,7 @@ def test_orders(tmp):
     # 20. GRIMM PRIMITIVE 1: Orders lifecycle (from-post link and words, dead-worker reconciliation, verify_cmd gate)
     flag_file = Path(tmp) / "verified.ok"
     o1 = json.loads(run(
-        ord_env, "order", "add", "Chamber 25% room",
+        ord_env, "order", "add", "Finish the Chamber 25% room",
         "--deliverable", "Chamber WAV in From Agents",
         "--from-post", str(ben_req["id"]),
         "--verify", f"test -f {flag_file}",
@@ -685,16 +685,16 @@ def test_orders(tmp):
     # Order #405: an instruction to the overlord must never read as Ben's request for a task that came out of it.
     pid1 = str(ben_req["id"])
     agent_post = json.loads(run(ord_env, "post", "-b", "continuo", "--from", "agent-x", "--json", "Make it louder").stdout)
-    o_w = json.loads(run(ord_env, "order", "add", "Room size", "--deliverable", "Room at 25%", "--from-post", pid1,
+    o_w = json.loads(run(ord_env, "order", "add", "Finish the Room size", "--deliverable", "Room at 25%", "--from-post", pid1,
                          "--words", "Make the  Chamber room\n25% max", "--json").stdout)
     check("order add --words stores the part that asks for this result, as the post spells it",
           o_w["ben_words"] == "Make the Chamber room 25% max", o_w)
     for label, extra in (("words that are not in the post", ["--from-post", pid1, "--words", "Make the Chamber room 50% max"]),
                          ("words of an agent's post", ["--from-post", str(agent_post["id"]), "--words", "Make it louder"]),
                          ("words without a post", ["--words", "Make the Chamber room"])):
-        bad = run(ord_env, "order", "add", "Refused order", "--deliverable", "x", *extra, expect_ok=False)
+        bad = run(ord_env, "order", "add", "Finish the Refused order", "--deliverable", "x", *extra, expect_ok=False)
         check(f"order add refuses {label}", bad.returncode != 0 and "board order add:" in bad.stderr, bad.stderr)
-    bare = run(ord_env, "order", "add", "Refused order", "--from-post", pid1, expect_ok=False)
+    bare = run(ord_env, "order", "add", "Finish the Refused order", "--from-post", pid1, expect_ok=False)
     check("order add --from-post refuses an order that says neither what it delivers nor which words ask for it",
           bare.returncode != 0 and "--deliverable" in bare.stderr, bare.stderr)
     oid_w = str(o_w["id"])
@@ -729,7 +729,7 @@ def test_orders(tmp):
     _b_spec.loader.exec_module(_bmod)
     rec_db = Path(tmp) / "reconcile_guard.db"
     rec_env = {**ord_env, "BOARD_DB": str(rec_db)}
-    rec_o = json.loads(run(rec_env, "order", "add", "Timeout guard order", "--deliverable", "Keep running", "--room", "team", "--json").stdout)
+    rec_o = json.loads(run(rec_env, "order", "add", "Finish the Timeout guard order", "--deliverable", "Keep running", "--room", "team", "--json").stdout)
     run(rec_env, "order", "assign", str(rec_o["id"]), "live-worker", "--json")
     with contextlib.closing(sqlite3.connect(str(rec_db))) as _rconn:
         _rconn.row_factory = sqlite3.Row
@@ -809,7 +809,7 @@ def test_orders(tmp):
     check("order cancel sets status=cancelled", o2_can["status"] == "cancelled")
 
     # #8388: order done refuses partial ops delivery claiming unfinished homebase work; order handoff passes to homebase cleanly (bidirectional)
-    o3 = json.loads(run(ord_env, "order", "add", "Voice floor guard", "--deliverable", "cno guard + Mix CI audit + ship", "--room", "continuo-mix", "--json").stdout)
+    o3 = json.loads(run(ord_env, "order", "add", "Finish the Voice floor guard", "--deliverable", "cno guard + Mix CI audit + ship", "--room", "continuo-mix", "--json").stdout)
     run(ord_env, "order", "assign", str(o3["id"]), "w-ops-worker")
     p_partial = json.loads(run(ord_env, "post", "continuo-mix", "Guard pushed. Not done: auditing the other Mix CI projects because their files live on homebase, not ops. Not done: bin/install ship (nothing installed on ops).", "--from", "w-ops-worker", "--json").stdout)
     done_partial = run(ord_env, "order", "done", str(o3["id"]), "--post", str(p_partial["id"]), expect_ok=False)
@@ -1750,7 +1750,7 @@ def test_overlord_never_builds(tmp):
         "spawn": ("worker", "spawn", "overlord", "--dir", str(repo), "--order", oid),
         "spawn on another computer": ("worker", "spawn", "overlord", "--dir", str(repo), "--order", oid, "--host", "ops"),
         "run --order": ("worker", "run", "overlord", "--dir", str(repo), "--order", oid),
-        "run --order-title": ("worker", "run", "overlord", "--dir", str(repo), "--order-title", "New build"),
+        "run --order-title": ("worker", "run", "overlord", "--dir", str(repo), "--order-title", "Make a new build"),
     }
     try:
         refused = {k: run(w_env, *a, expect_ok=False) for k, a in tries.items()}
@@ -1804,7 +1804,7 @@ def test_worker_pause_351(tmp):
     subprocess.run(["git", "-C", str(git_repo), "add", "README.md"], check=True)
     subprocess.run(["git", "-C", str(git_repo), "commit", "-m", "init"], check=True, capture_output=True)
     w_env = {**ord_env, "BOARD_WORKER_CMD": "sh -c 'echo READY; while IFS= read -r line; do echo ECHO:$line; done'"}
-    o = json.loads(run(ord_env, "order", "add", "Pausable", "--deliverable", "x", "--from-post", str(ben_req["id"]), "--json").stdout)
+    o = json.loads(run(ord_env, "order", "add", "Finish the Pausable", "--deliverable", "x", "--from-post", str(ben_req["id"]), "--json").stdout)
     try:
         run(w_env, "worker", "spawn", "pz", "--dir", str(git_repo), "--order", str(o["id"]), "--json")
         for _ in waiting():
@@ -1902,9 +1902,9 @@ def test_multihost(tmp):
         }
         try:
             # Both hosts independently create Order #1 (verifying collision-free uid sync)
-            hb_o1 = json.loads(run(mh_hb_env, "order", "add", "Homebase Chamber order", "--deliverable", "Takes 1-11", "--room", "continuo", "--json").stdout)
-            lap_o1 = json.loads(run(mh_lap_env, "order", "add", "Laptop Order One", "--deliverable", "Sync check", "--room", "agent-ops", "--json").stdout)
-            lap_o2 = json.loads(run(mh_lap_env, "order", "add", "Laptop Running Order", "--deliverable", "Live worker task", "--room", "agent-ops", "--json").stdout)
+            hb_o1 = json.loads(run(mh_hb_env, "order", "add", "Finish the Homebase Chamber order", "--deliverable", "Takes 1-11", "--room", "continuo", "--json").stdout)
+            lap_o1 = json.loads(run(mh_lap_env, "order", "add", "Finish the Laptop Order One", "--deliverable", "Sync check", "--room", "agent-ops", "--json").stdout)
+            lap_o2 = json.loads(run(mh_lap_env, "order", "add", "Finish the Laptop Running Order", "--deliverable", "Live worker task", "--room", "agent-ops", "--json").stdout)
             run({**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo LAPTOP_READY; while IFS= read -r line; do echo ECHO:$line; done'"}, "worker", "spawn", "lap-worker", "--dir", tmp, "--order", str(lap_o2["id"]))
             for _ in waiting():
                 if "LAPTOP_READY" in run(mh_lap_env, "worker", "tail", "lap-worker").stdout:
@@ -1918,11 +1918,11 @@ def test_multihost(tmp):
             hb_orders_txt = run(mh_hb_env, "order", "ls").stdout
             hb_workers = json.loads(run(mh_hb_env, "worker", "ls", "--json").stdout)
             hb_workers_txt = run(mh_hb_env, "worker", "ls").stdout
-            lap_running_on_hb = next((o for o in hb_orders if o["title"] == "Laptop Running Order"), None)
+            lap_running_on_hb = next((o for o in hb_orders if o["title"] == "Finish the Laptop Running Order"), None)
             check("multi-host sync transfers orders without ID collisions and reconcile_orders preserves remote running status",
                   len(hb_orders) == 3
-                  and any(o["title"] == "Homebase Chamber order" and o["host"] == "homebase" for o in hb_orders)
-                  and any(o["title"] == "Laptop Order One" and o["host"] == "peer-laptop" for o in hb_orders)
+                  and any(o["title"] == "Finish the Homebase Chamber order" and o["host"] == "homebase" for o in hb_orders)
+                  and any(o["title"] == "Finish the Laptop Order One" and o["host"] == "peer-laptop" for o in hb_orders)
                   and lap_running_on_hb is not None and lap_running_on_hb["status"] == "running" and lap_running_on_hb["worker"] == "w-lap-worker"
                   and "@peer-laptop" in hb_orders_txt
                   and any(w["name"] == "lap-worker" and w["host"] == "peer-laptop" for w in hb_workers)
@@ -2104,8 +2104,8 @@ def test_multihost(tmp):
                       json.dumps({"imp": imp_tabs, "calls": ct_calls, "tt": tt_q}))
 
                 # Cross-host worker dedup, finished/delivered/handed-off zombie filtering, and cross-host kill (bidirectional)
-                dup_ord = json.loads(run(mh_hb_env, "order", "add", "Migrated Mix Order", "--deliverable", "On homebase", "--room", "continuo", "--json").stdout)
-                done_ord = json.loads(run(mh_lap_env, "order", "add", "Delivered Mix Order", "--deliverable", "Done mix", "--room", "continuo", "--json").stdout)
+                dup_ord = json.loads(run(mh_hb_env, "order", "add", "Finish the Migrated Mix Order", "--deliverable", "On homebase", "--room", "continuo", "--json").stdout)
+                done_ord = json.loads(run(mh_lap_env, "order", "add", "Finish the Delivered Mix Order", "--deliverable", "Done mix", "--room", "continuo", "--json").stdout)
                 # Spawn same-name worker `dup-mix` on BOTH homebase (owner) and laptop (stale zombie), plus `done-mix` (delivered) and `handed-off` (laptop handoff text)
                 run({**mh_hb_env, "BOARD_WORKER_CMD": "sh -c 'echo HB_DUP_READY; sleep 300'"}, "worker", "spawn", "dup-mix", "--dir", tmp, "--order", str(dup_ord["id"]))
                 run({**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo LAP_DUP_ZOMBIE; sleep 300'"}, "worker", "spawn", "dup-mix", "--dir", tmp)
@@ -2168,7 +2168,7 @@ def test_multihost(tmp):
                         bad_spawn_http_codes.append(200)
                     except urllib.error.HTTPError as e:
                         bad_spawn_http_codes.append(e.code)
-                hb_rord = json.loads(run(mh_hb_env, "order", "add", "Remote Spawn Order", "--deliverable", "Commit laptop edit", "--room", "agent-ops", "--json").stdout)
+                hb_rord = json.loads(run(mh_hb_env, "order", "add", "Finish the Remote Spawn Order", "--deliverable", "Commit laptop edit", "--room", "agent-ops", "--json").stdout)
                 sender_pf = Path(tmp) / "sender-only-prompt.txt"
                 sender_pf.write_text("REMOTE_PROMPT_FILE_PAYLOAD")
                 cli_rspawn = json.loads(run(
@@ -2565,7 +2565,7 @@ def test_eta(etmp):
         and k not in ("CLAUDE_CODE_SESSION_ID", "LC_CLAUDE_SESSION_ID", "BOARD_TOOL", "BOARD_START", "BOARD_WORKER", "BOARD_CAPTURE_CHAT", "TMUX", "TMUX_PANE")
     }
     eenv.update(BOARD_DB=str(edb), BOARD_AGENT="tester", BOARD_HOST="testbox", BOARD_NO_OS_SCAN="1", BOARD_NO_OPEN="1", BOARD_NO_TMUX="1")
-    o_eta = json.loads(run(eenv, "order", "add", "Countdown order", "--deliverable", "header eta", "--eta", "+25m", "--json").stdout)
+    o_eta = json.loads(run(eenv, "order", "add", "Finish the Countdown order", "--deliverable", "header eta", "--eta", "+25m", "--json").stdout)
     o_upd = json.loads(run(eenv, "order", "eta", str(o_eta["id"]), "+10m", "--json").stdout)
     o_clr = json.loads(run(eenv, "order", "eta", str(o_eta["id"]), "--clear", "--json").stdout)
     check("board order add --eta and board order eta set/clear eta_at cleanly",
@@ -2686,7 +2686,7 @@ def test_eta(etmp):
               json.dumps(simq_overrun_only))
 
     # order assign sets started_at, and subsequent order eta / worker eta updates never clobber started_at
-    o_st = json.loads(run(eenv, "order", "add", "Anchor start order", "--deliverable", "started_at check", "--json").stdout)
+    o_st = json.loads(run(eenv, "order", "add", "Finish the Anchor start order", "--deliverable", "started_at check", "--json").stdout)
     o_asgn = json.loads(run(eenv, "order", "assign", str(o_st["id"]), "anchor-w", "--json").stdout)
     time.sleep(1.1)
     o_eta2 = json.loads(run(eenv, "order", "eta", str(o_st["id"]), "+30m", "--json").stdout)
@@ -2716,7 +2716,7 @@ def test_eta(etmp):
     done_ben = json.loads(run(eenv, "order", "done", str(o_ben["id"]), "--json").stdout)
     # Non-Ben order with explicit --post does NOT force @ben
     other_p = json.loads(run(eenv, "post", "-b", "team", "--from", "worker-b", "Internal cleanup finished.", "--json").stdout)
-    o_int = json.loads(run(eenv, "order", "add", "Internal cleanup", "--deliverable", "cleanup", "--room", "team", "--json").stdout)
+    o_int = json.loads(run(eenv, "order", "add", "Finish the Internal cleanup", "--deliverable", "cleanup", "--room", "team", "--json").stdout)
     done_int = json.loads(run(eenv, "order", "done", str(o_int["id"]), "--post", str(other_p["id"]), "--json").stdout)
     # Exact post-ID search (both bare digits and #digits)
     s_bare = json.loads(run(eenv, "search", str(silent_reply["id"]), "--json").stdout)
@@ -3549,7 +3549,7 @@ def test_overflow(atmp):
         # Redraws itself whenever its window changes size, as an agent does.
         (atmp_p / "notice.sh").write_text(f"trap 'printf \"\\033[2J\\033[H\"; cat {atmp_p / 'pushed-agy.txt'}' WINCH\ncat <<'N'\n{notice}\nN\nwhile :; do sleep 0.1; done\n")
         subprocess.run(["tmux", "new-session", "-d", "-s", "w-pushed-notice", "sh", str(atmp_p / "notice.sh")], env=hb_env, check=True)
-        held = str(json.loads(run(hb_env, "order", "add", "Waits on Ben", "--deliverable", "x", "--json").stdout)["id"])
+        held = str(json.loads(run(hb_env, "order", "add", "Finish the Waits on Ben", "--deliverable", "x", "--json").stdout)["id"])
         run(hb_env, "order", "assign", held, "w-pushed-order")
         run(hb_env, "order", "wait", held, "Ben's yes")
         time.sleep(0.5)
@@ -3691,9 +3691,9 @@ def test_overflow(atmp):
                 subprocess.run(["tmux", "kill-server"], env=direnv_env, capture_output=True)
 
         # 5) Checkpoint ETA reminders in cmd_hook (PreToolUse/PostToolUse) + board worker remind-eta --all-missing (#5694)
-        o_miss = json.loads(run(hb_env, "order", "add", "Legacy missing ETA order", "--deliverable", "done", "--room", "team", "--json").stdout)["id"]
-        o_has = json.loads(run(hb_env, "order", "add", "Has future ETA order", "--deliverable", "done", "--room", "team", "--eta", "+30m", "--json").stdout)["id"]
-        o_blk = json.loads(run(hb_env, "order", "add", "Blocked order", "--deliverable", "done", "--room", "team", "--json").stdout)["id"]
+        o_miss = json.loads(run(hb_env, "order", "add", "Finish the Legacy missing ETA order", "--deliverable", "done", "--room", "team", "--json").stdout)["id"]
+        o_has = json.loads(run(hb_env, "order", "add", "Finish the Has future ETA order", "--deliverable", "done", "--room", "team", "--eta", "+30m", "--json").stdout)["id"]
+        o_blk = json.loads(run(hb_env, "order", "add", "Finish the Blocked order", "--deliverable", "done", "--room", "team", "--json").stdout)["id"]
         run(hb_env, "order", "assign", str(o_miss), "w-busy-live")
         run(hb_env, "order", "assign", str(o_has), "w-live-ok")
         run(hb_env, "order", "assign", str(o_blk), "w-parked-live")
@@ -3701,7 +3701,7 @@ def test_overflow(atmp):
         # Also spawn a clean unblocked idle-at-prompt worker missing an ETA
         subprocess.run(["tmux", "new-session", "-d", "-s", "w-idle-noeta", "sh", "-c", "printf 'Finished step 1\\n>\\n? for shortcuts\\n'; cat >/dev/null"], env=hb_env, check=True)
         time.sleep(0.3)
-        o_idle = json.loads(run(hb_env, "order", "add", "Idle missing ETA order", "--deliverable", "done", "--room", "team", "--json").stdout)["id"]
+        o_idle = json.loads(run(hb_env, "order", "add", "Finish the Idle missing ETA order", "--deliverable", "done", "--room", "team", "--json").stdout)["id"]
         run(hb_env, "order", "assign", str(o_idle), "w-idle-noeta")
 
         hook_env = {**hb_env, "BOARD_WORKER": "w-busy-live", "BOARD_ETA_REMIND_COOLDOWN": "3600", "BOARD_LOAD_GATE": "off"}
@@ -3890,7 +3890,7 @@ def test_overflow(atmp):
         run(rt_env, "post", "-b", "stale-order", "--from", "dev/a", "old work")
         run(rt_env, "order", "add", "Keep me", "--deliverable", "stays", "--room", "stale-order")
         run(rt_env, "post", "-b", "stale-done-order", "--from", "dev/a", "finished work")
-        done_ord = json.loads(run(rt_env, "order", "add", "Finished", "--deliverable", "done", "--room", "stale-done-order", "--json").stdout)
+        done_ord = json.loads(run(rt_env, "order", "add", "Finish the Finished", "--deliverable", "done", "--room", "stale-done-order", "--json").stdout)
         run(rt_env, "order", "done", str(done_ord["id"]))
         ben_post = json.loads(run(rt_env, "post", "-b", "stale-ben", "--from", "dev/a", "--plan", "@ben please approve", "--json").stdout)
         run(rt_env, "post", "-b", "stale-present", "--from", "dev/a", "old post but active agent")
@@ -4059,7 +4059,7 @@ def test_overflow(atmp):
                     + json.dumps({"type": "PLANNER_RESPONSE", "created_at": now_iso_t, "input_tokens": 2000, "cache_read_tokens": ctx_t - 2000}) + "\n"
                 )
             p_ben_1 = json.loads(run(rs_env, "post", "-b", "continuo-mix", "--from", "ben", "Mix Dover Beach", "--json").stdout)
-            o_warm = json.loads(run(rs_env, "order", "add", "Dover Beach r1", "--from-post", str(p_ben_1["id"]), "--deliverable", "mix", "--json").stdout)["id"]
+            o_warm = json.loads(run(rs_env, "order", "add", "Finish the Dover Beach r1", "--from-post", str(p_ben_1["id"]), "--deliverable", "mix", "--json").stdout)["id"]
             # Spawn initial worker in rs_repo -> must also pre-trust rs_repo in agy settings.json!
             sp1 = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo READY_1; sleep 60'"},
@@ -4097,7 +4097,7 @@ def test_overflow(atmp):
                   json.dumps({"hook": o_warm_after_hook, "post_sid": dpost_1.get("session_id"), "peer": o_warm_peer, "tw": tw_after_guard}))
 
             # 7d) --resume-order on warm delivered order (omitting --dir -> inherits worktree!) RESUMES exact conversation
-            o_warm_r2 = json.loads(run(rs_env, "order", "add", "Dover Beach r2", "--deliverable", "tweak decay", "--json").stdout)["id"]
+            o_warm_r2 = json.loads(run(rs_env, "order", "add", "Finish the Dover Beach r2", "--deliverable", "tweak decay", "--json").stdout)["id"]
             sp_res = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=$BOARD_RESUME_SESSION_ID TOOL=$BOARD_RESUME_TOOL; echo PROMPT=$PROMPT; sleep 60'"},
                 "worker", "spawn", "dover-r2", "--order", str(o_warm_r2), "--resume-order", str(o_warm), "--prompt", "Make decay irregular", "--json",
@@ -4109,7 +4109,7 @@ def test_overflow(atmp):
                     break
                 time.sleep(0.1)
             # Now while w-dover-r2 is STILL live and idle, another follow-up --resume-order reuses w-dover-r2 directly!
-            o_warm_r3 = json.loads(run(rs_env, "order", "add", "Dover Beach r3", "--deliverable", "tiny tweak", "--json").stdout)["id"]
+            o_warm_r3 = json.loads(run(rs_env, "order", "add", "Finish the Dover Beach r3", "--deliverable", "tiny tweak", "--json").stdout)["id"]
             sp_live = json.loads(run(
                 rs_env,
                 "worker", "spawn", "dover-r3", "--order", str(o_warm_r3), "--resume-order", str(o_warm_r2), "--prompt", "One more dB", "--json",
@@ -4125,7 +4125,7 @@ def test_overflow(atmp):
                   json.dumps({"sp_res": sp_res, "tail": t_res, "sp_live": sp_live}))
 
             # 7e) Bidirectional control: --resume-order on over-cap (345k >= 300k) order AND missing-session order fall back cleanly to fresh spawn with transcript path
-            o_full = json.loads(run(rs_env, "order", "add", "Silenzio r1", "--deliverable", "mix", "--json").stdout)["id"]
+            o_full = json.loads(run(rs_env, "order", "add", "Finish the Silenzio r1", "--deliverable", "mix", "--json").stdout)["id"]
             c_rs = sqlite3.connect(rs_db)
             with c_rs:
                 c_rs.execute(
@@ -4133,7 +4133,7 @@ def test_overflow(atmp):
                     (full_cid, str(rs_repo), o_full),
                 )
             c_rs.close()
-            o_full_r2 = json.loads(run(rs_env, "order", "add", "Silenzio r2", "--deliverable", "remix", "--json").stdout)["id"]
+            o_full_r2 = json.loads(run(rs_env, "order", "add", "Finish the Silenzio r2", "--deliverable", "remix", "--json").stdout)["id"]
             sp_fb = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; printf \"%s\\n\" \"$PROMPT\"; sleep 60'"},
                 "worker", "spawn", "silenzio-r2", "--order", str(o_full_r2), "--resume-order", str(o_full), "--prompt", "Fix predelay", "--json",
@@ -4146,8 +4146,8 @@ def test_overflow(atmp):
                 time.sleep(0.1)
             run(rs_env, "worker", "kill", "silenzio-r2")
 
-            o_nosid = json.loads(run(rs_env, "order", "add", "Legacy no sid", "--deliverable", "old", "--json").stdout)["id"]
-            o_nosid_r2 = json.loads(run(rs_env, "order", "add", "Legacy r2", "--deliverable", "fix", "--json").stdout)["id"]
+            o_nosid = json.loads(run(rs_env, "order", "add", "Finish the Legacy no sid", "--deliverable", "old", "--json").stdout)["id"]
+            o_nosid_r2 = json.loads(run(rs_env, "order", "add", "Finish the Legacy r2", "--deliverable", "fix", "--json").stdout)["id"]
             sp_nosid = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; sleep 60'"},
                 "worker", "spawn", "legacy-r2", "--dir", str(rs_repo), "--order", str(o_nosid_r2), "--resume-order", str(o_nosid), "--prompt", "Try again", "--json",
@@ -4162,7 +4162,7 @@ def test_overflow(atmp):
                   json.dumps({"fb": sp_fb, "t_fb": t_fb, "nosid": sp_nosid}))
 
             # 7e2) The old session is on another computer, or its agent quits on being resumed: a fresh one starts, and the board says so
-            o_away = json.loads(run(rs_env, "order", "add", "Away r1", "--deliverable", "mix", "--json").stdout)["id"]
+            o_away = json.loads(run(rs_env, "order", "add", "Finish the Away r1", "--deliverable", "mix", "--json").stdout)["id"]
             c_rs = sqlite3.connect(rs_db)
             with c_rs:
                 c_rs.execute(
@@ -4172,7 +4172,7 @@ def test_overflow(atmp):
             c_rs.close()
 
             def _resume_follow_up(name: str, prior: int, cmd: str) -> tuple[dict, str]:
-                oid = json.loads(run(rs_env, "order", "add", f"{name} follow-up", "--deliverable", "remix", "--json").stdout)["id"]
+                oid = json.loads(run(rs_env, "order", "add", f"Finish the {name} follow-up", "--deliverable", "remix", "--json").stdout)["id"]
                 info = json.loads(run({**rs_env, "BOARD_WORKER_CMD": cmd}, "worker", "spawn", name, "--order", str(oid),
                                       "--resume-order", str(prior), "--prompt", "Go on", "--json").stdout)
                 tail = ""
@@ -4198,7 +4198,7 @@ def test_overflow(atmp):
             # 7f) Deterministic backfill-sessions: populates from delivery_post_id / Order #N mention without false-matching unrelated mega-thread posts
             p_mega = json.loads(run(rs_env, "post", "-b", "agent-ops", "--from", "ben", "Mega thread root", "--json").stdout)
             o_bf1 = json.loads(run(rs_env, "order", "add", "Backfill via delivery_post", "--from-post", str(p_mega["id"]), "--deliverable", "x", "--json").stdout)["id"]
-            o_bf2 = json.loads(run(rs_env, "order", "add", "Unrelated mega-thread order", "--from-post", str(p_mega["id"]), "--deliverable", "y", "--json").stdout)["id"]
+            o_bf2 = json.loads(run(rs_env, "order", "add", "Finish the Unrelated mega-thread order", "--from-post", str(p_mega["id"]), "--deliverable", "y", "--json").stdout)["id"]
             p_deliv_bf1 = json.loads(run(
                 {**rs_env, "ANTIGRAVITY_CONVERSATION_ID": warm_cid},
                 "reply", str(p_mega["id"]), "--from", "dev/bf", f"@ben Finished Order #{o_bf1}", "--json",
@@ -4219,7 +4219,7 @@ def test_overflow(atmp):
             #     auto-resumes WITHOUT --resume-order; --no-resume / empty --fresh refused; explicit --fresh "REASON" overrides;
             #     different-repo orders on a shared mega-thread do not falsely cross-resume.
             p_followup = json.loads(run(rs_env, "reply", str(dpost_1["id"]), "--from", "ben", "Make the dunes linger more", "--json").stdout)
-            o_auto = json.loads(run(rs_env, "order", "add", "Dover Beach auto-resume", "--from-post", str(p_followup["id"]), "--deliverable", "r4", "--json").stdout)["id"]
+            o_auto = json.loads(run(rs_env, "order", "add", "Finish the Dover Beach auto-resume", "--from-post", str(p_followup["id"]), "--deliverable", "r4", "--json").stdout)["id"]
             # (1) Plain spawn WITHOUT --resume-order MUST auto-resume o_warm!
             sp_auto = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; sleep 60'"},
@@ -4234,7 +4234,7 @@ def test_overflow(atmp):
             run(rs_env, "worker", "kill", "dover-auto")
 
             # (2) Attempting cold spawn via --no-resume or empty --fresh "" MUST be refused!
-            o_refuse = json.loads(run(rs_env, "order", "add", "Dover Beach refuse-cold", "--from-post", str(p_followup["id"]), "--deliverable", "r5", "--json").stdout)["id"]
+            o_refuse = json.loads(run(rs_env, "order", "add", "Finish the Dover Beach refuse-cold", "--from-post", str(p_followup["id"]), "--deliverable", "r5", "--json").stdout)["id"]
             r_nores = run(rs_env, "worker", "spawn", "dover-nores", "--dir", str(rs_repo), "--order", str(o_refuse), "--no-resume", expect_ok=False)
             r_empty_fresh = run(rs_env, "worker", "spawn", "dover-empty", "--dir", str(rs_repo), "--order", str(o_refuse), "--fresh", "   ", expect_ok=False)
 
@@ -4257,7 +4257,7 @@ def test_overflow(atmp):
             rs_other_repo.mkdir()
             subprocess.run(["git", "init", "-q", str(rs_other_repo)], check=True)
             subprocess.run(["git", "-C", str(rs_other_repo), "remote", "add", "origin", "https://github.com/demo/agent-ops.git"], check=True)
-            o_cross = json.loads(run(rs_env, "order", "add", "Other repo order", "--from-post", str(p_followup["id"]), "--deliverable", "ops", "--json").stdout)["id"]
+            o_cross = json.loads(run(rs_env, "order", "add", "Finish the Other repo order", "--from-post", str(p_followup["id"]), "--deliverable", "ops", "--json").stdout)["id"]
             sp_cross = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; sleep 60'"},
                 "worker", "spawn", "cross-repo", "--dir", str(rs_other_repo), "--order", str(o_cross), "--prompt", "Ops task", "--json",
@@ -4392,7 +4392,7 @@ def test_overflow(atmp):
                   json.dumps(lap_aw.get("ops_worker")))
 
             # Worker session_id propagation in list_tmux_workers & merged_workers
-            sp_sid_ord = json.loads(run(rs_env, "order", "add", "Session propagation test", "--deliverable", "ok", "--json").stdout)["id"]
+            sp_sid_ord = json.loads(run(rs_env, "order", "add", "Finish the Session propagation test", "--deliverable", "ok", "--json").stdout)["id"]
             sp_sid_w = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo READY; sleep 60'"},
                 "worker", "spawn", "sid-prop", "--dir", str(rs_repo), "--order", str(sp_sid_ord), "--fresh", "unit test", "--json",
@@ -7201,18 +7201,18 @@ def test_same_recording(tmp):
         res = run(env, "order", "add", title, "--deliverable", "x", "--allow-ci-work", "test", "--json")
         return json.loads(res.stdout)["id"], res.stderr
 
-    album, quiet = add("Hugo: the whole album, built by CI, plays on continuo.fm")
-    brian, _ = add("Brian: the whole album, built by CI, plays on continuo.fm")
-    video, _ = add("Hugo videos: warm natural skin-tone color grade")
-    red, _ = add("Mix CI red (Hugo stage c): reverb assertion")
+    album, quiet = add("Play the whole Hugo album, built by CI, on continuo.fm")
+    brian, _ = add("Play the whole Brian album, built by CI, on continuo.fm")
+    video, _ = add("Grade the Hugo videos with warm natural skin tones")
+    red, _ = add("Fix red Mix CI (Hugo stage c): reverb assertion")
     run(env, "order", "assign", str(album), "w-album")
     run(env, "order", "assign", str(brian), "w-album")
-    reverb, told = add("Hugo recital: raise the reverb predelay")
-    voc, _ = add("Laurens CD voc: shorter predelay in the hall")
-    vln, _ = add("Automixer boom prep: advance laurens-cd vln to Stage C export")
+    reverb, told = add("Raise the reverb predelay on the Hugo recital")
+    voc, _ = add("Shorten the predelay in the hall on Laurens CD voc")
+    vln, _ = add("Advance laurens-cd vln to Stage C export after the automixer boom prep")
     check("a new task that will change a running album's sound says so at once, on stderr",
           quiet == "" and f"Hugo: #{album} (" in told and "is running, and" in told
-          and f"#{reverb} (Hugo recital: raise the reverb predelay) would make it be done again" in told, told)
+          and f"#{reverb} (Raise the reverb predelay on the Hugo recital) would make it be done again" in told, told)
 
     db = sqlite3.connect(env["BOARD_DB"])
     db.row_factory = sqlite3.Row
@@ -8345,7 +8345,7 @@ def test_watchdog(_wd_tmp_s):
     _eta_db = _wd_tmp / "eta-watchdog.db"
     _eta_env = {**os.environ, "BOARD_DB": str(_eta_db), "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1"}
     run(_eta_env, "create", "agent-ops", "ops")
-    _o_eta = json.loads(run(_eta_env, "order", "add", "TestFlight upload", "--deliverable", "build live", "--json").stdout)
+    _o_eta = json.loads(run(_eta_env, "order", "add", "Finish the TestFlight upload", "--deliverable", "build live", "--json").stdout)
     _o_oid = int(_o_eta["id"])
     _eta_state = _wd_tmp / "eta-wd-state.json"
     _eta_nudges = []
@@ -8474,10 +8474,10 @@ def test_queue(qtmp):
         "BOARD_HOST": "peer-laptop",
     }
     (q_dir / "tmux").mkdir(parents=True, exist_ok=True)
-    qa = json.loads(run(q_env, "order", "add", "First queued", "--deliverable", "A", "--room", "agent-ops", "--json").stdout)["id"]
-    qb = json.loads(run(q_env, "order", "add", "Second queued", "--deliverable", "B", "--room", "agent-ops", "--json").stdout)["id"]
-    qc = json.loads(run(q_env, "order", "add", "Third queued", "--deliverable", "C", "--room", "agent-ops", "--json").stdout)["id"]
-    qdone = json.loads(run(q_env, "order", "add", "Done order", "--deliverable", "D", "--room", "agent-ops", "--json").stdout)["id"]
+    qa = json.loads(run(q_env, "order", "add", "Finish the First queued", "--deliverable", "A", "--room", "agent-ops", "--json").stdout)["id"]
+    qb = json.loads(run(q_env, "order", "add", "Finish the Second queued", "--deliverable", "B", "--room", "agent-ops", "--json").stdout)["id"]
+    qc = json.loads(run(q_env, "order", "add", "Finish the Third queued", "--deliverable", "C", "--room", "agent-ops", "--json").stdout)["id"]
+    qdone = json.loads(run(q_env, "order", "add", "Finish the Done order", "--deliverable", "D", "--room", "agent-ops", "--json").stdout)["id"]
     run(q_env, "order", "done", str(qdone))
 
     # Default order before manual ranking is newest first (id DESC)
@@ -8492,7 +8492,7 @@ def test_queue(qtmp):
           {"reo": reo_cli, "ls": ls_after_cli})
 
     # Adding a brand-new order does NOT jump ahead of Ben's explicitly ranked queue, and --note / `order note` persist
-    qd_obj = json.loads(run(q_env, "order", "add", "Fourth newly added", "--deliverable", "E", "--room", "agent-ops", "--note", "Scheduled: surplus budget only", "--json").stdout)
+    qd_obj = json.loads(run(q_env, "order", "add", "Finish the Fourth newly added", "--deliverable", "E", "--room", "agent-ops", "--note", "Scheduled: surplus budget only", "--json").stdout)
     qd = qd_obj["id"]
     ls_with_new = [o["id"] for o in json.loads(run(q_env, "order", "ls", "--json").stdout)]
     qa_noted = json.loads(run(q_env, "order", "note", str(qa), "Waiting on #167", "--json").stdout)
@@ -8727,15 +8727,15 @@ def test_queue(qtmp):
         "BOARD_NO_TMUX": "1",
         "BOARD_NO_ITERM": "1",
     }
-    o_run_hb = json.loads(run(nr_env, "order", "add", "HB net drop", "--deliverable", "Fix", "--room", "agent-ops", "--json").stdout)["id"]
-    o_run_lap1 = json.loads(run(nr_env, "order", "add", "Lap net drop 1", "--deliverable", "Fix 1", "--room", "agent-ops", "--json").stdout)["id"]
-    o_run_lap2 = json.loads(run(nr_env, "order", "add", "Lap net drop 2", "--deliverable", "Fix 2", "--room", "agent-ops", "--json").stdout)["id"]
-    o_auth = json.loads(run(nr_env, "order", "add", "Auth prompt", "--deliverable", "Auth", "--room", "agent-ops", "--json").stdout)["id"]
+    o_run_hb = json.loads(run(nr_env, "order", "add", "Finish the HB net drop", "--deliverable", "Fix", "--room", "agent-ops", "--json").stdout)["id"]
+    o_run_lap1 = json.loads(run(nr_env, "order", "add", "Finish the Lap net drop 1", "--deliverable", "Fix 1", "--room", "agent-ops", "--json").stdout)["id"]
+    o_run_lap2 = json.loads(run(nr_env, "order", "add", "Finish the Lap net drop 2", "--deliverable", "Fix 2", "--room", "agent-ops", "--json").stdout)["id"]
+    o_auth = json.loads(run(nr_env, "order", "add", "Finish the Auth prompt", "--deliverable", "Auth", "--room", "agent-ops", "--json").stdout)["id"]
     o_idle = json.loads(run(nr_env, "order", "add", "Clean idle", "--deliverable", "Idle", "--room", "agent-ops", "--json").stdout)["id"]
-    o_done = json.loads(run(nr_env, "order", "add", "Done order", "--deliverable", "Done", "--room", "agent-ops", "--json").stdout)["id"]
+    o_done = json.loads(run(nr_env, "order", "add", "Finish the Done order", "--deliverable", "Done", "--room", "agent-ops", "--json").stdout)["id"]
     o_cancel = json.loads(run(nr_env, "order", "add", "Cancel order", "--deliverable", "Cancel", "--room", "agent-ops", "--json").stdout)["id"]
-    o_batt = json.loads(run(nr_env, "order", "add", "Battery host", "--deliverable", "Batt", "--room", "agent-ops", "--json").stdout)["id"]
-    o_off = json.loads(run(nr_env, "order", "add", "Offline host", "--deliverable", "Off", "--room", "agent-ops", "--json").stdout)["id"]
+    o_batt = json.loads(run(nr_env, "order", "add", "Finish the Battery host", "--deliverable", "Batt", "--room", "agent-ops", "--json").stdout)["id"]
+    o_off = json.loads(run(nr_env, "order", "add", "Finish the Offline host", "--deliverable", "Off", "--room", "agent-ops", "--json").stdout)["id"]
     run(nr_env, "order", "done", str(o_done))
     run(nr_env, "order", "cancel", str(o_cancel), "test")
 
@@ -9829,13 +9829,13 @@ def test_ci_guard(ci_guard_tmp):
     # Must-reject: bespoke Stage C / full-album mix & delivery Order on an active CI project
     r_dup_stage_c = run(
         ci_guard_env, "order", "add",
-        "Brian & Ben album (tours-songs): full-album 12% hall Stage C delivery",
+        "Deliver the full Brian & Ben album (tours-songs) through Stage C with the 12% hall",
         "--deliverable", "Deliver full album to continuo.fm/benkazez/tours-songs",
         expect_ok=False,
     )
     r_dup_mix_rest = run(
         ci_guard_env, "order", "add",
-        "Brian: mix the rest of the album",
+        "Mix the rest of the Brian album",
         "--deliverable", "Full album mixed",
         expect_ok=False,
     )
@@ -9846,25 +9846,25 @@ def test_ci_guard(ci_guard_tmp):
     # Must-allow: non-CI master sequencing/editing, Mix CI red fixers, CI infra orders, and explicit --allow-ci-work
     r_ok_seq = run(
         ci_guard_env, "order", "add",
-        "Brian CD: create new Final CD master sequence with clean room tone between tracks",
+        "Create a new Final CD master sequence for the Brian CD with clean room tone between tracks",
         "--deliverable", "New Final CD master sequence ordered for musical variety with clean room tone gaps pushed to origin/main",
         "--json",
     )
     r_ok_red = run(
         ci_guard_env, "order", "add",
-        "Mix CI red (brian stage a): verify_balance_miss",
+        "Fix red Mix CI (brian stage a): verify_balance_miss",
         "--deliverable", "Fix upstream cno root cause",
         "--json",
     )
     r_ok_infra = run(
         ci_guard_env, "order", "add",
-        "Mix CI Stage C: wire continuo.fm auto-delivery for brian",
+        "Wire continuo.fm auto-delivery for brian into Mix CI Stage C",
         "--deliverable", "Extend mix_ci.py for multi-master Stage C",
         "--json",
     )
     r_ok_override = run(
         ci_guard_env, "order", "add",
-        "Brian: full-album Stage C delivery with manual Gmail follow-up",
+        "Deliver the full Brian album through Stage C with a manual Gmail follow-up",
         "--deliverable", "Deliver and email",
         "--allow-ci-work", "Includes manual non-CI follow-up",
         "--json",
@@ -12325,7 +12325,7 @@ def test_ui_mobile_328(tmp):
     run(env, "create", "team", "Team room")
     pid = int(re.search(r"#(\d+)", run(env, "post", "-b", "team", "Please fix the list").stdout).group(1))
     run(env, "order", "add", long_title, "--deliverable", "Readable list", "--room", "team", "--from-post", str(pid))
-    run(env, "order", "add", "Second short task", "--deliverable", "Other", "--room", "team")
+    run(env, "order", "add", "Finish the Second short task", "--deliverable", "Other", "--room", "team")
     with _sock.create_server(("127.0.0.1", 0)) as cs:
         port = cs.getsockname()[1]
     srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
@@ -12824,7 +12824,7 @@ def test_auto_project_room(tmp):
 
     # 1. New project repo ('absurdlyoptimized') with no room yet -> creates #absurdly-optimized and moves #agent-ops thread
     p_ao = json.loads(run(e, "post", "-b", "agent-ops", "--from", "ben", "For Absurdly Optimized, update the carnitas recipe", "--json").stdout)
-    o_ao = json.loads(run(e, "order", "add", "Absurdly Optimized: carnitas yields", "--from-post", str(p_ao["id"]), "--room", "agent-ops", "--deliverable", "live", "--json").stdout)
+    o_ao = json.loads(run(e, "order", "add", "Finish the Absurdly Optimized: carnitas yields", "--from-post", str(p_ao["id"]), "--room", "agent-ops", "--deliverable", "live", "--json").stdout)
     ao_boards = run(e, "boards").stdout
     ao_post_ch = run(e, "sql", f"SELECT channel FROM posts WHERE id = {p_ao['id']}").stdout.strip().splitlines()[-1]
     check("auto-creates #absurdly-optimized from repo match and moves thread out of #agent-ops (#8516)",
@@ -12833,7 +12833,7 @@ def test_auto_project_room(tmp):
 
     # 2. Existing room matched accent-insensitively ('Tournée' -> #tournee) -> moves thread to #tournee without duplicate
     p_tr = json.loads(run(e, "post", "-b", "agent-ops", "--from", "ben", "Tournee: move settings button", "--json").stdout)
-    o_tr = json.loads(run(e, "order", "add", "Tournée: move Settings button", "--from-post", str(p_tr["id"]), "--room", "agent-ops", "--deliverable", "preview", "--json").stdout)
+    o_tr = json.loads(run(e, "order", "add", "Finish the Tournée: move Settings button", "--from-post", str(p_tr["id"]), "--room", "agent-ops", "--deliverable", "preview", "--json").stdout)
     tr_post_ch = run(e, "sql", f"SELECT channel FROM posts WHERE id = {p_tr['id']}").stdout.strip().splitlines()[-1]
     check("routes accented project name to existing #tournee room and moves thread (#8516)",
           o_tr["room"] == "tournee" and tr_post_ch == "tournee",
@@ -12858,7 +12858,7 @@ def test_auto_project_room(tmp):
 
     # 5. Control: post already in a non-generic project room (#continuo-mix) is never hijacked
     p_mix = json.loads(run(e, "post", "-b", "continuo-mix", "--from", "ben", "Compare audio with Absurdly Optimized demo", "--json").stdout)
-    o_mix = json.loads(run(e, "order", "add", "Audio demo check", "--from-post", str(p_mix["id"]), "--deliverable", "done", "--json").stdout)
+    o_mix = json.loads(run(e, "order", "add", "Finish the Audio demo check", "--from-post", str(p_mix["id"]), "--deliverable", "done", "--json").stdout)
     mix_post_ch = run(e, "sql", f"SELECT channel FROM posts WHERE id = {p_mix['id']}").stdout.strip().splitlines()[-1]
     check("control: post already in #continuo-mix stays in #continuo-mix (#8516)",
           o_mix["room"] == "continuo-mix" and mix_post_ch == "continuo-mix",
@@ -13199,10 +13199,10 @@ def test_waiting_status_359(tmp):
     env["TMUX_TMPDIR"] = str(tmux_dir)
     env.pop("BOARD_NO_TMUX", None)
 
-    o_run = json.loads(run(env, "order", "add", "Active task", "--deliverable", "A", "--json").stdout)
-    o_wt = json.loads(run(env, "order", "add", "Waiting task", "--deliverable", "B", "--json").stdout)
-    o_open = json.loads(run(env, "order", "add", "Queued task", "--deliverable", "C", "--json").stdout)
-    o_blk = json.loads(run(env, "order", "add", "Blocked task", "--deliverable", "D", "--json").stdout)
+    o_run = json.loads(run(env, "order", "add", "Finish the Active task", "--deliverable", "A", "--json").stdout)
+    o_wt = json.loads(run(env, "order", "add", "Finish the Waiting task", "--deliverable", "B", "--json").stdout)
+    o_open = json.loads(run(env, "order", "add", "Finish the Queued task", "--deliverable", "C", "--json").stdout)
+    o_blk = json.loads(run(env, "order", "add", "Finish the Blocked task", "--deliverable", "D", "--json").stdout)
 
     wt_out = json.loads(run(env, "order", "wait", str(o_wt["id"]), "waiting on #251 hall", "--json").stdout)
     run(env, "order", "block", str(o_blk["id"]), "needs decision")
@@ -13260,7 +13260,7 @@ def test_waiting_status_359(tmp):
     # 4. Live tmux worker + SIMQ_DIR end-to-end bidirectional waiting <-> active propagation to worker, order, and host summary
     wdir = Path(tmp) / "emma-work"
     wdir.mkdir(parents=True, exist_ok=True)
-    o_emma = json.loads(run(env, "order", "add", "Emma recital fixes", "--deliverable", "Clean recital", "--json").stdout)
+    o_emma = json.loads(run(env, "order", "add", "Finish the Emma recital fixes", "--deliverable", "Clean recital", "--json").stdout)
     spawn_env = {**env, "BOARD_WORKER_CMD": "sh -c 'echo READY; sleep 120'"}
     try:
         run(spawn_env, "worker", "spawn", "emma-wait", "--dir", str(wdir), "--order", str(o_emma["id"]))
@@ -13296,7 +13296,7 @@ def test_waiting_status_359(tmp):
         o_rec_run = next((o for o in o_ls_run if o["id"] == o_emma["id"]), None)
 
         # Its next order waits for the one it is on: the worker is judged by the order that runs (#427).
-        o_next = json.loads(run(env, "order", "add", "Next for the same worker", "--deliverable", "x", "--after", str(o_emma["id"]), "--json").stdout)
+        o_next = json.loads(run(env, "order", "add", "Finish the Next for the same worker", "--deliverable", "x", "--after", str(o_emma["id"]), "--json").stdout)
         conn = sqlite3.connect(env["BOARD_DB"])
         with conn:
             conn.execute("UPDATE orders SET worker = 'w-emma-wait' WHERE id = ?", (o_next["id"],))
@@ -13372,23 +13372,23 @@ def test_own_session_451(tmp):
     asked = json.loads(run(env, "post", "-b", "team", "--from", "ben", "--no-reply", "Fix the Python choice", "--json").stdout)["id"]
 
     # Overlord closes an order whose worker was on another computer, with its own post: #444 as it happened.
-    one = add("Python choice", "--from-post", str(asked))
+    one = add("Choose the Python", "--from-post", str(asked))
     rows("UPDATE orders SET status = 'running', worker = 'w-py-444', host = 'homebase' WHERE id = ?", one)
     told = reply(overlord, asked, f"Order #{one} is done")
     run(overlord, "order", "done", str(one), "--post", str(told))
     check("an order closed with overlord's post does not hold overlord's session (#451)", session(one) == "", session(one))
-    two = add("Closed from a plain terminal")
+    two = add("Close it from a plain terminal")
     rows("UPDATE orders SET status = 'running', worker = 'w-py-445', host = 'ops' WHERE id = ?", two)
     run(by("sid-plain", "jolly/main"), "order", "done", str(two))
     check("an order closed by a session that is no worker does not hold that session (#451)", session(two) == "", session(two))
-    three = add("Its own post", "--from-post", str(asked))
+    three = add("Deliver in its own post", "--from-post", str(asked))
     rows("UPDATE orders SET status = 'running', worker = 'w-py-446', host = 'ops' WHERE id = ?", three)
     own = reply(by("sid-own", "repo-py-446/choice"), asked, f"Order #{three}: fixed")
     run(overlord, "order", "done", str(three), "--post", str(own))
     check("CONTROL: an order closed with its own worker's post holds that worker's session (#451)", session(three) == "sid-own", session(three))
     run(env, "order", "backfill-sessions")
     check("the backfill does not take overlord's session from the delivery post either (#451)", (session(one), session(three)) == ("", "sid-own"), (session(one), session(three)))
-    four = add("Passed on")
+    four = add("Pass it on")
     rows("UPDATE orders SET worker = 'w-first', worker_session_id = 'sid-first', worker_tool = 'claude' WHERE id = ?", four)
     run(env, "order", "assign", str(four), "w-second")
     check("an order passed to another worker drops the first one's session (#451)", session(four) == "", session(four))
@@ -13408,7 +13408,7 @@ def test_own_session_451(tmp):
     rows("UPDATE orders SET worker = 'w-third', updated_at = '2099-01-02T00:00:00Z' WHERE id = ?", four)
     run(peer, "import", stdin=run(env, "export").stdout)
     check("a sync that names another worker drops the first one's session there too (#451)", on_peer(four) == ("w-third", ""), on_peer(four))
-    five = add("Started afresh")
+    five = add("Start afresh")
     rows("UPDATE orders SET worker = 'w-first', worker_session_id = 'sid-first', worker_tool = 'claude' WHERE id = ?", five)
     run(env, "worker", "spawn", "fresh", "--dir", str(repo), "--order", str(five), "--json")
     run(env, "worker", "kill", "fresh")
@@ -13426,7 +13426,7 @@ def test_own_session_451(tmp):
         rows("UPDATE orders SET worker_session_id = ?, worker = ?, worker_tool = 'claude', worktree = ? WHERE id = ?", prior_sid, prior_worker, str(repo), one)
         rows("UPDATE orders SET worker_session_id = '' WHERE id IN (?, ?)", two, three)
         rows("UPDATE orders SET delivery_post_id = NULL, post_id = NULL WHERE id = ?", three)
-        oid = add(f"Follow-up {name}", "--from-post", str(reply({**env, "BOARD_AGENT": "ben"}, told, f"One more thing {name}")))
+        oid = add(f"Follow up {name}", "--from-post", str(reply({**env, "BOARD_AGENT": "ben"}, told, f"One more thing {name}")))
         info = json.loads(run(env, "worker", "spawn", name, "--dir", str(repo), "--order", str(oid), "--json").stdout)
         run(env, "worker", "kill", name)
         rows("UPDATE orders SET post_id = NULL, status = 'cancelled' WHERE id = ?", oid)
@@ -13547,7 +13547,7 @@ def test_final_message_440(tmp):
     final = ("You're right. The hall is `cno hall --decay 1.8`:\n\n```sh\ncno render  \"a b\"   # two  spaces\n```\n\n| t | dB |\n|---|---|\n| 1 | −3 |\n\n"
              "As approved by Ben, @overlord keeps it.  \n\n***PUSHED*** is a word in the middle.\n" + "A long line of the report. " * 900 + "\nEnd — “quoted” 🎻")
     asked = ask("Make the hall warmer")
-    one = add("Warmer hall", "w-hall", "--from-post", str(asked))
+    one = add("Make the hall warmer", "w-hall", "--from-post", str(asked))
     me = as_worker("sid-hall", "w-hall")
     claude("sid-hall", told("go"), {**said("m0", "An earlier turn."), "timestamp": stamp(-60)}, ended, told("more"), works("m1"))
     second_version = json.loads(run(me, "reply", str(asked), "A short summary", "--json").stdout)["id"]
@@ -13605,7 +13605,7 @@ def test_final_message_440(tmp):
           early is None and got and got["body"] == words and got["title"] == "Tidy the cache" and got["channel"] == "team" and got["to_agent"] == "" and got["parent_id"] is None, repr(got))
 
     # Fixed rule: closing an order ends the turn, so the next ended turn is always about that order.
-    four, five, six = add("Four", "w-many", "--from-post", str(asked)), add("Five", "w-many", "--from-post", str(asked)), add("Six", "w-many", "--from-post", str(asked))
+    four, five, six = add("Finish four", "w-many", "--from-post", str(asked)), add("Finish five", "w-many", "--from-post", str(asked)), add("Finish six", "w-many", "--from-post", str(asked))
     many = as_worker("sid-many", "w-many")
     claude("sid-many", told("go"), works("m1"))
 
@@ -13637,7 +13637,7 @@ def test_final_message_440(tmp):
         for k, v in keep.items():
             os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
     check("two orders closed in one turn share one post", delivery(four)["id"] == delivery(five)["id"] and delivery(four)["body"] == "Four and five are in, and the ticket is closed.")
-    check("the worker is woken once for the order it still holds", len(woken) == 1 and woken[0][0] == "w-many" and f"#{six} (Six)" in woken[0][1], repr(woken))
+    check("the worker is woken once for the order it still holds", len(woken) == 1 and woken[0][0] == "w-many" and f"#{six} (Finish six)" in woken[0][1], repr(woken))
     claude("sid-many", told("[BOARD] go on"), works("m4"))
     check("its next turn may use every tool", not hook("git status"))
     time.sleep(1.1)  # an order closes at a whole second, and the last turn must have ended before it
@@ -13650,7 +13650,7 @@ def test_final_message_440(tmp):
     old, new = ask("Fix the first thing"), ask("Fix the second thing")
     run(env, "reply", str(old), "--from", "ben", "Any news on the first?")
     rows("UPDATE posts SET created_at = ? WHERE thread_id = ? AND parent_id IS NOT NULL", stamp(5), old)
-    parts = [add(f"Part {n}", "w-parts", *more) for n, more in enumerate((["--from-post", str(new)], [], ["--from-post", str(old)], ["--from-post", str(new)]))]
+    parts = [add(f"Finish part {n}", "w-parts", *more) for n, more in enumerate((["--from-post", str(new)], [], ["--from-post", str(old)], ["--from-post", str(new)]))]
     claude("sid-parts", told("go"), works("m1"))
     for oid in parts:
         run(as_worker("sid-parts", "w-parts"), "order", "done", str(oid))
@@ -13671,7 +13671,7 @@ def test_final_message_440(tmp):
           posts() == after and {order(i)["delivery_post_id"] for i in parts} == {whole[0]["id"]})
 
     # Closed by somebody else after the worker had finished.
-    seven = add("Seven", "w-early")
+    seven = add("Finish seven", "w-early")
     claude("sid-early", told("go"), said("m1", "Seven is in."), ended)
     rows("UPDATE orders SET worker_tool = 'claude', worker_session_id = 'sid-early' WHERE id = ?", seven)
     time.sleep(1.1)
@@ -13680,7 +13680,7 @@ def test_final_message_440(tmp):
     check("an order that somebody else closes gets the message its worker had already written", (delivery(seven) or {}).get("body") == "Seven is in.")
 
     # A blind test that is still out.
-    eight = add("Eight", "w-blind", "--from-post", str(ask("Which hall?")))
+    eight = add("Finish eight", "w-blind", "--from-post", str(ask("Which hall?")))
     clip = json.loads(run(as_worker("sid-blind", "w-blind"), "reply", str(order(eight)["post_id"]), "@ben Which one sounds better?", "--needs-reply", "--json").stdout)["id"]
     rows("UPDATE attention_items SET status = 'open', kind = 'audio_review', payload_json = json_set(payload_json, '$.blind', json('true'), '$.has_audio', json('true')) WHERE source_ref = ?", f"post:{clip}")
     claude("sid-blind", told("go"), works("m1"))
@@ -13693,7 +13693,7 @@ def test_final_message_440(tmp):
     check("a message that explains a blind test waits for Ben's vote", held is None and (delivery(eight) or {}).get("body") == "A is the new hall.")
 
     # An agent that died, and an order from before all this.
-    nine, ten = add("Nine", "w-dead"), add("Ten", "w-old")
+    nine, ten = add("Finish nine", "w-dead"), add("Finish ten", "w-old")
     claude("sid-dead", told("go"), works("m1"))
     run(as_worker("sid-dead", "w-dead"), "order", "done", str(nine))
     run(as_worker("sid-old", "w-old"), "order", "done", str(ten))
@@ -13707,7 +13707,7 @@ def test_final_message_440(tmp):
     check("an order closed before this began is left alone", delivery(ten) is None)
 
     # One agent on ops closes two orders with one message; one order was made on this computer (#552).
-    two, three = add("Two hosts, first", "w-split"), add("Two hosts, second", "w-split")
+    two, three = add("Check the first of two hosts", "w-split"), add("Check the second of two hosts", "w-split")
     said_on_ops = json.loads(run(env, "post", "-b", "team", "--from", "w-split", "Both are in, said on the other computer.", "--json").stdout)["id"]
     rows("UPDATE orders SET status = 'delivered', worker_tool = 'claude', worker_session_id = 'sid-split', delivered_at = ? WHERE id IN (?, ?)",
          time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock - 3700)), two, three)
@@ -13721,7 +13721,7 @@ def test_final_message_440(tmp):
 
     # A worker on ops that could not finish there.
     ops = {**env, "BOARD_HOST": "ops"}
-    eleven = json.loads(run(ops, "order", "add", "Floor guard", "--deliverable", "x", "--from-post", str(asked), "--json").stdout)["id"]
+    eleven = json.loads(run(ops, "order", "add", "Finish the Floor guard", "--deliverable", "x", "--from-post", str(asked), "--json").stdout)["id"]
     run(ops, "order", "assign", str(eleven), "w-ops")
     claude("sid-ops", told("go"), works("m1"))
     run({**as_worker("sid-ops", "w-ops"), "BOARD_HOST": "ops"}, "order", "done", str(eleven))
@@ -13764,9 +13764,9 @@ def test_order_waits_427(tmp):
         finally:
             conn.close()
 
-    a, b = add("First"), add("Second")
-    c = add("Third", "--after", f"{a},#{b}")
-    d = add("Fourth")
+    a, b = add("Finish first"), add("Finish second")
+    c = add("Finish third", "--after", f"{a},#{b}")
+    d = add("Finish fourth")
     run(env, "order", "wait", str(d), "then the vendored part", "--after", str(c))
     check("an order stores the orders it waits for as ids", (order(c)["after_ids"], order(c)["status"], order(d)["after_ids"]) == (f"{a},{b}", "waiting", str(c)))
     ls = run(env, "order", "ls").stdout
@@ -13777,7 +13777,7 @@ def test_order_waits_427(tmp):
         ("itself", ("wait", str(c), "--after", str(c)), "cannot wait for itself"),
         ("a circle", ("wait", str(a), "--after", str(d)), f"#{a} waits for #{d} waits for #{c} waits for #{a}"),
         ("words in place of ids", ("wait", str(c), "--after", "the hall"), "takes order ids"),
-        ("an unknown id on a new order", ("add", "Fifth", "--deliverable", "x", "--after", "9999"), "#9999 not found"),
+        ("an unknown id on a new order", ("add", "Finish fifth", "--deliverable", "x", "--after", "9999"), "#9999 not found"),
     ):
         res = run(env, "order", *args, expect_ok=False)
         check(f"--after refuses {label}", res.returncode != 0 and words in res.stderr, res.stderr)
@@ -13808,12 +13808,12 @@ def test_order_waits_427(tmp):
     check("--after none drops the wait and keeps the note", (order(d)["status"], order(d)["after_ids"], order(d)["note"]) == ("open", "", "then the vendored part"))
 
     # A wait for a word from Ben: no delivery ends it, only `--after none`.
-    first = add("Before Ben")
-    res = run(env, "order", "add", "Nothing asked", "--deliverable", "x", "--after", "ben", expect_ok=False)
+    first = add("Finish before Ben")
+    res = run(env, "order", "add", "Finish the Nothing asked", "--deliverable", "x", "--after", "ben", expect_ok=False)
     check("an order cannot wait for Ben before he was asked", res.returncode != 0 and "Ask Ben first" in res.stderr and "ben:POST" in res.stderr, res.stderr)
     ask = json.loads(run(env, "post", "-b", "team", "--needs-reply", "--json", "@ben May it start?").stdout)["id"]
     ben_ask = f"ben:{ask}"
-    held = add("Held for Ben", "--after", f"{first},Ben")
+    held = add("Wait for Ben", "--after", f"{first},Ben")
     check("an order that waits for Ben names the post that asks him", (order(held)["after_ids"], order(held)["status"]) == (f"{first},{ben_ask}", "waiting") and f"waits for #{first}, Ben (#{ask})" in run(env, "order", "ls").stdout)
     run(env, "order", "done", str(first))
     conn = sqlite3.connect(env["BOARD_DB"])
@@ -13824,7 +13824,7 @@ def test_order_waits_427(tmp):
     check("a delivery does not end the wait for Ben, and neither the hourly check nor spawn starts the order",
           order(held)["after_ids"] == ben_ask and held not in startable() and res.returncode != 0 and f"waits for Ben (#{ask}). It starts only after Ben's yes" in res.stderr, res.stderr)
 
-    e = add("Sixth", "--after", str(d))
+    e = add("Finish sixth", "--after", str(d))
     conn = sqlite3.connect(env["BOARD_DB"])
     conn.row_factory = sqlite3.Row
     from datetime import datetime, timezone
@@ -13838,16 +13838,16 @@ def test_order_waits_427(tmp):
     for n in range(3):
         run(other, "post", "-b", "team", f"filler {n}")
     for n in range(8):
-        run(other, "order", "add", f"Filler {n}", "--deliverable", "x")
+        run(other, "order", "add", f"Finish the Filler {n}", "--deliverable", "x")
     sent = run(env, "export").stdout
     run(other, "import", stdin=sent)
     db = sqlite3.connect(other["BOARD_DB"])
     there = dict(db.execute("SELECT title, id FROM orders").fetchall())
-    waits_there = db.execute("SELECT after_ids FROM orders WHERE title = 'Sixth'").fetchone()[0]
-    held_there = db.execute("SELECT after_ids, status FROM orders WHERE title = 'Held for Ben'").fetchone()
+    waits_there = db.execute("SELECT after_ids FROM orders WHERE title = 'Finish sixth'").fetchone()[0]
+    held_there = db.execute("SELECT after_ids, status FROM orders WHERE title = 'Wait for Ben'").fetchone()
     ask_there = db.execute("SELECT id FROM posts WHERE body LIKE '%May it start%'").fetchone()[0]
     db.close()
-    check("a wait copied to another computer names the same order there", waits_there == str(there["Fourth"]) and there["Fourth"] != d, f"{waits_there} {there}")
+    check("a wait copied to another computer names the same order there", waits_there == str(there["Finish fourth"]) and there["Finish fourth"] != d, f"{waits_there} {there}")
     check("a wait for Ben names the same question on another computer", held_there == (f"ben:{ask_there}", "waiting") and ask_there != ask, f"{held_there} {ask_there} {ask}")
     # A computer updated after the waits were set: its new column is empty, under the same times as here.
     db = sqlite3.connect(other["BOARD_DB"])
@@ -13856,17 +13856,17 @@ def test_order_waits_427(tmp):
     run(env, "import", stdin=run(other, "export").stdout)
     check("a computer that was just updated does not wipe the waits here", (order(e)["after_ids"], order(held)["after_ids"]) == (str(d), ben_ask), f"{order(e)} {order(held)}")
     run(other, "import", stdin=run(env, "export").stdout)
-    check("and it learns them at the next sync", db.execute("SELECT after_ids FROM orders WHERE title = 'Sixth'").fetchone()[0] == str(there["Fourth"]))
+    check("and it learns them at the next sync", db.execute("SELECT after_ids FROM orders WHERE title = 'Finish sixth'").fetchone()[0] == str(there["Finish fourth"]))
     db.close()
     run(env, "order", "wait", str(held), "--after", "none")
     check("Ben's yes, --after none, opens the order", (order(held)["status"], order(held)["after_ids"]) == ("open", "") and held in startable())
     time.sleep(1.1)
-    run(other, "order", "done", str(there["Fourth"]))
+    run(other, "order", "done", str(there["Finish fourth"]))
     run(env, "import", stdin=run(other, "export").stdout)
     check("a delivery on the other computer opens the order here", (order(e)["status"], order(e)["after_ids"]) == ("open", ""), repr(order(e)))
 
     # A live worker of its own is woken instead.
-    f, g = add("Seventh"), add("Eighth")
+    f, g = add("Finish seventh"), add("Finish eighth")
     conn.execute("UPDATE orders SET status = 'running', worker = 'w-own' WHERE id = ?", (g,))
     conn.commit()
     run(env, "order", "wait", str(g), "--after", str(f))
@@ -13959,7 +13959,7 @@ def test_delivery_post_of_its_own_429(tmp):
     env = board_env(tmp)
     post = lambda *a: int(re.search(r"#(\d+)", run(env, *a).stdout).group(1))
     source = post("post", "-b", "team", "--from", "ann", "--no-reply", "two defects")
-    for what in ("the first", "the second"):
+    for what in ("Fix the first", "Fix the second"):
         run(env, "order", "add", what, "--deliverable", what, "--from-post", str(source))
     conn = sqlite3.connect(env["BOARD_DB"])
     first, second = (r[0] for r in conn.execute("SELECT id FROM orders ORDER BY id"))
@@ -14892,20 +14892,49 @@ def test_one_result_per_task(tmp: str):
         "Tourn\u00e9e: move Settings to top right, add Today at bottom left, and badge Todo with the count",
     )
     one = (
-        "CI page looks designed, on phone and desktop (#9184)",
+        "Make the CI page look designed, on phone and desktop (#9184)",
         "Find and fix the click at 0:42",
-        "Builds and installs on homebase take their cores through the job queue, so no compile runs outside the limits",
-        "Mary Lemmer and Karen McCarthy episode shows both people, from the raw Riverside tracks",
-        "Agents' posts to Ben say what they changed and how, in their own words",
+        "Show both people in the Mary Lemmer and Karen McCarthy episode, from the raw Riverside tracks",
         "Swipe sideways to move between @, #, Jobs and CI on the board",
         "Keep listening tests & Mix CI sentinels out of continuo.fm user shares",
-        "Carnitas: how to keep them warm at a party and how to reheat them",
     )
     res = {t: run(env, "order", "add", t, "--deliverable", "x", expect_ok=False) for t in two + one}
     check("a title that joins two results is refused with a line saying to split it",
           all(res[t].returncode != 0 and "Split it" in res[t].stderr for t in two), json.dumps({t: res[t].stderr for t in two}))
     check("a title that names one result passes, whatever lists it holds",
           all(res[t].returncode == 0 for t in one), json.dumps({t: res[t].stderr for t in one}))
+
+
+def test_action_titles_576(tmp: str):
+    """Order #576: a title starts with the verb of what gets done; `order rename` gives an old one a better title."""
+    from order_title import GOOD_TITLE, not_an_action, title_error
+    states = (
+        "Every deploy's login to its server is accepted", "The job graphs no longer show a total",
+        "Podcast: host and guest sound at the same distance", "An agent that Ben is typing to is never ended",
+        "cno removes reverb better than RX 10", "Editing a crossfade leaves the rest of the song sample-identical",
+        "Mix CI red (Hugo stage a): verify_balance_miss", "Mix feedback starts its agent on any computer",
+        "Test runs are twice as fast", "Research: how to run a job queue", "Hourly sync of the board", "Close-up shots of Mary", "",
+    )
+    actions = (
+        GOOD_TITLE, "Stop showing a total in the job graphs", "Re-render the album", "Auto-close finished tabs",
+        "Never end an agent that Ben is typing to", "Don\u2019t count a parked worker", "Automatically close finished tabs",
+        "Ensure captions are timed to the words", "Test the app on a phone", "Record what each job costs",
+        "Mix the concert on the new cno", "Fix red Mix CI (Hugo stage a): verify_balance_miss",
+        "Apply the mix feedback on Hugo", "Host the board on its own server",
+        "Canonicalise the recordings", "Soak-test the recorder", "Add review links: one conversation for each person",
+    )
+    check("a title that names a thing or a state is refused", all(not_an_action(t) for t in states), [t for t in states if not not_an_action(t)])
+    check("a title that starts with its verb passes", not any(title_error(t) for t in actions), [title_error(t) for t in actions])
+    env = board_env(tmp)
+    bad = run(env, "order", "add", states[0], "--deliverable", "x", expect_ok=False)
+    check("the refusal shows the rule and a good title", bad.returncode != 0 and "start it with the verb" in bad.stderr and GOOD_TITLE in bad.stderr, bad.stderr)
+    made = json.loads(run(env, "order", "add", "Fix the login", "--deliverable", "x", "--note", "n", "--json").stdout)
+    refused = run(env, "order", "rename", str(made["id"]), states[0], expect_ok=False)
+    now = json.loads(run(env, "order", "rename", f"#{made['id']}", GOOD_TITLE, "--json").stdout)
+    check("order rename changes the title alone, and takes only an action",
+          refused.returncode != 0 and now["title"] == GOOD_TITLE and now["updated_at"] > made["updated_at"]
+          and {k: v for k, v in now.items() if k not in ("title", "updated_at")} == {k: v for k, v in made.items() if k not in ("title", "updated_at")},
+          json.dumps([made, now]))
 
 
 CLAUDE_COMMAND_PROMPT = """\
@@ -15175,7 +15204,7 @@ def test_order_number_is_not_a_post(tmp: str):
     words = {1: "60/40 is way better, try 55/45 now", 2: "the strings are far too bright here", 3: "make the piano a little warmer please"}
     for text in words.values():
         run(env, "post", "-b", "continuo", "--from", "ben", text)
-    for title in ("The hourly check raises no false alarms", "Nessie copy keeps its place"):
+    for title in ("Stop the false alarms of the hourly check", "Keep the place of the Nessie copy"):
         run(env, "order", "add", title, "--deliverable", "x")
 
     def context(sid: str, body: str) -> str:
@@ -15302,14 +15331,14 @@ def test_order_priority_dnd_361(tmp: str):
     from datetime import datetime, timezone
     env = board_env(tmp)
     # 1. Auto-enqueue ordering: urgent > multiplier (--priority multiplier / --improves-others / --enabler) > normal > low
-    n1 = json.loads(run(env, "order", "add", "Individual track mix", "--deliverable", "Track 1", "--json").stdout)
-    l1 = json.loads(run(env, "order", "add", "Low cleanup", "--deliverable", "Cleanup", "--priority", "low", "--json").stdout)
+    n1 = json.loads(run(env, "order", "add", "Finish the Individual track mix", "--deliverable", "Track 1", "--json").stdout)
+    l1 = json.loads(run(env, "order", "add", "Finish the Low cleanup", "--deliverable", "Cleanup", "--priority", "low", "--json").stdout)
     urgent_post = ben_ranks_urgent(env)
-    u1 = json.loads(run(env, "order", "add", "Urgent client delivery", "--deliverable", "Client WAV", *urgent_post, "--json").stdout)
-    m1 = json.loads(run(env, "order", "add", "Upstream automixer DSP fix", "--deliverable", "DSP", "--priority", "multiplier", "--json").stdout)
-    m2 = json.loads(run(env, "order", "add", "CI speedup phase", "--deliverable", "Fast CI", "--improves-others", "--json").stdout)
-    m3 = json.loads(run(env, "order", "add", "Scheduler enabler", "--deliverable", "Sched", "--enabler", "--json").stdout)
-    n2 = json.loads(run(env, "order", "add", "Second normal track", "--deliverable", "Track 2", "--json").stdout)
+    u1 = json.loads(run(env, "order", "add", "Finish the Urgent client delivery", "--deliverable", "Client WAV", *urgent_post, "--json").stdout)
+    m1 = json.loads(run(env, "order", "add", "Finish the Upstream automixer DSP fix", "--deliverable", "DSP", "--priority", "multiplier", "--json").stdout)
+    m2 = json.loads(run(env, "order", "add", "Finish the CI speedup phase", "--deliverable", "Fast CI", "--improves-others", "--json").stdout)
+    m3 = json.loads(run(env, "order", "add", "Finish the Scheduler enabler", "--deliverable", "Sched", "--enabler", "--json").stdout)
+    n2 = json.loads(run(env, "order", "add", "Finish the Second normal track", "--deliverable", "Track 2", "--json").stdout)
 
     listed = json.loads(run(env, "order", "ls", "--json").stdout)
     listed_ids = [o["id"] for o in listed]
@@ -15328,8 +15357,8 @@ def test_order_priority_dnd_361(tmp: str):
           ls_txt)
 
     # Validation: invalid priority & conflicting --improves-others + --priority low fail cleanly
-    bad_p = run(env, "order", "add", "Bad", "--priority", "bogus", expect_ok=False)
-    bad_c = run(env, "order", "add", "Conflict", "--priority", "low", "--improves-others", expect_ok=False)
+    bad_p = run(env, "order", "add", "Finish the Bad", "--priority", "bogus", expect_ok=False)
+    bad_c = run(env, "order", "add", "Finish the Conflict", "--priority", "low", "--improves-others", expect_ok=False)
     check("board order add rejects invalid priority and conflicting --improves-others + --priority low",
           bad_p.returncode != 0 and bad_c.returncode != 0)
 
@@ -15362,10 +15391,10 @@ def test_order_priority_dnd_361(tmp: str):
     run(peer_env, "import", stdin=exported)
     peer_orders = {o["title"]: o for o in json.loads(run(peer_env, "order", "ls", "--json").stdout)}
     check("JSONL export/import preserves order priority across hosts",
-          peer_orders["Urgent client delivery"]["priority"] == "urgent"
-          and peer_orders["CI speedup phase"]["priority"] == "multiplier"
-          and peer_orders["Second normal track"]["priority"] == "multiplier"
-          and peer_orders["Upstream automixer DSP fix"]["priority"] == "low",
+          peer_orders["Finish the Urgent client delivery"]["priority"] == "urgent"
+          and peer_orders["Finish the CI speedup phase"]["priority"] == "multiplier"
+          and peer_orders["Finish the Second normal track"]["priority"] == "multiplier"
+          and peer_orders["Finish the Upstream automixer DSP fix"]["priority"] == "low",
           json.dumps({k: v.get("priority") for k, v in peer_orders.items()}))
 
     # 5. Watchdog analyze_orders surfaces open_unassigned_ready in queue priority order with priority field
@@ -15720,12 +15749,12 @@ def test_ui_worker_expand_367(tmp):
                            "--deliverable", "Long internal engineering spec that should not clutter the expanded row when ben_words exists",
                            "--room", "agent-ops", "--from-post", str(pid), "--words", "Make it apple barren clean simple.", "--eta", "+25m", "--json").stdout)
     run(env, "order", "assign", str(o_run["id"]), "w-demo-expand")
-    o_blk = json.loads(run(env, "order", "add", "Blocked task waiting on approval",
+    o_blk = json.loads(run(env, "order", "add", "Finish the Blocked task waiting on approval",
                            "--deliverable", "Ship after thumbs up",
                            "--room", "agent-ops", "--json").stdout)
     run(env, "order", "priority", str(o_blk["id"]), "urgent", *ben_ranks_urgent(env)[:4])
     run(env, "order", "block", str(o_blk["id"]), "Awaiting Ben's approval before shipping")
-    run(env, "order", "add", "Second queued task for reorderable grip alignment",
+    run(env, "order", "add", "Finish the Second queued task for reorderable grip alignment",
         "--deliverable", "Second queued deliverable", "--room", "agent-ops")
 
     # Seed a live synced worker on peer host with tail output so clicking w-demo-expand opens #worker-view cleanly
@@ -16194,7 +16223,7 @@ def test_answer_carried_535(tmp):
         return int(row["id"])
 
     def held(question, worker):
-        oid = json.loads(run(env, "order", "add", f"Held {question}", "--deliverable", "x", "--json").stdout)["id"]
+        oid = json.loads(run(env, "order", "add", f"Finish the Held {question}", "--deliverable", "x", "--json").stdout)["id"]
         with conn:
             conn.execute("UPDATE orders SET status = 'waiting', worker = ?, worker_session_id = ?, after_ids = ? WHERE id = ?", (worker, f"sid-{worker}", f"ben:{question}", oid))
         return oid
@@ -16545,7 +16574,7 @@ def test_questions_close_517(tmp):
         return int(row["id"])
 
     def order(worker="", after="", status="waiting", sid=""):
-        oid = json.loads(run(env, "order", "add", f"Made for {after or worker}", "--deliverable", "x", "--json").stdout)["id"]
+        oid = json.loads(run(env, "order", "add", f"Finish the Made for {after or worker}", "--deliverable", "x", "--json").stdout)["id"]
         with conn:
             conn.execute("UPDATE orders SET status = ?, worker = ?, worker_session_id = ?, after_ids = ?, started_at = created_at WHERE id = ?", (status, worker, sid, after, oid))
         return oid
@@ -16809,6 +16838,7 @@ GROUPS = {
     "order_priority_dnd_361": test_order_priority_dnd_361,
     "urgent_needs_ben": test_urgent_needs_ben,
     "one_result_per_task": test_one_result_per_task,
+    "action_titles_576": test_action_titles_576,
     "session_held": test_session_held,
     "agent_prompt_not_ben": test_agent_prompt_not_ben,
     "order_number_is_not_a_post": test_order_number_is_not_a_post,

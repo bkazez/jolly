@@ -370,7 +370,7 @@ class BoardWorkerRunIntegrationTests(unittest.TestCase):
                         # 1. Dry-run when not running: reports spawn, mutates ZERO orders/tmux.
                         dry = bmod.run_worker(
                             conn, name="tournee-morning", directory=str(workdir),
-                            room="tournee", order_title="Morning 1", prompt="FRESH", reuse_prompt="WARM",
+                            room="tournee", order_title="Finish the Morning 1", prompt="FRESH", reuse_prompt="WARM",
                             dry_run=True, inspected_state={"running": False},
                         )
                         self.assertTrue(dry["dry_run"])
@@ -381,7 +381,7 @@ class BoardWorkerRunIntegrationTests(unittest.TestCase):
                         # 2. Live spawn: creates order #1 and spawns with fresh prompt.
                         sp = bmod.run_worker(
                             conn, name="tournee-morning", directory=str(workdir),
-                            room="tournee", order_title="Morning 1", deliverable="One next action",
+                            room="tournee", order_title="Finish the Morning 1", deliverable="One next action",
                             prompt="FRESH PROMPT", reuse_prompt="WARM PROMPT",
                             inspected_state={"running": False},
                         )
@@ -393,7 +393,7 @@ class BoardWorkerRunIntegrationTests(unittest.TestCase):
                         # 3. Warm reuse (small ctx, 5m idle): sends WARM PROMPT and keeps order #1 (no duplicate!).
                         re_res = bmod.run_worker(
                             conn, name="tournee-morning", directory=str(workdir),
-                            room="tournee", order_title="Morning 1",
+                            room="tournee", order_title="Finish the Morning 1",
                             prompt="FRESH PROMPT", reuse_prompt="WARM PROMPT",
                             inspected_state={
                                 "running": True, "exited": False, "busy": False,
@@ -410,7 +410,7 @@ class BoardWorkerRunIntegrationTests(unittest.TestCase):
                         # 4. Rollover (stale 18h idle): cancels order #1, kills old worker, spawns fresh with order #2!
                         ro = bmod.run_worker(
                             conn, name="tournee-morning", directory=str(workdir),
-                            room="tournee", order_title="Morning 2",
+                            room="tournee", order_title="Finish the Morning 2",
                             prompt="FRESH DAY 2", reuse_prompt="WARM DAY 2",
                             inspected_state={
                                 "running": True, "exited": False, "busy": False,
@@ -449,7 +449,7 @@ class BoardWorkerRunIntegrationTests(unittest.TestCase):
                     "worker", "run", "tournee-morning",
                     "--dir", str(workdir),
                     "--room", "tournee",
-                    "--order-title", "Morning check",
+                    "--order-title", "Run the morning check",
                     "--prompt", "Hello",
                     "--dry-run", "--json",
                 ],

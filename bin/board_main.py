@@ -127,7 +127,7 @@ worker_launch = _lazy("worker_launch")
 _build_worker_run_line = lambda *a, **k: worker_launch.build_command(*a, **k)
 _combine_prompt = lambda *a, **k: worker_launch.combine_prompt(*a, **k)
 validate_tool = lambda *a, **k: worker_launch.validate_tool(*a, **k)
-from order_title import joins_two_results
+from order_title import title_error
 import process_group
 publish = _lazy('publish')
 from rsync_bin import rsync_bin
@@ -2418,7 +2418,7 @@ def route_mix_feedback(
     nm = str(proj["name"] or slug)
     created = _ci_create_order(
         conn,
-        title=f"Mix feedback ({nm})",
+        title=f"Apply the mix feedback on {nm}",
         deliverable=f"Apply {NAME}'s mix feedback (post #{pid}) to {nm} ({slug}), resuming the prior mix session, and verify with `board ci run --project {slug} --json`. {mix_ci.MIX_PREFERENCE_RULE}",
         verify_cmd=f"board ci run --project {slug} --json",
         room="continuo-mix",
@@ -6345,7 +6345,7 @@ _CI_ORDER_DUP_RE = re.compile(
     r"|\bpromote\b[^.\n]{0,40}\bstage\s+[bc]\b"
     r"|\brun\b[^.\n]{0,40}\bthrough\s+mix\s+ci\b"
     r"|\bfull[- ]?(?:album|concert|recital|record)\b[^.\n]{0,60}\b(?:mix|deliver(?:y|ed)?|stage\s+c|continuo\.fm)\b"
-    r"|\b(?:mix|re-?mix)\s+(?:the\s+)?(?:whole|full|rest\s+of(?:\s+the)?)\s+(?:album|concert|recital|cd|program|record)\b"
+    r"|\b(?:mix|re-?mix|deliver)\s+(?:the\s+)?(?:whole|full|rest\s+of(?:\s+the)?)\s+(?:[^.\n]{1,60}?\s)?(?:album|concert|recital|cd|program|record)\b"
     r"|\b(?:deliver(?:y|ed|ing)?|upload(?:ed|ing)?)\b[^.\n]{0,60}\bcontinuo\.fm\b"
     r")",
     re.I,
@@ -6460,9 +6460,8 @@ def cmd_order(args) -> int:
     conn = connect()
     try:
         if action == "add":
-            if joint := joins_two_results(args.title):
-                sys.exit(f"board order add: this title joins two results at \"{joint}\". Split it: one `board order add` for each result, "
-                         "both with the same --from-post. If it is one result, name only that result")
+            if problem := title_error(args.title):
+                sys.exit(f"board order add: {problem}")
             ben_words = post_text = ""
             requested_room = norm_board(args.room) if args.room else ""
             post_channel = ""
@@ -6691,6 +6690,19 @@ def cmd_order(args) -> int:
             refresh_html_snapshot(conn)
             trigger_bg_sync()
             print(json.dumps(row_to_dict(updated)) if args.json else (f"order #{oid} -> words: {text}" if text else f"order #{oid} -> words cleared"))
+            return 0
+
+        if action == "rename":
+            title = args.title.strip()
+            if problem := title_error(title):
+                sys.exit(f"board order rename: {problem}")
+            ts = _next_order_updated_at(str(row["updated_at"] or ""), now_utc())
+            with conn:
+                conn.execute("UPDATE orders SET title = ?, updated_at = ? WHERE id = ?", (title, ts, oid))
+            updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> {title}")
             return 0
 
         if action == "note":
@@ -11332,6 +11344,8 @@ def run_worker(
     """Deliver work to `w-<name>`, reusing a warm cache-optimal session or rolling over to a fresh one."""
     short = _worker_short_name(name)
     sess = f"w-{short}"
+    if order_id is None and order_title.strip() and (problem := title_error(order_title)):
+        raise ValueError(f"--order-title: {problem}")
     if order_id is not None or order_title.strip():
         refuse_overlord_task(sess, order_id)
         order_waits.refuse_start(conn, order_id)
@@ -12470,7 +12484,7 @@ def create_mix_ci_feedback_post(
             else:
                 created_order = _ci_create_order(
                     conn,
-                    title=f"Mix CI feedback ({title_label})",
+                    title=f"Apply the Mix CI feedback on {title_label}",
                     ben_words=body_clean,
                     deliverable=(
                         f"Address {NAME}'s Mix CI listening feedback on {title_label} ({project_slug}), "
@@ -17994,10 +18008,10 @@ def build_parser() -> argparse.ArgumentParser:
         p_st.add_argument("id", type=int)
         p_st.add_argument("--json", action="store_true")
 
-    p_ord = sub.add_parser("order", aliases=["orders"], help="deliverable ledger (add|ls|assign|wait|block|note|words|done|cancel|migrate|priority|eta|reorder)")
+    p_ord = sub.add_parser("order", aliases=["orders"], help="deliverable ledger (add|ls|rename|assign|wait|block|note|words|done|cancel|migrate|priority|eta|reorder)")
     osub = p_ord.add_subparsers(dest="order_action", required=True)
     o_add = osub.add_parser("add", help=f"record an order for {NAME}")
-    o_add.add_argument("title")
+    o_add.add_argument("title", help="what gets done, starting with its verb: \"Ensure every deploy can log into its server\"")
     o_add.add_argument("--deliverable", default="", help=f"what {NAME} gets when delivered")
     o_add.add_argument("--from-post", type=lambda x: int(str(x).lstrip("#")), default=None, help="the post this order comes from (keeps the link to its thread)")
     o_add.add_argument("--words", default="", help=f"the exact part of that post in which {NAME} asks for this result; leave out when the post asks for something else")
@@ -18034,6 +18048,10 @@ def build_parser() -> argparse.ArgumentParser:
     o_words.add_argument("--from-post", type=lambda x: int(str(x).lstrip("#")), default=None, help="the post they are in, when it is not the order's own")
     o_words.add_argument("--clear", action="store_true")
     o_words.add_argument("--json", action="store_true")
+    o_ren = osub.add_parser("rename", help="give an order a better title; its number, links and words stay")
+    o_ren.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
+    o_ren.add_argument("title")
+    o_ren.add_argument("--json", action="store_true")
     o_note = osub.add_parser("note", help="set or clear an order's inline scheduling/waiting note")
     o_note.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
     o_note.add_argument("text", nargs="*")
