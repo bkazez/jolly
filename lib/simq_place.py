@@ -375,8 +375,9 @@ def room(status, job, taken=(0.0, 0.0)):
         return "on battery"
     if status.get("memory_pressure", 1) >= 3:
         return "out of memory"
-    if status.get("simq_waiting"):
-        return f"{status['simq_waiting']} jobs already wait there"
+    # A job that waits there for its own checkout would wait on an empty machine too.
+    if (line := status.get("simq_waiting_for_room", status.get("simq_waiting", 0))):
+        return f"{line} job{'s' * (line != 1)} already wait{'s' * (line == 1)} there for room"
     b = status.get("budget") or {}
     booked = b.get("cores_allocatable", status.get("cpus", 0)) - b.get("cores_used", 0) - taken[0]
     busy = status.get("cpu_busy_pct")

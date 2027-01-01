@@ -33,6 +33,7 @@ import simq_machine as machine
 import simq_place as place
 import simq_sched as sched
 import simq_sims as sims
+import simq_view
 
 HOUR = 3600.0
 AT_ONCE = 6
@@ -1249,7 +1250,15 @@ def case_choice(_):
     host, why = place.choose(job_, any_, hs, {"homebase": None, "ops": full, "ops-burst": None})
     check("nobody has room: it stays, and says what keeps each", host is None and "ops:" in why and "idle cores" in why, why)
     host, why = place.choose(job_, any_, hs, {"ops": status(waiting=3), "ops-burst": None, "homebase": None})
-    check("a computer with a line of its own is not taken", host is None and "already wait" in why, why)
+    check("a computer with a line of its own is not taken", host is None and "3 jobs already wait there for room" in why, why)
+    line = {"why": {"1": sched.SAME_CHECKOUT, "2": "cores 15 of 14"}, "machine": {"cpus": 16, "ram_gb": 64}, "cpu_busy_pct": 10.0, "mode": "full",
+            "reason": "", "stop": "", "budget": [14, 48]}
+    waits = [{"id": i, "enqueued": time.time()} for i in (1, 2)]
+    own, both = simq_view.as_json([], waits[:1], line), simq_view.as_json([], waits, line)
+    check("status tells a wait for room from a wait for the same checkout", (own["simq_waiting"], own["simq_waiting_for_room"]) == (1, 0)
+          and both["simq_waiting_for_room"] == 1, str((own, both)))
+    host, why = place.choose(job_, any_, hs, {"ops": {**status(), **own, "cpus": 16}, "ops-burst": None, "homebase": None})
+    check("a job that only waits for its own checkout there keeps nobody out", host and host["name"] == "ops", why)
     host, why = place.choose(job_, {"names": ["macos", "xcode"], "os": "macos", "why": "uses xcodebuild", "stay": ""}, hs, {"ops": status(), "ops-burst": status(), "homebase": None})
     check("a macOS job goes to no Linux computer, and says so", host is None and "needs macos, xcode (uses xcodebuild)" in why, why)
     host, why = place.choose({**job_, "req_cores": 4}, any_, hs, {"ops": status(busy=90.0), "ops-burst": None, "homebase": None})
