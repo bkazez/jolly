@@ -13266,6 +13266,15 @@ def test_order_waits_427(tmp):
     db.close()
     check("a wait copied to another computer names the same order there", waits_there == str(there["Fourth"]) and there["Fourth"] != d, f"{waits_there} {there}")
     check("a wait for Ben is the same on another computer", held_there == ("ben", "waiting"), repr(held_there))
+    # A computer updated after the waits were set: its new column is empty, under the same times as here.
+    db = sqlite3.connect(other["BOARD_DB"])
+    with db:
+        db.execute("UPDATE orders SET after_ids = ''")
+    run(env, "import", stdin=run(other, "export").stdout)
+    check("a computer that was just updated does not wipe the waits here", (order(e)["after_ids"], order(held)["after_ids"]) == (str(d), "ben"), f"{order(e)} {order(held)}")
+    run(other, "import", stdin=run(env, "export").stdout)
+    check("and it learns them at the next sync", db.execute("SELECT after_ids FROM orders WHERE title = 'Sixth'").fetchone()[0] == str(there["Fourth"]))
+    db.close()
     run(env, "order", "wait", str(held), "--after", "none")
     check("Ben's yes, --after none, opens the order", (order(held)["status"], order(held)["after_ids"]) == ("open", "") and held in startable())
     time.sleep(1.1)

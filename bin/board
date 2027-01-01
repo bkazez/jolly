@@ -14242,9 +14242,12 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                     o_started = str(o.get("started_at") or "").strip()
                     o_wtool = str(o.get("worker_tool") or "").strip().lower()
                     o_wsid = str(o.get("worker_session_id") or "").strip()
-                    if "after_ids" in o:  # a board of before 2027 does not send it: keep ours
-                        incoming_waits[o_uid] = (inc_upd, order_waits.ids_of(o), o.get("after_uids") or {})
                     existing_o = conn.execute("SELECT id, updated_at, started_at, delivery_post_id, worker_tool, worker_session_id FROM orders WHERE uid = ?", (o_uid,)).fetchone()
+                    ours = str(existing_o["updated_at"] or "") if existing_o else ""
+                    # A board of before 2027 does not send the list: keep ours. One that was just updated sends every
+                    # list empty, under the time of our own row: between equal times only a list that names something counts.
+                    if "after_ids" in o and (inc_upd > ours or (inc_upd == ours and o["after_ids"])):
+                        incoming_waits[o_uid] = (inc_upd, order_waits.ids_of(o), o.get("after_uids") or {})
                     if existing_o:
                         if inc_upd > (existing_o["updated_at"] or ""):
                             eff_started = o_started or str(existing_o["started_at"] or "") or (inc_upd if str(o.get("status") or "").lower() == "running" else "")
