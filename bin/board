@@ -15938,7 +15938,8 @@ def cmd_serve(args) -> int:
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *a):
-            pass
+            if getattr(args, "log", False):
+                super().log_message(fmt, *a)
 
         def send_bytes(self, code: int, ctype: str, data: bytes, headers: dict | None = None):
             send_bytes(self, code, ctype, data, headers)
@@ -16074,7 +16075,10 @@ def cmd_serve(args) -> int:
 
         def known_name(self) -> bool:
             name = (self.headers.get("Host") or "").rsplit(":", 1)[0].lower()
-            return name in ("", "localhost", "127.0.0.1", socket.gethostname().lower(), local_host().lower()) or name.endswith((".ts.net", ".local"))
+            # A page of somebody else's can point its own name at this server, never a bare address.
+            if re.fullmatch(r"\d+(\.\d+){3}", name):
+                return True
+            return name in ("", "localhost", socket.gethostname().lower(), local_host().lower()) or name.endswith((".ts.net", ".local"))
 
         def client_ip(self) -> str:
             for hdr in ("CF-Connecting-IP", "X-Real-IP"):
@@ -17654,6 +17658,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=7780)
     p_serve.add_argument("--no-open", action="store_true")
+    p_serve.add_argument("--log", action="store_true", help="print every request to stderr")
     p_serve.add_argument("--browser", default="Firefox")
 
     p_scripts = sub.add_parser("scripts", help="discover and run optional local user scripts (~/.config/agent-ops/scripts/)")

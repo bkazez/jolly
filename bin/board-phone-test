@@ -19,13 +19,17 @@ export BOARD_DB="$work/board.db" BOARD_WAKE=off BOARD_NO_OS_SCAN=1
 for i in $(seq 1 30); do "$root/bin/board" post -b team --from ann "Message $i, long enough to give the chat something to scroll." >/dev/null; done
 # Posted last, so it is the room beside @ben.
 "$root/bin/board" post -b beside --from ann --no-reply "@ben the other room" >/dev/null
+# The Mac's address on the cable, never its .local name: Safari tries HTTPS for a name, and after a restart of Safari
+# it loaded the page over HTTP but sent the page's own requests over HTTPS, so Send failed and the text came back.
+address="$(ifconfig | awk '$1 == "inet" && $2 ~ /^169\.254\./ {print $2; exit}')"
+[ -n "$address" ] || { echo "FAIL this Mac has no address on the iPhone's cable: unplug the phone and plug it in again"; exit 1; }
 port="$(python3 -c 'import socket; s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-"$root/bin/board" serve --host 0.0.0.0 --port "$port" --no-open >"$work/server.log" 2>&1 & server=$!
+"$root/bin/board" serve --host 0.0.0.0 --port "$port" --no-open --log >"$work/server.log" 2>&1 & server=$!
 
 cp -R "$root/test/phone" "$work/phone"; cd "$work/phone"; xcodegen -q
 echo "$(date +%T) build it and run it on the phone"
 # Unbuffered, so a run that hangs still shows how far it got.
-NSUnbufferedIO=YES TEST_RUNNER_BOARD_URL="http://$(scutil --get LocalHostName).local:$port/" timeout 420 \
+NSUnbufferedIO=YES TEST_RUNNER_BOARD_URL="http://$address:$port/" timeout 420 \
   iphone xcodebuild test -project Phone.xcodeproj -scheme Phone -derivedDataPath "$work/dd" -destination "id=$DEVICE" ${1:+-only-testing:PhoneTests/KeyboardTests/$1} 2>&1 \
   | tee "$work/test.log" | grep --line-buffered -E "PHONE|error:|Test Case" && passed=1 || passed=0
-[ "$passed" = 1 ] && echo "ok   the board works with the iPhone keyboard" || { tail -25 "$work/test.log"; echo "FAIL"; exit 1; }
+[ "$passed" = 1 ] && echo "ok   the board works with the iPhone keyboard" || { tail -25 "$work/test.log"; echo "the last requests the board got:"; tail -25 "$work/server.log" | cut -c1-160; echo "FAIL"; exit 1; }

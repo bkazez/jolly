@@ -13371,6 +13371,42 @@ def test_false_alarm_names_429(tmp):
     conn.close()
 
 
+def test_serve_by_address_443(tmp):
+    """Order #443: a page opened by the computer's bare address can send; a stranger's name still cannot."""
+    import http.client
+    import socket as _sock
+
+    env = board_env(tmp)
+    run(env, "post", "-b", "team", "--from", "ann", "the board exists")
+    with _sock.create_server(("127.0.0.1", 0)) as s:
+        port = s.getsockname()[1]
+    server = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open", "--log"], env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    def send(host, origin):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        conn.request("POST", "/api/posts", json.dumps({"board": "team", "body": f"from {host}", "author": "ben"}),
+                     {"Host": f"{host}:{port}", "Origin": origin, "Content-Type": "application/json"})
+        return conn.getresponse().status
+
+    try:
+        for _ in range(100):
+            try:
+                _sock.create_connection(("127.0.0.1", port), 1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        got = {"address": send("169.254.1.2", f"http://169.254.1.2:{port}"),
+               "stranger's name": send("evil.example", f"http://evil.example:{port}"),
+               "name that starts as an address": send("1.2.3.4.evil.example", f"http://1.2.3.4.evil.example:{port}"),
+               "stranger's page": send("169.254.1.2", "http://evil.example")}
+    finally:
+        server.terminate()
+        log = server.communicate(timeout=20)[1]
+    check("a page opened by bare address can send, a stranger's name or page cannot", list(got.values()) == [200, 403, 403, 403], str(got))
+    check("serve --log prints each request", log.count("POST /api/posts") == 4, log[-500:])
+
+
 def test_bare_cmd_output_362(tmp):
     """Order #362: tee bare simq command output to per-job logs, simq log CLI, /api/job-log (+ops), and live UI view."""
     import re
@@ -15495,6 +15531,7 @@ GROUPS = {
     "order_waits_427": test_order_waits_427,
     "false_alarm_undo_428": test_false_alarm_undo_428,
     "false_alarm_names_429": test_false_alarm_names_429,
+    "serve_by_address_443": test_serve_by_address_443,
     "bare_cmd_output_362": test_bare_cmd_output_362,
     "jobs_usage_364": test_jobs_usage_364,
     "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,
