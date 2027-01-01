@@ -845,6 +845,23 @@ def test_workers(tmp):
             run(codex_env, "worker", "kill", "cx", expect_ok=False)
             args_file.unlink(missing_ok=True)
 
+    asked, started = Path(tmp) / "keychain.asked", Path(tmp) / "agent.started"
+    fake_security = fake_bin / "security"
+    fake_security.write_text(f"#!/bin/sh\necho x >> '{asked}'\n"
+                             f"[ $(wc -l < '{asked}') -gt 1 ] && echo '\"/x/login.keychain-db\"' || echo '\"/x/signing.keychain-db\"'\n")
+    fake_security.chmod(0o755)
+    fake_codex.write_text(f"#!/bin/sh\ncat '{asked}' > '{started}'; echo up >> '{started}'\nsleep 30\n")
+    try:
+        run({**codex_env, "JOLLY_SECURITY": str(fake_security)}, "worker", "spawn", "kc", "--dir", str(git_repo), "--tool", "codex", "--json")
+        for _ in range(150):
+            if started.exists() and "up" in started.read_text():
+                break
+            time.sleep(0.1)
+        check("a worker's agent starts only once the login keychain is back (#410)",
+              started.exists() and started.read_text() == "x\nx\nup\n", started.exists() and started.read_text())
+    finally:
+        run(codex_env, "worker", "kill", "kc", expect_ok=False)
+
     # #343: deterministic homebase cap on concurrent workers per heavy C++ repo (sibling worktrees share one key)
     cpp_repo = Path(tmp) / "cpp-repo"
     cpp_repo.mkdir()
@@ -8596,6 +8613,43 @@ def test_queue(qtmp):
           and len(sw_after_reset["resumed"]) == 1 and sw_after_reset["resumed"][0]["attempt"] == 1
           and ben_spam_cnt == 0,
           {"cd": sw_cd["skipped"], "att2": sw_att2["resumed"], "cap1": sw_cap1["skipped"], "cap_ev": cap_ev_cnt, "reset": sw_active["reset"], "after": sw_after_reset["resumed"]})
+
+    # A claude that started while a signed iPhone build had the login keychain away (#410)
+    no_login_pane = [
+        "❯ carry on with the order",
+        "  ⎿  Not logged in · Please run /login",
+        "────────────────────────────────────────────────────",
+        "❯ Once fixed, send a message",
+        "────────────────────────────────────────────────────",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)",
+        "                                   Not logged in · run /login",
+    ]
+    went_on = no_login_pane[:2] + ["❯ go on", "⏺ The tests pass."] + no_login_pane[2:3] + ["❯"] + no_login_pane[4:6]
+    lg_sent: list[tuple[str, str]] = []
+    lg_base = {"host": "homebase", "is_local": True, "state": "parked", "tail": "\n".join(no_login_pane)}
+    lg_cands = [
+        {**lg_base, "name": "lg-run", "session": "w-lg-run", "order": {"id": o_run_hb, "status": "running"}},
+        {**lg_base, "name": "overlord", "session": "w-overlord", "order": None},
+        {**lg_base, "name": "lg-done", "session": "w-lg-done", "order": {"id": o_done, "status": "delivered"}},
+        {**lg_base, "name": "lg-far", "session": "w-lg-far", "host": "ops", "is_local": False, "order": {"id": o_idle, "status": "running"}},
+        {**lg_base, "name": "lg-on", "session": "w-lg-on", "tail": "\n".join(went_on), "order": {"id": o_auth, "status": "running"}},
+    ]
+
+    def _lg_sweep(ready, at):
+        with contextlib.closing(sqlite3.connect(nr_db)) as c:
+            c.row_factory = sqlite3.Row
+            return _nr.sweep_network_resumes(
+                c, candidates=lg_cands, host_capacities={"homebase": cap_hb_ready},
+                send_local_fn=lambda n, t: lg_sent.append((n, t)) or n, enqueue_remote_fn=_fake_remote_enq,
+                login_ready_fn=lambda: ready, now=at)
+
+    lg_away = _lg_sweep(False, t0 + 2000.0)
+    lg_sent_away = list(lg_sent)
+    lg_back = _lg_sweep(True, t0 + 2030.0)
+    check("a worker stopped at 'Not logged in' is told to go on once the login keychain is back, and not before (#410)",
+          not lg_away["resumed"] and not lg_sent_away
+          and lg_sent == [("lg-run", _nr.LOGIN_RESUME_PROMPT), ("overlord", _nr.LOGIN_RESUME_PROMPT)],
+          {"away": lg_away["skipped"], "back": lg_back["skipped"], "sent": lg_sent})
 
     # End-to-end `_sync-exchange` reconnect auto-resume: peer sends fresh host_state with network-errored worker -> homebase immediately returns queued worker_send!
     sx_dir = Path(tmp) / "sx-net-resume"

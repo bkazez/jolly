@@ -5,6 +5,9 @@ Inspects live local and synced remote worker pane tails for transient network fa
 502/503/504 upstream errors) and safely resumes workers attached to active `running`
 orders when their host is online, eligible, and has active slot headroom.
 
+A worker that Claude stopped with "Not logged in" because the login keychain was away (a signed iPhone
+build takes it out of the search list) is told to go on once the keychain is back.
+
 Strict guardrails:
   - Never resumes workers at auth/login/trust prompts (`Select login method`, etc.).
   - Never resumes workers hit by quota/billing/401/403 hard stops.
@@ -24,6 +27,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import trust
+
 DEFAULT_COOLDOWN_SEC = 180.0
 DEFAULT_MAX_ATTEMPTS = 4
 DEFAULT_WINDOW_SEC = 3600.0
@@ -31,6 +36,9 @@ DEFAULT_MAX_WINDOW_ATTEMPTS = 6
 DEFAULT_SWEEP_INTERVAL_SEC = 30.0
 
 RESUME_PROMPT = "Network reconnected — please continue your order from where you left off."
+
+LOGIN_RESUME_PROMPT = "Your login is back — please continue from where you left off."
+LOGIN_AWAY = "login_away"
 
 NET_RESUME_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS worker_net_resumes (
@@ -180,6 +188,23 @@ def is_auth_prompt(pane: Sequence[str] | str | None) -> bool:
     return any(AUTH_PROMPT_RE.search(ln) for ln in recent)
 
 
+_LOGIN_AWAY_RE = re.compile(r"^(?:[⎿⏺●]\s*)?Not logged in · Please run /login$")
+_LOGIN_AWAY_INPUT_RE = re.compile(r"^[>❯›](?:\s*(?:Once fixed, send a message|Try\s+\".*\"))?$")
+
+
+def detect_login_away(pane: Sequence[str] | str | None) -> dict[str, Any] | None:
+    """Detect a Claude session whose last turn ended at once with "Not logged in", its input line still empty."""
+    content = [ln for ln in _to_lines(pane) if not _BOX_RULE_RE.fullmatch(ln)]
+    at = next((i for i in range(len(content) - 1, -1, -1) if _LOGIN_AWAY_RE.match(content[i])), None)
+    if at is None:
+        return None
+    after = content[at + 1:]
+    asked = [ln for ln in after if re.match(r"^(?:[●○⏺]\s+|[>❯›])", ln)]
+    if len(asked) != 1 or not _LOGIN_AWAY_INPUT_RE.match(asked[0]) or any(_ACTIVE_SIGNAL_RE.search(ln) for ln in after):
+        return None
+    return {"matched": True, "kind": LOGIN_AWAY, "error_id": "", "error_sig": LOGIN_AWAY, "excerpt": content[at]}
+
+
 def detect_network_disconnect(pane: Sequence[str] | str | None) -> dict[str, Any] | None:
     """Detect whether a pane is parked at an idle prompt immediately after a transient network error.
 
@@ -325,6 +350,7 @@ def sweep_network_resumes(
     enqueue_remote_fn: Callable[[sqlite3.Connection, str, str, str, dict[str, Any]], dict[str, Any]],
     pending_remote_sends: set[tuple[str, str]] | None = None,
     resume_prompt: str = RESUME_PROMPT,
+    login_ready_fn: Callable[[], bool] = trust.login_keychain_ready,
     cooldown_sec: float | None = None,
     max_attempts: int | None = None,
     window_sec: float | None = None,
@@ -395,7 +421,8 @@ def sweep_network_resumes(
         if w.get("exited") or w.get("killed") or w.get("handed_off") or state == "exited":
             continue
 
-        det = detect_network_disconnect(tail) if state != "active" else None
+        det = (detect_network_disconnect(tail) or detect_login_away(tail)) if state != "active" else None
+        login_away = det is not None and det["kind"] == LOGIN_AWAY
 
         existing = conn.execute(
             "SELECT * FROM worker_net_resumes WHERE worker_key = ?",
@@ -424,8 +451,17 @@ def sweep_network_resumes(
                         reset_workers.append(wkey)
             continue
 
-        # Worker IS parked with a transient network disconnect. Verify order is actively running.
-        if order is None or order_status != "running":
+        # Only this computer's keychain can be asked.
+        if login_away and not (is_local and login_ready_fn()):
+            skipped.append({
+                "host": host, "worker": sess, "order_id": order_id, "reason": LOGIN_AWAY,
+                "error_sig": det["error_sig"], "error_kind": det["kind"],
+            })
+            continue
+
+        # Worker IS parked with a transient disconnect. Verify order is actively running; the overlord, which has none,
+        # still goes on after a lost login.
+        if order_status != "running" and not (login_away and order is None):
             skipped.append({
                 "host": host, "worker": sess, "order_id": order_id,
                 "reason": "order_not_running" if order else "no_order",
@@ -543,13 +579,14 @@ def sweep_network_resumes(
             resumed.append(entry)
             continue
 
+        prompt = LOGIN_RESUME_PROMPT if login_away else resume_prompt
         try:
             if is_local:
-                send_local_fn(short, resume_prompt)
+                send_local_fn(short, prompt)
                 act_name = "resumed"
             else:
                 qres = enqueue_remote_fn(
-                    conn, host, short, resume_prompt,
+                    conn, host, short, prompt,
                     {"auto_resume": True, "error_sig": det["error_sig"], "error_kind": det["kind"], "order_id": order_id},
                 )
                 entry["action_uid"] = str((qres or {}).get("uid") or "")

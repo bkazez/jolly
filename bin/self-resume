@@ -1052,6 +1052,8 @@ def main(argv: list[str] | None = None) -> int:
     with contextlib.suppress(Exception):
         trust.trust_workspace(cwd, tool=tool)
 
+    trust.wait_for_login_keychain()
+
     fd, tmp_path = tempfile.mkstemp(prefix="self-resume-", suffix=".txt")
     try:
         os.fchmod(fd, 0o600)

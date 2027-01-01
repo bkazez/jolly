@@ -10209,10 +10209,12 @@ def spawn_tmux_worker(
         codex_bin=codex_bin,
     )
 
+    # In the worker's own window, so that whoever asked for it does not wait.
+    wait_login = f"{shlex.quote(sys.executable)} {shlex.quote(trust.__file__)} wait-login; "
     if pf_path:
-        shell_cmd = f'{scrub_sh}PF={shlex.quote(pf_path)}; export PROMPT="$(cat "$PF")"; rm -f "$PF"; {run_line}'
+        shell_cmd = f'{scrub_sh}PF={shlex.quote(pf_path)}; export PROMPT="$(cat "$PF")"; rm -f "$PF"; {wait_login}{run_line}'
     else:
-        shell_cmd = f'{scrub_sh}{run_line}'
+        shell_cmd = f'{scrub_sh}{wait_login}{run_line}'
 
     res = _tmux("new-session", "-d", "-s", sess, "-c", str(work_dir), "sh", "-lc", shell_cmd)
     if res.returncode != 0:

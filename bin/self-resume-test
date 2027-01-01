@@ -635,6 +635,17 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
           r_none.returncode != 0 and "was not closed" in r_none.stderr and "closing old" not in r_none.stdout,
           (r_none.returncode, r_none.stdout, r_none.stderr))
 
+    asked, opened = ep / "keychain.asked", ep / "tab.opened"
+    fake_security = fake_bin / "fake-security"
+    fake_security.write_text(f"#!/bin/sh\necho x >> {asked}\n[ $(wc -l < {asked}) -gt 1 ] && echo /x/login.keychain-db || echo /x/signing.keychain-db\n")
+    fake_security.chmod(0o755)
+    osa = fake_bin / "osascript"
+    osa.write_text(osa.read_text().replace("    print('NEW-TAB-888')", f"    open({str(opened)!r}, 'w').write(open({str(asked)!r}).read())\n    print('NEW-TAB-888')"))
+    subprocess.run([sys.executable, str(BIN), "--force", "--timeout", "2", "--tool", "agy", "Verify bidirectional handoff closes origin"],
+                   env={**base_e2e_env, "JOLLY_SECURITY": str(fake_security)}, capture_output=True, text=True)
+    check("self-resume opens the new tab only once the login keychain is back",
+          opened.is_file() and opened.read_text() == "x\nx\n", opened.is_file() and opened.read_text())
+
     # Negative direction (control): new tab never shows expected prompt -> exits non-zero, does NOT close origin tab or write marker
     close_log.unlink(missing_ok=True)
     (title_dir / "ORIG-TAB-777.close.json").unlink(missing_ok=True)

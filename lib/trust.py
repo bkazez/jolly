@@ -1,6 +1,6 @@
 """Ben's own repositories are trusted before an agent opens in one: nobody is at a tab opened for an agent to
 answer Claude's or Antigravity's "Trust this folder?", and it waits there for good. Anyone else's code still asks."""
-import json, os, re, subprocess, tempfile, time
+import json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 import jolly_config
 
@@ -37,14 +37,29 @@ def usable(config):
     return default if signed_in(default) == wanted else Path(config)
 
 
+def login_keychain_ready():
+    """False while the login keychain is out of the user's search list, as during a signed phone build: every login looks expired then."""
+    try:
+        listed = subprocess.run([os.environ.get("JOLLY_SECURITY", "security"), "list-keychains", "-d", "user"], capture_output=True, text=True).stdout
+    except OSError:  # no keychains on this system
+        return True
+    return "/login.keychain" in listed or not listed.strip()
+
+
+def wait_for_login_keychain(tries=60, every=5):
+    """Wait until an agent started now would find its login. False when the keychain never came back."""
+    for n in range(tries):
+        if login_keychain_ready():
+            return True
+        if n == 0:
+            print("Waiting for the login keychain: a signed iPhone build has it out of the search list.", file=sys.stderr, flush=True)
+        time.sleep(every)
+    return login_keychain_ready()
+
+
 def signed_in(config):
     """The account a config is signed in to, or None. Asked in tmux, where the sessions run and the keychain answers."""
-    # A phone build takes the login keychain out of the search list for some minutes; every login looks expired until it is back.
-    for _ in range(60):
-        listed = subprocess.run(["security", "list-keychains", "-d", "user"], capture_output=True, text=True).stdout
-        if "/login.keychain" in listed or not listed.strip():
-            break
-        time.sleep(5)
+    wait_for_login_keychain()
     out = tempfile.mktemp()
     # The default login's keychain entry is keyed on the variable being unset.
     account = "unset CLAUDE_CONFIG_DIR" if Path(config) == Path.home() / ".claude" else f"export CLAUDE_CONFIG_DIR={config}"
@@ -212,3 +227,7 @@ def trust_workspace(directory, tool="agy", config=None):
     else:
         targets = list(dict.fromkeys([resolved, abs_path]))
     return _trust_paths(targets, tool=tool, config=config, create=(tool == "agy"))
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["wait-login"]:
+    wait_for_login_keychain()

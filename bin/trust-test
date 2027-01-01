@@ -38,6 +38,16 @@ class Trust(unittest.TestCase):
     def trusted(self, path=None):
         return sorted(k for k, v in json.loads((path or self.file).read_text())["projects"].items() if v.get("hasTrustDialogAccepted"))
 
+    def test_waits_for_the_login_keychain(self):
+        lists = iter(['    "/tmp/iphone-signing/signing.keychain-db"\n'] * 2 + ['    "/Users/o/Library/Keychains/login.keychain-db"\n'])
+        slept = []
+        with mock.patch.object(trust.subprocess, "run", lambda *a, **k: mock.Mock(stdout=next(lists))), \
+             mock.patch.object(trust.time, "sleep", slept.append), mock.patch.object(trust.sys, "stderr"):
+            self.assertTrue(trust.wait_for_login_keychain())
+        self.assertEqual(len(slept), 2)
+        with mock.patch.object(trust.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertTrue(trust.login_keychain_ready())
+
     def test_owned_repo_is_trusted_from_a_folder_inside_it_and_the_rest_is_kept(self):
         d = self.repo("mine", "https://github.com/owner/mine.git"); (d / "sub").mkdir()
         self.assertTrue(trust.trust(d / "sub"))
