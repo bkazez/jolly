@@ -78,6 +78,13 @@ def check(label, ok, detail=""):
         failures.append(label)
 
 
+def waiting(sec=60.0):
+    """Turns of a loop that breaks once what it waits for is there. Counted in time, not turns: on a full machine a worker takes many seconds to start."""
+    end = time.time() + sec
+    while time.time() < end:
+        yield
+
+
 def run(env, *args, stdin=None, expect_ok=True):
     res = subprocess.run([str(BOARD), *args], env=env, input=stdin, capture_output=True, text=True)
     if expect_ok and res.returncode != 0:
@@ -845,7 +852,7 @@ def test_workers(tmp):
         try:
             info = json.loads(run(codex_env, "worker", "spawn", "cx", "--dir", str(git_repo),
                                   "--tool", "codex", f"--prompt={prompt}", "--json").stdout)
-            for _ in range(50):
+            for _ in waiting():
                 if args_file.exists() and args_file.stat().st_size:
                     break
                 time.sleep(0.1)
@@ -871,7 +878,7 @@ def test_workers(tmp):
     fake_codex.write_text(f"#!/bin/sh\ncat '{asked}' > '{started}'; echo up >> '{started}'\nsleep 30\n")
     try:
         run({**codex_env, "JOLLY_SECURITY": str(fake_security)}, "worker", "spawn", "kc", "--dir", str(git_repo), "--tool", "codex", "--json")
-        for _ in range(150):
+        for _ in waiting():
             if started.exists() and "up" in started.read_text():
                 break
             time.sleep(0.1)
@@ -947,7 +954,7 @@ def test_workers(tmp):
 
         # Wait briefly for worker shell to print READY
         tail_txt = ""
-        for _ in range(30):
+        for _ in waiting():
             tail_txt = run(ord_env, "worker", "tail", "ui-fix", "-n", "40").stdout
             if "READY" in tail_txt:
                 break
@@ -968,7 +975,7 @@ def test_workers(tmp):
 
         # worker send delivers literal message straight into tmux pane
         run(ord_env, "worker", "send", "ui-fix", "make the header 8px tighter")
-        for _ in range(25):
+        for _ in waiting():
             tail_txt = run(ord_env, "worker", "tail", "ui-fix", "-n", "40").stdout
             if "ECHO:make the header 8px tighter" in tail_txt:
                 break
@@ -1053,7 +1060,7 @@ def test_workers(tmp):
         srv_proc = subprocess.Popen([str(BOARD), "serve", "--port", str(port), "--no-open"], env=srv_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             st_live = {}
-            for _ in range(40):
+            for _ in waiting():
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=30) as resp:
                         st_live = json.loads(resp.read().decode())
@@ -1371,7 +1378,7 @@ def test_workers(tmp):
             with urllib.request.urlopen(ok_req, timeout=30) as r:
                 send_res = json.loads(r.read().decode())
             tail_api = ""
-            for _ in range(25):
+            for _ in waiting():
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/workers/ui-fix/tail", timeout=30) as r:
                     tail_api = json.loads(r.read().decode())["tail"]
                 if "ECHO:hello from web ui" in tail_api:
@@ -1580,7 +1587,7 @@ def test_simq(tmp):
 
         try:
             sq0 = {}
-            for _ in range(40):
+            for _ in waiting():
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{port2}/api/simq", timeout=15) as resp:
                         sq0 = json.loads(resp.read().decode())
@@ -1800,7 +1807,7 @@ def test_worker_pause_351(tmp):
     o = json.loads(run(ord_env, "order", "add", "Pausable", "--deliverable", "x", "--from-post", str(ben_req["id"]), "--json").stdout)
     try:
         run(w_env, "worker", "spawn", "pz", "--dir", str(git_repo), "--order", str(o["id"]), "--json")
-        for _ in range(40):
+        for _ in waiting():
             if "READY" in run(ord_env, "worker", "tail", "pz", "-n", "20").stdout:
                 break
             time.sleep(0.1)
@@ -1812,7 +1819,7 @@ def test_worker_pause_351(tmp):
         res = json.loads(run(ord_env, "worker", "pause", "pz", "waiting on Ben's ears", "--json").stdout)
         got = json.loads(run(ord_env, "order", "ls", "--json").stdout)[0]
         tail = ""
-        for _ in range(30):
+        for _ in waiting():
             tail = run(ord_env, "worker", "tail", "pz", "-n", "20").stdout
             if "PAUSE from the board" in tail:
                 break
@@ -1826,7 +1833,7 @@ def test_worker_pause_351(tmp):
         rs = json.loads(run(ord_env, "worker", "resume", "pz", "carry on", "--json").stdout)
         got2 = json.loads(run(ord_env, "order", "ls", "--json").stdout)[0]
         tail2 = ""
-        for _ in range(30):
+        for _ in waiting():
             tail2 = run(ord_env, "worker", "tail", "pz", "-n", "30").stdout
             if "RESUME from the board" in tail2:
                 break
@@ -1899,7 +1906,7 @@ def test_multihost(tmp):
             lap_o1 = json.loads(run(mh_lap_env, "order", "add", "Laptop Order One", "--deliverable", "Sync check", "--room", "agent-ops", "--json").stdout)
             lap_o2 = json.loads(run(mh_lap_env, "order", "add", "Laptop Running Order", "--deliverable", "Live worker task", "--room", "agent-ops", "--json").stdout)
             run({**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo LAPTOP_READY; while IFS= read -r line; do echo ECHO:$line; done'"}, "worker", "spawn", "lap-worker", "--dir", tmp, "--order", str(lap_o2["id"]))
-            for _ in range(30):
+            for _ in waiting():
                 if "LAPTOP_READY" in run(mh_lap_env, "worker", "tail", "lap-worker").stdout:
                     break
                 time.sleep(0.1)
@@ -1952,7 +1959,7 @@ def test_multihost(tmp):
 
             try:
                 w_mh = {}
-                for _ in range(40):
+                for _ in waiting():
                     try:
                         _, w_mh = mh_get("/api/workers")
                         break
@@ -1986,7 +1993,7 @@ def test_multihost(tmp):
                 # Laptop syncs with homebase -> executes queued remote_actions -> pushes updated host_state (now on battery!) back
                 ex1 = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_env, "export").stdout).stdout
                 imp_lap_exec = json.loads(run(mh_lap_env, "import", "--json", stdin=ex1).stdout)
-                for _ in range(25):
+                for _ in waiting():
                     if "ECHO:hello across hosts" in run(mh_lap_env, "worker", "tail", "lap-worker").stdout:
                         break
                     time.sleep(0.1)
@@ -2176,7 +2183,7 @@ def test_multihost(tmp):
                 ex_sp = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_spawn_env, "export").stdout).stdout
                 imp_sp = json.loads(run(mh_lap_spawn_env, "import", "--json", stdin=ex_sp).stdout)
                 lap_remote_tail = ""
-                for _ in range(30):
+                for _ in waiting():
                     r_tl = run(mh_lap_spawn_env, "worker", "tail", "lap-remote", expect_ok=False)
                     if r_tl.returncode == 0 and "EXTRA_INLINE_LINE" in r_tl.stdout:
                         lap_remote_tail = r_tl.stdout
@@ -2279,7 +2286,7 @@ def test_multihost(tmp):
                     bad_su_code = e.code
                 ex_su2 = run(mh_hb_env, "_sync-exchange", stdin=run(mh_lap_su_env, "export").stdout).stdout
                 imp_su2 = json.loads(run(mh_lap_su_env, "import", "--json", stdin=ex_su2).stdout)
-                for _ in range(30):
+                for _ in waiting():
                     if su_restart_marker.is_file() and "RESTARTED" in su_restart_marker.read_text():
                         break
                     time.sleep(0.1)
@@ -2826,7 +2833,7 @@ def test_scripts(stmp):
         env=srv_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        for _ in range(40):
+        for _ in waiting():
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{sport}/api/version", timeout=30) as r:
                     if r.status == 200:
@@ -2846,7 +2853,7 @@ def test_scripts(stmp):
         wa2 = json.loads(wa_file.read_text())
         # Wait for periodic script execution to pick up the recorded web_activity
         ran_live = []
-        for _ in range(30):
+        for _ in waiting():
             if marker.is_file():
                 ran_live = [json.loads(line) for line in marker.read_text().splitlines() if line.strip()]
                 if any((x.get("wa") or {}).get("interactive_client_ip") == "192.168.7.99" for x in ran_live):
@@ -3668,7 +3675,7 @@ def test_overflow(atmp):
                 sp_d2 = json.loads(run(direnv_env, "worker", "spawn", "d-bad", "--dir", str(d_bad), "--json").stdout)
                 sp_d3 = json.loads(run(direnv_env, "worker", "spawn", "d-deny", "--dir", str(d_deny), "--json").stdout)
                 t1 = t2 = t3 = ""
-                for _ in range(40):
+                for _ in waiting():
                     t1 = run(direnv_env, "worker", "tail", "d-ok", expect_ok=False).stdout
                     t2 = run(direnv_env, "worker", "tail", "d-bad", expect_ok=False).stdout
                     t3 = run(direnv_env, "worker", "tail", "d-deny", expect_ok=False).stdout
@@ -4096,7 +4103,7 @@ def test_overflow(atmp):
                 "worker", "spawn", "dover-r2", "--order", str(o_warm_r2), "--resume-order", str(o_warm), "--prompt", "Make decay irregular", "--json",
             ).stdout)
             t_res = ""
-            for _ in range(30):
+            for _ in waiting():
                 t_res = run(rs_env, "worker", "tail", "dover-r2", expect_ok=False).stdout
                 if f"RESUME={warm_cid}" in t_res:
                     break
@@ -4132,7 +4139,7 @@ def test_overflow(atmp):
                 "worker", "spawn", "silenzio-r2", "--order", str(o_full_r2), "--resume-order", str(o_full), "--prompt", "Fix predelay", "--json",
             ).stdout)
             t_fb = ""
-            for _ in range(30):
+            for _ in waiting():
                 t_fb = run(rs_env, "worker", "tail", "silenzio-r2", expect_ok=False).stdout
                 if "RESUME=NONE" in t_fb and "transcript.jsonl" in t_fb:
                     break
@@ -4169,7 +4176,7 @@ def test_overflow(atmp):
                 info = json.loads(run({**rs_env, "BOARD_WORKER_CMD": cmd}, "worker", "spawn", name, "--order", str(oid),
                                       "--resume-order", str(prior), "--prompt", "Go on", "--json").stdout)
                 tail = ""
-                for _ in range(30):
+                for _ in waiting():
                     tail = run(rs_env, "worker", "tail", name, expect_ok=False).stdout
                     if "RESUME=NONE" in tail and "Go on" in tail:
                         break
@@ -4219,7 +4226,7 @@ def test_overflow(atmp):
                 "worker", "spawn", "dover-auto", "--dir", str(rs_repo), "--order", str(o_auto), "--prompt", "Follow up", "--json",
             ).stdout)
             t_auto = ""
-            for _ in range(30):
+            for _ in waiting():
                 t_auto = run(rs_env, "worker", "tail", "dover-auto", expect_ok=False).stdout
                 if f"RESUME={warm_cid}" in t_auto:
                     break
@@ -4238,7 +4245,7 @@ def test_overflow(atmp):
                 "--fresh", "clean-slate rewrite requested", "--prompt", "Start fresh", "--json",
             ).stdout)
             t_fresh = ""
-            for _ in range(30):
+            for _ in waiting():
                 t_fresh = run(rs_env, "worker", "tail", "dover-fresh", expect_ok=False).stdout
                 if "RESUME=NONE" in t_fresh:
                     break
@@ -4325,7 +4332,7 @@ def test_overflow(atmp):
                 ops_stale_cache = mod_ops.collect_ops_worker_status(include_live=True)
                 elapsed_ms = (time.monotonic() - t0) * 1000
                 stale_probed = False
-                for _ in range(30):
+                for _ in waiting():
                     if probe_marker.exists() and "--probe-ops" in probe_marker.read_text():
                         stale_probed = True
                         break
@@ -6481,7 +6488,7 @@ def test_audio(ci_audio_tmp_s):
     proc_peer = subprocess.Popen([str(BOARD), "serve", "--port", str(p_peer), "--no-open"], env=peer_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for p_wait in (p_src, p_peer):
-            for _ in range(50):
+            for _ in waiting():
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{p_wait}/api/version", timeout=30):
                         break
@@ -6730,7 +6737,7 @@ def test_audio(ci_audio_tmp_s):
             "--needs-reply", "--no-open", "--json",
         ).stdout)
         sh_pid = int(sh_res["id"])
-        for _ in range(50):
+        for _ in waiting():
             with stub_lock:
                 if stub_state["uploads"]:
                     break
@@ -6791,7 +6798,7 @@ def test_audio(ci_audio_tmp_s):
             env=loc_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
-            for _ in range(50):
+            for _ in waiting():
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{loc_port}/api/version", timeout=30):
                         break
@@ -7090,7 +7097,7 @@ def test_liveness(_tmp):
         check("pid_alive returns True for a running process", _bmod.pid_alive(_sleeper.pid))
         _sleeper.send_signal(_sig.SIGSTOP)
         _stopped_seen = False
-        for _ in range(40):
+        for _ in waiting():
             if not _bmod.pid_alive(_sleeper.pid):
                 _stopped_seen = True
                 break
@@ -7098,7 +7105,7 @@ def test_liveness(_tmp):
         check("pid_alive returns False for a suspended (SIGSTOP / T-state) process", _stopped_seen)
         _sleeper.send_signal(_sig.SIGCONT)
         _resumed_seen = False
-        for _ in range(25):
+        for _ in waiting():
             if _bmod.pid_alive(_sleeper.pid):
                 _resumed_seen = True
                 break
@@ -7149,7 +7156,7 @@ def test_liveness(_tmp):
             time.sleep(0.15)
             _sent_ok = _bmod.send_to_tmux_worker(_live_name, "hello-after-resume")
             _tail_ok = ""
-            for _ in range(25):
+            for _ in waiting():
                 _tail_ok = _bmod.tail_tmux_worker(_live_name, lines=20)
                 if "ACK:hello-after-resume" in _tail_ok:
                     break
@@ -8514,7 +8521,7 @@ def test_queue(qtmp):
     )
     try:
         q_ready = False
-        for _ in range(100):
+        for _ in waiting():
             if q_srv.poll() is not None:
                 break
             try:
@@ -9254,7 +9261,7 @@ def test_attention(atmp):
     )
     try:
         a_ready = False
-        for _ in range(100):
+        for _ in waiting():
             if a_srv.poll() is not None:
                 break
             try:
@@ -9451,7 +9458,7 @@ def test_attention(atmp):
         env=aud_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        for _ in range(100):
+        for _ in waiting():
             if aud_srv.poll() is not None:
                 break
             try:
@@ -9978,7 +9985,7 @@ def test_proxy(s7034_tmp):
     lap_proc = subprocess.Popen([str(BOARD), "serve", "--port", str(lap_port), "--no-open"], env=lap_srv_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for p_wait in (hb_port, lap_port):
-            for _ in range(50):
+            for _ in waiting():
                 try:
                     urllib.request.urlopen(f"http://127.0.0.1:{p_wait}/api/version", timeout=0.5).read()
                     break
@@ -11366,7 +11373,7 @@ def test_blind_ab(tmp):
             env=c_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
-            for _ in range(100):
+            for _ in waiting():
                 if c_srv.poll() is not None:
                     break
                 try:
@@ -12116,7 +12123,7 @@ def test_ui_audio_319(tmp):
     srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        for _ in range(100):
+        for _ in waiting():
             if srv.poll() is not None:
                 break
             try:
@@ -12203,7 +12210,7 @@ def test_ui_ci_audio_317(tmp):
     srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        for _ in range(100):
+        for _ in waiting():
             if srv.poll() is not None:
                 break
             try:
@@ -12324,7 +12331,7 @@ def test_ui_mobile_328(tmp):
     srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        for _ in range(100):
+        for _ in waiting():
             if srv.poll() is not None:
                 break
             try:
@@ -12450,7 +12457,7 @@ def test_ui_readmore_327(tmp):
     srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        for _ in range(100):
+        for _ in waiting():
             if srv.poll() is not None:
                 break
             try:
@@ -12597,7 +12604,7 @@ def test_ui_font_sizes_333(tmp):
     srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        for _ in range(100):
+        for _ in waiting():
             if srv.poll() is not None:
                 break
             try:
@@ -13984,7 +13991,7 @@ def test_serve_by_address_443(tmp):
         return conn.getresponse().status
 
     try:
-        for _ in range(100):
+        for _ in waiting():
             try:
                 _sock.create_connection(("127.0.0.1", port), 1).close()
                 break
@@ -14167,7 +14174,7 @@ def test_bare_cmd_output_362(tmp):
             return exc.code, json.loads(exc.read().decode())
 
     try:
-        for _ in range(100):
+        for _ in waiting():
             if srv.poll() is not None:
                 break
             try:
@@ -14417,7 +14424,7 @@ def test_jobs_usage_364(tmp):
     srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        for _ in range(100):
+        for _ in waiting():
             if srv.poll() is not None:
                 break
             try:
@@ -15397,7 +15404,7 @@ def test_order_priority_dnd_361(tmp: str):
                            env=srv_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         base = f"http://127.0.0.1:{port}"
-        for _ in range(50):
+        for _ in waiting():
             try:
                 urllib.request.urlopen(base + "/api/orders", timeout=30).read()
                 break
@@ -15749,7 +15756,7 @@ def test_ui_worker_expand_367(tmp):
     srv = subprocess.Popen([sys.executable, str(BOARD), "serve", "--port", str(port), "--no-open"],
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        for _ in range(100):
+        for _ in waiting():
             if srv.poll() is not None:
                 break
             try:
@@ -16361,9 +16368,10 @@ def test_ben_writing_536(tmp):
     alive = lambda s: tmux("has-session", "-t", f"={s}").returncode == 0
     start = lambda s: tmux("new-session", "-d", "-x", "100", "-y", "20", "-s", s, sys.executable, str(agent))
 
-    def until(what, sec=15.0):
-        end = time.time() + sec
-        while not (got := what()) and time.time() < end:
+    def until(what):
+        for _ in waiting():
+            if got := what():
+                break
             time.sleep(0.1)
         return got
 
@@ -16482,7 +16490,7 @@ def test_ben_writing_536(tmp):
             def up():
                 with contextlib.suppress(OSError):
                     return urllib.request.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=5).status == 200
-            check("the board answers while the browser it opened is still starting", until(up, 30) and (sys.platform != "darwin" or until(Path(tmp, "opened").exists)))
+            check("the board answers while the browser it opened is still starting", until(up) and (sys.platform != "darwin" or until(Path(tmp, "opened").exists)))
             call("quiet/draft", {"page": "p1", "draft": True})
             held = ben_writing.reason("w-quiet")
             call("quiet/draft", {"page": "p1", "draft": False})
