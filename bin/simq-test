@@ -279,7 +279,8 @@ class Queue:
         path.chmod(0o755)
 
     def env(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("SIMQ") and k not in ("BOARD_WORKER", "TMUX")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SIMQ") and k not in ("BOARD_WORKER", "TMUX")
+               and not k.endswith(("_THREADS", "_JOBS", "_PARALLEL_LEVEL"))}   # the simq this may run in sets them
         return {**env, "SIMQ_DIR": str(self.dir), "HOME": str(self.root), "PATH": f"{self.root}/bin:{env['PATH']}",
                 "SIMQ_QUIET_SEC": "0.3", "SIMQ_NO_CGROUP": "1", "SIMQ_TEST_MACHINE": json.dumps(self.machine)}
 
