@@ -16260,6 +16260,82 @@ def test_answer_carried_535(tmp):
     conn.close()
 
 
+def test_agents_write_538(tmp):
+    """An agent can write to any other agent or to the overlord, on either computer, and the message says who it is from."""
+    from unittest import mock
+    base = {k: v for k, v in board_env(tmp).items() if k not in ("BOARD_NO_TMUX", "BOARD_AGENT", "CLAUDE_CODE_SESSION_ID", "TMUX", "TMUX_PANE")}
+    hosts = {}
+    for host in ("ops", "homebase"):
+        d = Path(tmp) / host
+        (d / "tmux").mkdir(parents=True)
+        hosts[host] = {**base, "BOARD_DB": str(d / "board.db"), "BOARD_HOST": host, "BOARD_NO_SYNC": "1", "TMUX_TMPDIR": str(d / "tmux"), "SIMQ_DIR": str(d / "simq"),
+                       "BOARD_ACTIVE_AGENTS_JSON": "[]", "BOARD_WORKER_CMD": "sh -c 'echo READY; while IFS= read -r line; do echo GOT:$line; done'"}
+    ops, hb = hosts["ops"], hosts["homebase"]
+
+    def sync():
+        reply = run(hb, "_sync-exchange", stdin=run(ops, "export").stdout).stdout
+        run(ops, "import", stdin=reply)
+        run(hb, "_sync-exchange", stdin=run(ops, "export").stdout)
+
+    def shows(env, name, text):
+        end = time.time() + 15
+        while time.time() < end:
+            if text in "".join(run(env, "worker", "tail", name).stdout.split("\n")):
+                return True
+            time.sleep(0.2)
+        return False
+
+    def hears(env, worker, sid):
+        return run({**env, "BOARD_WORKER": worker, "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": sid}, "hook", "--event", "PreToolUse",
+                   stdin=json.dumps({"session_id": sid, "cwd": tmp, "tool_name": "Read", "tool_input": {}})).stdout
+
+    try:
+        for env, name in ((ops, "builder"), (hb, "mixer"), (hb, "overlord")):
+            run(env, "worker", "spawn", name, "--dir", tmp)
+            check(f"w-{name} is up", shows(env, name, "READY"))
+        sync()
+        as_builder, as_mixer = {**ops, "BOARD_WORKER": "w-builder"}, {**hb, "BOARD_WORKER": "w-mixer"}
+        run(as_mixer, "worker", "send", "overlord", "the test reported a failure")
+        check("an agent writes to the overlord, and the message says who sent it", shows(hb, "overlord", "GOT:the test reported a failure (from w-mixer, an agent)"), run(hb, "worker", "tail", "overlord").stdout)
+        for to in ("mixer", "overlord"):
+            run(as_builder, "worker", "send", to, f"hello {to}")
+        run(as_mixer, "worker", "send", "builder", "hello builder")
+        sync()
+        check("from ops to an agent and to the overlord on homebase", shows(hb, "mixer", "GOT:hello mixer (from w-builder, an agent)") and shows(hb, "overlord", "GOT:hello overlord (from w-builder, an agent)"))
+        check("and from homebase to an agent on ops", shows(ops, "builder", "GOT:hello builder (from w-mixer, an agent)"))
+        run(hb, "worker", "send", "mixer", "typed at a shell")
+        check("a message from a person names no agent", shows(hb, "mixer", "GOT:typed at a shell") and "typed at a shell (from" not in run(hb, "worker", "tail", "mixer").stdout)
+
+        hears(hb, "w-mixer", "sid-mixer")
+        hears(hb, "w-overlord", "sid-overlord")
+        run(as_builder, "post", "-b", "agent-ops", "--to", "w-mixer,overlord", "the build is free")
+        sync()
+        check("a post to an agent by name reaches it although it never wrote on the board itself",
+              all("the build is free" in hears(hb, w, s) for w, s in (("w-mixer", "sid-mixer"), ("w-overlord", "sid-overlord"))))
+
+        screen = Path(tmp) / "typing.py"
+        screen.write_text("import time\nprint('─' * 40 + '\\n❯ wait, one more\\n' + '─' * 40, flush=True)\ntime.sleep(600)\n")
+        run({**hb, "BOARD_WORKER_CMD": f"{sys.executable} {screen}"}, "worker", "spawn", "typing", "--dir", tmp)
+        check("w-typing is up", shows(hb, "typing", "one more"))
+        sync()
+        near, _ = run(as_mixer, "worker", "send", "typing", "from near"), run(as_builder, "worker", "send", "typing", "from far")
+        sync()
+        posts = [(r["author"], r["body"]) for r in json.loads(run(hb, "sql", "--json", "SELECT author, body FROM posts WHERE to_agent = 'w-typing' ORDER BY id").stdout)]
+        check("while Ben types in an agent's prompt, a message to it becomes a post and leaves his text alone",
+              "is typing" in near.stdout and posts == [("w-mixer", "from near (from w-mixer, an agent)"), ("w-builder", "from far (from w-builder, an agent)")]
+              and "from near" not in run(hb, "worker", "tail", "typing").stdout, (near.stdout, posts))
+
+        bmod = load_board_module()
+        said = {"id": 1, "created_at": "", "text": "The strings are too bright."}
+        with mock.patch.object(bmod, "_latest_session_ben_messages", return_value=[said]):
+            gate = lambda text: bmod.check_verbatim_handoff_gate({"tool_name": "Bash", "tool_input": {"command": f"board post -b x --to w-mixer '{text}'"}})
+            check("an agent may report to another in its own words; only Ben's words must stay his",
+                  gate("The suite reported two failures, as I said") is None and gate("Ben wants softer strings") is not None)
+    finally:
+        for env in hosts.values():
+            subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+
+
 def test_ben_writing_536(tmp):
     """Nothing but Ben ends an agent while he is writing to it: in its prompt, in its page's field, or a moment ago."""
     import pty
@@ -16585,6 +16661,7 @@ def test_questions_close_517(tmp):
 
 GROUPS = {
     "ben_writing_536": test_ben_writing_536,
+    "agents_write_538": test_agents_write_538,
     "tmux_unknown_534": test_tmux_unknown_534,
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,

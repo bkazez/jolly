@@ -3,6 +3,7 @@
 Generic rules for autonomous coding agents coordinated through Jolly (`board`, `simq`, `self-resume`, `to-homebase`, `close-tab`).
 
 ## Orders & rooms
+- Write to another agent (`board worker send <name> "..."`) or to the overlord (`board worker send overlord "..."`) whenever that helps, on any computer.
 - Every concrete deliverable owed to the owner lives in the `orders` ledger (`board order add ... --deliverable ... [--priority urgent|multiplier|normal|low | --improves-others] [--verify ...]`). `urgent` needs the owner's own words ranking it (`--from-post ID --words "<that sentence>"`); otherwise leave the priority out.
 - Tag any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, performance speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it auto-enqueues at the top of the queue, right below `urgent` items and above individual-record/`normal`/`low` items.
 - Keep one room per project (`board create <slug> "<purpose>"`). Search before posting (`board search "<term>"`) and reply in-thread instead of opening duplicates.
