@@ -2097,6 +2097,12 @@ def backfill_from_posts(
 
 # ---- External source sync & pub-sub (continuo.fm, Tournee, Manager)
 
+GONE = "no longer open in "
+# A row closed because its source said so. It repeats the source, so it is never evidence against it.
+CLOSED_BY_SOURCE = f"""(json_extract(resolution_json, '$.reason') IS '{GONE}' || source_system
+    OR json_extract(resolution_json, '$.source') IS source_system)"""
+
+
 def sync_source(
     conn: sqlite3.Connection,
     *,
@@ -2116,7 +2122,6 @@ def sync_source(
     opened: list[dict] = []
     updated: list[dict] = []
     withdrawn: list[str] = []
-    gone = f"no longer open in {src}"
     seen_subjects: set[str] = set()
     seen_refs: set[str] = set()
 
@@ -2132,12 +2137,12 @@ def sync_source(
             seen_subjects.add(subj)
         if ref:
             seen_refs.add(ref)
-        # The source lists again what it had dropped: it waits for Ben again. What he closed himself stays closed.
+        # The source lists again what it had closed: it waits for Ben again. What he closed on the board stays closed.
         with conn:
             conn.execute(
-                """UPDATE attention_items SET status = 'open', resolution_json = '{}', resolved_by = '', resolved_at = ''
-                   WHERE uid = ? AND source_system = ? AND status = 'withdrawn' AND json_extract(resolution_json, '$.reason') = ?""",
-                (str(raw.get("uid") or ""), src, gone),
+                f"""UPDATE attention_items SET status = 'open', resolution_json = '{{}}', resolved_by = '', superseded_by = '', resolved_at = ''
+                    WHERE uid = ? AND source_system = ? AND status IN ('answered', 'withdrawn') AND {CLOSED_BY_SOURCE}""",
+                (str(raw.get("uid") or ""), src),
             )
         res = open_item(
             conn,
@@ -2177,7 +2182,7 @@ def sync_source(
                     actor=actor,
                     actor_source=src,
                     allow_same_source=True,
-                    reason=gone,
+                    reason=f"{GONE}{src}",
                 )
                 withdrawn.append(str(r["uid"]))
 

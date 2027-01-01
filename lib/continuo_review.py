@@ -19,6 +19,7 @@ import urllib.request
 from pathlib import Path
 
 import mix_steps
+from attention import CLOSED_BY_SOURCE
 from jolly_identity import USER
 
 AUDIO_EXTS = {
@@ -1542,6 +1543,12 @@ def mark_item_done(
     return {"ok": 200 <= st < 300, "item_id": int(item_id), "status": st, "response": resp}
 
 
+# Closed on the board itself. Handing a question over to its review closes nothing, and a row that closed because
+# continuo.fm said so says nothing about a review that waits there again: taking either for an answer closed them for good.
+_CLOSED_HERE = f"""status IN ('answered', 'withdrawn', 'superseded')
+    AND NOT (status = 'superseded' AND superseded_by LIKE 'cnt-%') AND NOT {CLOSED_BY_SOURCE}"""
+
+
 def is_post_still_pending(conn: sqlite3.Connection, post_id: int) -> bool:
     pid = int(post_id)
     row = conn.execute("SELECT id, thread_id, status, tags FROM posts WHERE id = ?", (pid,)).fetchone()
@@ -1560,13 +1567,10 @@ def is_post_still_pending(conn: sqlite3.Connection, post_id: int) -> bool:
     if replied is not None:
         return False
     # If the corresponding attention item was answered/withdrawn/superseded on board, it is no longer pending.
-    # A board item that handed over to the post's own continuo.fm review is not closed: that review is the question
-    # now, and counting the hand-over as an answer marked every blind test done a minute after it was filed.
     try:
         closed_att = conn.execute(
-            """SELECT 1 FROM attention_items
-               WHERE status IN ('answered', 'withdrawn', 'superseded')
-                 AND NOT (status = 'superseded' AND superseded_by LIKE 'cnt-%')
+            f"""SELECT 1 FROM attention_items
+               WHERE {_CLOSED_HERE}
                  AND (source_ref = ? OR subject_key IN (?, ?))
                LIMIT 1""",
             (f"post:{pid}", f"board:post:{pid}", f"post:{pid}"),
@@ -1615,14 +1619,14 @@ def _is_remote_review_item_closed_locally(conn: sqlite3.Connection, item: dict) 
         att_uid = f"cnt-rv-{int(item_id)}" if item_id is not None else ""
         if att_uid:
             row = conn.execute(
-                "SELECT 1 FROM attention_items WHERE uid = ? AND status IN ('answered', 'withdrawn', 'superseded') LIMIT 1",
+                f"SELECT 1 FROM attention_items WHERE uid = ? AND {_CLOSED_HERE} LIMIT 1",
                 (att_uid,),
             ).fetchone()
             if row is not None:
                 return True
         if sid:
             row = conn.execute(
-                "SELECT 1 FROM attention_items WHERE subject_key = ? AND status IN ('answered', 'withdrawn', 'superseded') LIMIT 1",
+                f"SELECT 1 FROM attention_items WHERE subject_key = ? AND {_CLOSED_HERE} LIMIT 1",
                 (sid,),
             ).fetchone()
             if row is not None:

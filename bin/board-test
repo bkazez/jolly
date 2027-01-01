@@ -12984,6 +12984,19 @@ def test_continuo_two_way_sync(tmp):
             got = pending_items.pop()["status"]
             check(f"continuo.fm review of {what}: {'closed' if over else 'stays open'}", got == ("done" if over else "pending"), got)
 
+        # The board's copy closed because continuo.fm said so, and the review waits there again (#517).
+        for what, resolution, over in (
+            ("dropped from its list", {"reason": "no longer open in continuo.fm"}, False),
+            ("marked done there", {"answer": "Marked done on continuo.fm", "source": "continuo.fm"}, False),
+            ("dismissed on the board", {"reason": "dismissed"}, True),
+        ):
+            conn.execute("UPDATE attention_items SET status = 'withdrawn', resolution_json = ? WHERE uid = 'cnt-rv-102'", (json.dumps(resolution),))
+            pending_items[1]["status"] = "pending"
+            crmod.reconcile_done(conn, cfg=cfg)
+            got = pending_items[1]["status"]
+            check(f"a pending review whose copy here was {what}: {'closed' if over else 'stays open'}", got == ("done" if over else "pending"), got)
+        pending_items[1]["status"] = "pending"
+
         # 3. Direct mark_source_done immediately clears p2 in one POST call.
         res_direct = crmod.mark_source_done(f"board:post:{p2['id']}", cfg=cfg)
         check("mark_source_done clears board:post immediately via dismiss-by-source",
@@ -16277,10 +16290,14 @@ def test_questions_close_517(tmp):
     for items in ((review,), (), (review,)):
         listed(*items)
         seen.append(state())
+    att.apply_continuo_event(conn, event_type="item.resolved", item={"uid": "rv-1", "source_ref": "review:1"}, resolution={"answer": "Marked done", "source": "continuo.fm"})
+    seen.append(state())
+    listed(review)
+    seen.append(state())
     att.withdraw_item(conn, "cnt-rv-1", actor="ben", reason="dismissed")
     listed(review)
     check("a review its source lists again waits for Ben again, and one he put away himself stays away",
-          seen == ["open", "withdrawn", "open"] and state() == "withdrawn", f"{seen} {state()}")
+          seen == ["open", "withdrawn", "open", "answered", "open"] and state() == "withdrawn", f"{seen} {state()}")
 
     # Its author writes again in the thread
     plain = post("@ben Which of the two fonts shall I take?", "w-b")
