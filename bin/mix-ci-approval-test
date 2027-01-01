@@ -728,6 +728,130 @@ exit 0
         return [j["id"] for f in res["findings"] if f["code"] == "unowned_cloud_job" for j in f["details"]["jobs"]], posts[0]
 
 
+class HourlyCheckFalseAlarms(MixRunCase):
+    """The hourly check raises no false alarm about Mix CI (#395)."""
+    def setUp(self):
+        super().setUp()
+        import watchdog
+        self.wd, self.now = watchdog, watchdog.datetime.now(watchdog.timezone.utc)
+
+    def run_row(self, uid, hours_ago, span_s, waited=0.0, worked=0.0, mix_rc=None, slug="x"):
+        began = self.now - self.wd.timedelta(hours=hours_ago)
+        t0, t1 = (t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in (began, began + self.wd.timedelta(seconds=span_s)))
+        prof = {} if mix_rc is None else {"total_wall_s": span_s, "queue_wait_s": waited, "run_s": worked, "phases": {
+            "mix": {"wall_s": span_s, "queue_wait_s": waited, "run_s": worked, "rc": mix_rc}}}
+        self.conn.execute(
+            """INSERT INTO ci_runs (uid, project_slug, stage, status, runner_host, queue_wait_s, run_s, profile_json, started_at, finished_at, updated_at)
+               VALUES (?, ?, 'a', 'pass', 'homebase', ?, ?, ?, ?, ?, ?)""", (uid, slug, waited, worked, json.dumps(prof), t0, t1, t1))
+        self.conn.commit()
+
+    def speed(self):
+        metrics, found = self.wd.analyze_ci_performance(self.conn, now_dt=self.now)
+        return metrics, {f["code"]: f for f in found}
+
+    def test_a_long_wait_in_line_is_no_slow_mix(self):
+        self.run_row("before", 9, 100, worked=100, mix_rc=0)
+        self.run_row("waited", 2, 4155, waited=4045, worked=110, mix_rc=0)
+        metrics, found = self.speed()
+        self.assertEqual((found, metrics["slowest_s"], metrics["phases"]["mix"]["max_s"]), ({}, 110.0, 110.0))
+        self.run_row("slow", 1, 900, waited=10, worked=890, mix_rc=0)   # control: as much time, spent mixing
+        self.assertEqual(set(self.speed()[1]), set(self.wd.CI_PERF_CODES))
+
+    def test_a_run_without_a_measured_mix_is_left_out(self):
+        self.run_row("fine", 9, 100, worked=100, mix_rc=0)
+        self.run_row("cloud-unmeasured", 3, 1655)
+        self.run_row("stopped", 2, 7200, worked=7200, mix_rc=124)
+        self.run_row("no-media", 1, 1, worked=0.3, mix_rc=0)
+        self.conn.execute("UPDATE ci_runs SET profile_json = REPLACE(profile_json, '\"mix\"', '\"check\"') WHERE uid = 'no-media'")
+        metrics, found = self.speed()
+        self.assertEqual((found, metrics["sample_count"], metrics["unmeasured_count"]), ({}, 1, 3))
+
+    def test_a_job_stopped_in_line_counts_as_waiting(self):
+        simq = self.tmp / "simq"
+        simq.write_text("#!/bin/sh\nsleep 0.3\nexit 75\n")
+        simq.chmod(0o755)
+        timing = {}
+        env = {k: v for k, v in os.environ.items() if k not in ("SIMQ", "SIMQ_JOB")}
+        with mock.patch.object(mix_ci.shutil, "which", return_value=str(simq)):
+            mix_ci._run_cmd(["true"], env=env, use_simq=True, timing_out=timing)
+        self.assertEqual(timing["run_s"], 0.0)
+        self.assertGreaterEqual(timing["queue_wait_s"], 0.3)
+
+    def test_a_cloud_run_records_its_wait_and_its_work(self):
+        self.cli.write_text("""#!/bin/sh
+echo '{"state": "succeeded", "created_at": "2026-12-31 19:16:56", "started_at": "2026-12-31 19:34:46", "finished_at": "2026-12-31 19:44:26"}'
+""")
+        check = json.dumps({"passed": 1, "failed": 0, "assertions": []})
+
+        def fake_job(cmd, *, timeout, on_job):
+            on_job("job_1")
+            return subprocess.CompletedProcess(cmd, 0, check, "")
+        proj = mix_ci.get_project(self.conn, "x")
+        song = {"sequence": "Song 1", "region": ""}
+        with mock.patch.object(mix_ci, "run_cloud_job", fake_job), \
+                mock.patch.object(mix_ci.shutil, "which", return_value="/bin/sh"), \
+                mock.patch.object(mix_ci, "_locate_existing_isolated_project", return_value=self.tmp / "x.cno"), \
+                mock.patch.object(mix_ci, "prepare_isolated_project", return_value=(self.tmp / "x.cno", "abc", "", "")), \
+                mock.patch.object(mix_ci.mix_steps, "read", return_value={}), \
+                mock.patch.object(mix_ci.mix_steps, "targets", return_value=[song]), \
+                mock.patch.object(mix_ci.mix_steps, "regions", return_value={}), \
+                mock.patch.object(mix_ci.mix_steps, "span_args", return_value=[]), \
+                mock.patch.object(mix_ci, "_region_media_files", return_value=[]), \
+                mock.patch.object(mix_ci.node_caps, "project_requirements", return_value={}), \
+                mock.patch.object(mix_ci.node_caps, "node_satisfies", return_value=(True, [])):
+            ext = mix_ci._run_project_on_ops(proj, "a", cno_info={}, cache_root=self.tmp)
+        run = mix_ci._record_external_ci_result(self.conn, proj, stage="a", trigger="manual", runner_host="ops-cno-worker",
+                                                ext=ext, cache_root=self.tmp)
+        self.assertEqual((run["queue_wait_s"], run["run_s"]), (1070.0, 580.0))
+
+    def anomalies(self, deliverable):
+        worker = {"session": "w-hugo", "host": "homebase", "state": "active", "last_line": "mixing",
+                  "order": {"id": 379, "title": "Hugo", "deliverable": deliverable}}
+        seen = self.wd.introspect_active_workers(self.conn, active_work={
+            "workers": [worker], "simq": [{"id": 1, "state": "running", "heavy": True, "command": "cno mix"}]})
+        return [a["kind"] for a in seen["anomalies"]]
+
+    def test_an_order_that_owes_an_album_may_mix_it(self):
+        self.assertEqual(self.anomalies("Hugo's full album built by Mix CI and live on continuo.fm"), [])
+        self.assertEqual(self.anomalies("A faster solver, with full-album benchmark mixes"), ["heavy_queue_spec"])
+
+    def check_now(self):
+        spawned = []
+        res = self.wd.run_watchdog(
+            self.conn, active_work={"hosts": [{"host": "ops", "host_load": {"cpu_busy_pct": 5.0, "headroom_pct": 95.0, "os": "linux"}}], "workers": []},
+            cno_info={}, continuo_dir=self.tmp / "none", disk_free_gb_override=500.0, ci_procs=[], code_paths=[], act=True,
+            auto_resume_fn=lambda: {}, post_alert_fn=lambda t, b: 1, remediation_cooldown_hours=0,
+            spawn_fix_worker_fn=lambda sp: spawned.append(sp) or {"spawned": True})
+        self.conn.commit()
+        return [f for f in res["findings"] if f["code"] in self.wd.CI_PERF_CODES], spawned
+
+    def judge(self, *args):
+        env = {**os.environ, "BOARD_DB": str(self.tmp / "board.db"), "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1"}
+        return subprocess.run([sys.executable, str(ROOT / "bin/board"), "watchdog", "--false-alarm", *args], env=env, capture_output=True, text=True)
+
+    def test_a_finding_judged_false_starts_no_worker(self):
+        add_project(self.conn, "y")
+        self.run_row("x-1", 3, 900, worked=900, mix_rc=0)
+        self.run_row("y-1", 2, 800, worked=800, mix_rc=0, slug="y")
+        found, spawned = self.check_now()
+        self.assertEqual((len(found), len(spawned)), (1, 1))
+        self.assertIn("board watchdog --false-alarm ci_budget_exceeded", spawned[0]["prompt"])
+
+        self.assertNotEqual(self.judge("ci_budget_exceeded").returncode, 0)   # no proof, no judgment
+        r = self.judge("ci_budget_exceeded", "--item", "x-1", "--why", "one cold cache")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        found, spawned = self.check_now()
+        self.assertEqual([o["slug"] for o in found[0]["details"]["over_budget"]], ["y"])
+        self.assertEqual(len(spawned), 1)
+
+        self.assertEqual(self.judge("ci_budget_exceeded", "--why", "cold cache too").returncode, 0)
+        self.assertEqual(self.check_now(), ([], []))
+
+        self.run_row("x-2", 1, 900, worked=900, mix_rc=0)   # a new run is new evidence
+        found, spawned = self.check_now()
+        self.assertEqual(([o["uid"] for o in found[0]["details"]["over_budget"]], len(spawned)), (["x-2"], 1))
+
+
 class CloudJobEndsWithItsRun(MixRunCase):
     """A cloud job never outlives the Mix CI run that started it (#393)."""
     def test_a_wait_that_times_out_cancels_the_job(self):

@@ -800,15 +800,29 @@ def run_cloud_job(cmd: list[str], *, timeout: float, on_job: Callable[[str], Non
     return subprocess.CompletedProcess(cmd, proc.returncode, "".join(out), "".join(err))
 
 
-def cloud_job_ended(job_id: str) -> bool:
-    """True only when the cloud itself says so: the cached list of running jobs lags behind it."""
+def cloud_job_status(job_id: str) -> dict[str, Any]:
+    """What the cloud itself says about a job, {} when it does not answer: the cached list of running jobs lags behind it."""
     cli = cloud_run_bin()
-    if not cli:
-        return False
-    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError, AttributeError):
-        r = subprocess.run([cli, "status", job_id], capture_output=True, text=True, timeout=60)
-        return r.returncode == 0 and json.loads(r.stdout).get("state") not in ("queued", "running")
-    return False
+    if cli and job_id:
+        with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+            r = subprocess.run([cli, "status", job_id], capture_output=True, text=True, timeout=60)
+            status = json.loads(r.stdout) if r.returncode == 0 else {}
+            return status if isinstance(status, dict) else {}
+    return {}
+
+
+def cloud_job_ended(job_id: str) -> bool:
+    status = cloud_job_status(job_id)
+    return bool(status) and status.get("state") not in ("queued", "running")
+
+
+def cloud_job_times(job_id: str) -> dict[str, float]:
+    """Seconds a finished job waited for a cloud runner and then worked, {} when the cloud does not say."""
+    status = cloud_job_status(job_id)
+    with contextlib.suppress(KeyError, TypeError, ValueError):
+        queued, began, ended = (datetime.fromisoformat(status[k]) for k in ("created_at", "started_at", "finished_at"))
+        return {"queue_wait_s": max(0.0, (began - queued).total_seconds()), "run_s": max(0.0, (ended - began).total_seconds())}
+    return {}
 
 
 def unowned_cloud_jobs(
@@ -1940,6 +1954,7 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
             queue_wait_s = 0.0
             run_s = total_s
             if using_simq and stamp_path is not None and stamp_path.is_file():
+                queue_wait_s, run_s = total_s, 0.0   # an empty stamp: it was stopped while still in line
                 with contextlib.suppress(OSError, ValueError):
                     raw_ts = stamp_path.read_text(encoding="utf-8").strip()
                     if raw_ts:
@@ -6718,8 +6733,15 @@ def _run_project_on_ops(
     for fpat in file_filters:
         cmd += ["--file", fpat]
     started_at = now_utc()
+    job_ids: list[str] = []
+
+    def note_job(job_id: str) -> None:
+        job_ids.append(job_id)
+        if on_job:
+            on_job(job_id)
+
     try:
-        r = run_cloud_job(cmd, timeout=eff_timeout, on_job=on_job)
+        r = run_cloud_job(cmd, timeout=eff_timeout, on_job=note_job)
         is_miss, miss_plugin = node_caps.parse_missing_plugin_error((r.stdout or "") + "\n" + (r.stderr or ""))
         if is_miss:
             with contextlib.suppress(OSError):
@@ -6794,6 +6816,7 @@ def _run_project_on_ops(
             "cno_sha": actual_sha,
             "cno_build": actual_build,
             "started_at": started_at,
+            **(cloud_job_times(job_ids[0]) if job_ids else {}),
         }
     except Exception:
         return None
@@ -6856,15 +6879,17 @@ def _record_external_ci_result(
             """INSERT OR REPLACE INTO ci_runs (
                 uid, project_slug, stage, status, trigger, cno_sha, cno_build, project_sha,
                 runner_host, passed_count, failed_count, metrics_json, delta_json, summary,
-                started_at, finished_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                queue_wait_s, run_s, profile_json, started_at, finished_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 ext["uid"], slug, stage, ext["status"], trigger,
                 str(ext.get("cno_sha") or ""), str(ext.get("cno_build") or ""), str(ext.get("project_sha") or ""),
                 str(ext.get("runner_host") or runner_host),
                 int(ext.get("passed_count") or 0), int(ext.get("failed_count") or 0),
                 json.dumps(ext.get("metrics") or {}), json.dumps(ext.get("delta") or {}),
-                str(ext.get("summary") or ""), str(ext.get("started_at") or ts), ts, ts,
+                str(ext.get("summary") or ""),
+                float(ext.get("queue_wait_s") or 0.0), float(ext.get("run_s") or 0.0), json.dumps(ext.get("profile") or {}),
+                str(ext.get("started_at") or ts), ts, ts,
             ),
         )
         for a in (ext.get("assertions") or []):
@@ -6913,13 +6938,14 @@ def _record_external_ci_result(
         """INSERT INTO ci_runs (
             uid, project_slug, stage, status, trigger, cno_sha, cno_build, project_sha, runner_host,
             passed_count, failed_count, metrics_json, delta_json, diff_notable, summary,
-            started_at, finished_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            queue_wait_s, run_s, started_at, finished_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             run_uid, slug, stage, status, trigger,
             str(ext.get("cno_sha") or ""), str(ext.get("cno_build") or ""), str(ext.get("project_sha") or ""), runner_host,
             passed_count, failed_count, json.dumps(metrics), json.dumps(delta),
-            1 if diff_notable else 0, summary, started_at, ts, ts,
+            1 if diff_notable else 0, summary,
+            float(ext.get("queue_wait_s") or 0.0), float(ext.get("run_s") or 0.0), started_at, ts, ts,
         ),
     )
     for a in assertions:

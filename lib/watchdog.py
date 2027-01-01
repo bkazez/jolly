@@ -104,7 +104,7 @@ HELD_ATTENDED_MIN = 5.0
 HELD_LOGIN_UNRESENT_MIN = 30.0
 
 _SEV_RANK = {"ok": 0, "warn": 1, "degraded": 2}
-_PROFILE_IGNORE_KEYS = frozenset({"total_s", "wall_s", "elapsed_s", "span_s", "audio_s", "rtf"})
+_PROFILE_IGNORE_KEYS = frozenset({"total_s", "wall_s", "total_wall_s", "run_s", "queue_wait_s", "elapsed_s", "span_s", "audio_s", "rtf"})
 _CI_PROC_RE = re.compile(
     r"^\s*(?:(?:\S*/)?python\d*(?:\.\d+)?\s+)?(?:\S*/)?board\s+ci\s+(?:run|tick)\b",
     re.I,
@@ -121,8 +121,9 @@ _MAC_ONLY_ORDER_RE = re.compile(
 )
 _CPP_REPO_NAMES = frozenset({"continuo"})
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# An album is the result many orders owe, so "full album" alone says nothing about needless mixes.
 _HEAVY_SPEC_RE = re.compile(
-    r"\b(?:full[- ]album|benchmark\s+mix(?:es)?|heavy\s+mix\s+job|queue\s+heavy|all\s+projects|full[- ]catalog|re-?mix\s+all)\b",
+    r"\b(?:benchmark\s+mix(?:es)?|heavy\s+mix\s+job|queue\s+heavy|all\s+projects|full[- ]catalog|re-?mix\s+all)\b",
     re.I,
 )
 _LOOP_TAIL_RE = re.compile(
@@ -170,27 +171,31 @@ def ensure_watchdog_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def _extract_profile_info(raw: Any) -> tuple[float | None, dict[str, float]]:
-    """Gracefully parse ci_runs.profile_json (supporting #181 dict/list/flat shapes)."""
+def _extract_profile_info(raw: Any) -> tuple[float | None, dict[str, float], bool]:
+    """ci_runs.profile_json (dict/list/flat shapes) as: seconds of work without the wait in line, the same per phase,
+    and whether it has no finished mix (stopped, or a check of the project file alone)."""
     if not raw:
-        return None, {}
+        return None, {}, False
     obj = raw
     if isinstance(raw, str):
         s = raw.strip()
         if not s:
-            return None, {}
+            return None, {}, False
         try:
             obj = json.loads(s)
         except ValueError:
-            return None, {}
+            return None, {}, False
     if not isinstance(obj, dict):
-        return None, {}
+        return None, {}, False
 
-    wall_s: float | None = None
-    for k in ("wall_s", "total_s", "elapsed_s"):
+    def _waited(d: dict[str, Any]) -> float:
+        return float(d["queue_wait_s"]) if isinstance(d.get("queue_wait_s"), (int, float)) else 0.0
+
+    work_s: float | None = None
+    for k in ("run_s", "wall_s", "total_s", "elapsed_s", "total_wall_s"):
         v = obj.get(k)
         if isinstance(v, (int, float)) and v > 0:
-            wall_s = float(v)
+            work_s = float(v) if k == "run_s" else max(0.0, float(v) - _waited(obj))
             break
 
     phases: dict[str, float] = {}
@@ -201,10 +206,10 @@ def _extract_profile_info(raw: Any) -> tuple[float | None, dict[str, float]]:
             if isinstance(v, (int, float)) and v >= 0:
                 phases[pname] = float(v)
             elif isinstance(v, dict):
-                for sk in ("wall_s", "elapsed_s", "s", "seconds", "duration_s"):
+                for sk in ("run_s", "wall_s", "elapsed_s", "s", "seconds", "duration_s"):
                     sv = v.get(sk)
                     if isinstance(sv, (int, float)) and sv >= 0:
-                        phases[pname] = float(sv)
+                        phases[pname] = float(sv) if sk == "run_s" else max(0.0, float(sv) - _waited(v))
                         break
     elif isinstance(raw_phases, list):
         for item in raw_phases:
@@ -227,11 +232,10 @@ def _extract_profile_info(raw: Any) -> tuple[float | None, dict[str, float]]:
             if k.endswith("_s") and isinstance(v, (int, float)) and v >= 0:
                 phases[k[:-2]] = float(v)
 
-    if wall_s is None and phases:
-        tot = sum(phases.values())
-        if tot > 0:
-            wall_s = tot
-    return wall_s, phases
+    if work_s is None and phases:
+        work_s = sum(phases.values())
+    mix = raw_phases.get("mix") if isinstance(raw_phases, dict) else None
+    return work_s or None, phases, (bool(phases) and "mix" not in phases) or (isinstance(mix, dict) and bool(mix.get("rc")))
 
 
 CI_PERF_CODES = ("ci_runtime_regression", "ci_budget_exceeded")
@@ -246,7 +250,10 @@ def analyze_ci_performance(
     severe_s: float = DEFAULT_CI_STAGE_A_SEVERE_S,
     regression_ratio: float = DEFAULT_CI_REGRESSION_RATIO,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Compute Stage A Mix CI wall-time median/p95, RTF, top profile_json phase, and regressions."""
+    """Stage A mixing time, without the wait in line: median/p95, RTF, top phase, regressions.
+
+    A run that never recorded its mixing time, or that finished no mix, measures no speed.
+    """
     mix_ci.ensure_ci_schema(conn)
     run_cols = {r[1] for r in conn.execute("PRAGMA table_info(ci_runs)").fetchall()}
     has_profile_col = "profile_json" in run_cols
@@ -255,7 +262,7 @@ def analyze_ci_performance(
     sel_prof = ", r.profile_json" if has_profile_col else ""
     rows = conn.execute(
         f"""SELECT r.uid, r.project_slug, r.stage, r.status, r.runner_host, r.cno_sha, r.cno_build,
-                   r.started_at, r.finished_at, p.steps_json{sel_prof}
+                   r.started_at, r.finished_at, p.steps_json{sel_prof}, r.queue_wait_s, r.run_s
             FROM ci_runs r
             LEFT JOIN ci_projects p ON p.slug = r.project_slug
             WHERE r.stage = 'a' AND r.status IN ('pass', 'fail')
@@ -267,35 +274,29 @@ def analyze_ci_performance(
     ).fetchall()
 
     by_slug: dict[str, list[dict[str, Any]]] = {}
-    all_walls: list[float] = []
+    all_work: list[float] = []
     all_rtfs: list[float] = []
     phase_samples: dict[str, list[float]] = {}
     any_profile = False
+    unmeasured = 0
 
     for row in rows:
         rd = dict(row)
-        prof_wall, phases = _extract_profile_info(rd.get("profile_json") if has_profile_col else None)
-        if phases or prof_wall is not None:
-            any_profile = True
-        wall_s = prof_wall
-        if wall_s is None:
-            t0 = _parse_iso(rd.get("started_at"))
-            t1 = _parse_iso(rd.get("finished_at"))
-            if t0 and t1:
-                dt_s = (t1 - t0).total_seconds()
-                if dt_s > 0.5:
-                    wall_s = dt_s
-        if wall_s is None or wall_s <= 0:
+        prof_s, phases, no_mix = _extract_profile_info(rd.get("profile_json") if has_profile_col else None)
+        work_s = float(rd["run_s"] or 0.0) or prof_s
+        if no_mix or not work_s:
+            unmeasured += 1
             continue
+        any_profile = any_profile or bool(phases)
         span_s = mix_steps.clip_seconds({"steps": json.loads(rd["steps_json"] or "{}")})
-        rtf = wall_s / max(1.0, span_s)
+        rtf = work_s / max(1.0, span_s)
         slug = str(rd.get("project_slug") or "")
         entry = {
             "uid": rd["uid"],
             "slug": slug,
             "status": rd["status"],
             "runner_host": rd.get("runner_host") or "",
-            "wall_s": round(wall_s, 2),
+            "work_s": round(work_s, 2),
             "span_s": round(span_s, 1),
             "rtf": round(rtf, 2),
             "phases": {k: round(v, 2) for k, v in phases.items()},
@@ -303,23 +304,23 @@ def analyze_ci_performance(
             "started_at": rd["started_at"],
         }
         by_slug.setdefault(slug, []).append(entry)
-        all_walls.append(wall_s)
+        all_work.append(work_s)
         all_rtfs.append(rtf)
         for pk, pv in phases.items():
             phase_samples.setdefault(pk, []).append(pv)
 
     # Latest run per project for budget/slowest/regression checks
     latest_per_slug = {slug: items[0] for slug, items in by_slug.items() if items}
-    median_s = round(statistics.median(all_walls), 1) if all_walls else None
-    p95_s = round(_percentile(all_walls, 95.0), 1) if all_walls else None
+    median_s = round(statistics.median(all_work), 1) if all_work else None
+    p95_s = round(_percentile(all_work, 95.0), 1) if all_work else None
     median_rtf = round(statistics.median(all_rtfs), 2) if all_rtfs else None
 
     slowest_slug = ""
     slowest_s: float | None = None
     if latest_per_slug:
-        slowest_item = max(latest_per_slug.values(), key=lambda x: x["wall_s"])
+        slowest_item = max(latest_per_slug.values(), key=lambda x: x["work_s"])
         slowest_slug = slowest_item["slug"]
-        slowest_s = slowest_item["wall_s"]
+        slowest_s = slowest_item["work_s"]
 
     top_phase = ""
     phase_summary: dict[str, dict[str, float]] = {}
@@ -338,25 +339,27 @@ def analyze_ci_performance(
     for slug, items in sorted(by_slug.items()):
         latest = items[0]
         if len(items) >= 2:
-            prior_walls = [it["wall_s"] for it in items[1:]]
-            prior_med = statistics.median(prior_walls)
-            if prior_med > 0 and latest["wall_s"] >= DEFAULT_CI_REGRESSION_MIN_S and (latest["wall_s"] / prior_med) > regression_ratio:
+            prior_work = [it["work_s"] for it in items[1:]]
+            prior_med = statistics.median(prior_work)
+            if prior_med > 0 and latest["work_s"] >= DEFAULT_CI_REGRESSION_MIN_S and (latest["work_s"] / prior_med) > regression_ratio:
                 regressions.append({
+                    "uid": latest["uid"],
                     "slug": slug,
-                    "latest_s": latest["wall_s"],
+                    "latest_s": latest["work_s"],
                     "prior_median_s": round(prior_med, 1),
-                    "ratio": round(latest["wall_s"] / prior_med, 2),
+                    "ratio": round(latest["work_s"] / prior_med, 2),
                     "top_phase": latest["top_phase"],
                 })
-        if latest["wall_s"] > budget_s:
+        if latest["work_s"] > budget_s:
             over_budget.append({
+                "uid": latest["uid"],
                 "slug": slug,
-                "wall_s": latest["wall_s"],
+                "work_s": latest["work_s"],
                 "rtf": latest["rtf"],
                 "top_phase": latest["top_phase"],
             })
 
-    over_budget.sort(key=lambda x: -x["wall_s"])
+    over_budget.sort(key=lambda x: -x["work_s"])
     if regressions:
         desc = ", ".join(
             f"{r['slug']} {r['latest_s']:.0f}s vs {r['prior_median_s']:.0f}s ({r['ratio']:.1f}×"
@@ -367,15 +370,15 @@ def analyze_ci_performance(
         findings.append({
             "code": "ci_runtime_regression",
             "severity": "degraded",
-            "summary": f"Mix CI Stage A regressed >{regression_ratio:.0f}×: {desc}",
+            "summary": f"Mix CI Stage A mixing time regressed >{regression_ratio:.0f}×: {desc}",
             "details": {"regressions": regressions},
         })
 
     if over_budget:
-        max_w = over_budget[0]["wall_s"]
+        max_w = over_budget[0]["work_s"]
         sev = "degraded" if (max_w > severe_s or any_profile) else "warn"
         top_str = ", ".join(
-            f"{x['slug']} {x['wall_s']:.0f}s ({x['rtf']:.1f}× RT"
+            f"{x['slug']} {x['work_s']:.0f}s ({x['rtf']:.1f}× RT"
             + (f", {x['top_phase']}" if x["top_phase"] else "")
             + ")"
             for x in over_budget[:4]
@@ -384,12 +387,13 @@ def analyze_ci_performance(
         findings.append({
             "code": "ci_budget_exceeded",
             "severity": sev,
-            "summary": f"{len(over_budget)} Mix CI Stage A project(s) exceed {budget_s:.0f}s budget: {top_str}{phase_note}",
-            "details": {"budget_s": budget_s, "over_budget": over_budget[:10], "top_phase": top_phase},
+            "summary": f"{len(over_budget)} Mix CI Stage A project(s) exceed the {budget_s:.0f}s mixing-time budget: {top_str}{phase_note}",
+            "details": {"budget_s": budget_s, "over_budget": over_budget, "top_phase": top_phase},
         })
 
     metrics = {
-        "sample_count": len(all_walls),
+        "sample_count": len(all_work),
+        "unmeasured_count": unmeasured,
         "project_count": len(latest_per_slug),
         "has_profile_json": any_profile,
         "median_s": median_s,
@@ -2195,7 +2199,7 @@ def plan_remediation_spawns(
                     )
                 for ob in (det.get("over_budget") or [])[:8]:
                     lines.append(
-                        f"  * over_budget: {ob.get('slug')} {ob.get('wall_s')}s "
+                        f"  * over_budget: {ob.get('slug')} {ob.get('work_s')}s "
                         f"({ob.get('rtf')}x RT, top_phase={ob.get('top_phase') or '?'})"
                     )
                 if det.get("top_phase"):
@@ -2536,7 +2540,11 @@ def plan_remediation_spawns(
             continue
 
         tool = subscription_usage.preferred_spawn_tool() if host_arg.lower() == "homebase" else ""
-        full_prompt = spec["prompt"]
+        full_prompt = spec["prompt"] + "".join(
+            f"\nIf `{c}` is a false alarm, record it, or the next check starts another worker for it: "
+            f"`board watchdog --false-alarm {c} --why \"<the proof>\"` (`--item NAME` when only part of it is false)."
+            for c in spec["finding_codes"]
+        )
         if introspection_brief:
             full_prompt = (
                 full_prompt
@@ -3093,7 +3101,7 @@ def run_watchdog(
             "severity": "degraded",
             "summary": f"{len(worker_introspection['anomalies'])} active worker spec/loop anomaly(s): {an_brief}",
             "details": {
-                "anomalies": worker_introspection["anomalies"][:10],
+                "anomalies": worker_introspection["anomalies"],
                 "workers": [w for w in worker_introspection["workers"] if w.get("flags")][:10],
             },
         })
@@ -3107,6 +3115,8 @@ def run_watchdog(
                        + "; ".join(f"`{h['session']}@{h['host']}` {h['why']}" for h in held),
             "details": {"sessions": held},
         })
+
+    findings, judged_false = leave_out_judged_false(findings, false_alarm_judgments(conn, now_dt=now))
 
     # 4. Safe deterministic auto-remediations (--act)
     inline_resolved_codes: set[str] = set()
@@ -3247,6 +3257,7 @@ def run_watchdog(
         "cno": {"origin_sha": origin_sha[:7], "homebase_sha": hb_sha[:7], "ops_sha": ops_sha[:7], "drift_min": drift_min},
         "overlord": overlord_health,
         "worker_introspection": worker_introspection,
+        "judged_false": judged_false,
         "remediation_spawns": {
             "planned": [
                 {
@@ -3299,6 +3310,62 @@ def run_watchdog(
         "alert_post_id": alert_post_id,
         "alert_deduped": alert_deduped,
     }
+
+
+def finding_subjects(finding: dict[str, Any]) -> dict[str, Any]:
+    """What a finding is about, one key for each run, worker, order or job it names, with the named thing itself.
+
+    The keys hold no measurement, so they are the same an hour later; a new run of the same project is a new key.
+    """
+    code = str(finding.get("code") or "")
+    details = finding.get("details") if isinstance(finding.get("details"), dict) else {}
+    out: dict[str, Any] = {}
+    for listed in details.values():
+        for it in listed if isinstance(listed, list) else ():
+            names = [str(it[k]) for k in _SUBJECT_KEYS if it.get(k) not in (None, "")] if isinstance(it, dict) else [str(it)]
+            if names:
+                out[" ".join([code, *names])] = it
+    return out or {code: finding}
+
+
+_SUBJECT_KEYS = ("uid", "slug", "worker", "session", "host", "kind", "id", "order_id", "pid", "album")
+FALSE_ALARM_TAG = "false-alarm"
+# As long as the Mix CI window: after that the same thing still being there is worth a new look.
+FALSE_ALARM_HOURS = 72.0
+
+
+def false_alarm_body(subjects: list[str], why: str) -> str:
+    return "\n".join([f"The hourly check was wrong about this, and leaves it out for {FALSE_ALARM_HOURS:.0f} hours: {why}",
+                      "", *(f"- `{s}`" for s in subjects)])
+
+
+def false_alarm_judgments(conn: sqlite3.Connection, *, now_dt: datetime) -> dict[str, int]:
+    """{subject: post id} for what somebody judged a false alarm. Posts hold it because posts reach every computer."""
+    since = (now_dt - timedelta(hours=FALSE_ALARM_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    found: dict[str, int] = {}
+    for r in conn.execute("SELECT id, tags, body FROM posts WHERE tags LIKE ? AND created_at >= ? ORDER BY id", (f"%{FALSE_ALARM_TAG}%", since)):
+        if FALSE_ALARM_TAG in re.split(r"[,\s]+", r["tags"]):
+            found.update(dict.fromkeys(re.findall(r"^- `(.+)`$", r["body"], re.M), int(r["id"])))
+    return found
+
+
+def leave_out_judged_false(
+    findings: list[dict[str, Any]], judged: dict[str, int],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(FINDINGS without what was judged false, what was left out with the post that says why)."""
+    kept, left_out = [], []
+    for f in findings:
+        subjects = finding_subjects(f)
+        false = {s: it for s, it in subjects.items() if s in judged}
+        left_out += [{"subject": s, "post_id": judged[s]} for s in false]
+        if len(false) == len(subjects):
+            continue
+        if false:
+            drop = list(false.values())
+            f = {**f, "summary": f"{f['summary']} (judged false, ignore: {', '.join(false)})",
+                 "details": {k: [it for it in v if it not in drop] if isinstance(v, list) else v for k, v in f["details"].items()}}
+        kept.append(f)
+    return kept, left_out
 
 
 def _findings_fingerprint(findings: list[dict[str, Any]]) -> str:

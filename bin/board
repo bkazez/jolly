@@ -5102,6 +5102,26 @@ def cmd_watchdog(args) -> int:
                 )
             return 0
 
+        if args.false_alarm:
+            if not args.why.strip():
+                raise ValueError("say what proves it false: --why \"...\"")
+            seen = next((f for r in conn.execute("SELECT findings_json FROM watchdog_runs ORDER BY checked_at DESC LIMIT 48")
+                         for f in json.loads(r["findings_json"] or "[]") if f["code"] == args.false_alarm), None)
+            if seen is None:
+                raise ValueError(f"no hourly check of the last two days found {args.false_alarm}")
+            about = watchdog.finding_subjects(seen)
+            chosen = [s for s in about if not args.item or any(i.lower() in s.lower() for i in args.item)]
+            if not chosen:
+                raise ValueError(f"{args.false_alarm} names none of these; it names: " + "; ".join(about))
+            post = create_post_record(
+                conn, board="agent-ops", title=f"False alarm: {args.false_alarm}", body=watchdog.false_alarm_body(chosen, args.why.strip()),
+                author=detect_meta(None)[0], to=None, tags=f"watchdog,{watchdog.FALSE_ALARM_TAG}", reply_id=None, project="agent-ops",
+                host=local_host(), session_id="", touch=False,
+            )
+            trigger_bg_sync()
+            print(f"#{post['id']}: the hourly check leaves out " + "; ".join(chosen))
+            return 0
+
         def _nudge_overlord(unanswered: list[dict]) -> dict:
             ids = ", ".join(f"#{p['id']} ({p['age_min']:.0f}m)" for p in unanswered[:8])
             msg = f"[WATCHDOG] Unanswered @ben post(s) waiting: {ids}. Answer immediately."
@@ -17633,8 +17653,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wd.add_argument("--overlord", action="store_true", help="fast deterministic overlord liveness & unanswered @ben SLA check only")
     p_wd.add_argument("--ben-grace-min", dest="ben_grace_min", type=float, default=watchdog.DEFAULT_BEN_UNANSWERED_MIN, help="minutes before an unanswered @ben post trips the watchdog (default 5)")
     p_wd.add_argument("--act", action="store_true", help="run safe deterministic remediations and post deduplicated @overlord alert if degraded")
+    p_wd.add_argument("--false-alarm", dest="false_alarm", default="", metavar="CODE", help="record that a finding of the hourly check is false, so it is left out and starts no worker for 72 hours (needs --why)")
+    p_wd.add_argument("--item", action="append", default=[], help="with --false-alarm: only the run, project, worker or order of this name (repeatable; default: all the finding names)")
+    p_wd.add_argument("--why", default="", help="with --false-alarm: the proof")
     p_wd.add_argument("--history", type=int, default=None, help="show the last N recorded watchdog runs")
-    p_wd.add_argument("--budget-s", dest="budget_s", type=float, default=watchdog.DEFAULT_CI_STAGE_A_BUDGET_S, help="Stage A Mix CI wall-time budget in seconds (default 120)")
+    p_wd.add_argument("--budget-s", dest="budget_s", type=float, default=watchdog.DEFAULT_CI_STAGE_A_BUDGET_S, help="Stage A Mix CI mixing-time budget in seconds, without the wait in line (default 120)")
     p_wd.add_argument("--no-record", dest="no_record", action="store_true", help="do not insert a snapshot row into watchdog_runs")
     p_wd.add_argument("--no-alert", dest="no_alert", action="store_true", help="suppress posting alerts even with --act")
     p_wd.add_argument("--exit-zero", dest="exit_zero", action="store_true", help="exit 0 even when findings are present (for scheduled cron/launchd runs)")
