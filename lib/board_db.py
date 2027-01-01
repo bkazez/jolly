@@ -139,6 +139,24 @@ CREATE TABLE IF NOT EXISTS orders (
     delivered_at TEXT NOT NULL DEFAULT ''
 );
 
+-- This computer's running orders whose worker the last look did not find. A second look decides.
+CREATE TABLE IF NOT EXISTS missing_workers (
+    order_id  INTEGER PRIMARY KEY,
+    worker    TEXT NOT NULL,
+    since     REAL NOT NULL
+);
+
+-- When each worker last had a running order, kept however that order left it, so the reaper never ends its agent too soon.
+CREATE TABLE IF NOT EXISTS worker_last_ran (
+    worker    TEXT PRIMARY KEY,
+    at        REAL NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS orders_left_worker AFTER UPDATE OF status, worker ON orders
+WHEN old.status = 'running' AND old.worker != '' AND (new.status != 'running' OR new.worker != old.worker) BEGIN
+    INSERT OR REPLACE INTO worker_last_ran(worker, at) VALUES (old.worker, CAST(strftime('%s', 'now') AS REAL));
+END;
+
 CREATE TABLE IF NOT EXISTS active_metrics (
     ts            INTEGER PRIMARY KEY,
     running       INTEGER NOT NULL,
@@ -322,7 +340,7 @@ def connect(
     readonly: bool = False,
 ) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "active_metrics", "host_state", "remote_actions", "external_replies", "mix_feedback_routes", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "missing_workers", "worker_last_ran", "active_metrics", "host_state", "remote_actions", "external_replies", "mix_feedback_routes", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"}
     if readonly:
         if not path.exists():
             connect(path, local_host=local_host, has_mention=has_mention).close()

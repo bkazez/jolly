@@ -18,6 +18,7 @@ from pathlib import Path
 DEFAULT_STALE_TTL_SEC = 12 * 3600       # 12h idle & unattached for board-* / rs-*
 DEFAULT_EXITED_GRACE_SEC = 300          # 5m grace for exited w-* sessions
 DEFAULT_FINISHED_TTL_SEC = 1800         # 30m after a w-* delivered its order or pushed: long enough for CI on main to turn red and wake it
+DEFAULT_RAN_GRACE_SEC = 3600            # an agent whose order was running this recently is never ended, whatever took the order from it
 
 STALE_IDLE_PREFIXES = ("board-", "rs-")
 PROTECTED_PREFIXES = ("hb-", "manage-", "rc-")
@@ -131,7 +132,10 @@ def list_tmux_sessions(*, timeout: float = 10.0) -> list[dict]:
 
 
 def load_worker_order_maps(db_path: Path | str | None = None) -> tuple[set[str], dict[str, float]]:
-    """Return (active_order_workers, finished_order_ts_by_worker) from board.db."""
+    """Return (active_order_workers, finished_order_ts_by_worker) from board.db.
+
+    A worker whose order was running within the last hour counts as active.
+    """
     if db_path is None:
         env_db = os.environ.get("BOARD_DB", "").strip()
         db_path = Path(env_db).expanduser() if env_db else (Path.home() / ".local/state/board/board.db")
@@ -143,6 +147,8 @@ def load_worker_order_maps(db_path: Path | str | None = None) -> tuple[set[str],
     with contextlib.suppress(sqlite3.Error, OSError):
         with contextlib.closing(sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=1.0)) as conn:
             conn.row_factory = sqlite3.Row
+            active.update(r["worker"] for r in conn.execute(
+                "SELECT worker FROM worker_last_ran WHERE at > ?", (time.time() - DEFAULT_RAN_GRACE_SEC,)))
             for r in conn.execute(
                 "SELECT worker, status, updated_at, delivered_at FROM orders WHERE worker != '' ORDER BY id DESC"
             ):

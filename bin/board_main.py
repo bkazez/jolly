@@ -3376,7 +3376,7 @@ def wake_held_turn() -> str:
         except BlockingIOError:
             return ""
         alive = tmux_worker_names()
-        if alive is None:
+        if not alive:
             return ""
         now, due = time.time(), []
         for path in held_turns_dir().glob("w-*.json"):
@@ -4035,15 +4035,18 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
     return executed
 
 
+WORKER_GONE_SEC = 60.0
+
+
 def reconcile_orders(conn: sqlite3.Connection) -> list[int]:
     """Flip any local `running` order whose tmux worker exited before delivery back to `open`.
 
-    Never modifies orders owned by another host, and skips reconciliation completely when
-    local tmux state is indeterminate (`tmux_worker_names() is None`) so transient tmux
-    timeouts under load never wipe live running orders.
+    Never modifies orders owned by another host. An empty list proves nothing (tmux gives the same one when it
+    was asked on the wrong socket), so it changes nothing. A worker missing from a list that has others is only
+    noted; the order is opened when a look WORKER_GONE_SEC later still does not find it.
     """
     local_live = tmux_worker_names()
-    if local_live is None:
+    if not local_live:
         return []
     live = set(local_live)
     for hs in load_remote_host_states(conn):
@@ -4051,18 +4054,29 @@ def reconcile_orders(conn: sqlite3.Connection) -> list[int]:
             if isinstance(w, dict) and w.get("session"):
                 live.add(str(w["session"]))
     rows = conn.execute("SELECT id, worker, host FROM orders WHERE status = 'running'").fetchall()
+    missing = {
+        int(r["id"]): r["worker"] or "" for r in rows
+        if (not r["host"] or _is_local_host(r["host"])) and (r["worker"] or "") not in live
+    }
+    noted = {int(r["order_id"]): r for r in conn.execute("SELECT order_id, worker, since FROM missing_workers")}
+    if not missing and not noted:
+        return []
+    now, gone_sec = time.time(), float(os.environ.get("BOARD_WORKER_GONE_SEC") or WORKER_GONE_SEC)
     reopened = []
-    for r in rows:
-        if r["host"] and not _is_local_host(r["host"]):
-            continue
-        w = r["worker"] or ""
-        if not w or w not in live:
-            reopened.append(int(r["id"]))
-    if reopened:
-        ts = now_utc()
-        with conn:
-            for oid in reopened:
-                conn.execute("UPDATE orders SET status = 'open', worker = '', updated_at = ? WHERE id = ? AND status = 'running'", (ts, oid))
+    with conn:
+        for oid in noted.keys() - missing.keys():
+            conn.execute("DELETE FROM missing_workers WHERE order_id = ?", (oid,))
+        for oid, worker in missing.items():
+            seen = noted.get(oid)
+            if seen is None or seen["worker"] != worker:
+                conn.execute("INSERT OR REPLACE INTO missing_workers(order_id, worker, since) VALUES (?, ?, ?)", (oid, worker, now))
+            elif now - seen["since"] >= gone_sec:
+                done = conn.execute(
+                    "UPDATE orders SET status = 'open', worker = '', updated_at = ? WHERE id = ? AND status = 'running' AND worker = ?",
+                    (now_utc(), oid, worker))
+                conn.execute("DELETE FROM missing_workers WHERE order_id = ?", (oid,))
+                if done.rowcount:
+                    reopened.append(oid)
     return reopened
 
 
@@ -6844,6 +6858,8 @@ def cmd_order(args) -> int:
 # ---- Primitive 2: Dumb tmux worker runner (`w-<name>`)
 
 SCRUB_ENV_PREFIXES = ("CLAUDE_CODE_", "AGY_", "ANTIGRAVITY_", "BOARD_")
+# Who the caller is, which its worker is not.
+BOARD_IDENTITY_ENV = {"BOARD_AGENT", "BOARD_ROOM", "BOARD_TASK", "BOARD_TOOL", "BOARD_START", "BOARD_WORKER", "BOARD_CAPTURE_CHAT"}
 # antigravity-cli skips macOS keychain auth whenever SSH_* vars leak into tmux.
 SCRUB_ENV_EXACT = {
     "CLAUDECODE", "CODEX_THREAD_ID",
@@ -6874,7 +6890,22 @@ def refuse_overlord_task(worker: str, order_id: int | None) -> None:
         raise ValueError("the overlord never owns a task. Start a dedicated worker: " + watchdog.dedicated_worker_cmd(order_id))
 
 
+def _foreign_tmux_server() -> str:
+    """The tmux socket this command would use, when it is not the one this computer's own board belongs to.
+
+    A test has its own tmux server and its own board. One that reached the real board with its own server
+    saw none of the real workers there.
+    """
+    if db_path() != DEFAULT_DB:
+        return ""
+    user_dir = f"tmux-{os.getuid()}"
+    used = os.environ.get("TMUX", "").rsplit(",", 2)[0] or os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", user_dir, "default")
+    return "" if os.path.realpath(used) == os.path.realpath(f"/tmp/{user_dir}/default") else used
+
+
 def _tmux(*args: str, timeout: float = SLOW_MAC_SECONDS) -> subprocess.CompletedProcess:
+    if (foreign := _foreign_tmux_server()):
+        raise OSError(f"this computer's board does not work with the tmux server at {foreign}; set BOARD_DB to use another board")
     tmux_bin = shutil.which("tmux") or "/opt/homebrew/bin/tmux"
     return subprocess.run([tmux_bin, *args], capture_output=True, text=True, timeout=timeout)
 
@@ -9699,6 +9730,13 @@ def send_to_tmux_worker(name: str, text: str) -> str:
     return sess
 
 
+def _other_board_env() -> dict[str, str]:
+    """The BOARD_* settings of a caller that uses another board than this computer's own: its worker must stay on that board."""
+    if "BOARD_DB" not in os.environ:
+        return {}
+    return {k: v for k, v in os.environ.items() if k.startswith("BOARD_") and k not in BOARD_IDENTITY_ENV and not k.startswith("BOARD_RESUME_")}
+
+
 def _worker_scrub_shell(sess: str) -> str:
     """Scrub inherited session env vars inside the tmux pane (including tmux global env) and disable Ben chat capture."""
     prefix_pat = "|".join(re.escape(p) for p in SCRUB_ENV_PREFIXES)
@@ -9706,6 +9744,7 @@ def _worker_scrub_shell(sess: str) -> str:
     base_sh = (
         f"for _v in $(env | awk -F= '$1 ~ /^({prefix_pat})|^({exact_pat})$/ {{print $1}}'); "
         'do unset "$_v"; done; '
+        + "".join(f"export {k}={shlex.quote(v)}; " for k, v in sorted(_other_board_env().items())) +
         f"export BOARD_CAPTURE_CHAT=0 BOARD_WORKER={shlex.quote(sess)}; "
     )
     if sys.platform.startswith("linux"):

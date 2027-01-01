@@ -697,17 +697,21 @@ def test_orders(tmp):
           reset["ben_words"] == "verify with cno check" and bad_w.returncode != 0 and empty_w.returncode != 0, [reset, bad_w.stderr, empty_w.stderr])
     run(ord_env, "order", "cancel", oid_w, "test")
 
-    # Dead-worker reconciliation: assign to non-existent tmux worker, then `order ls` flips running -> open!
+    # Dead-worker reconciliation: with another worker alive, the second `order ls` that misses this one flips running -> open
+    gone_env = {**ord_env, "BOARD_WORKER_GONE_SEC": "0"}
+    subprocess.run(["tmux", "new-session", "-d", "-s", "w-alive", "sleep", "600"], env=ord_env, check=True)
     asgn = json.loads(run(ord_env, "order", "assign", str(o1["id"]), "ghost-worker", "--json").stdout)
     check("order assign marks order running with w- prefix", asgn["status"] == "running" and asgn["worker"] == "w-ghost-worker")
-    ls_after_dead = json.loads(run(ord_env, "order", "ls", "--json").stdout)
-    check("order ls reconciles dead worker and automatically flips running -> open",
-          ls_after_dead[0]["id"] == o1["id"] and ls_after_dead[0]["status"] == "open" and ls_after_dead[0]["worker"] == "",
+    ls_first = json.loads(run(gone_env, "order", "ls", "--json").stdout)
+    ls_after_dead = json.loads(run(gone_env, "order", "ls", "--json").stdout)
+    subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
+    check("order ls reconciles dead worker and automatically flips running -> open, on the second look",
+          ls_first[0]["status"] == "running" and ls_after_dead[0]["id"] == o1["id"] and ls_after_dead[0]["status"] == "open" and ls_after_dead[0]["worker"] == "",
           ls_after_dead)
 
     # Bidirectional reconcile_orders guard: indeterminate tmux probe (TimeoutExpired, OSError,
     # unexpected non-zero stderr, or BOARD_NO_TMUX=1) MUST NOT wipe running orders back to open,
-    # while verified empty tmux ("no server running" or rc=0 empty) DOES flip dead running orders.
+    # while a list of other workers that lacks this one twice DOES flip it. (No server at all: tmux_unknown_534.)
     import importlib.machinery as _im, importlib.util as _iu
     _b_spec = _iu.spec_from_loader("board_reconcile_mod", _im.SourceFileLoader("board_reconcile_mod", str(BODY)))
     _bmod = _iu.module_from_spec(_b_spec)
@@ -755,15 +759,15 @@ def test_orders(tmp):
                   and d_names is None and d_reopened == []
                   and st_still_running["status"] == "running" and st_still_running["worker"] == "w-live-worker",
                   {"o": (o_names, o_reopened), "u": (u_names, u_reopened), "d": (d_names, d_reopened), "row": dict(st_still_running)})
-            # Case E (opposite direction): verified empty ("no server running") -> set() -> flips dead running order to open!
+            # Case E (opposite direction): another worker is there, this one is not, twice -> flips dead running order to open!
             os.environ["BOARD_NO_TMUX"] = "0"
-            _bmod._tmux = lambda *a, **kw: subprocess.CompletedProcess(["tmux", *a], 1, "", "no server running on /tmp/tmux-501/default\n")
-            e_names = _bmod.tmux_worker_names()
-            e_reopened = _bmod.reconcile_orders(_rconn)
+            _bmod._tmux = lambda *a, **kw: subprocess.CompletedProcess(["tmux", *a], 0, "w-alive\n", "")
+            _bmod.WORKER_GONE_SEC = 0.0
+            e_reopened = [_bmod.reconcile_orders(_rconn), _bmod.reconcile_orders(_rconn)]
             st_after_empty = _rconn.execute("SELECT status, worker FROM orders WHERE id = ?", (rec_o["id"],)).fetchone()
-            check("CONTROL: reconcile_orders DOES flip dead running order when tmux reports 'no server running'",
-                  e_names == set() and e_reopened == [rec_o["id"]] and st_after_empty["status"] == "open" and st_after_empty["worker"] == "",
-                  {"names": e_names, "reopened": e_reopened, "row": dict(st_after_empty)})
+            check("CONTROL: reconcile_orders DOES flip a dead running order that two tmux answers lack",
+                  e_reopened == [[], [rec_o["id"]]] and st_after_empty["status"] == "open" and st_after_empty["worker"] == "",
+                  {"reopened": e_reopened, "row": dict(st_after_empty)})
         finally:
             _bmod._tmux = orig_tmux
             _bmod.local_host = orig_host
@@ -8391,11 +8395,12 @@ def test_watchdog(_wd_tmp_s):
 
     # `board wait --orders` wakes immediately when an active order's ETA crosses into the past
     _o_wait = json.loads(run(_eta_env, "order", "add", "Wait ETA test", "--deliverable", "done", "--json").stdout)
-    _future_iso = (_dt29.now(_tz29.utc) + _td29(seconds=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Still ahead when the wait takes its first look, however slowly a full machine starts it
+    _future_iso = (_dt29.now(_tz29.utc) + _td29(seconds=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with sqlite3.connect(_eta_db) as _ec2:
         _ec2.execute("UPDATE orders SET eta_at = ? WHERE id = ?", (_future_iso, int(_o_wait["id"])))
         _ec2.commit()
-    _w_eta = json.loads(run(_eta_env, "wait", "--as", "overlord", "--orders", "--interval", "0.1", "--timeout", "9", "--json").stdout)
+    _w_eta = json.loads(run(_eta_env, "wait", "--as", "overlord", "--orders", "--interval", "0.1", "--timeout", "40", "--json").stdout)
     check(
         "board wait --orders wakes immediately with eta_overdue when promised ETA passes",
         _w_eta["timeout"] is False and any(e["kind"] == "eta_overdue" and e["id"] == int(_o_wait["id"]) for e in _w_eta["events"]),
@@ -16055,6 +16060,98 @@ def test_usage_auto_tool(tmp):
     conn.close()
 
 
+def test_tmux_unknown_534(tmp):
+    """A tmux answer that lacks the workers never clears their orders on one look, and never costs them their agents."""
+    bmod = load_board_module()
+    from types import SimpleNamespace
+    here = Path(tmp) / "own.db"
+    saved = {k: os.environ.get(k) for k in ("BOARD_DB", "BOARD_NO_TMUX", "BOARD_SHARE_DIR", "BOARD_AGENT", "TMUX", "TMUX_TMPDIR", "BOARD_WORKER_GONE_SEC", "BOARD_HOST")}
+    os.environ.update(BOARD_DB=str(here), BOARD_NO_TMUX="0", BOARD_HOST="testbox", BOARD_WORKER_GONE_SEC="60")
+    clock = SimpleNamespace(now=time.time())
+    bmod.time = SimpleNamespace(**{**vars(time), "time": lambda: clock.now})
+    real_tmux = bmod._tmux
+
+    def answers(*names, err=""):
+        bmod._tmux = lambda *a, **kw: subprocess.CompletedProcess(["tmux", *a], 1 if err else 0, "\n".join(names), err)
+
+    try:
+        with contextlib.closing(bmod.connect()) as conn:
+            ids = {}
+            for w in ("w-one", "w-two"):
+                ids[w] = json.loads(run(dict(os.environ, BOARD_NO_TMUX="1"), "order", "add", f"Work of {w}", "--deliverable", "x", "--room", "team", "--json").stdout)["id"]
+                conn.execute("UPDATE orders SET status = 'running', worker = ?, host = 'testbox' WHERE id = ?", (w, ids[w]))
+                conn.commit()
+            running = lambda: {r["worker"] for r in conn.execute("SELECT worker FROM orders WHERE status = 'running'")}
+
+            def look(after=0.0):
+                clock.now += after
+                return bmod.reconcile_orders(conn)
+
+            for what, kw in (("no server", {"err": "no server running on /tmp/btest/default"}),
+                             ("no socket", {"err": "error connecting to /x (No such file or directory)"}), ("an empty list", {})):
+                answers(**kw)
+                got = [look(), look(120), look(120)]
+                check(f"{what} while orders run is unknown: nothing is cleared, however often it is asked",
+                      got == [[], [], []] and running() == {"w-one", "w-two"}, (got, running()))
+
+            answers("w-other")
+            first, soon = look(), look(10)
+            check("one look without the workers clears nothing, nor does a second one right after it",
+                  first == [] and soon == [] and running() == {"w-one", "w-two"}, (first, soon, running()))
+            answers("w-one", "w-other")
+            look(10)
+            answers("w-other")
+            late = look(50)
+            check("a worker missing from two looks a minute apart is gone; one seen in between starts again from nothing",
+                  late == [ids["w-two"]] and running() == {"w-one"}, (late, running()))
+
+            sessions = [{"session": w, "created": clock.now - 5 * 86400, "activity": clock.now - 5 * 86400, "attached": False, "exited": False}
+                        for w in ("w-two", "w-long-done")]
+            for w in ("w-two", "w-long-done"):
+                conn.execute("INSERT INTO orders(uid, title, status, worker, host, created_at, updated_at, delivered_at) VALUES (?, ?, 'delivered', ?, 'testbox', ?, ?, ?)",
+                             (f"old-{w}", f"Old {w}", w, *[bmod.datetime.fromtimestamp(clock.now - 86400, bmod.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")] * 3))
+            conn.commit()
+            ended = lambda at: {c["session"] for c in bmod.tmux_reaper.find_stale_tmux_sessions(sessions=sessions, now=at, db_path=here)}
+            check("the reaper keeps an agent whose order was running within the last hour, though an older order of it was delivered long ago",
+                  ended(time.time()) == {"w-long-done"}, ended(time.time()))
+            if "worker_last_ran" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}:
+                conn.execute("UPDATE worker_last_ran SET at = at - 3700")
+                conn.commit()
+            check("after that hour it ends it", ended(time.time()) == {"w-two", "w-long-done"}, ended(time.time()))
+
+        # The real board must never listen to another tmux server. DEFAULT_DB stands in for the real board here.
+        bmod._tmux = real_tmux
+        bmod.DEFAULT_DB = here
+        called = []
+        bmod.subprocess = SimpleNamespace(**{**vars(subprocess), "run": lambda cmd, **kw: called.append(cmd) or subprocess.CompletedProcess(cmd, 0, "w-real\n", "")})
+        own = f"/tmp/tmux-{os.getuid()}/default"
+        seen = {}
+        for name, tmux, tmpdir in (("own pane", f"{own},12,3", ""), ("no tmux", "", ""), ("test pane", f"{tmp}/tmux-{os.getuid()}/default,12,3", ""), ("test folder", "", str(tmp))):
+            for k, v in (("TMUX", tmux), ("TMUX_TMPDIR", tmpdir)):
+                os.environ.pop(k, None)
+                if v:
+                    os.environ[k] = v
+            seen[name] = bmod.tmux_worker_names()
+        check("this computer's board asks its own tmux server only; another one is an unknown answer",
+              seen == {"own pane": {"w-real"}, "no tmux": {"w-real"}, "test pane": None, "test folder": None} and len(called) == 2, (seen, called))
+        bmod.subprocess = subprocess
+
+        # A worker started for another board stays on that board.
+        os.environ.update(BOARD_DB=str(here), BOARD_NO_TMUX="1", BOARD_SHARE_DIR=f"{tmp}/it's shared", BOARD_AGENT="the-caller")
+        show = 'printf "%s|%s|%s|%s|%s" "$BOARD_DB" "$BOARD_NO_TMUX" "$BOARD_SHARE_DIR" "$BOARD_AGENT" "$BOARD_WORKER"'
+        pane = lambda: subprocess.check_output(["bash", "-c", bmod._worker_scrub_shell("w-x") + show], text=True,
+                                               env={"PATH": "/usr/bin:/bin", "BOARD_DB": "/stale.db", "BOARD_AGENT": "stale"})
+        check("a worker started from a test keeps the test's board and its settings, and not the caller's name",
+              pane() == f"{here}|1|{tmp}/it's shared||w-x", pane())
+        del os.environ["BOARD_DB"]
+        check("a worker of this computer's own board gets no board settings from its caller", pane() == "||||w-x", pane())
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+
 def test_answer_carried_535(tmp):
     """Order #535: Ben's answer goes to the worker that asked, and his vote opens the order that waits for it."""
     bmod = load_board_module()
@@ -16273,6 +16370,7 @@ def test_questions_close_517(tmp):
 
 
 GROUPS = {
+    "tmux_unknown_534": test_tmux_unknown_534,
     "sycophancy": test_sycophancy,
     "ops_first": test_ops_first,
     "core": test_core,
@@ -16362,6 +16460,8 @@ def main():
             usage_iso.mkdir(exist_ok=True)
             prev_usage_dir = os.environ.get("BOARD_USAGE_CACHE_DIR")
             prev_continuo_dir = os.environ.get("BOARD_CI_CONTINUO_DIR")
+            # A check that loads the board in this process, or forgets BOARD_DB, gets this empty board and never the real one.
+            os.environ["BOARD_DB"] = str(Path(tmp) / "unnamed-board" / "board.db")
             os.environ["BOARD_USAGE_CACHE_DIR"] = str(usage_iso)
             os.environ["BOARD_CI_CONTINUO_DIR"] = str(Path(tmp) / "no-continuo")
             try:
