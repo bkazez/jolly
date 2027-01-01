@@ -6262,7 +6262,7 @@ function partitionActiveWork(
 
 function activeCount() {
   const p = partitionActiveWork();
-  const loose = p.workers.filter((w) => !(p.ownedByWorker.get(w)?.orders.length || (w.order && w.order.status !== 'open' && w.order.status !== 'blocked'))).length;
+  const loose = p.workers.filter((w) => !isOverlord(w.name) && !(p.ownedByWorker.get(w)?.orders.length || (w.order && w.order.status !== 'open' && w.order.status !== 'blocked'))).length;
   const ids = new Set(p.unownedOrders.map((o) => o && o.id));
   const taskOrders = p.unownedOrders.length + [...p.ownedByWorker.values()].reduce((n, v) => n + v.orders.filter((o) => !ids.has(o.id)).length, 0);
   return loose + taskOrders + p.unownedSubs.length + p.unownedSimq.length + p.opsActiveJobs.length;
@@ -7287,8 +7287,10 @@ function renderWorkers() {
       }
       const { w, ord, owned, isParked, isWaiting, wEta, startIso, age, wEtaCell, wEtaTip } = item;
       const ordLine = ord ? `#${ord.id} ${shortTitle(ord.title, 9)}` : '';
-      const subText = ordLine || (owned.simq.length ? '' : (w.last_line || ''));
-      const subIsMono = !ordLine && !owned.simq.length && !!w.last_line;
+      // The overlord's screen prints other agents' jobs, so its last line says nothing about itself.
+      const lastLine = isOverlord(w.name) ? '' : (w.last_line || '');
+      const subText = ordLine || (owned.simq.length ? '' : lastLine);
+      const subIsMono = !ordLine && !owned.simq.length && !!lastLine;
       const simqInline = owned.simq.map((j) => {
         const jLbl = shortTitle(j.label || j.project || 'job', 7);
         const jTag = j.state === 'running' ? 'running' : 'queued';
@@ -7307,7 +7309,7 @@ function renderWorkers() {
         : '';
       const mig = w.migrate_to || ord?.migrate_to || '';
       const migBadge = mig ? `<span class="migrate-badge" data-migrate-badge="worker:${esc(w.name)}">→ ${esc(mig)}</span>` : '';
-      const tipTitle = [w.cwd || w.session, isWaiting && w.waiting_reason ? `Waiting: ${w.waiting_reason}` : '', ord ? `Order #${ord.id}: ${ord.title}` : '', w.last_line || ''].filter(Boolean).join(' · ');
+      const tipTitle = [w.cwd || w.session, isWaiting && w.waiting_reason ? `Waiting: ${w.waiting_reason}` : '', ord ? `Order #${ord.id}: ${ord.title}` : '', lastLine].filter(Boolean).join(' · ');
       const elSinceAttr = !isParked && !isWaiting && startIso ? ` data-elapsed-since="${esc(startIso)}"` : '';
       const etaLiveAttr = !isParked && Number.isFinite(wEta.ms) && wEta.ms > nowMs
         ? ` data-eta-ms="${wEta.ms}" data-eta-est="${wEta.estimated ? '1' : '0'}"`
