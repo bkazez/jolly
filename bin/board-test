@@ -13475,6 +13475,30 @@ def test_final_message_440(tmp):
     sweep()
     check("each order gets the message of its own turn", delivery(six)["body"] == "Six is in." and delivery(six)["id"] != delivery(four)["id"])
 
+    # One message that closes orders from several threads (#472).
+    old, new = ask("Fix the first thing"), ask("Fix the second thing")
+    run(env, "reply", str(old), "--from", "ben", "Any news on the first?")
+    rows("UPDATE posts SET created_at = ? WHERE thread_id = ? AND parent_id IS NOT NULL", stamp(5), old)
+    parts = [add(f"Part {n}", "w-parts", *more) for n, more in enumerate((["--from-post", str(new)], [], ["--from-post", str(old)], ["--from-post", str(new)]))]
+    claude("sid-parts", told("go"), works("m1"))
+    for oid in parts:
+        run(as_worker("sid-parts", "w-parts"), "order", "done", str(oid))
+    report = "All four parts are in. " * 40 + "Shall I delete the old ones?"
+    claude("sid-parts", said("m2", report), ended)
+    sweep()
+    whole, lines = rows("SELECT * FROM posts WHERE body = ?", report), rows("SELECT * FROM posts WHERE session_id = 'sid-parts' AND body != ?", report)
+    check("a message that closes orders from several threads is posted whole once, where Ben wrote last",
+          len(whole) == 1 and whole[0]["thread_id"] == old and whole[0]["to_agent"] == "ben" and {order(i)["delivery_post_id"] for i in parts} == {whole[0]["id"]}, repr(whole)[:400])
+    check("the other thread gets one line with a link and no tag for Ben, and an order from no thread opens none",
+          len(lines) == 1 and lines[0]["thread_id"] == new and lines[0]["to_agent"] == "" and "needs-reply" not in lines[0]["tags"]
+          and lines[0]["body"] == f"Orders #{parts[0]}, #{parts[3]}: the final message is post #{whole[0]['id']}.", repr(lines))
+    after = posts()
+    rows("UPDATE posts SET created_at = ? WHERE id = ?", stamp(60), new)
+    rows(f"UPDATE orders SET delivery_post_id = NULL WHERE id IN ({','.join(map(str, parts))})")
+    sweep()
+    check("a second look posts nothing more, even when Ben has since written in the other thread",
+          posts() == after and {order(i)["delivery_post_id"] for i in parts} == {whole[0]["id"]})
+
     # Closed by somebody else after the worker had finished.
     seven = add("Seven", "w-early")
     claude("sid-early", told("go"), said("m1", "Seven is in."), ended)

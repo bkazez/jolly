@@ -4577,14 +4577,19 @@ def post_final_messages(conn: sqlite3.Connection) -> list[int]:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return posted
+        messages: dict[str, tuple[str, list[sqlite3.Row]]] = {}
         for row in conn.execute(
             "SELECT * FROM orders WHERE status = 'delivered' AND delivery_post_id IS NULL AND worker != '' AND worker_session_id != '' "
             "AND delivered_at >= ? ORDER BY delivered_at, id", (FINAL_MESSAGES_SINCE,),
         ).fetchall():
             if _is_local_host(row["host"]):
                 with contextlib.suppress(OSError, ValueError, KeyError):  # one bad transcript holds up no other order
-                    if pid := _post_final_message(conn, row):
-                        posted.append(pid)
+                    if found := _final_message_of(row):
+                        said, body = found
+                        messages.setdefault(said, (body, []))[1].append(row)
+        for said, (body, orders) in messages.items():
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                posted += _post_final_message(conn, said, body, orders)
         wake_for_next_orders(conn)
     if posted:
         refresh_html_snapshot(conn)
@@ -4592,46 +4597,70 @@ def post_final_messages(conn: sqlite3.Connection) -> list[int]:
     return posted
 
 
-def _post_final_message(conn: sqlite3.Connection, row: sqlite3.Row) -> int | None:
+def _final_message_of(row: sqlite3.Row) -> tuple[str, str] | None:
+    """The key and the text of the message that delivers this order; orders closed in one turn share it."""
     sid, closed_at = str(row["worker_session_id"]), _epoch(row["delivered_at"])
-    asked = conn.execute("SELECT id, uid, thread_id, thread_uid FROM posts WHERE id = ?", (row["post_id"],)).fetchone()
-    thread_id = int(asked["thread_id"] or asked["id"]) if asked else 0
-    if _blind_test_open(conn, thread_id, sid):
-        return None
     session = final_message.read(str(row["worker_tool"] or "") or infer_session_tool(sid), sid)
     turn = session.first_since(closed_at)
     if turn is None and session.turns and not session.busy:
         turn = session.turns[-1]  # somebody else closed the order after its worker had finished
     if turn:
-        body, said = turn.text, f"{sid}:{turn.message_id}"
-    else:
-        if not row["host"] or min(time.time() - closed_at, session.quiet_sec if session.found else float("inf")) < NO_FINAL_MESSAGE_SEC:
-            return None
-        body, said = f"Order #{row['id']} ({row['title']}) is done. Its agent stopped before it wrote a final message.", str(row["uid"])
-    # The same message in the same place is one post, however often and wherever this runs.
-    place = (asked["thread_uid"] or asked["uid"]) if asked else f"room:{row['room']}"
-    uid = f"final-{hashlib.sha256(f'{said}:{place}'.encode()).hexdigest()[:20]}"
-    post = conn.execute("SELECT * FROM posts WHERE uid = ?", (uid,)).fetchone()
+        return f"{sid}:{turn.message_id}", turn.text
+    if not row["host"] or min(time.time() - closed_at, session.quiet_sec if session.found else float("inf")) < NO_FINAL_MESSAGE_SEC:
+        return None
+    return str(row["uid"]), f"Order #{row['id']} ({row['title']}) is done. Its agent stopped before it wrote a final message."
+
+
+def _post_final_message(conn: sqlite3.Connection, said: str, body: str, orders: list[sqlite3.Row]) -> list[int]:
+    """Post one message whole, once, in the thread Ben wrote in last; every other thread it delivers to gets one line with a link."""
+    sid = str(orders[0]["worker_session_id"])
+    threads: dict[int, tuple[sqlite3.Row | None, list[sqlite3.Row]]] = {}  # 0 holds the orders that came from no thread
+    for row in orders:
+        asked = conn.execute("SELECT id, uid, thread_id, thread_uid FROM posts WHERE id = ?", (row["post_id"],)).fetchone()
+        threads.setdefault(int(asked["thread_id"] or asked["id"]) if asked else 0, (asked, []))[1].append(row)
+    if any(_blind_test_open(conn, thread_id, sid) for thread_id in threads):
+        return []
+
+    def last_words(thread_id: int) -> tuple[str, int]:
+        wrote = conn.execute("SELECT MAX(created_at) FROM posts WHERE thread_id = ? AND LOWER(author) = ?", (thread_id, USER)).fetchone()[0]
+        return str(wrote or ""), thread_id
+
     unfinished = not local_host().lower().startswith("homebase") and reports_unfinished_homebase_work(body)
-    if not post:
-        for_ben = bool(asked or str(row["ben_words"] or "").strip()) and not unfinished
-        who = conn.execute("SELECT handle, project FROM presence WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1", (sid,)).fetchone()
-        asks = for_ben and attention.text_asks(body)
+    who = conn.execute("SELECT handle, project FROM presence WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1", (sid,)).fetchone()
+
+    def put(key: str, text: str, asked: sqlite3.Row | None, row: sqlite3.Row, *, for_ben: bool) -> dict | sqlite3.Row:
+        # The same words in the same place are one post, however often and wherever this runs.
+        uid = f"final-{hashlib.sha256(key.encode()).hexdigest()[:20]}"
+        if post := conn.execute("SELECT * FROM posts WHERE uid = ?", (uid,)).fetchone():
+            return post
+        asks = for_ben and attention.text_asks(text)
         post = create_post_record(
-            conn, board=row["room"] or None, title="" if asked else row["title"], body=body, author=who["handle"] if who else row["worker"],
+            conn, board=row["room"] or None, title="" if asked else row["title"], body=text, author=who["handle"] if who else row["worker"],
             to=USER if for_ben else "", tags=",".join([*([] if unfinished else ["delivered"]), "needs-reply" if asks else "fyi"]),
             reply_id=asked["id"] if asked else None, project=who["project"] if who else "", host=local_host(), session_id=sid,
             explicit_to_only=True, touch=False, uid=uid,
         )
         with contextlib.suppress(PermissionError, ValueError):
             attention.open_from_post(conn, post)
-    if unfinished:
-        hand_order_off(conn, row, "homebase", f"Finish what post #{post['id']} says is not done.")
-    else:
-        with conn:
-            conn.execute("UPDATE orders SET delivery_post_id = ?, updated_at = ? WHERE id = ?",
-                         (post["id"], _next_order_updated_at(str(row["updated_at"] or ""), now_utc()), row["id"]))
-    return int(post["id"])
+        return post
+
+    asked, home_orders = threads[max(threads, key=last_words)]
+    for_ben = not unfinished and any(row["post_id"] or str(row["ben_words"] or "").strip() for row in orders)
+    whole = put(said, body, asked, home_orders[0], for_ben=for_ben)
+    posts = [int(whole["id"])]
+    for thread_id, (asked, rows) in threads.items():
+        if thread_id and thread_id != int(whole["thread_id"] or whole["id"]):
+            names = ", ".join(f"#{row['id']}" for row in rows)
+            line = f"Order{'s' if len(rows) > 1 else ''} {names}: the final message is post #{whole['id']}."
+            posts.append(int(put(f"{said}:{asked['thread_uid'] or asked['uid']}", line, asked, rows[0], for_ben=False)["id"]))
+    for row in orders:
+        if unfinished:
+            hand_order_off(conn, row, "homebase", f"Finish what post #{whole['id']} says is not done.")
+        else:
+            with conn:
+                conn.execute("UPDATE orders SET delivery_post_id = ?, updated_at = ? WHERE id = ?",
+                             (whole["id"], _next_order_updated_at(str(row["updated_at"] or ""), now_utc()), row["id"]))
+    return posts
 
 
 def _find_delivery_post(conn: sqlite3.Connection, order_row: sqlite3.Row) -> sqlite3.Row | None:
