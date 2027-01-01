@@ -2976,7 +2976,7 @@ def test_scripts(stmp):
         return {
             "filters_useless_choices": "isUselessAttentionChoice(" in src and "needs?" in src.lower(),
             "no_stacked_choices_row": '<div class="att-choices">' not in src,
-            "single_actions_row": "${choiceBtnsHtml}" in src and '<div class="att-actions">' in src,
+            "single_actions_row": "${choiceBtnsHtml}" in src and '<div class="att-actions att-answer">' in src,
         }
     att_ui_real = _check_barren_attention_src(board_html_src)
     att_ui_planted = _check_barren_attention_src('<div class="att-choices"></div><div class="att-actions"></div>')
