@@ -56,13 +56,26 @@ class Trust(unittest.TestCase):
         self.assertEqual((now["keep"], now["projects"]["/x"]), (1, {"allowedTools": ["a"]}))
         self.assertFalse(Path(f"{self.file}.lock").exists())
 
-    def test_other_peoples_code_look_alikes_guarded_and_loose_folders_still_ask(self):
+    def test_other_peoples_code_look_alikes_and_loose_folders_still_ask(self):
         (self.home / "loose").mkdir()
         for d in (self.repo("theirs", "https://github.com/intuit/x.git"), self.repo("fake", "https://github.com/owner-evil/x.git"),
-                  self.repo("fake2", "https://evil.com/github.com/owner/x.git"), self.repo("money", "https://github.com/owner/money.git"),
+                  self.repo("fake2", "https://evil.com/github.com/owner/x.git"),
                   self.home / "loose"):
             self.assertFalse(trust.trust(d), d)
         self.assertEqual(self.trusted(), [])
+
+    def test_guarded_own_repo_and_worktree_are_trusted_but_another_owners_is_not(self):
+        g = self.repo("money", "https://github.com/owner/money.git")
+        subprocess.run(["git", "-C", str(g), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+        wt = self.home / "money-fix"
+        subprocess.run(["git", "-C", str(g), "worktree", "add", "-q", str(wt), "-b", "fix"], check=True)
+        theirs = self.repo("money-theirs", "https://github.com/intuit/money.git")
+        self.assertTrue(trust.trust(wt)); self.assertEqual(self.trusted(), sorted([str(g), str(wt)]))
+        s = self.home / ".gemini/antigravity-cli/settings.json"
+        self.assertTrue(trust.trust(wt, "agy")); self.assertTrue(trust.trust_workspace(g, "agy"))
+        self.assertTrue({str(g), str(wt)} <= set(json.loads(s.read_text())["trustedWorkspaces"]))
+        self.assertFalse(trust.trust(theirs)); self.assertFalse(trust.trust_workspace(theirs, "agy"))
+        self.assertNotIn(str(theirs), json.loads(s.read_text())["trustedWorkspaces"])
 
     def test_the_account_is_the_nearest_envrc_above(self):
         d = self.repo("biz", "git@github.com:owner/biz.git"); (d / "sub").mkdir()
@@ -92,7 +105,7 @@ class Trust(unittest.TestCase):
         self.assertTrue(trust.trust(d / "sub", "agy"))
         self.assertEqual(json.loads(s.read_text())["trustedWorkspaces"], [str(d), str(d / "sub")])
 
-    def test_trust_workspace_creates_settings_and_blocks_guarded_and_third_party(self):
+    def test_trust_workspace_creates_settings_and_blocks_third_party(self):
         s = self.home / ".gemini/antigravity-cli/settings.json"
         self.assertFalse(s.exists())
         plain = self.home / "Workspaces" / "session-1"
@@ -103,13 +116,13 @@ class Trust(unittest.TestCase):
         tw = json.loads(s.read_text())["trustedWorkspaces"]
         self.assertIn(str(plain.resolve()), tw)
         self.assertIn(str(wt_repo.resolve()), tw)
-        # Bidirectional control: guarded repos and third-party repos are NEVER auto-trusted.
+        # Guarded repos are Ben's own and trusted; third-party repos are NEVER auto-trusted.
         guarded = self.repo("money-fix", "https://github.com/owner/money.git")
         foreign = self.repo("other-org", "https://github.com/intuit/other.git")
-        self.assertFalse(trust.trust_workspace(guarded, "agy"))
+        self.assertTrue(trust.trust_workspace(guarded, "agy"))
         self.assertFalse(trust.trust_workspace(foreign, "agy"))
         tw_after = json.loads(s.read_text())["trustedWorkspaces"]
-        self.assertNotIn(str(guarded.resolve()), tw_after)
+        self.assertIn(str(guarded.resolve()), tw_after)
         self.assertNotIn(str(foreign.resolve()), tw_after)
 
 

@@ -547,7 +547,7 @@ with tempfile.TemporaryDirectory(prefix="sr-space-") as stmp:
           bad_cwd.returncode != 0 and "does not exist" in bad_cwd.stderr,
           {"rc": bad_cwd.returncode, "err": bad_cwd.stderr})
 
-    # 9e. Pre-trusting cwd (fresh git worktree) in agy settings before opening new tab; guarded repo NOT trusted
+    # 9e. Pre-trusting cwd (fresh git worktree) in agy settings before opening new tab; guarded own repo trusted too
     fake_home = Path(stmp) / "trust-home"
     fake_home.mkdir()
     wt_dir = fake_home / "continuo-mic-sep-69d"
@@ -576,8 +576,8 @@ with tempfile.TemporaryDirectory(prefix="sr-space-") as stmp:
     )
     agy_cfg = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
     tw_list = json.loads(agy_cfg.read_text()).get("trustedWorkspaces", []) if agy_cfg.is_file() else []
-    check("self-resume pre-trusts fresh git worktree in agy settings.json and skips guarded repos",
-          str(wt_dir.resolve()) in tw_list and str(guarded_dir.resolve()) not in tw_list,
+    check("self-resume pre-trusts fresh git worktree and guarded own repo in agy settings.json",
+          str(wt_dir.resolve()) in tw_list and str(guarded_dir.resolve()) in tw_list,
           tw_list)
 
 # 10. Tmux precedence over stale ITERM_SESSION_ID, TTY fallback when ITERM_SESSION_ID is stripped, and bidirectional iTerm2 handoff close

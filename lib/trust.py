@@ -85,6 +85,7 @@ def _git(directory, *args):
 
 
 def _guarded_names():
+    """Repos whose agents keep normal permission prompts. This decides the permission mode only, never whether a folder is trusted."""
     candidates = []
     override = (os.environ.get("JOLLY_GUARDED_REPOS_FILE") or "").strip()
     if override:
@@ -100,11 +101,6 @@ def _guarded_names():
     return []
 
 
-def _is_guarded(paths):
-    guarded = _guarded_names()
-    return any(part == g or part.startswith(g + "-") for r in paths for part in Path(r).parts for g in guarded)
-
-
 def _owner_re():
     raw = os.environ.get("JOLLY_TRUST_OWNER_RE")
     if raw is not None and raw.strip():
@@ -113,13 +109,11 @@ def _owner_re():
 
 
 def own_repo(directory):
-    """The folders to trust for `directory`: its checkout and the repository behind it. Empty unless owned and not guarded."""
+    """The folders to trust for `directory`: its checkout and the repository behind it. Empty unless Ben owns it, guarded or not."""
     top = _git(directory, "rev-parse", "--show-toplevel")
     if not top or not _owner_re().match(_git(directory, "remote", "get-url", "origin")):
         return []
     roots = list(dict.fromkeys([top, str(Path(_git(directory, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent)]))
-    if _is_guarded(roots):
-        return []
     return roots
 
 
@@ -204,14 +198,12 @@ def trust(directory, tool="claude", config=None):
 
 
 def trust_workspace(directory, tool="agy", config=None):
-    """Pre-trust an explicit worker/self-resume workspace directory unless it is guarded or a third-party git repo."""
+    """Pre-trust an explicit worker/self-resume workspace directory unless it is a third-party git repo (guarded ones are trusted too)."""
     p = Path(directory).expanduser()
     if not p.is_dir():
         return False
     resolved = str(p.resolve())
     abs_path = str(p.absolute())
-    if _is_guarded([resolved, abs_path]):
-        return False
     top = _git(resolved, "rev-parse", "--show-toplevel")
     if top:
         origin = _git(resolved, "remote", "get-url", "origin")
@@ -222,8 +214,6 @@ def trust_workspace(directory, tool="agy", config=None):
         if common_dir:
             roots.append(str(Path(common_dir).parent))
         targets = list(dict.fromkeys([*roots, resolved, abs_path])) if tool == "agy" else list(dict.fromkeys(roots))
-        if _is_guarded(targets):
-            return False
     else:
         targets = list(dict.fromkeys([resolved, abs_path]))
     return _trust_paths(targets, tool=tool, config=config, create=(tool == "agy"))
