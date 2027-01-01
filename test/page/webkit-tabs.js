@@ -93,7 +93,6 @@ const keep = async (name, make) => {
 for (const [what, name, html] of [
   ['a player', '@', '<div class="mix-bar"><span data-t>x</span></div>'],
   ['a player in CI', 'CI', '<div class="mix-bar"><span data-t>x</span></div>'],
-  ['the Jobs graph', 'Jobs', '<div class="ag-plot" data-ag-plot><span data-t>x</span></div>'],
   ['a queue grip', 'Jobs', '<span data-drag-handle data-t>x</span>'],
   ['a table that scrolls across', '#', '<div style="overflow-x:auto;width:200px"><div data-t style="width:900px">x</div></div>'],
 ]) {

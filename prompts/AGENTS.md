@@ -12,6 +12,7 @@ Generic rules for autonomous coding agents coordinated through Jolly (`board`, `
 
 ## Workers & git worktrees
 - Run parallel work in isolated git worktrees via detached `tmux` workers (`board worker spawn <name> --dir <repo> --worktree <branch> --order <id>`).
+- Start every hourly check with `board health`: four numbers for the whole system. Act on the job or question it names for each number past its limit.
 - During hourly coordinator/overlord checks and whenever anything looks slow, stalled, or messed up, introspect active workers and agents directly — check their tmux panes (`board worker tail`), linked order specs, and running commands (`simq ls`, `ps`) instead of guessing from summary status lines.
 - Never run heavy concurrent builds directly on top of each other; queue CPU/simulator/GPU-heavy commands through `simq run --heavy -- <cmd>`.
 - Pass explicit file paths to `git add` when sharing a machine with other workers; verify `git diff --cached --name-only` before committing.

@@ -16,6 +16,7 @@
   --font-size-sm: 14px;
   --font-size-nav: 17px;
   --font-size-axis: 11px;
+  --font-size-figure: 28px;
   --queue-line-height: 20px;
   --font-sans: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -542,7 +543,7 @@ h1 {
   flex: none;
 }
 .next-eta[hidden] { display: none; }
-.act-eta { color: var(--dim); font-size: var(--font-size-sm); font-variant-numeric: lining-nums tabular-nums; }
+.act-eta { margin-block: -20px; color: var(--dim); font-size: var(--font-size-sm); font-variant-numeric: lining-nums tabular-nums; }
 .act-eta[hidden] { display: none; }
 @media (max-width: 780px) { .act-eta { display: none; } }
 .next-eta-lbl {
@@ -1760,9 +1761,6 @@ button.media-ctx-pill:hover { color: var(--fg); }
 /* Active and CI: one compact font size (the small token: 12px desktop, 13px phone) for every line (#331, #339). Weight and color carry the hierarchy. */
 .active-view, .ci-view { font-size: var(--font-size-sm); }
 .active-view *, .ci-view * { font-size: inherit !important; }
-.active-view .ag-label,
-.active-view .ag-xaxis,
-.active-view .ag-xaxis *,
 .active-view .usage-svg .axis { font-size: var(--font-size-axis) !important; }
 .ben-short, .room-hash { display: none; }
 @media (max-width: 600px) {
@@ -3206,33 +3204,16 @@ button.act-row:hover { background: var(--hover); }
   .host-item { padding: 10px 2px; min-height: 44px; }
 }
 
-/* Active graph: sampled history of the jobs, a lane for each state in the color of its gem */
-.act-graph { display: grid; grid-template-columns: max-content minmax(0, 1fr); grid-template-areas: ". range" "names plot" ". xaxis"; gap: 4px 16px; min-width: 0; font-variant-numeric: lining-nums tabular-nums; line-height: 1.35; }
-.act-graph[hidden] { display: none; }
-.ag-names { grid-area: names; display: grid; grid-auto-rows: var(--ag-lane); margin-top: 20px; }
-.ag-name { display: grid; grid-template-columns: auto 1fr minmax(2ch, auto); align-items: center; gap: 6px; white-space: nowrap; }
-.ag-label { color: var(--dim); }
-.ag-name b { font-weight: 600; text-align: right; }
-.ag-range button:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; border-radius: 6px; }
-.ag-range { grid-area: range; justify-self: end; display: flex; padding: 2px; border-radius: 8px; background: var(--hover); }
-.ag-range button { appearance: none; border: 0; background: none; font: inherit; color: var(--dim); min-width: 40px; min-height: 28px; padding: 0 10px; border-radius: 6px; cursor: pointer; }
-.ag-range button[aria-pressed="true"] { background: var(--bg); color: var(--fg); font-weight: 600; box-shadow: 0 0 0 .5px var(--line), 0 1px 2px rgba(0, 0, 0, .08); }
-.ag-plot { grid-area: plot; position: relative; margin-top: 20px; touch-action: pan-y; cursor: crosshair; user-select: none; -webkit-user-select: none; }
-.ag-plot svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; overflow: visible; }
-.ag-lane[data-s="running"] { color: var(--gem-working); }
-.ag-lane[data-s="waiting"] { color: var(--gem-waiting); }
-.ag-lane[data-s="queued"] { color: var(--gem-idle); }
-.ag-lane[data-s="blocked"] { color: var(--gem-blocked); }
-.ag-fill { fill: currentColor; opacity: .28; }
-.ag-line { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
-.ag-hair { stroke: var(--fg); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.ag-tip { position: absolute; top: -20px; padding: 0 4px; background: var(--bg); color: var(--fg); white-space: nowrap; pointer-events: none; transform: translateX(-50%); }
-.ag-xaxis { grid-area: xaxis; display: flex; justify-content: space-between; color: var(--dim); }
-@media (max-width: 780px), (pointer: coarse) {
-  .act-graph { grid-template-areas: "names plot" ". xaxis" "range range"; column-gap: 12px; }
-  .ag-range { margin-top: 4px; }
-  .ag-range button { min-width: 56px; min-height: 44px; }
-}
+/* The health of the system: four numbers across, on a phone too */
+.health { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); column-gap: 8px; margin: 0; padding: 0 6px; list-style: none; font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
+.health[hidden] { display: none; }
+.health a, .health div { display: block; color: var(--dim); text-decoration: none; }
+.health a:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; border-radius: 6px; }
+.active-view .health b { display: block; font-size: var(--font-size-figure) !important; line-height: 34px; font-weight: 600; letter-spacing: -.02em; color: var(--fg); }
+.active-view .health .over b { color: var(--bad); }
+.health span { display: block; line-height: 21px; }
+.health .health-act { color: var(--acc); }
+@media (max-width: 600px) { .health { padding-inline: 2px; } }
 /* Active subscriptions 7-day pace graph (#364) */
 .active-usage {
   display: flex;
@@ -3375,8 +3356,8 @@ __SMOOTH_CORNERS__</script></head>
 
     <section class="pane pane-active" id="active-pane" aria-label="Jobs" hidden>
       <div class="active-view" id="active-view" hidden>
+        <ul class="health" id="health" aria-label="Health" hidden></ul>
         <div class="act-eta" id="act-eta" hidden></div>
-        <div class="act-graph" id="active-graph" aria-label="Queue history" hidden></div>
         <div class="active-body" id="active-body"></div>
         <section class="act-sec active-usage" id="active-usage" aria-label="Subscriptions" hidden></section>
       </div>
@@ -6445,130 +6426,20 @@ function tickActiveTimes(nowMs = Date.now()) {
   }
 }
 
-const agUi = { range: 6 * 3600, sig: '', scrubbing: false };
-// Each state, its column in a sample, and the gem its rows wear. Every row of the page is in one state, so they add up
-// to the count on the tab. One with onlyIfAny has no lane while it is zero throughout.
-const AG_SERIES = [
-  { k: 'running', i: 1, label: 'Running', gem: 'working' },
-  { k: 'waiting', i: 2, label: 'Waiting', gem: 'waiting' },
-  { k: 'queued', i: 3, label: 'Not started', gem: '' },
-  { k: 'blocked', i: 4, label: 'Blocked', gem: 'blocked', onlyIfAny: true },
-];
-// Seconds shown, label, seconds to a step: wide enough to read on a phone
-const AG_RANGES = [[15 * 60, '15m', 60], [3600, '1h', 120], [6 * 3600, '6h', 600], [24 * 3600, '24h', 1800]];
-const AG_LANE = 36;
-const AG_FULL = 28;
-
-// The samples in steps of equal length on the clock, each holding the most there was in it, so no peak is lost.
-// A count holds until the next sample. Steps before the first sample are left out.
-function agWindow() {
-  // The last sample is the count of the page as it stands, the one its tab shows.
-  const live = DATA.active_work?.counts;
-  const rows = (DATA.active_metrics || []).filter((r) => !live || r[0] < live.ts);
-  if (live) rows.push([live.ts, ...['running', 'waiting', 'queued', 'blocked'].map((k) => live[k])]);
-  const step = AG_RANGES.find(([sec]) => sec === agUi.range)[2];
-  const now = Math.max(Date.now() / 1000, rows.length ? rows[rows.length - 1][0] : 0);
-  const end = (Math.floor(now / step) + 1) * step;
-  const start = end - agUi.range;
-  const steps = [];
-  let n = 0;
-  let held = null;
-  while (n < rows.length && rows[n][0] <= start) held = rows[n++];
-  for (let t = start; t < end; t += step) {
-    let most = held;
-    for (; n < rows.length && rows[n][0] < t + step; n++) {
-      held = rows[n];
-      most = most ? most.map((v, i) => (v === null ? held[i] : Math.max(v, held[i]))) : held;
-    }
-    if (most) steps.push([t, ...most.slice(1)]);
-  }
-  return { steps, step, start, end, last: rows[rows.length - 1], empty: rows.length < 2 };
-}
-
-function agTime(ts, withDay) {
-  const d = new Date(ts * 1000);
-  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  return withDay ? `${d.toLocaleDateString([], { weekday: 'short' })} ${t}` : t;
-}
-
-function renderActiveGraph() {
-  const el = $('active-graph');
-  if (!el || agUi.scrubbing) return;
-  const { steps, start, end, last, empty } = agWindow();
-  el.hidden = empty;
-  if (empty) { el.innerHTML = ''; agUi.sig = ''; return; }
-  const sig = `${agUi.range}|${start}|${last.join(',')}`;
-  if (sig === agUi.sig) return;
-  agUi.sig = sig;
-  const X = (t) => (((t - start) / (end - start)) * 1000).toFixed(1);
-  const shown = AG_SERIES.filter((s) => !s.onlyIfAny || steps.some((r) => r[s.i] > 0));
-  const names = shown.map((s) => `<div class="ag-name">${statusGem(s.gem)}<span class="ag-label">${s.label}</span><b data-ag-val="${s.k}">${last[s.i] ?? '–'}</b></div>`).join('');
-  const range = AG_RANGES.map(([sec, lbl]) => `<button type="button" data-ag-range="${sec}" aria-pressed="${agUi.range === sec}">${lbl}</button>`).join('');
-  const lanes = shown.map((s, n) => {
-    // A lane is as tall as its own peak, and never less than 4, so that one job does not look like a flood.
-    const top = Math.max(4, ...steps.map((r) => r[s.i]));
-    const base = n * AG_LANE + (AG_LANE + AG_FULL) / 2;
-    // A line starts at the first sample that holds its count
-    const held = steps.filter((r) => r[s.i] !== null);
-    const line = held.length ? held.map((r, i) => `${i ? `H${X(r[0])}V` : `M${X(r[0])} `}${(base - (r[s.i] / top) * AG_FULL).toFixed(1)}`).join('') + 'H1000' : '';
-    const fill = line && `${line}V${base}H${X(held[0][0])}Z`;
-    return `<g class="ag-lane" data-s="${s.k}" data-ag-top="${top}"><path class="ag-fill" d="${fill}"/><path class="ag-line" d="${line}"/></g>`;
+// The health of the system: a number, its name and, past its limit, the job or question to act on
+let healthHtml = '';
+function renderHealth() {
+  const el = $('health');
+  const numbers = DATA.health || [];
+  el.hidden = !numbers.length;
+  const html = numbers.map((n) => {
+    const id = n.order || n.question;
+    const says = esc(`${n.label} ${n.text}: ${n.says}${n.action ? `. ${n.action}` : ''}`);
+    const body = `<b>${esc(n.text)}</b><span>${esc(n.label)}</span>${id ? `<span class="health-act">#${id}</span>` : ''}`;
+    const link = n.order ? `href="#active/${id}" data-order-link="${id}"` : `href="#${id}" data-go="${id}"`;
+    return `<li${n.over ? ' class="over"' : ''}>${id ? `<a ${link} title="${says}" aria-label="${says}">${body}</a>` : `<div title="${says}">${body}</div>`}</li>`;
   }).join('');
-  const H = shown.length * AG_LANE;
-  el.style.setProperty('--ag-lane', `${AG_LANE}px`);
-  const tx = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  el.dataset.points = String(steps.length);
-  el.innerHTML = `<div class="ag-range" role="group" aria-label="Range">${range}</div>
-    <div class="ag-names">${names}</div>
-    <div class="ag-plot" style="height:${H}px" data-ag-plot><svg viewBox="0 0 1000 ${H}" preserveAspectRatio="none" role="img" aria-label="${shown.map((s) => s.label).join(', ')}: counts over time">${lanes}<line class="ag-hair" data-ag-hair y1="0" y2="${H}" hidden/></svg><span class="ag-tip" data-ag-tip hidden></span></div>
-    <div class="ag-xaxis"><span>${tx(start)}</span><span>${tx((start + end) / 2)}</span><span>Now</span></div>`;
-}
-
-function agScrub(e, plot) {
-  const { steps, step, start, end } = agWindow();
-  if (!steps.length) return;
-  const box = plot.querySelector('svg').getBoundingClientRect();
-  const f = Math.min(1, Math.max(0, (e.clientX - box.left) / Math.max(1, box.width)));
-  const t = start + f * (end - start);
-  const r = steps.findLast((p) => p[0] <= t) || steps[0];
-  const mid = (r[0] + step / 2 - start) / (end - start);
-  const hair = plot.querySelector('[data-ag-hair]');
-  hair.setAttribute('x1', String(mid * 1000));
-  hair.setAttribute('x2', String(mid * 1000));
-  hair.removeAttribute('hidden');
-  const tip = plot.querySelector('[data-ag-tip]');
-  tip.textContent = agTime(r[0], agUi.range > 6 * 3600) + (step > 60 ? `–${agTime(r[0] + step)}` : '');
-  tip.hidden = false;
-  const half = tip.offsetWidth / 2;
-  tip.style.left = `${Math.min(box.width - half, Math.max(half, mid * box.width))}px`;
-  for (const s of AG_SERIES) {
-    const v = $('active-graph').querySelector(`[data-ag-val="${s.k}"]`);
-    if (v) v.textContent = String(r[s.i] ?? '–');
-  }
-}
-
-function agScrubEnd() {
-  agUi.scrubbing = false;
-  agUi.sig = '';
-  renderActiveGraph();
-}
-
-if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-  document.addEventListener('pointerdown', (e) => {
-    const plot = e.target?.closest?.('[data-ag-plot]');
-    if (plot) { agUi.scrubbing = true; agScrub(e, plot); }
-  });
-  document.addEventListener('pointermove', (e) => {
-    const plot = e.target?.closest?.('[data-ag-plot]');
-    if (plot && (e.pointerType === 'mouse' || agUi.scrubbing)) { agUi.scrubbing = true; agScrub(e, plot); }
-    else if (agUi.scrubbing && !plot) agScrubEnd();
-  });
-  for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, () => { if (agUi.scrubbing) agScrubEnd(); });
-  document.addEventListener('pointerleave', () => { if (agUi.scrubbing) agScrubEnd(); }, true);
-  document.addEventListener('click', (e) => {
-    const rng = e.target?.closest?.('[data-ag-range]');
-    if (rng) { agUi.range = Number(rng.dataset.agRange); agUi.sig = ''; renderActiveGraph(); }
-  });
+  if (html !== healthHtml) el.innerHTML = healthHtml = html;
 }
 
 function renderWorkers() {
@@ -6629,7 +6500,7 @@ function renderWorkers() {
   }
   renderNextEta();
 
-  renderActiveGraph();
+  renderHealth();
   const host = $('active-body');
   if (!host) return;
   const sections = [];
@@ -7704,7 +7575,7 @@ async function refreshActive({ force = false } = {}) {
   if (force ? simqIsEditing() : simqIsInteracting()) return;
   let sig = '';
   try {
-    sig = JSON.stringify([DATA.workers, DATA.active_work, DATA.orders, DATA.hosts, DATA.usage]);
+    sig = JSON.stringify([DATA.workers, DATA.active_work, DATA.orders, DATA.hosts, DATA.usage, DATA.health]);
   } catch {}
   if (!force && sig && sig === lastActiveRenderSig) return;
   lastActiveRenderSig = sig;
@@ -8728,7 +8599,7 @@ let dropSwipe = () => {};
   };
   const scrollsAcross = (el, end) => {
     for (let n = el; n && n !== end; n = n.parentElement) {
-      if (n.matches('input, textarea, select, video, audio, .mix-bar, [data-ag-plot], [data-drag-handle]')
+      if (n.matches('input, textarea, select, video, audio, .mix-bar, [data-drag-handle]')
         || (n.scrollWidth > n.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(n).overflowX))) return true;
     }
     return false;

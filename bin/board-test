@@ -2881,7 +2881,7 @@ def test_scripts(stmp):
 
     # Two-font-size design invariant (#6208, #6266): lib/board.html defines strictly 2 tokens (--font-size + --font-size-sm) and zero extra literal font-size / font shorthand sizes
     board_html_src = (repo_root / "lib/board.html").read_text(encoding="utf-8")
-    _allowed_fs_props = ("--font-size", "--font-size-sm", "--font-size-nav", "--font-size-axis")
+    _allowed_fs_props = ("--font-size", "--font-size-sm", "--font-size-nav", "--font-size-axis", "--font-size-figure")
     _allowed_fs_tokens = ("inherit", *(f"var({p})" for p in _allowed_fs_props))
     def _find_rogue_font_sizes(src: str) -> list[str]:
         rogues = []
@@ -11020,10 +11020,11 @@ def test_ab_card(tmp):
         .replace("--font-size-sm: 14px", "")
         .replace("--font-size-nav: 17px", "")
         .replace("--font-size-axis: 11px", "")
+        .replace("--font-size-figure: 28px", "")
         .replace("--font-size: 16px", "")
     )
     check("board.html uses only intentional font-size tokens with zero stray literal sizes",
-          len(_re.findall(r"--font-size[\w-]*:", html)) == 6 and not _re.search(r"font-size:\s*\d", _style_stripped))
+          len(_re.findall(r"--font-size[\w-]*:", html)) == 7 and not _re.search(r"font-size:\s*\d", _style_stripped))
 
 
 def test_blind_ab(tmp):
@@ -12566,23 +12567,23 @@ def test_ui_font_sizes_333(tmp):
     import urllib.request as _ureq
     html = (BOARD.parent.parent / "lib" / "board.html").read_text()
     # Static (runs on CI without a browser)
-    check("font-size tokens only: --font-size, --font-size-sm, --font-size-nav, and --font-size-axis",
-          len(re.findall(r"^\s*--font-size[\w-]*:", html, re.M)) == 6
+    check("font-size tokens only: the text sizes, --font-size-nav, --font-size-axis and --font-size-figure",
+          len(re.findall(r"^\s*--font-size[\w-]*:", html, re.M)) == 7
           and "--font-size: 14px;" in html
           and "--font-size-sm: 14px;" in html
           and "--font-size-nav: 17px;" in html
-          and "--font-size-axis: 11px;" in html)
+          and "--font-size-axis: 11px;" in html and "--font-size-figure: 28px;" in html)
     check("Jobs queue poll interval >= 20s and skips unchanged/interacting re-renders (#8860)",
           "}, 20000);" in html and "sig === lastActiveRenderSig" in html and "activePointerDown" in html)
     check("Mix CI sorts finished projects needing approval to top (#8846)",
           "function ciProjectNeedsApproval" in html and "sortCiProjects(ci.projects || [])" in html)
     check("Navbar tabs use 17px --font-size-nav (#8886)",
           "font-size: var(--font-size-nav);" in html)
-    check("Jobs queue graph axes use small --font-size-axis (#8876)",
-          ".active-view .ag-xaxis," in html and ".active-view .usage-svg .axis { font-size: var(--font-size-axis) !important; }" in html)
+    check("graph axes on the Jobs page use small --font-size-axis (#8876)",
+          ".active-view .usage-svg .axis { font-size: var(--font-size-axis) !important; }" in html)
     bad = [m for m in re.findall(r"font-size:\s*([^;}\n]+)", html)
-           if not re.match(r"(var\(--font-size(-sm|-nav|-axis)?\)|inherit)(\s*!important)?$", m.strip())]
-    bad = [b for b in bad if b.strip() not in ("14px", "16px", "17px", "13px", "12px", "11px")]  # only the token definitions
+           if not re.match(r"(var\(--font-size(-sm|-nav|-axis|-figure)?\)|inherit)(\s*!important)?$", m.strip())]
+    bad = [b for b in bad if b.strip() not in ("14px", "16px", "17px", "13px", "12px", "11px", "28px")]  # only the token definitions
     check("no stray literal font-size values in CSS", not bad, str(bad[:5]))
     check("Active and CI views force one inherited font size", ".active-view *, .ci-view * { font-size: inherit !important; }" in html)
     if not has_chrome("ui_font_sizes_333"):
@@ -12692,7 +12693,7 @@ const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"]
 
 
 def test_job_counts_537(tmp):
-    """Order #537: one count for the Jobs tab, the graph and its samples, equal to the rows the page lays out."""
+    """Order #537: the count on the Jobs tab equals the rows the page lays out."""
     mod = load_board_module()
     html = (BOARD.resolve().parent.parent / "lib" / "board.html").read_text()
     t = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -12727,10 +12728,8 @@ def test_job_counts_537(tmp):
         ],
         "ops_worker": {"jobs": {"active": [{"id": "x", "state": "running", "heartbeat_at": t}, {"id": "y", "state": "queued"}, {"id": "z", "state": "done"}]}},
     }
-    got = mod.job_counts.job_counts(workers, orders, aw)
-    check("each row is counted in the lane of its gem", got == {"running": 10, "waiting": 9, "queued": 4, "blocked": 1, "total": 24}, got)
-    check("the lanes add up to the total", sum(got[k] for k in mod.job_counts.LANES) == got["total"], got)
-    check("no work, no count", set(mod.job_counts.job_counts([], [], {}).values()) == {0})
+    got = mod.job_counts.job_count(workers, orders, aw)
+    check("no work, no count", mod.job_counts.job_count([], [], {}) == 0)
     fns = "".join(html[html.index(f"function {fn}("):html.index("\n}\n", html.index(f"function {fn}(")) + 3] for fn in ("parseUtcMs", "partitionActiveWork", "isOverlord"))
     js = f"""const DATA = {json.dumps({"active_work": aw})};
 {fns}
@@ -12740,73 +12739,46 @@ const p = partitionActiveWork(workers, aw.subagents, aw.simq, orders, aw.ops_wor
 const loose = workers.filter((w) => !isOverlord(w.name) && !p.ownedByWorker.get(w).orders.length && !(w.order && !['open', 'blocked'].includes(w.order.status)));
 console.log(loose.length + orders.length + p.unownedSubs.length + p.unownedSimq.length + p.opsActiveJobs.length);"""
     rows = int(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
-    check("the page lays out as many rows as are counted", rows == got["total"], (rows, got))
+    check("the page lays out as many rows as are counted", rows == got == 24, (rows, got))
 
 
-def test_active_metrics_345(tmp):
-    """Order #345: sampled queue/running/blocked history for the Active graph."""
+def test_health_580(tmp):
+    """Order #580: the health of the system in four numbers, on the Jobs page and for agents."""
+    mod = load_board_module()
+    Job, hour, now = mod.health.Job, 3600, 1_800_000_000.0
+    ago = lambda h: now - h * hour
+    numbers = lambda jobs: {n["key"]: n for n in mod.health.health(jobs, now)}
+
+    calm = numbers([])
+    check("no jobs: four zeros, none past its limit", [(n["text"], n["over"]) for n in calm.values()] == [("0 h", False), ("0", False), ("0 h", False), ("0", False)], calm)
+    done = [Job(100 + i, "done", ago(10), ago(9), ago(5), True) for i in range(4)]
+    got = numbers([*done, Job(1, "new", ago(30)), Job(2, "runs", ago(30), ago(29)), Job(3, "dropped", ago(30), None, ago(2))])
+    check("to clear: jobs never started, at the rate of the last 24 h; one that runs or was cancelled is not among them", got["clear"]["text"] == "6 h", got["clear"])
+    check("growth counts a day's jobs in and out, and a shrinking queue is not past its limit",
+          (got["growth"]["value"], got["growth"]["over"]) == (0, False) and numbers([Job(1, "old", ago(40), ago(39), ago(3), True)])["growth"]["text"] == "\u22121", got["growth"])
+    check("p95 counts an unfinished job at its age so far", (got["p95"]["text"], got["p95"]["over"]) == ("30 h", True) and numbers(done)["p95"]["text"] == "5 h", got["p95"])
+    check("p95 leaves out what was delivered over 7 days ago", numbers([Job(1, "old", ago(400), ago(390), ago(200), True)])["p95"]["value"] == 0)
+    stuck = numbers([Job(1, "new", ago(1))])["clear"]
+    check("a queue from which nothing was delivered never clears", (stuck["value"], stuck["text"], stuck["over"], stuck["order"]) == (None, "\u221e", True, 1), stuck)
+
+    chain = [Job(1, "root", ago(50), ago(49)), Job(2, "a", ago(40), waits_on=(1,)), Job(3, "b", ago(40), waits_on=(2,)), Job(4, "c", ago(60)),
+             *[Job(10 + i, "asks", ago(2), waits_on=("ben:7",)) for i in range(3)], Job(13, "asks too", ago(2), waits_on=("ben:8", 10))]
+    got = numbers(chain)
+    check("past its limit a number names the job most of the late ones wait behind, through others too", got["p95"]["order"] == 1 and "2 of 4 wait for #1 root" in got["p95"]["action"], got["p95"])
+    check("the jobs that need Ben name the question most wait behind", (got["asks"]["value"], got["asks"]["question"]) == (4, 7) and "4 jobs wait for an answer to #7" in got["asks"]["action"], got["asks"])
+    check("three jobs that need him are within the limit and name none", "question" not in numbers(chain[:-1])["asks"])
+    check("when none of them waits, the oldest is named", numbers([Job(5, "x", ago(30)), Job(6, "y", ago(31))])["p95"]["order"] == 6)
+
     env = board_env(tmp)
-    saved = os.environ.get("BOARD_DB")
-    os.environ["BOARD_DB"] = env["BOARD_DB"]
-    try:
-        mod = load_board_module()
-        conn = mod.connect()
-        base = 1_800_000_000
-        c1 = {"running": 2, "waiting": 5, "queued": 3, "blocked": 1, "total": 11}
-        check("active_metrics table exists with 7-day keys", conn.execute("SELECT 1 FROM sqlite_master WHERE name='active_metrics'").fetchone() is not None)
-        check("first sample is stored", mod.record_active_metrics(conn, c1, now=base) is True)
-        check("sample under 60s later is throttled", mod.record_active_metrics(conn, c1, now=base + 59) is False)
-        check("sample at 60s is stored", mod.record_active_metrics(conn, {**c1, "queued": 9}, now=base + 60) is True)
-        row = conn.execute("SELECT ts, running, waiting, queued, blocked FROM active_metrics WHERE ts = ?", (base,)).fetchone()
-        check("sample keeps the count of every lane", tuple(row) == (base, 2, 5, 3, 1), tuple(row))
-        mod.record_active_metrics(conn, c1, now=base + 8 * 86400)
-        left = [r[0] for r in conn.execute("SELECT ts FROM active_metrics ORDER BY ts")]
-        check("rows older than 7 days are pruned", left == [base + 8 * 86400], left)
-
-        # Backfill: fewer than 6 samples -> 24h curve rebuilt from orders
-        now = time.time()
-        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
-        conn.execute("DELETE FROM active_metrics")
-        for title, created, started, delivered, status in (
-            ("a", now - 20 * 3600, now - 19 * 3600, now - 10 * 3600, "delivered"),
-            ("b", now - 5 * 3600, now - 4 * 3600, "", "running"),
-            ("c", now - 2 * 3600, "", "", "open"),
-        ):
-            conn.execute(
-                "INSERT INTO orders(title, status, created_at, started_at, delivered_at, updated_at) VALUES (?,?,?,?,?,?)",
-                (title, status, iso(created), iso(started) if started else "", iso(delivered) if delivered else "", iso(now)),
-            )
-        conn.commit()
-        series = mod.active_metrics_series(conn, now=now)
-        at = lambda t: min(series, key=lambda r: abs(r[0] - t))
-        check("backfill gives a real 24h curve with no samples", len(series) >= 90 and series[0][0] >= now - 86400 and series[-1][0] <= now, len(series))
-        check("backfill shows order a running then done", at(now - 15 * 3600)[1] == 1 and at(now - 8 * 3600)[1] == 0, (at(now - 15 * 3600), at(now - 8 * 3600)))
-        check("backfill shows order b running and order c queued", at(now - 1800)[1] == 1 and at(now - 1800)[3] == 1, at(now - 1800))
-        for i in range(8):
-            mod.record_active_metrics(conn, {"running": 1, "waiting": 3, "blocked": 2}, now=now - 600 + i * 60)
-        series = mod.active_metrics_series(conn, now=now)
-        real = [r for r in series if r[4] == 2]
-        synth = [r for r in series if r[4] == 0]
-        check("real samples keep their counts", len(real) == 8 and all(r[1] == 1 for r in real), len(real))
-        check("backfill joins seamlessly before the first real sample", bool(synth) and max(r[0] for r in synth) < min(r[0] for r in real) and len(synth) >= 80, (len(synth), len(real)))
-        check("series stays within ~360 points", len(series) <= 360, len(series))
-        check("history from before waiting was counted says so, it is not zero", all(r[2] is None for r in synth) and all(r[2] == 3 for r in real), (synth[-1], real[0]))
-        conn.execute("DELETE FROM active_metrics")
-        for i in range(24 * 60):
-            conn.execute("INSERT INTO active_metrics(ts, running, queued, blocked, waiting) VALUES (?,1,1,0,?)", (int(now) - i * 60, None if i > 700 else 2))
-        conn.commit()
-        full = mod.active_metrics_series(conn, now=now)
-        check("a full day of samples needs no backfill and is downsampled", all(r[4] == 0 for r in full) and full[0][2] is None and full[-1][2] == 2 and len(full) <= 360 and full[-1][0] >= now - 60, len(full))
-        conn.close()
-        page = Path(tmp) / "m.html"
-        run(env, "web", "--no-open", "-o", str(page))
-        data = json.loads(page.read_text().split('<script id="board-data" type="application/json">')[1].split("</script>")[0])
-        check("snapshot JSON carries DATA.active_metrics rows of 5 columns", bool(data.get("active_metrics")) and all(len(r) == 5 for r in data["active_metrics"]))
-    finally:
-        if saved is None:
-            os.environ.pop("BOARD_DB", None)
-        else:
-            os.environ["BOARD_DB"] = saved
+    first = json.loads(run(env, "order", "add", "First", "--deliverable", "x", "--json").stdout)["id"]
+    run(env, "order", "add", "Second", "--deliverable", "x", "--after", str(first))
+    told = {n["key"]: n for n in json.loads(run(env, "health", "--json").stdout)}
+    check("board health reads the orders", (told["growth"]["text"], told["growth"]["order"]) == ("+2", first), told)
+    check("board health says it in a line for each number", "PAST LIMIT Growth +2" in (out := run(env, "health").stdout) and len(out.splitlines()) == 4, out)
+    wd = json.loads(run(env, "watchdog", "--json", "--no-record", "--no-alert", "--exit-zero").stdout)
+    check("the hourly check carries the same numbers", [n["text"] for n in wd["metrics"]["health"]] == [n["text"] for n in told.values()], wd["metrics"]["health"])
+    body = mod.watchdog.format_alert_body("ok", [], [], {}, {"delivered_24h": 0, "stalled_count": 0}, None, None, health_numbers=list(told.values()))
+    check("and so does its hourly post", "- PAST LIMIT Growth +2" in body, body)
 
 
 def test_auto_project_room(tmp):
@@ -14443,9 +14415,9 @@ def test_jobs_usage_364(tmp):
         usage_only = get_json("/api/usage")
         workers_data = get_json("/api/workers")
         state_data = get_json("/api/state")
-        check("GET /api/active returns active_work, orders, active_metrics, and both active subscription usages",
+        check("GET /api/active returns active_work, orders, health, and both active subscription usages",
               isinstance(active_data.get("orders"), list)
-              and isinstance(active_data.get("active_metrics"), list)
+              and [n["key"] for n in active_data.get("health") or []] == ["clear", "growth", "p95", "asks"]
               and abs((active_data.get("usage") or {}).get("plan", {}).get("seven_day", -1) - 0.42) < 1e-6
               and abs((active_data.get("usage") or {}).get("gemini", {}).get("seven_day", -1) - 0.78) < 1e-6
               and abs((active_data.get("usage") or {}).get("plan", {}).get("five_hour", -1) - 0.15) < 1e-6
@@ -16714,7 +16686,7 @@ GROUPS = {
     "ui_readmore_327": test_ui_readmore_327,
     "ui_font_sizes_333": test_ui_font_sizes_333,
     "auto_project_room": test_auto_project_room,
-    "active_metrics_345": test_active_metrics_345,
+    "health_580": test_health_580,
     "job_counts_537": test_job_counts_537,
     "continuo_two_way_sync": test_continuo_two_way_sync,
     "mix_feedback_route": test_mix_feedback_route,
