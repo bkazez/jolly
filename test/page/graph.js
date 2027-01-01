@@ -12,7 +12,7 @@ const measure = () => {
     if (el.closest('svg') && el.tagName !== 'svg') continue;
     if ([...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) sizes.add(getComputedStyle(el).fontSize);
   }
-  const clipped = [...g.querySelectorAll('.ag-stat span, .ag-stat b, .ag-xaxis span, .ag-range button')]
+  const clipped = [...g.querySelectorAll('.ag-name span, .ag-name b, .ag-xaxis span, .ag-range button')]
     .filter((el) => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > window.innerWidth + 0.5 || el.getBoundingClientRect().left < -0.5)
     .map((el) => el.textContent);
   const small = [...g.querySelectorAll('button')].map((b) => { const r = b.getBoundingClientRect(); return { t: b.textContent.trim(), w: Math.round(r.width), h: Math.round(r.height) }; });
@@ -20,7 +20,7 @@ const measure = () => {
   return {
     hidden: g.hidden,
     points: Number(g.dataset.points),
-    paths: [...g.querySelectorAll('.ag-line')].map((p) => [p.dataset.s, (p.getAttribute('d') || '').length]),
+    paths: [...g.querySelectorAll('.ag-line')].map((p) => [p.parentNode.dataset.s, (p.getAttribute('d') || '').length]),
     sizes: [...sizes],
     clipped,
     small,
@@ -64,21 +64,25 @@ async function openGraphOrder(page) {
     const d = await page.evaluate(measure);
     assert(!d.hidden && d.points >= 6, `graph needs real points: ${JSON.stringify(d)}`);
     assert(d.paths.length === 4 && d.paths.every(([, n]) => n > 20), `four series must draw real paths: ${JSON.stringify(d.paths)}`);
-    assert(d.plotH >= 96 && d.plotH <= 112 && d.plotW >= d.graphW - 1, `plot ~104px tall and as wide as the Active column: ${d.plotW}x${d.plotH}`);
+    assert(d.plotH === 144 && d.plotW > d.graphW / 2, `four lanes of 36px, most of the Active column wide: ${d.plotW}x${d.plotH}`);
     assert(!d.docOverflow && !d.viewOverflow && !d.graphOverflow && !d.clipped.length, `desktop overflow/clipping: ${JSON.stringify(d)}`);
     assert(d.sizes.length <= 2, `at most 2 font sizes on Active: ${d.sizes}`);
     // Child simq jobs that belong to a running Order are its own queue line, not extra rows
     assert(!d.ids.includes('104') && !d.ids.includes('105') && d.ids.includes('106'), `owned simq jobs must not be top-level rows: ${d.ids}`);
     assert(d.orderSimq.length === 1 && !d.closedSimq && /simq 2 queued/.test(d.orderSimq[0]) && !d.orderSimqClipped, `order row carries its simq status: ${JSON.stringify(d.orderSimq)}`);
-    // Blocked work is the one line that needs somebody: on top, thickest, and the only one in color.
-    const ink = await page.$$eval('.ag-line', (ls) => ls.map((l) => {
-      const c = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
-      const st = getComputedStyle(l);
-      c.fillStyle = st.stroke; c.fillRect(0, 0, 1, 1);
-      const [r, g, b] = c.getImageData(0, 0, 1, 1).data;
-      return { k: l.dataset.s, w: parseFloat(st.strokeWidth), color: Math.max(r, g, b) - Math.min(r, g, b) > 30 };
-    }));
-    assert(ink[ink.length - 1].k === 'blocked' && ink.every((l) => l.color === (l.k === 'blocked')) && ink.slice(0, -1).every((l) => l.w < ink[ink.length - 1].w), `blocked stands out, the rest is quiet: ${JSON.stringify(ink)}`);
+    // Each lane is drawn in the color of the gem beside its name, which is the gem of its rows; in light and in dark.
+    for (const value of ['dark', 'light']) {
+      await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value }]);
+      const ink = await page.evaluate(() => {
+        const names = [...document.querySelectorAll('.ag-name')];
+        return [...document.querySelectorAll('.ag-lane')].map((l, n) => {
+          const gem = names[n].querySelector('.dot');
+          return { k: l.dataset.s, line: getComputedStyle(l.querySelector('.ag-line')).stroke, gem: getComputedStyle(gem).backgroundColor, tone: gem.className.replace('dot', '').trim(), val: names[n].querySelector('b').dataset.agVal };
+        });
+      });
+      assert(ink.every((l) => l.line === l.gem && l.k === l.val) && new Set(ink.map((l) => l.line)).size === 4, `${value}: lanes wear their gems: ${JSON.stringify(ink)}`);
+      assert(ink.map((l) => `${l.k}:${l.tone}`).join(' ') === 'running:working simq_waiting:waiting queued: blocked:blocked', `${value}: each state has the gem of its rows: ${JSON.stringify(ink)}`);
+    }
     const noBlocked = await page.evaluate(() => /\b(share|banner|promo|sponsor|popup)\b|(^|[\s-_])ad([\s-_]|$)/i.test([...document.querySelectorAll('#active-graph *')].map((e) => `${e.className?.baseVal ?? e.className} ${e.id}`).join(' ')));
     assert(!noBlocked, 'graph class/id names must avoid ad-blocker words');
     if (shots) await page.screenshot({ path: `${shots}/desktop-active.png` });
@@ -99,14 +103,44 @@ async function openGraphOrder(page) {
     if (shots) await page.screenshot({ path: `${shots}/desktop-scrub.png` });
     await page.mouse.move(5, 5);
 
-    // Range toggle changes the window; focus toggle dims the other series
-    const before = await page.$eval('.ag-line[data-s="running"]', (e) => e.getAttribute('d'));
+    // Range toggle changes the window; 15m shows each minute
+    const before = await page.$eval('.ag-lane[data-s="running"] .ag-line', (e) => e.getAttribute('d'));
     await page.click('[data-ag-range="3600"]');
-    const after = await page.$eval('.ag-line[data-s="running"]', (e) => e.getAttribute('d'));
+    const after = await page.$eval('.ag-lane[data-s="running"] .ag-line', (e) => e.getAttribute('d'));
     assert(before !== after && (await page.$eval('[data-ag-range="3600"]', (e) => e.getAttribute('aria-pressed'))) === 'true', 'range toggle must redraw');
+    // A peak of a single sample shows at full height in every range that holds it
+    const peaks = await page.evaluate(() => {
+      const kept = DATA.active_metrics;
+      const at = kept.length - 8;
+      DATA.active_metrics = kept.map((r, i) => (i === at ? r.map((v, c) => (c ? 77 : v)) : r));
+      const out = {};
+      for (const [sec, label] of AG_RANGES) {
+        agUi.range = sec; agUi.sig = ''; renderActiveGraph();
+        out[label] = [...document.querySelectorAll('[data-ag-top]')].map((e) => e.textContent).join();
+      }
+      DATA.active_metrics = kept; agUi.sig = ''; renderActiveGraph();
+      return out;
+    });
+    assert(Object.keys(peaks).length === 4 && Object.values(peaks).every((v) => v === '77,77,77,77'), `no range hides a peak: ${JSON.stringify(peaks)}`);
+    // Blocked has a lane only where the range shown holds a blocked job, and gets it back as soon as there is one
+    const blocked = await page.evaluate(() => {
+      const kept = DATA.active_metrics;
+      const now = Date.now() / 1000;
+      const look = (range, count) => {
+        DATA.active_metrics = kept.map((r) => r.map((v, c) => (c === 3 ? count(now - r[0]) : v)));
+        agUi.range = range; agUi.sig = ''; renderActiveGraph();
+        const names = [...document.querySelectorAll('.ag-name')].map((e) => e.querySelector('b').dataset.agVal);
+        const lanes = [...document.querySelectorAll('.ag-lane')].map((e) => e.dataset.s);
+        return `${names.join() === lanes.join()} ${lanes.includes('blocked')} ${lanes.length} ${document.querySelector('.ag-plot').offsetHeight}`;
+      };
+      const out = { never: look(21600, () => 0), longAgo1h: look(3600, (age) => (age > 7200 ? 1 : 0)), longAgo6h: look(21600, (age) => (age > 7200 ? 1 : 0)), now: look(900, (age) => (age < 90 ? 1 : 0)) };
+      DATA.active_metrics = kept; agUi.sig = ''; renderActiveGraph();
+      return out;
+    });
+    assert.deepStrictEqual(blocked, { never: 'true false 3 108', longAgo1h: 'true false 3 108', longAgo6h: 'true true 4 144', now: 'true true 4 144' }, 'the blocked lane shows only when something was blocked');
     await page.click('[data-ag-range="900"]');
     const quarter = await page.$eval('#active-graph', (e) => Number(e.dataset.points));
-    assert(quarter >= 12 && quarter <= 17, `15m draws every one-minute sample: ${quarter}`);
+    assert(quarter === 15, `15m draws a step a minute: ${quarter}`);
     // No sample for longer than the range (the sampler slept): the last counts hold, and the buttons stay to choose another
     const stale = await page.evaluate(() => {
       const kept = DATA.active_metrics;
@@ -118,10 +152,6 @@ async function openGraphOrder(page) {
       return out;
     });
     assert(!stale.hidden && stale.buttons === 4 && /H1000$/.test(stale.line), `a range without samples keeps its graph and buttons: ${JSON.stringify(stale)}`);
-    await page.click('.ag-stat[data-k="blocked"]');
-    const dim = await page.$$eval('.ag-line', (ls) => Object.fromEntries(ls.map((l) => [l.dataset.s, l.classList.contains('is-dim')])));
-    assert(dim.blocked === false && dim.running === true && dim.queued === true, `focus dims others: ${JSON.stringify(dim)}`);
-    await page.click('.ag-stat[data-k="blocked"]');
     await page.click('[data-ag-range="86400"]');
 
     // Backfilled 24h curve: with order history only (older than the 3h of samples) the range still has a curve
@@ -136,7 +166,7 @@ async function openGraphOrder(page) {
       const m = await page.evaluate(measure);
       assert(!m.docOverflow && !m.viewOverflow && !m.graphOverflow && !m.clipped.length, `${w}px overflow/clipping: ${JSON.stringify(m)}`);
       assert(m.sizes.length <= 2, `${w}px font sizes: ${m.sizes}`);
-      assert(m.small.length === 8 && m.small.every((b) => b.h >= 44 && b.w >= 44), `${w}px touch targets >= 44: ${JSON.stringify(m.small)}`);
+      assert(m.small.length === 4 && m.small.every((b) => b.h >= 44 && b.w >= 44), `${w}px touch targets >= 44: ${JSON.stringify(m.small)}`);
       assert(!m.ids.includes('104') && !m.ids.includes('105') && m.orderSimq.length === 1 && !m.closedSimq && !m.orderSimqClipped, `${w}px dedup/clip: ${JSON.stringify(m)}`);
       if (shots) await page.screenshot({ path: `${shots}/phone-${w}-active.png` });
     }

@@ -31,6 +31,11 @@
   --warn: #b45309;
   --bad: #d1242f;
   --comp: #d97300;
+  /* The colors of the status gems; the job graph draws its lanes in the same ones. */
+  --gem-idle: var(--dim);
+  --gem-working: var(--ok);
+  --gem-waiting: var(--warn);
+  --gem-blocked: var(--bad);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -335,20 +340,20 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--dim);
+  background: var(--gem-idle);
   opacity: .5;
   flex: none;
 }
 .dot.working {
-  background: var(--ok);
+  background: var(--gem-working);
   opacity: 1;
 }
 .dot.waiting {
-  background: var(--warn);
+  background: var(--gem-waiting);
   opacity: 1;
 }
 .dot.blocked {
-  background: var(--bad);
+  background: var(--gem-blocked);
   opacity: 1;
 }
 .dot.parked {
@@ -3332,38 +3337,31 @@ button.act-row:hover { background: var(--hover); }
   .host-item { padding: 10px 2px; min-height: 44px; }
 }
 
-/* Active graph: sampled queue / running / blocked history */
-.act-graph { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "stats range" "plot plot" "xaxis xaxis"; align-items: start; gap: 4px 16px; min-width: 0; font-variant-numeric: lining-nums tabular-nums; }
+/* Active graph: sampled history of the jobs, a lane for each state in the color of its gem */
+.act-graph { display: grid; grid-template-columns: max-content minmax(0, 1fr); grid-template-areas: ". range" "names plot" ". xaxis"; gap: 4px 16px; min-width: 0; font-variant-numeric: lining-nums tabular-nums; line-height: 1.35; }
 .act-graph[hidden] { display: none; }
-.ag-head { display: contents; }
-.ag-stats { grid-area: stats; display: flex; gap: 24px; min-width: 0; }
-.ag-stat { appearance: none; border: 0; background: none; padding: 4px 0; margin: 0; font: inherit; color: var(--dim); text-align: left; cursor: pointer; display: flex; flex-direction: column; min-width: 0; line-height: 1.35; }
-.ag-stat b { font-weight: 600; color: var(--fg); }
-.ag-stat:is([data-k="queued"], [data-k="simq_waiting"]) b { color: var(--dim); }
-.ag-stat[data-k="blocked"].is-hot b { color: var(--warn); }
-.ag-stat[aria-pressed="true"] { color: var(--fg); }
-.ag-stat:focus-visible, .ag-range button:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; border-radius: 6px; }
-.ag-range { grid-area: range; display: flex; padding: 2px; border-radius: 8px; background: var(--hover); }
+.ag-names { grid-area: names; display: grid; grid-auto-rows: var(--ag-lane); margin-top: 20px; }
+.ag-name { display: grid; grid-template-columns: auto 1fr 2ch; align-items: center; gap: 8px; white-space: nowrap; }
+.ag-name b { font-weight: 600; text-align: right; }
+.ag-range button:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; border-radius: 6px; }
+.ag-range { grid-area: range; justify-self: end; display: flex; padding: 2px; border-radius: 8px; background: var(--hover); }
 .ag-range button { appearance: none; border: 0; background: none; font: inherit; color: var(--dim); min-width: 40px; min-height: 28px; padding: 0 10px; border-radius: 6px; cursor: pointer; }
 .ag-range button[aria-pressed="true"] { background: var(--bg); color: var(--fg); font-weight: 600; box-shadow: 0 0 0 .5px var(--line), 0 1px 2px rgba(0, 0, 0, .08); }
-.ag-plot { grid-area: plot; position: relative; height: 104px; margin-top: 16px; touch-action: pan-y; cursor: crosshair; user-select: none; -webkit-user-select: none; }
+.ag-plot { grid-area: plot; position: relative; margin-top: 20px; touch-action: pan-y; cursor: crosshair; user-select: none; -webkit-user-select: none; }
 .ag-plot svg { position: absolute; inset: 0 24px 0 0; width: calc(100% - 24px); height: 100%; display: block; overflow: visible; }
-.ag-grid { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.ag-line { fill: none; stroke-width: 1.5; stroke-linejoin: round; vector-effect: non-scaling-stroke; transition: opacity .15s; }
-.ag-line[data-s="running"] { stroke: var(--fg); }
-.ag-line[data-s="queued"] { stroke: var(--dim); }
-.ag-line[data-s="blocked"] { stroke: var(--warn); stroke-width: 2.5; }
-.ag-line[data-s="simq_waiting"] { stroke: color-mix(in srgb, var(--dim) 45%, var(--bg)); }
-.ag-line.is-dim { opacity: .16; }
-.ag-hair { stroke: var(--dim); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.ag-ytick { position: absolute; right: 0; color: var(--dim); line-height: 1; pointer-events: none; transform: translateY(-50%); }
-.ag-tip { position: absolute; top: -18px; padding: 0 4px; background: var(--bg); color: var(--fg); white-space: nowrap; pointer-events: none; transform: translateX(-50%); line-height: 1.35; }
-.ag-xaxis { grid-area: xaxis; display: flex; justify-content: space-between; padding-right: 24px; color: var(--dim); line-height: 1.35; }
+.ag-lane[data-s="running"] { color: var(--gem-working); }
+.ag-lane[data-s="simq_waiting"] { color: var(--gem-waiting); }
+.ag-lane[data-s="queued"] { color: var(--gem-idle); }
+.ag-lane[data-s="blocked"] { color: var(--gem-blocked); }
+.ag-fill { fill: currentColor; opacity: .28; }
+.ag-line { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.ag-hair { stroke: var(--fg); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.ag-ytick { position: absolute; right: 0; color: var(--dim); line-height: 1; pointer-events: none; }
+.ag-tip { position: absolute; top: -20px; padding: 0 4px; background: var(--bg); color: var(--fg); white-space: nowrap; pointer-events: none; transform: translateX(-50%); }
+.ag-xaxis { grid-area: xaxis; display: flex; justify-content: space-between; padding-right: 24px; color: var(--dim); }
 @media (max-width: 780px), (pointer: coarse) {
-  .act-graph { grid-template-columns: minmax(0, 1fr); grid-template-areas: "stats" "plot" "xaxis" "range"; gap: 4px; }
-  .ag-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-  .ag-stat { min-height: 44px; justify-content: center; }
-  .ag-range { justify-self: end; margin-top: 4px; }
+  .act-graph { grid-template-areas: "names plot" ". xaxis" "range range"; column-gap: 12px; }
+  .ag-range { margin-top: 4px; }
   .ag-range button { min-width: 56px; min-height: 44px; }
 }
 /* Active subscriptions 7-day pace graph (#364) */
@@ -6564,23 +6562,40 @@ function tickActiveTimes(nowMs = Date.now()) {
   }
 }
 
-const agUi = { range: 6 * 3600, focus: '', sig: '', scrubbing: false };
+const agUi = { range: 6 * 3600, sig: '', scrubbing: false };
+// Each state, its column in a sample, and the gem its rows wear. One with onlyIfAny has no lane while it is zero throughout.
 const AG_SERIES = [
-  { k: 'blocked', i: 3, label: 'Blocked' },
-  { k: 'running', i: 1, label: 'Running' },
-  { k: 'queued', i: 2, label: 'Queued' },
-  { k: 'simq_waiting', i: 5, label: 'simq waiting' },
+  { k: 'running', i: 1, label: 'Running', gem: 'working' },
+  { k: 'simq_waiting', i: 5, label: 'simq waiting', gem: 'waiting' },
+  { k: 'queued', i: 2, label: 'Queued', gem: '' },
+  { k: 'blocked', i: 3, label: 'Blocked', gem: 'blocked', onlyIfAny: true },
 ];
-const AG_RANGES = [[15 * 60, '15m'], [3600, '1h'], [6 * 3600, '6h'], [24 * 3600, '24h']];
+// Seconds shown, label, seconds to a step: wide enough to read on a phone
+const AG_RANGES = [[15 * 60, '15m', 60], [3600, '1h', 120], [6 * 3600, '6h', 600], [24 * 3600, '24h', 1800]];
+const AG_LANE = 36;
+const AG_FULL = 28;
 
+// The samples in steps of equal length on the clock, each holding the most there was in it, so no peak is lost.
+// A count holds until the next sample. Steps before the first sample are left out.
 function agWindow() {
   const rows = (DATA.active_metrics || []).filter((r) => Array.isArray(r) && r.length >= 6);
-  const end = Math.max(Date.now() / 1000, rows.length ? rows[rows.length - 1][0] : 0);
+  const step = AG_RANGES.find(([sec]) => sec === agUi.range)[2];
+  const now = Math.max(Date.now() / 1000, rows.length ? rows[rows.length - 1][0] : 0);
+  const end = (Math.floor(now / step) + 1) * step;
   const start = end - agUi.range;
-  const pts = rows.filter((r) => r[0] >= start);
-  const before = rows.filter((r) => r[0] < start).pop();
-  if (before) pts.unshift([start, ...before.slice(1)]);
-  return { pts, start, end, empty: rows.length < 2 };
+  const steps = [];
+  let n = 0;
+  let held = null;
+  while (n < rows.length && rows[n][0] <= start) held = rows[n++];
+  for (let t = start; t < end; t += step) {
+    let most = held;
+    for (; n < rows.length && rows[n][0] < t + step; n++) {
+      held = rows[n];
+      most = most ? most.map((v, i) => Math.max(v, held[i])) : held;
+    }
+    if (most) steps.push([t, ...most.slice(1)]);
+  }
+  return { steps, step, start, end, last: rows[rows.length - 1], empty: rows.length < 2 };
 }
 
 function agTime(ts, withDay) {
@@ -6589,61 +6604,55 @@ function agTime(ts, withDay) {
   return withDay ? `${d.toLocaleDateString([], { weekday: 'short' })} ${t}` : t;
 }
 
-function agPath(pts, i, start, end, max, H) {
-  const X = (t) => ((t - start) / (end - start)) * 1000;
-  const Y = (v) => H - 2 - (v / max) * (H - 4);
-  let d = '';
-  pts.forEach((r, n) => {
-    const x = X(r[0]).toFixed(1);
-    const y = Y(r[i]).toFixed(1);
-    d += n === 0 ? `M${x} ${y}` : `H${x}V${y}`;
-  });
-  return pts.length ? `${d}H1000` : '';
-}
-
 function renderActiveGraph() {
   const el = $('active-graph');
   if (!el || agUi.scrubbing) return;
-  const { pts, start, end, empty } = agWindow();
+  const { steps, start, end, last, empty } = agWindow();
   el.hidden = empty;
-  if (el.hidden) { el.innerHTML = ''; agUi.sig = ''; return; }
-  const sig = `${agUi.range}|${agUi.focus}|${pts.length}|${pts[pts.length - 1].join(',')}`;
+  if (empty) { el.innerHTML = ''; agUi.sig = ''; return; }
+  const sig = `${agUi.range}|${start}|${last.join(',')}`;
   if (sig === agUi.sig) return;
   agUi.sig = sig;
-  const H = 104;
-  const max = Math.max(1, ...pts.map((r) => Math.max(r[1], r[2], r[3], r[5])));
-  const last = pts[pts.length - 1];
-  const stats = AG_SERIES.map((s) => `<button type="button" class="ag-stat${last[s.i] > 0 ? ' is-hot' : ''}" data-k="${s.k}" aria-pressed="${agUi.focus === s.k}"><span>${s.label}</span><b data-ag-val="${s.k}">${last[s.i]}</b></button>`).join('');
+  const X = (t) => (((t - start) / (end - start)) * 1000).toFixed(1);
+  const shown = AG_SERIES.filter((s) => !s.onlyIfAny || steps.some((r) => r[s.i] > 0));
+  const names = shown.map((s) => `<div class="ag-name">${statusGem(s.gem)}<span>${s.label}</span><b data-ag-val="${s.k}">${last[s.i]}</b></div>`).join('');
   const range = AG_RANGES.map(([sec, lbl]) => `<button type="button" data-ag-range="${sec}" aria-pressed="${agUi.range === sec}">${lbl}</button>`).join('');
-  const lines = AG_SERIES.slice().reverse().map((s) => `<path class="ag-line${agUi.focus && agUi.focus !== s.k ? ' is-dim' : ''}" data-s="${s.k}" d="${agPath(pts, s.i, start, end, max, H)}"/>`).join('');
-  const grid = [2, H / 2, H - 2].map((y) => `<line class="ag-grid" x1="0" x2="1000" y1="${y}" y2="${y}"/>`).join('');
-  const fmtX = agUi.range > 6 * 3600 ? { hour: 'numeric' } : { hour: 'numeric', minute: '2-digit' };
-  const tx = (t) => new Date(t * 1000).toLocaleTimeString([], fmtX);
-  el.dataset.points = String(pts.length);
-  el.innerHTML = `<div class="ag-head"><div class="ag-stats" role="group" aria-label="Queue counts">${stats}</div><div class="ag-range" role="group" aria-label="Range">${range}</div></div>
-    <div class="ag-plot" data-ag-plot><svg viewBox="0 0 1000 ${H}" preserveAspectRatio="none" role="img" aria-label="Running, queued, blocked and simq waiting counts over time">${grid}${lines}<line class="ag-hair" data-ag-hair y1="0" y2="${H}" hidden/></svg>
-      <span class="ag-ytick" style="top:2px">${max}</span><span class="ag-ytick" style="top:${H - 2}px">0</span><span class="ag-tip" data-ag-tip hidden></span></div>
+  let ticks = '';
+  const lanes = shown.map((s, n) => {
+    // A lane is as tall as its own peak, and never less than 4, so that one job does not look like a flood.
+    const top = Math.max(4, ...steps.map((r) => r[s.i]));
+    const base = n * AG_LANE + (AG_LANE + AG_FULL) / 2;
+    const line = steps.map((r, i) => `${i ? `H${X(r[0])}V` : `M${X(r[0])} `}${(base - (r[s.i] / top) * AG_FULL).toFixed(1)}`).join('') + 'H1000';
+    ticks += `<span class="ag-ytick" style="top:${base - AG_FULL}px" data-ag-top="${s.k}">${top}</span>`;
+    return `<g class="ag-lane" data-s="${s.k}"><path class="ag-fill" d="${line}V${base}H${X(steps[0][0])}Z"/><path class="ag-line" d="${line}"/></g>`;
+  }).join('');
+  const H = shown.length * AG_LANE;
+  el.style.setProperty('--ag-lane', `${AG_LANE}px`);
+  const tx = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  el.dataset.points = String(steps.length);
+  el.innerHTML = `<div class="ag-range" role="group" aria-label="Range">${range}</div>
+    <div class="ag-names">${names}</div>
+    <div class="ag-plot" style="height:${H}px" data-ag-plot><svg viewBox="0 0 1000 ${H}" preserveAspectRatio="none" role="img" aria-label="${shown.map((s) => s.label).join(', ')}: counts over time">${lanes}<line class="ag-hair" data-ag-hair y1="0" y2="${H}" hidden/></svg>${ticks}<span class="ag-tip" data-ag-tip hidden></span></div>
     <div class="ag-xaxis"><span>${tx(start)}</span><span>${tx((start + end) / 2)}</span><span>Now</span></div>`;
 }
 
 function agScrub(e, plot) {
-  const { pts, start, end } = agWindow();
-  if (!pts.length) return;
+  const { steps, step, start, end } = agWindow();
+  if (!steps.length) return;
   const box = plot.querySelector('svg').getBoundingClientRect();
   const f = Math.min(1, Math.max(0, (e.clientX - box.left) / Math.max(1, box.width)));
   const t = start + f * (end - start);
-  let r = pts[0];
-  for (const p of pts) { if (p[0] <= t) r = p; else break; }
-  const x = ((r[0] - start) / (end - start)) * box.width;
+  const r = steps.findLast((p) => p[0] <= t) || steps[0];
+  const mid = (r[0] + step / 2 - start) / (end - start);
   const hair = plot.querySelector('[data-ag-hair]');
-  hair.setAttribute('x1', String((x / box.width) * 1000));
-  hair.setAttribute('x2', String((x / box.width) * 1000));
+  hair.setAttribute('x1', String(mid * 1000));
+  hair.setAttribute('x2', String(mid * 1000));
   hair.removeAttribute('hidden');
   const tip = plot.querySelector('[data-ag-tip]');
-  tip.textContent = agTime(r[0], agUi.range > 6 * 3600);
+  tip.textContent = agTime(r[0], agUi.range > 6 * 3600) + (step > 60 ? `–${agTime(r[0] + step)}` : '');
   tip.hidden = false;
   const half = tip.offsetWidth / 2;
-  tip.style.left = `${Math.min(box.width - half, Math.max(half, x))}px`;
+  tip.style.left = `${Math.min(box.width - half, Math.max(half, mid * box.width))}px`;
   for (const s of AG_SERIES) {
     const v = $('active-graph').querySelector(`[data-ag-val="${s.k}"]`);
     if (v) v.textContent = String(r[s.i]);
@@ -6670,9 +6679,7 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
   document.addEventListener('pointerleave', () => { if (agUi.scrubbing) agScrubEnd(); }, true);
   document.addEventListener('click', (e) => {
     const rng = e.target?.closest?.('[data-ag-range]');
-    if (rng) { agUi.range = Number(rng.dataset.agRange); agUi.sig = ''; renderActiveGraph(); return; }
-    const st = e.target?.closest?.('.ag-stat');
-    if (st) { agUi.focus = agUi.focus === st.dataset.k ? '' : st.dataset.k; agUi.sig = ''; renderActiveGraph(); }
+    if (rng) { agUi.range = Number(rng.dataset.agRange); agUi.sig = ''; renderActiveGraph(); }
   });
 }
 
