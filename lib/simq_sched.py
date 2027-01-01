@@ -1,7 +1,7 @@
 """Which waiting jobs start now. Pure: no clock, files or processes, so the tests can run years of queue in seconds.
 
 A job is a dict: id, at, enqueued, req_cores, req_ram_gb, now_gb (once it runs), timeout_min (absent for a held slot), ran,
-calm, cwd.
+calm, cwd, reads_only.
 A budget is (cores, ram_gb)."""
 import math
 
@@ -60,6 +60,11 @@ def used(jobs):
     return sum(j["req_cores"] for j in jobs), sum(max(j["req_ram_gb"], j.get("now_gb") or 0.0) for j in jobs)
 
 
+def clash(a, b):
+    """Whether A and B work in one checkout and one of them may write there: two builds write the same build folder."""
+    return bool(a.get("cwd")) and a["cwd"] == b.get("cwd") and not (a.get("reads_only") and b.get("reads_only"))
+
+
 def misfit(jobs, budget):
     """Why JOBS may not all run together, or ''. A job alone always may, so a job bigger than the machine still runs."""
     if len(jobs) < 2:
@@ -102,7 +107,7 @@ def plan(waiting, running, budget, now, barred=None, stop="", free=math.inf):
         reason = barred.get(job["id"], "")
         if not reason and stop and going:
             reason = stop
-        if not reason and job.get("cwd") and any(j.get("cwd") == job["cwd"] for j in going):
+        if not reason and any(clash(job, j) for j in going):
             reason = "another job is running in this checkout"
         if reason:
             why[job["id"]] = reason
@@ -113,7 +118,7 @@ def plan(waiting, running, budget, now, barred=None, stop="", free=math.inf):
             when, beside = opening(job, going, budget, now)
         elif first is not None and not reason:
             in_time = ends(job, now) <= when < math.inf
-            clear = not misfit([*beside, first, job], budget) and not (job.get("cwd") and job["cwd"] == first.get("cwd"))
+            clear = not misfit([*beside, first, job], budget) and not clash(job, first)
             if not in_time and not clear:
                 reason = f"it would delay #{first['id']}, ahead of it"
         if not reason and going and patient:

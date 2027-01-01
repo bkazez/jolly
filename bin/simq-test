@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# simq: reads-only
 """Checks for simq. The scheduler runs months of random queue in a simulation; everything else runs real jobs, each case in
 a queue of its own, many at once. It signals only processes it started.
 
@@ -82,7 +83,7 @@ def simulate(rng, budget, count, measured=False):
         cores, ram = rng.choice(((1, 1.5), (1, 1.5), (2, 1.5), (4, 4), (4, 4), (rng.uniform(1, budget[0]), rng.uniform(1, budget[1]))))
         priority = rng.choice(("low", "normal", "normal", "normal", "high", "urgent"))
         j = job(i, sched.order_number(now, priority), min(cores, budget[0]), min(ram, budget[1]), minutes,
-                cwd=rng.choice((None, None, "a", "b", "c")), calm=not held and rng.random() < 0.04)
+                cwd=rng.choice((None, None, "a", "b", "c")), reads_only=rng.random() < 0.5, calm=not held and rng.random() < 0.04)
         arrivals.append((now, j, (minutes or 60) * 60 * rng.choice((0.05, 0.3, 0.9, 1.0))))
     waiting, going, started, took, promised, now = [], [], {}, {}, {}, 0.0
     while arrivals or waiting or going:
@@ -111,9 +112,8 @@ def simulate(rng, budget, count, measured=False):
             return "a waiting job has no reason, or a started one has"
         if reason := sched.misfit(going, budget):
             return f"{ids(going)} run together: {reason}"
-        places = [j["cwd"] for j in going if j["cwd"]]
-        if len(places) != len(set(places)):
-            return "two jobs in one checkout"
+        if any(a["cwd"] and a["cwd"] == b["cwd"] and not (a["reads_only"] and b["reads_only"]) for a, b in itertools.combinations(going, 2)):
+            return "two jobs in one checkout, and one may write there"
         line = sched.in_line(waiting)
         for j in line[1:]:
             promised.pop(j["id"], None)   # whoever is ahead of it may still delay it
@@ -160,6 +160,9 @@ def case_scheduler(_):
     check("a calm job waits for an empty machine", ids(sched.plan([job(2, calm=True)], [job(1)], big, 0)[0]) == [])
     same = [job(1, 1, cwd="x"), job(2, 2, cwd="x"), job(3, 3, cwd="y")]
     check("one job per checkout, and the next checkout goes on", ids(sched.plan(same, [], big, 0)[0]) == [1, 3])
+    readers = [job(1, 1, cwd="x", reads_only=True), job(2, 2, cwd="x", reads_only=True), job(3, 3, cwd="x")]
+    check("jobs that only read one checkout run together, and no writer beside them", ids(sched.plan(readers, [], big, 0)[0]) == [1, 2])
+    check("nor a reader beside a writer", ids(sched.plan(readers[:2], readers[2:], big, 0)[0]) == [])
     barred = sched.plan([job(1, 1), job(2, 2)], [], big, 0, {1: "on battery"})
     check("a barred job reserves nothing", ids(barred[0]) == [2] and barred[1] == {1: "on battery"})
     check("a stop lets one job run, not two", ids(sched.plan([job(1, 1), job(2, 2)], [], big, 0, stop="disk")[0]) == [1])
@@ -680,6 +683,20 @@ def case_checkout(q):
     check("one in the same checkout waits", "checkout" in q.why(same))
     (q.root / "go").touch()
     check("until the first is done", q.end(p)[0] == 0 and q.end(same)[0] == 0)
+
+
+def case_readers(q):
+    """Parts of one test suite, side by side in the checkout they only read."""
+    here, script = q.root / "here", q.root / "bin/part-test"
+    script.write_text(f"#!/bin/bash\n# simq: reads-only\nuntil [ -e {q.root}/go ]; do sleep 0.2; done\n")
+    script.chmod(0o755)
+    parts = [q.run(cmd=["part-test"], cwd=here), q.run(cmd=["bash", script], cwd=here),
+             q.run("--reads-only", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done", cwd=here)]
+    check("jobs that only read a checkout run together there", all(q.is_running(p) for p in parts), str([q.job(p).get("state") for p in parts]))
+    builds = [q.run(sh=f"mkdir {here}/build && sleep 1 && rmdir {here}/build", cwd=here) for _ in range(2)]
+    check("one that may write there waits for them", all("checkout" in q.why(b) for b in builds))
+    (q.root / "go").touch()
+    check("and two that build there never overlap", [q.end(p)[0] for p in (*parts, *builds)] == [0] * 5)
 
 
 def case_calm(q):

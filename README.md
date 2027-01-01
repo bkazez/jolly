@@ -149,6 +149,16 @@ Run `./bin/board-test --list` to see the available groups. For example,
 running dictation tests or requiring FFmpeg. Each group uses a fresh temporary
 directory. With no arguments, `board-test` runs all groups.
 
+Groups only read the checkout, so `simq` runs several of them from it side by side:
+
+```bash
+simq run --heavy -- bin/board-test orders &
+simq run --heavy -- bin/board-test workers &
+wait
+```
+
+Any script may do the same once it says `# simq: reads-only` near its top.
+
 ## License
 
 MIT

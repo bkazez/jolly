@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# simq: reads-only
 """Checks for `board`: rooms, online presence, @mentions & inbox, threading, FTS5 search,
 filters, status, read-only SQL, concurrent writes, static HTML export, share + ARCM mix gate,
 cross-machine SSH sync, Ben Source-of-Truth + verbatim/bloat guards + load gate,

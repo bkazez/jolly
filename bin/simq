@@ -12,6 +12,8 @@
                           or 2 where N is the default), and after three minutes those it uses itself
       --max-ram GB        stop CMD above this
       --class NAME        heavy, mix, build or light: the default cores and memory
+      --reads-only        CMD writes nothing in its checkout: it may run beside others there that say so too. A script says
+                          it for itself with a line "# simq: reads-only" among its first hundred
       --calm              a recording: runs alone, once half the CPU is idle over a minute; exit 76 if it
                           never is within --calm-minutes MIN (60)
       --ops-slug SLUG --no-auto-offload   where a cno job may run instead
@@ -46,6 +48,7 @@ import contextlib
 import functools
 import importlib.machinery
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -133,6 +136,24 @@ def profiler():
         return None
 
 
+def program(argv):
+    """The word of ARGV that names what runs, past the shells and interpreters in front of it, or None."""
+    for word in argv:
+        if word in ("-c", "-m", "-e"):
+            return None
+        if not (WRAPPERS.fullmatch(os.path.basename(word)) or re.match(r"-|[\d.]+$|\w+=", word)):
+            return word
+    return None
+
+
+def reads_only(argv):
+    """Whether the script ARGV runs says that it writes nothing in its checkout."""
+    path = shutil.which(program(argv) or "") or program(argv)
+    with contextlib.suppress(OSError, TypeError), open(path, "rb") as f:
+        return any(line.strip() == b"# simq: reads-only" for line in itertools.islice(f, 100))
+    return False
+
+
 def signature(argv):
     """The kind of command ARGV is, for the memory and cores it is known to use, or None."""
     text = " ".join(argv)
@@ -141,13 +162,7 @@ def signature(argv):
     for name, pattern in (("bin/build", r"(^|[\s/])bin/build\b"), ("cmake", r"\b(cmake|ninja)\b"), ("pytest", r"\bpytest\b")):
         if re.search(pattern, text):
             return name
-    for word in argv:
-        if word in ("-c", "-m", "-e"):
-            return None
-        base = os.path.basename(word)
-        if not (WRAPPERS.fullmatch(base) or re.match(r"-|[\d.]+$|\w+=", word)):
-            return base
-    return None
+    return os.path.basename(program(argv) or "") or None
 
 
 def repository():
@@ -389,13 +404,14 @@ OPTIONS = {   # flag: (name, how to read its value, what it is) or (name, the va
     "--class": ("class", one_of(CLASSES), f"one of {', '.join(CLASSES)}"),
     "--kind": ("kind", one_of(("sim", "heavy")), "sim or heavy"),
     "--calm-minutes": ("calm", amount, "a number of minutes"), "--ops-slug": ("ops_slug", str, "a slug"),
-    "--heavy": ("kind", "heavy"), "--calm": ("calm", CALM_MINUTES), "--no-auto-offload": ("no_auto_offload", True)}
+    "--heavy": ("kind", "heavy"), "--calm": ("calm", CALM_MINUTES), "--no-auto-offload": ("no_auto_offload", True),
+    "--reads-only": ("reads_only", True)}
 
 
 def parse(argv, verb="run"):
     """(options, what follows them)"""
     opts = {"label": None, "timeout": 30.0, "priority": "normal", "due": "", "cores": None, "ram": None, "max_ram": None,
-            "class": None, "kind": "sim", "calm": None, "ops_slug": "", "no_auto_offload": False}
+            "class": None, "kind": "sim", "calm": None, "ops_slug": "", "no_auto_offload": False, "reads_only": False}
     argv = list(argv)
     while argv and argv[0].startswith("-"):
         flag = argv.pop(0)
@@ -451,6 +467,7 @@ def run(args):
            "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("LC_CLAUDE_SESSION_ID"),
            "caller": os.environ.get("SSH_CLIENT", "").split(" ")[0] or None,
            "timeout_min": opts["timeout"], "est_sec": round(min(opts["timeout"] * 60, run_limit), 1), **reservation(argv, opts),
+           **({"reads_only": True} if opts["reads_only"] or reads_only(argv) else {}),
            **({"calm": True, "calm_minutes": opts["calm"]} if opts["calm"] else {}),
            **({"due_at": opts["due"]} if opts["due"] else {}), **({"max_ram_gb": opts["max_ram"]} if opts["max_ram"] else {})}
     lock = publish(job)
