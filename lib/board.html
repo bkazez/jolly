@@ -169,6 +169,7 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
 }
 .active-badge.working { background: #1a7f37; opacity: 1; }
 .active-badge.waiting { background: #b45309; opacity: 1; }
+.active-badge.blocked { background: var(--bad); opacity: 1; }
 @media (prefers-color-scheme: dark) {
   .active-badge.working { background: #1f883d; }
 }
@@ -1865,17 +1866,6 @@ button.media-ctx-pill:hover { color: var(--fg); }
   gap: 6px;
   font-variant-numeric: lining-nums tabular-nums;
 }
-.ci-dot {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--dim);
-  flex: none;
-}
-.ci-dot.ok { background: var(--ok); }
-.ci-dot.warn { background: var(--warn); }
-.ci-dot.bad { background: var(--bad); }
 .ci-view {
   flex: 1;
   overflow-y: auto;
@@ -2078,9 +2068,6 @@ button.media-ctx-pill:hover { color: var(--fg); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.ci-col-state.pass { color: var(--ok); }
-.ci-col-state.fail { color: var(--bad); font-weight: 600; }
-.ci-col-state.running { color: var(--warn); }
 .ci-detail {
   margin: 2px 0 10px;
   padding: 10px 12px;
@@ -2205,9 +2192,6 @@ button.media-ctx-pill:hover { color: var(--fg); }
   white-space: nowrap;
 }
 .ci-sentinel-age { color: var(--dim); }
-.ci-sentinel-status { color: var(--dim); font-weight: 500; }
-.ci-sentinel-status.fail { color: var(--bad); font-weight: 600; }
-.ci-sentinel-status.running { color: var(--warn); }
 .ci-sentinel-approve {
   appearance: none;
   border: 1px solid var(--line);
@@ -2342,13 +2326,6 @@ button.media-ctx-pill:hover { color: var(--fg); }
   min-width: 0;
   flex-wrap: wrap;
 }
-.ci-assert-mark {
-  font-weight: 700;
-  width: 14px;
-  flex: none;
-}
-.ci-assert-mark.ok { color: var(--ok); }
-.ci-assert-mark.bad { color: var(--bad); }
 .ci-assert-id {
   font-family: var(--font-mono);
   line-height: 1.35;
@@ -3002,9 +2979,9 @@ button.act-row:hover { background: var(--hover); }
   text-overflow: ellipsis;
   font-variant-numeric: lining-nums tabular-nums;
 }
-.simq-col-elapsed.running { color: var(--ok); font-weight: 500; }
+.simq-col-elapsed.running, .ci-col-state.running { color: var(--ok); font-weight: 500; }
 .simq-col-elapsed.waiting { color: var(--warn); font-weight: 500; }
-.simq-col-elapsed.blocked { color: var(--bad); font-weight: 500; }
+.simq-col-elapsed.blocked, .ci-col-state.fail { color: var(--bad); font-weight: 500; }
 .order-num { color: var(--dim); font-variant-numeric: tabular-nums; }
 .order-link { white-space: nowrap; }
 .order-row.is-linked { background: var(--hover); border-radius: 8px; transition: background .4s; }
@@ -3391,7 +3368,7 @@ button.act-row:hover { background: var(--hover); }
     min-height: 44px;
   }
   .ci-sentinel-row .mix-play span { width: 34px; height: 34px; }
-  .ci-assert-val { margin-left: 20px; }
+  .ci-assert-val { margin-left: 15px; }
   .act-top .act-ctx, .act-ctx-tok { display: none; }
   .rooms-scroll {
     -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
@@ -3794,7 +3771,12 @@ button.act-row:hover { background: var(--hover); }
 #active-tasks .order-reorder { margin-block: -3px; }
 .simq-summary-wrap > .simq-grip { margin-top: 12px; }
 #active-tasks .simq-col-job > .dot,
-.worker-col-top > .dot { margin-top: 6.5px; }
+.worker-col-top > .dot,
+.ci-proj-top > .dot, .ci-sentinel-labels > .dot, .ci-assert-top > .dot { margin-top: 6.5px; }
+.ci-proj-top > .dot, .ci-sentinel-labels > .dot, .ci-assert-top > .dot { align-self: flex-start; }
+.ci-proj-top { gap: 8px; }
+.ci-sentinel-labels > .dot { margin-right: 2px; }
+.ci-proj-sub, .ci-sentinel-pending, .ci-assert-detail, .ci-assert-fix { padding-left: 15px; }
 .simq-summary-title,
 .worker-summary .act-title,
 .simq-col-elapsed,
@@ -3845,15 +3827,12 @@ button.act-row:hover { background: var(--hover); }
 .host-spec, .host-stat, .host-cno { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 780px), (max-height: 500px) and (max-width: 960px) {
   /* A phone's CI tab is each project's name and one status; a tap opens the rest. */
-  .ci-head, .ci-col-head, .ci-summary .ci-dot, .ci-col-stage,
+  .ci-head, .ci-col-head, .ci-col-stage,
   .ci-summary[aria-expanded="false"] .ci-proj-sub,
   .ci-summary[aria-expanded="false"] ~ .ci-sentinels:not(:has(.playing)) { display: none; }
   .ci-summary { grid-template-columns: minmax(0, 1fr) auto; gap: 16px; min-height: 52px; padding: 16px 0; border-radius: 0; }
   .ci-summary:hover { background: none; }
   .ci-proj-name { font-weight: 400; }
-  .ci-proj-sub { padding-left: 0; }
-  .ci-summary .ci-col-state { color: var(--dim); font-weight: 400; }
-  .ci-summary .ci-col-state.fail { color: var(--bad); }
   .ci-actions { gap: 8px; }
   .ci-audio-head { height: auto; line-height: 1.4; }
   .ci-audio .mix-takes { height: auto; min-height: 44px; max-height: none; gap: 12px; }
@@ -3997,7 +3976,7 @@ __SMOOTH_CORNERS__</script></head>
     <div class="topbar-right">
       <nav class="side-nav" aria-label="Jobs and CI views">
         <button type="button" class="nav-tab active-pill" id="active-tab" data-view="active" aria-label="Jobs"><span class="active-badge" id="active-dot"></span><span class="nav-tab-lbl">Jobs</span><span class="nav-count" id="active-count" hidden></span></button>
-        <button type="button" class="nav-tab ci-pill" id="ci-tab" data-view="ci" aria-label="Mix CI"><span class="ci-dot" id="ci-dot" hidden></span><span class="nav-tab-lbl">CI</span><span class="nav-count" id="ci-count" hidden></span></button>
+        <button type="button" class="nav-tab ci-pill" id="ci-tab" data-view="ci" aria-label="Mix CI"><span class="active-badge" id="ci-dot" hidden></span><span class="nav-tab-lbl">CI</span><span class="nav-count" id="ci-count" hidden></span></button>
       </nav>
       <div class="topbar-util">
         <span class="next-eta" id="next-eta" hidden aria-live="off"><span class="next-eta-lbl">ETA </span><span class="next-eta-val" id="next-eta-val"></span></span>
@@ -6830,6 +6809,11 @@ function isOrderWaiting(o, workers = null) {
   return isWorkerWaiting(w);
 }
 
+// The status gem of a Jobs or CI row: working, waiting, blocked, parked, or '' for nothing going on.
+function statusGem(tone, label = '') {
+  return `<span class="dot ${tone}"${label ? ` role="img" aria-label="${esc(label)}"` : ''}></span>`;
+}
+
 function orderEffectiveStatus(o, workers = null) {
   if (!o) return '';
   if (o.status === 'blocked' || o.status === 'open') return o.status;
@@ -7387,7 +7371,7 @@ function renderWorkers() {
         return `<li class="act-item"><div class="act-row worker-summary task-static-summary" data-subagent="${esc(a.id || a.short_id || '')}" data-host="${esc(a.host || '')}">
           <span class="worker-col-main">
             <span class="worker-col-top">
-              <span class="dot ${dotCls}"></span>
+              ${statusGem(dotCls)}
               <span class="simq-summary-title act-title">${esc(a.role || a.short_id || 'Agent')}</span>
             </span>
             ${aSubRow}
@@ -7432,7 +7416,7 @@ function renderWorkers() {
       return `<li class="act-item${canDel ? ' has-del' : ''}"><button type="button" class="act-row worker-btn worker-summary" data-worker="${esc(w.name)}" data-host="${esc(wHost)}" data-state="${esc(wStateAttr)}" data-parked="${isParked ? '1' : '0'}" data-waiting="${isWaiting ? '1' : '0'}" title="${esc(tipTitle)}">
         <span class="worker-col-main">
           <span class="worker-col-top">
-            <span class="dot ${wDotCls}"></span>
+            ${statusGem(wDotCls)}
             <span class="simq-summary-title">${esc(w.session || `w-${w.name}`)}</span>
             ${subCountBadge}
             ${migBadge}
@@ -7580,7 +7564,7 @@ function renderWorkers() {
         const opsSinceAttr = Number.isFinite(refMs) ? ` data-elapsed-since="${esc(refIso)}"` : '';
         return `<li class="act-item"><button type="button" class="act-row simq-summary" data-open-job="ops" data-job-id="${esc(j.id || '')}" data-host="ops" data-ops-job="${esc(j.id || '')}" data-state="${esc(j.state)}" title="${esc([j.project, j.label].filter(Boolean).join(' · '))}">
           <span class="simq-col-job">
-            <span class="dot ${isRun ? 'working' : 'waiting'}"></span>
+            ${statusGem(isRun ? 'working' : 'waiting')}
             <span class="simq-summary-title">${esc(title)}</span>
             <span class="host-badge">ops</span>
           </span>
@@ -7620,7 +7604,7 @@ function renderWorkers() {
             </div>`
           : `<button type="button" class="simq-summary" data-open-job="simq" data-job-id="${esc(j.id)}" data-host="${esc(jobHost)}" title="${esc(`#${j.id} ${j.label || 'simq job'}`)}">
               <span class="simq-col-job">
-                <span class="dot ${dotCls}"></span>
+                ${statusGem(dotCls)}
                 <span class="simq-summary-title">${esc(titleBrief)}</span>
                 ${jHostBadge}
               </span>
@@ -7760,7 +7744,7 @@ function renderWorkers() {
           </div>`
         : `<button type="button" class="order-summary" data-order-toggle="${esc(o.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="order-detail-${esc(o.id)}">
             <span class="simq-col-job">
-              <span class="dot ${dotCls}"></span>
+              ${statusGem(dotCls)}
               <span class="simq-summary-title">${esc(oTitleShort)}${oPrioBadge}</span>
               ${oSimqInline}
               ${oNoteInline}
@@ -7822,7 +7806,7 @@ function renderWorkers() {
       hostRows.push(`<li class="host-item" data-host-row="homebase">
         <div class="host-row">
           <span class="host-main">
-            <span class="dot ${hbDot}"></span>
+            ${statusGem(hbDot)}
             <span class="host-name">homebase</span>
             ${hbCpus ? `<span class="host-spec">${hbCpus} cores</span>` : ''}
           </span>
@@ -7886,7 +7870,7 @@ function renderWorkers() {
       hostRows.push(`<li class="host-item" data-host-row="ops-cno-worker" data-ops-reachable="${reachable ? '1' : '0'}">
         <div class="host-row">
           <span class="host-main">
-            <span class="dot ${opsDot}"></span>
+            ${statusGem(opsDot)}
             <span class="host-name">${esc(runnerId)}</span>
             <span class="host-spec">${esc(specText)}</span>
           </span>
@@ -7911,7 +7895,7 @@ function renderWorkers() {
       hostRows.push(`<li class="host-item" data-host-row="${esc(key)}">
         <div class="host-row">
           <span class="host-main">
-            <span class="dot ${hDot}"></span>
+            ${statusGem(hDot)}
             <span class="host-name">${esc(hostLabel(h.host))}</span>
             ${hCpus ? `<span class="host-spec">${hCpus} cores</span>` : ''}
           </span>
@@ -8124,7 +8108,7 @@ function renderWorkerMeta(nowMs = Date.now()) {
     showRepo ? `<span class="worker-meta-repo" title="${esc(w?.cwd || '')}">${esc(repo)}</span>` : '',
   ].filter(Boolean);
   const sepHtml = '<span class="worker-meta-sep" aria-hidden="true">·</span>';
-  const factsHtml = `<div class="worker-meta-facts"><span class="dot ${metaDotCls}"></span>${factItems.length ? factItems.join(sepHtml) : '<span>Live session</span>'}</div>`;
+  const factsHtml = `<div class="worker-meta-facts">${statusGem(metaDotCls)}${factItems.length ? factItems.join(sepHtml) : '<span>Live session</span>'}</div>`;
   const ordClean = ord ? shortTitle(ord.title, 40) : '';
   const ordHtml = ord
     ? `<span class="worker-meta-order-sep" aria-hidden="true">·</span><div class="worker-meta-order" title="${esc(`#${ord.id} ${ord.title}`)}"><span class="worker-meta-ord-num">${orderLinkHtml(ord.id)}</span>${esc(ordClean)}</div>`
@@ -8191,7 +8175,7 @@ function renderJobMeta(nowMs = Date.now()) {
     j?.due_label ? `<span class="simq-due-ro ${dueUrgCls}">${esc(j.due_label)}</span>` : '',
     `<span class="order-num">${isOps ? esc(ref.id) : `#${esc(ref.id)}`}</span>`,
   ].filter(Boolean);
-  const metaHtml = `<span class="dot ${dotCls}"></span>${jobFacts.join(jobSep)}`;
+  const metaHtml = `${statusGem(dotCls)}${jobFacts.join(jobSep)}`;
 
   const cmdText = j?.label || ref.title || '';
   let barHtml = '';
@@ -8515,12 +8499,17 @@ function ciSentinelLabelParts(s, isMultiMix) {
   return { primary, secondary };
 }
 
-function ciNoPlayerText(p, s) {
-  if (p.last_status === 'running' || s.status === 'running') return 'Rendering…';
-  if (p.last_status === 'fail' || s.status === 'fail') return 'The newest run failed';
-  if (p.last_status === 'skipped') return 'The newest run was skipped';
-  if (p.last_status === 'pass') return s.run_uid && s.run_uid !== p.last_run_uid ? 'Not in the newest run' : 'No audio';
-  return 'Not run yet';
+// Green is running or passed, red failed, grey nothing to hear; the word beside it tells the first two apart.
+const CI_GEM = { running: 'working', pass: 'working', fail: 'blocked' };
+
+// How one mix stands in its project's newest run.
+function ciMixState(p, s) {
+  if (s.playable) return { gem: CI_GEM.pass, text: 'Passed' };
+  if (p.last_status === 'running' || s.status === 'running') return { gem: CI_GEM.running, text: 'Rendering…' };
+  if (p.last_status === 'fail' || s.status === 'fail') return { gem: CI_GEM.fail, text: 'The newest run failed' };
+  if (p.last_status === 'skipped') return { gem: '', text: 'The newest run was skipped' };
+  if (p.last_status === 'pass') return { gem: '', text: s.run_uid && s.run_uid !== p.last_run_uid ? 'Not in the newest run' : 'No audio' };
+  return { gem: '', text: 'Not run yet' };
 }
 
 function renderCiSentinelsSlot(slot, p) {
@@ -8539,12 +8528,9 @@ function renderCiSentinelsSlot(slot, p) {
   for (const s of sentinels) {
     const sKey = `${p.slug}|${s.mix_key}`;
     const { primary, secondary } = ciSentinelLabelParts(s, isMultiMix);
-    const sStatus = String(s.status || 'pending');
+    const mixState = ciMixState(p, s);
     const ageTxt = fmtSince(s.rendered_at);
     const ageTip = s.rendered_at ? `Rendered ${s.rendered_at}` : '';
-    const statusHtml = sStatus === 'fail'
-      ? '<span class="ci-sentinel-status fail">Fail</span>'
-      : (sStatus === 'running' ? '<span class="ci-sentinel-status running">Running</span>' : '');
     const approved = Boolean(s.approved);
     const approveHtml = LIVE && s.playable
       ? `<button type="button" class="ci-sentinel-approve${approved ? ' is-approved' : ''}" data-ci-approve-slug="${esc(p.slug)}" data-ci-approve-mix="${esc(s.mix_key)}" data-ci-approved="${approved ? '1' : '0'}" aria-pressed="${approved ? 'true' : 'false'}"${ciUi.busy ? ' disabled' : ''}>${approved ? '✓ Approved' : 'Approve'}</button>`
@@ -8577,8 +8563,8 @@ function renderCiSentinelsSlot(slot, p) {
     }
 
     const headEl = row.querySelector(':scope > .ci-sentinel-head');
-    const headHtml = `<span class="ci-sentinel-labels"><span class="ci-sentinel-name" title="${esc(primary)}">${esc(primary)}</span>${secondary ? `<span class="ci-sentinel-sep" aria-hidden="true">·</span><span class="ci-sentinel-excerpt" title="${esc(secondary)}">${esc(secondary)}</span>` : ''}</span>`
-      + `<span class="ci-sentinel-right">${statusHtml}${ageTxt ? `<span class="ci-sentinel-age" title="${esc(ageTip)}">${esc(ageTxt)}</span>` : ''}${listenHtml}${approveHtml}</span>`;
+    const headHtml = `<span class="ci-sentinel-labels">${statusGem(mixState.gem, mixState.text)}<span class="ci-sentinel-name" title="${esc(primary)}">${esc(primary)}</span>${secondary ? `<span class="ci-sentinel-sep" aria-hidden="true">·</span><span class="ci-sentinel-excerpt" title="${esc(secondary)}">${esc(secondary)}</span>` : ''}</span>`
+      + `<span class="ci-sentinel-right">${ageTxt ? `<span class="ci-sentinel-age" title="${esc(ageTip)}">${esc(ageTxt)}</span>` : ''}${listenHtml}${approveHtml}</span>`;
     setHtmlIfChanged(headEl, headHtml);
 
     const playerEl = row.querySelector(':scope > .ci-sentinel-player');
@@ -8601,7 +8587,7 @@ function renderCiSentinelsSlot(slot, p) {
       }
     } else {
       delete playerEl.dataset.ciAudioSig;
-      setHtmlIfChanged(playerEl, `<span class="ci-sentinel-pending">${ciNoPlayerText(p, s)}</span>`);
+      setHtmlIfChanged(playerEl, `<span class="ci-sentinel-pending">${mixState.text}</span>`);
     }
 
     nextEls.push(row);
@@ -8661,10 +8647,10 @@ function renderCi() {
       ? (state.side !== 'active' && !state.worker && !state.job)
       : (state.view === 'ci' || ((!!state.worker || !!state.job) && state.workerReturn === 'ci'));
     tab.classList.toggle('active', ciOn);
-    const tone = failN > 0 ? 'bad' : (runN > 0 ? 'warn' : (passN > 0 ? 'ok' : ''));
+    const tone = failN > 0 ? CI_GEM.fail : (runN > 0 ? CI_GEM.running : (passN > 0 ? CI_GEM.pass : ''));
     if (dot) {
       dot.hidden = !tone;
-      dot.className = `ci-dot${tone ? ` ${tone}` : ''}`;
+      dot.className = `active-badge${tone ? ` ${tone}` : ''}`;
     }
     if (cnt) {
       cnt.hidden = failN <= 0;
@@ -8738,7 +8724,6 @@ function renderCi() {
     const expanded = ciUi.expanded.has(slug);
     const isPending = p.status === 'pending-remote';
     const st = isPending ? 'pending' : (p.last_status || 'never');
-    const dotCls = st === 'pass' ? 'ok' : (st === 'fail' ? 'bad' : (st === 'running' ? 'warn' : ''));
     const stLabel = isPending ? 'Pending' : (st === 'pass' ? 'Pass' : (st === 'fail' ? 'Fail' : (st === 'running' ? 'Running' : 'Idle')));
     const stageTxt = CI_STAGE_SHORT[p.stage] || p.stage || 'a';
     const owner = p.owner || null;
@@ -8796,7 +8781,7 @@ function renderCi() {
     const sumBtn = li.querySelector(':scope > .ci-summary');
     const expStr = expanded ? 'true' : 'false';
     if (sumBtn.getAttribute('aria-expanded') !== expStr) sumBtn.setAttribute('aria-expanded', expStr);
-    const summaryInner = `<span class="ci-col-proj"><span class="ci-proj-top"><span class="ci-dot${dotCls ? ` ${dotCls}` : ''}"></span><span class="ci-proj-name" title="${esc(p.name)}">${esc(p.name)}</span></span><span class="${subCls}"${subAttr} title="${esc(subTip)}">${subHtml}</span></span>`
+    const summaryInner = `<span class="ci-col-proj"><span class="ci-proj-top">${statusGem(CI_GEM[st] || '')}<span class="ci-proj-name" title="${esc(p.name)}">${esc(p.name)}</span></span><span class="${subCls}"${subAttr} title="${esc(subTip)}">${subHtml}</span></span>`
       + `<span class="ci-col-stage">${esc(stageTxt)}</span>`
       + `<span class="ci-col-state ${esc(st)}">${esc(stLabel)}</span>`;
     setHtmlIfChanged(sumBtn, summaryInner);
@@ -8887,7 +8872,7 @@ function renderCi() {
           const ok = !!a.ok;
           const meas = a.measured != null ? `${a.measured}${a.unit ? ` ${a.unit}` : ''}` : '';
           const vs = [meas, a.threshold].filter(Boolean).join(' / ');
-          return `<li class="ci-assert-item${ok ? '' : ' fail'}"><div class="ci-assert-top"><span class="ci-assert-mark ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✕'}</span><span class="ci-assert-id">${esc(a.assertion_id)}</span>${vs ? `<span class="ci-assert-val">${esc(vs)}</span>` : ''}</div>${!ok && a.detail ? `<div class="ci-assert-detail">${esc(a.detail)}</div>` : ''}${!ok && a.fix_cmd ? `<div class="ci-assert-fix">${esc(a.fix_cmd)}</div>` : ''}</li>`;
+          return `<li class="ci-assert-item${ok ? '' : ' fail'}"><div class="ci-assert-top">${statusGem(ok ? CI_GEM.pass : CI_GEM.fail, ok ? 'Passed' : 'Failed')}<span class="ci-assert-id">${esc(a.assertion_id)}</span>${vs ? `<span class="ci-assert-val">${esc(vs)}</span>` : ''}</div>${!ok && a.detail ? `<div class="ci-assert-detail">${esc(a.detail)}</div>` : ''}${!ok && a.fix_cmd ? `<div class="ci-assert-fix">${esc(a.fix_cmd)}</div>` : ''}</li>`;
         }).join('')}</ul>`
         : (isPending ? '<div class="ci-meta-grid"><span>Push this project to GitHub to enable CI runs.</span></div>' : '');
       setHtmlIfChanged(assertsSlot, assertHtml);
@@ -10780,7 +10765,7 @@ function renderMentionMenu() {
   }
   menu.innerHTML = mentionState.items.map((it, i) => `
     <button type="button" class="mention-opt ${i === mentionState.idx ? 'sel' : ''}" data-pick-mention="${esc(it.handle)}">
-      <span class="dot ${it.working ? 'working' : ''}"></span>
+      ${statusGem(it.working ? 'working' : '')}
       <span>@${esc(it.handle)}</span>
       ${it.sub ? `<span class="mention-opt-sub">${esc(it.sub)}</span>` : ''}
     </button>`).join('');

@@ -337,16 +337,16 @@ const check = (what, ok, detail) => {
         listen: row.querySelector('.ci-sentinel-row [data-ci-listen]')?.textContent.trim() || '',
         approve: row.querySelectorAll('[data-ci-approve-slug]').length,
         line: row.querySelector('.ci-sentinel-pending')?.textContent.trim() || '',
-        status: row.querySelector('.ci-sentinel-status')?.textContent.trim() || '',
+        gem: row.querySelector('.ci-sentinel-labels > .dot')?.className || '',
         frames: document.querySelectorAll('iframe').length,
         localAudio: row.querySelectorAll('audio').length,
         syncingText: /continuo\.fm/i.test(row.querySelector('.ci-sentinels')?.innerText || ''),
       };
     });
-    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and its failed render is a plain line with no Listen or Approve pill (no iframe, no "Syncing to continuo.fm", no audio loaded while closed) (#6036, #342)',
+    check('red project disables Promote, shows failing assertion details, offers Dispatch fix, and its failed render is a plain line and a red gem with no Listen or Approve pill (no iframe, no "Syncing to continuo.fm", no audio loaded while closed) (#6036, #342)',
       brianBefore.advDisabled && brianBefore.hasFix
       && brianBefore.failText.includes('verify_coverage_low') && brianBefore.failText.includes('cno mix')
-      && brianBefore.listen === '' && brianBefore.approve === 0 && brianBefore.line === 'The newest run failed' && brianBefore.status === 'Fail'
+      && brianBefore.listen === '' && brianBefore.approve === 0 && brianBefore.line === 'The newest run failed' && brianBefore.gem === 'dot blocked'
       && brianBefore.frames === 0 && brianBefore.localAudio === 0 && !brianBefore.syncingText,
       brianBefore);
 
@@ -364,6 +364,40 @@ const check = (what, ok, detail) => {
       brianOwnedAfter.hasOwnerPill && !brianOwnedAfter.hasUnownedPill && !brianOwnedAfter.hasSweepBtn,
       brianOwnedAfter);
 
+    // 3a. Every status on the CI page is the Jobs page's own gem: same element, size, colours and place before the title (#414)
+    const gems = () => page.evaluate(() => {
+      const saved = { orders: DATA.orders, workers: DATA.workers, expanded: [...ciUi.expanded], ci: DATA.ci };
+      const look = (title) => {
+        const row = title.closest('li'), gem = row.querySelector('.dot');
+        if (!gem) return null;
+        const g = gem.getBoundingClientRect(), range = document.createRange();
+        range.selectNodeContents(title);
+        const t = range.getClientRects()[0], cs = getComputedStyle(gem);
+        return { tag: gem.className, w: g.width, h: g.height, color: cs.backgroundColor, opacity: cs.opacity, radius: cs.borderRadius, gap: Math.round(t.left - g.right), mid: Math.round((g.top + g.height / 2) - (t.top + t.height / 2)) };
+      };
+      try {
+        const ci = DATA.ci = structuredClone(saved.ci);
+        ['pass', 'fail', 'running', 'skipped'].forEach((st, i) => { ci.projects[i].last_status = st; });
+        renderCi();
+        const onCi = Object.fromEntries([...document.querySelectorAll('#ci-view .ci-row')].filter((r) => r.querySelector('.ci-proj-name').getClientRects().length)
+          .map((r) => [DATA.ci.projects.find((p) => p.slug === r.dataset.ciSlug).last_status, look(r.querySelector('.ci-proj-name'))]));
+        const strange = [...document.querySelectorAll('#ci-view *')].filter((el) => /^[✓✕✗●]$/.test(el.textContent.trim()) || /ci-dot|assert-mark|sentinel-status/.test(el.className)).map((el) => el.className);
+        document.getElementById('active-tab').click();
+        const order = (id, status) => ({ id, title: `Gem ${status}`, status, room: 'team', worker: '', created_at: new Date().toISOString(), started_at: new Date().toISOString(), priority: 'normal' });
+        DATA.orders = [order(9001, 'running'), order(9002, 'blocked'), order(9003, 'delivered')];
+        renderWorkers();
+        const onJobs = Object.fromEntries([...document.querySelectorAll('#active-tasks .simq-summary-title')].filter((t) => /^Gem /.test(t.textContent)).map((t) => [t.textContent.slice(4).trim(), look(t)]));
+        return { onCi, onJobs, strange };
+      } finally {
+        DATA.orders = saved.orders; DATA.ci = saved.ci; renderWorkers(); document.getElementById('ci-tab').click(); renderCi();
+      }
+    });
+    const sameGems = (g) => ['running', 'pass'].every((st) => JSON.stringify(g.onCi[st]) === JSON.stringify(g.onJobs.running))
+      && JSON.stringify(g.onCi.fail) === JSON.stringify(g.onJobs.blocked) && !!g.onJobs.running && !!g.onJobs.blocked
+      && g.onCi.skipped?.tag === 'dot ' && g.strange.length === 0;
+    const wideGems = await gems();
+    check('desktop: each CI status is the Jobs page\'s gem, same size, colour and place, and no other status mark is left (#414)', sameGems(wideGems), wideGems);
+
     // 3b. Listen, Approve and Review are offered only for a project's newest run, and only once it has passed (#400)
     const setRuns = (status, newest, mixRun) => execFileSync('python3', ['-c', `
 import os, sqlite3, sys
@@ -372,8 +406,9 @@ c.execute("UPDATE ci_projects SET last_status=?, last_run_uid=? WHERE slug='demo
 c.execute("UPDATE ci_mix_sentinels SET run_uid=? WHERE project_slug='demo-guitar'", sys.argv[3:4])
 c.commit()`, status, newest, mixRun]);
     const guitar = () => page.evaluate(async () => {
-      DATA.continuo_review_url = 'https://review.test/';
       await refreshCi();
+      DATA.continuo_review_url = 'https://review.test/'; // after the wait, where a poll may replace DATA
+      renderCi();
       const row = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"]');
       return {
         shown: ['[data-ci-listen]', 'audio', '[data-ci-approve-slug]', '.ci-actions a'].filter((q) => row.querySelector(q)).join(' '),
@@ -444,6 +479,9 @@ c.commit()`, status, newest, mixRun]);
       && mobile.topTabs.every((t) => t.h >= 44 && t.right <= 390)
       && mobile.btns.length > 0 && mobile.btns.every((b) => b.h >= 44 && b.right <= 390),
       mobile);
+
+    const phoneGems = await gems();
+    check('phone: each CI status is the Jobs page\'s gem, same size, colour and place, and no other status mark is left (#414)', sameGems(phoneGems), phoneGems);
 
     // Mobile: the native player fits the 390px viewport with zero horizontal overflow and zero iframes, and survives a live refresh (#342)
     await page.evaluate(() => { const l = document.querySelector('#ci-view .ci-row[data-ci-slug="demo-guitar"] [data-ci-listen]'); if (l && l.getAttribute('aria-expanded') !== 'true') l.click(); });
