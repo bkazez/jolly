@@ -207,8 +207,10 @@ const check = (what, ok, detail) => {
     const inlineRow = (size) => page.evaluate(async () => {
       // A live refresh would put the real single take back in the middle of the measurement.
       await refreshCi();
-      const live = [refresh, refreshCi];
+      const live = [refresh, refreshCi, fmtAgo], ages = new Map();
       refresh = refreshCi = async () => {};
+      // An age that counts seconds redraws its row at every render, and a redrawn row reads as one that moved.
+      fmtAgo = (iso) => { if (!ages.has(iso)) ages.set(iso, live[2](iso)); return ages.get(iso); };
       const p = DATA.ci.projects.find((x) => x.slug === 'demo-guitar'), s0 = p.sentinels[0];
       s0.stem_lead_url = `${s0.audio_url}?solo`; s0.stem_residual_url = `${s0.audio_url}?rest`;
       renderCi();
@@ -242,7 +244,7 @@ const check = (what, ok, detail) => {
       row.querySelector('[data-ci-listen]').click();
       out.resumes = !all[1].paused && all[1].currentTime >= at;
       row.querySelector('[data-ci-listen]').click();
-      [refresh, refreshCi] = live;
+      [refresh, refreshCi, fmtAgo] = live;
       return out;
     }).then((o) => {
       check(`${size}: one press of Listen plays the first take in its own row, inside that press, and the same button pauses it and goes on from there (#416, #420)`,
