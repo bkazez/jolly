@@ -702,11 +702,20 @@ h1 {
 ::highlight(found) { background: var(--acc-bg); color: var(--acc); }
 .msg-room { padding: 0; text-align: left; border: 0; background: none; color: var(--dim); font: inherit; font-size: var(--font-size-sm); cursor: pointer; }
 .msg-room:hover { color: var(--acc); }
+/* The board's one button: a word, a mark and a word, or (.icon) a mark alone. A page adds where it stands, never how it looks. */
+:root { --btn: 36px; }
+@media (max-width: 780px), (max-height: 500px) and (max-width: 960px), (pointer: coarse) { :root { --btn: 44px; } }
 .btn {
   background: none;
   border: 1px solid var(--line);
-  border-radius: 7px;
-  padding: 6px 12px;
+  border-radius: 8px;
+  box-sizing: border-box;
+  min-height: var(--btn);
+  min-width: var(--btn);
+  padding: 5px 12px;
+  gap: 6px;
+  color: var(--fg);
+  font-weight: 500;
   cursor: pointer;
   flex: none;
   text-decoration: none;
@@ -715,6 +724,12 @@ h1 {
   justify-content: center;
 }
 .btn:hover { background: var(--hover); }
+.btn svg { display: block; flex: none; }
+.btn.icon { width: var(--btn); height: var(--btn); padding: 0; }
+.btn.quiet { border-color: transparent; color: var(--dim); }
+.btn.quiet:hover { color: var(--fg); }
+.btn.main { border-color: var(--acc); color: var(--acc); }
+.btn.main:hover { background: var(--acc-bg); }
 .btn.active {
   background: var(--acc-bg);
   border-color: var(--acc);
@@ -779,7 +794,7 @@ h1 {
 .att-item .att-audio .mix, .att-item .lt-card .mix:first-child:last-child { padding: 0; }
 .att-actions.att-answer { flex-wrap: nowrap; align-items: flex-start; }
 /* With nothing before it, the reply arrow itself starts on the text's edge, not its padding. */
-.att-answer > .att-icon-btn:first-child { margin-left: calc((16px - var(--icon-btn, 36px)) / 2); }
+.att-answer > .icon:first-child { margin-left: calc((16px - var(--btn)) / 2); }
 .att-picks { display: flex; flex-wrap: wrap; gap: inherit; min-width: 0; }
 .att-title {
   margin: 0;
@@ -818,18 +833,9 @@ h1 {
 .lt-card .att-actions { padding: 8px 0 10px; border-top: 1px solid var(--line); }
 /* Audio actions (#319): one quiet pill style, one row (Review on Continuo, Open, Download). */
 .aud-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 0 12px; border-top: 1px solid var(--line); }
-.aud-btn {
-  display: inline-flex; align-items: center; justify-content: center; flex: none; box-sizing: border-box;
-  height: 32px; padding: 0 14px; margin: 0; border: 1px solid var(--line); border-radius: 999px;
-  background: none; color: var(--fg); font: inherit; font-size: var(--font-size-sm); font-weight: 500; line-height: 1;
-  white-space: nowrap; text-decoration: none; cursor: pointer;
-}
-.aud-btn:hover { background: var(--hover); }
-.aud-btn.is-main { color: var(--acc); border-color: var(--acc); }
-.aud-btn.is-main:hover { background: var(--acc-bg); }
 @media (max-width: 720px), (pointer: coarse) {
-  .aud-actions { gap: 4px; margin: 0 -14px; padding: 10px 6px 12px; }
-  .aud-btn { height: 44px; padding: 0 7px; }
+  .aud-actions { gap: 8px; }
+  .aud-actions .btn { padding-inline: 7px; }
 }
 .att-audio-label {
   font-size: var(--font-size-sm);
@@ -849,21 +855,6 @@ h1 {
   align-items: baseline;
   gap: 6px;
 }
-.att-choice-btn {
-  background: none;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 5px 12px;
-  min-height: 36px;
-  color: var(--fg);
-  font-weight: 500;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-.att-choice-btn svg { margin-right: 6px; }
-.att-choice-btn:hover { background: var(--acc-bg); border-color: var(--acc); color: var(--acc); }
 .att-actions {
   display: flex;
   align-items: center;
@@ -871,21 +862,6 @@ h1 {
   gap: 8px;
   margin-top: 2px;
 }
-.att-btn {
-  background: none;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 5px 12px;
-  min-height: 36px;
-  color: var(--fg);
-  font-weight: 500;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  text-decoration: none;
-}
-.att-btn:hover { background: var(--hover); }
 #active-tasks .order-summary,
 #active-tasks .simq-summary,
 #active-tasks .order-summary-row,
@@ -905,8 +881,6 @@ h1 {
   text-overflow: clip;
   overflow-wrap: anywhere;
 }
-.att-icon-btn { min-width: 36px; padding: 5px 9px; }
-.att-icon-btn svg { display: block; }
 .order-reply-form {
   display: flex;
   align-items: flex-end;
@@ -931,30 +905,11 @@ h1 {
   transition: border-color .15s ease;
 }
 .order-reply-input:focus { outline: none; border-color: var(--acc); }
-.order-reply-form .att-icon-btn {
-  flex: none;
-  min-width: 36px;
-  min-height: 36px;
-  padding: 0;
-  border-radius: 8px;
-}
-.att-reply-row .att-icon-btn { min-width: 44px; }
-.att-btn-primary {
-  background: var(--acc);
-  border-color: var(--acc);
-  color: #fff;
-}
-.att-btn-primary:hover { opacity: .92; background: var(--acc); }
-.att-btn-quiet {
-  border-color: transparent;
-  color: var(--dim);
-  font-weight: 400;
-}
-.att-btn-quiet:hover { color: var(--fg); background: var(--hover); }
 @media (max-width: 720px), (pointer: coarse) {
   .att-audio { gap: 16px; margin: 0; }
   .att-audio .mix { gap: 16px; padding: 0; }
   .att-audio .mix-takes { gap: 16px; row-gap: 16px; }
+  .att-actions { gap: 16px; margin-top: 0; }
   .att-audio .mix-takes.is-ab { gap: 2px; row-gap: 2px; }
   .att-audio .mix-take { margin-top: 0; align-items: center; }
   .att-audio .mix-bar { margin-block: 0; }
@@ -966,10 +921,7 @@ h1 {
     align-items: center;
     justify-content: center;
   }
-  .att-actions { gap: 16px; margin-top: 0; }
-  .att-answer { --icon-btn: 44px; }
   .msg > .att-answer { margin-top: 16px; }
-  .att-choice-btn, .att-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
   .att-open { display: inline-block; min-width: 44px; padding-block: 13px; margin-block: -13px; }
 }
 .att-reply-form {
@@ -1082,7 +1034,6 @@ h1 {
 }
 .msg-who { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; min-width: 0; }
 /* Apple's arrowshape.turn.up.left, tinted like the text around it. */
-.reply-icon { display: block; width: 17px; height: 15px; background: currentColor; --shape: url(data:image/png;base64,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) center / contain no-repeat; -webkit-mask: var(--shape); mask: var(--shape); }
 .msg-author {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -1096,18 +1047,8 @@ h1 {
   gap: 16px;
   flex: none;
 }
-.msg-reply-btn {
-  background: none;
-  border: 0;
-  padding: 0;
-  color: var(--dim);
-  cursor: pointer;
-  opacity: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  line-height: 1;
-}
+/* In a message's head the button keeps the line's height, and shows once the message is pointed at. */
+.msg-reply-btn { opacity: 0; margin-block: calc((20px - var(--btn)) / 2); }
 .msg:hover .msg-reply-btn, .msg:focus-within .msg-reply-btn { opacity: 1; }
 .msg-reply-btn:hover { color: var(--acc); }
 .msg-foot {
@@ -1116,11 +1057,7 @@ h1 {
   justify-content: flex-end;
   margin-top: 4px;
 }
-.msg-reply-bottom {
-  gap: 6px;
-  opacity: 1;
-  padding: 2px 0;
-}
+.msg-foot .msg-reply-btn { opacity: 1; margin: 0 calc((16px - var(--btn)) / 2) 0 0; }
 .msg-reply-bottom:active { color: var(--acc); }
 .msg-time-wrap {
   display: inline-flex;
@@ -1172,9 +1109,9 @@ h1 {
   -webkit-tap-highlight-color: transparent;
 }
 .reply-jump:hover { color: var(--fg); }
-.reply-jump .reply-icon {
+.reply-jump svg {
   width: 13px;
-  height: 11px;
+  height: 13px;
   flex: none;
   opacity: .75;
 }
@@ -1388,12 +1325,6 @@ button.media-ctx-pill:hover { color: var(--fg); }
   overflow-wrap: anywhere;
 }
 .att-path:hover { color: var(--acc); text-decoration: underline; }
-.att-actions {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-}
 .att-group-label {
   font-size: var(--font-size-sm);
   font-weight: 600;
@@ -1498,16 +1429,6 @@ button.media-ctx-pill:hover { color: var(--fg); }
   align-items: center;
   gap: 10px;
   margin-top: 2px;
-}
-.mix-vote {
-  min-height: 34px;
-  padding: 5px 14px;
-  border-radius: 8px;
-  font-weight: 500;
-}
-.mix-vote:hover {
-  border-color: var(--acc);
-  color: var(--acc);
 }
 .mix-reveal {
   display: flex;
@@ -2855,10 +2776,8 @@ button.act-row:hover { background: var(--hover); }
   .waiting-strip { min-height: 44px; padding: 8px 16px; margin-bottom: 4px; }
   .att-item { padding: 16px; }
   .att-actions, .att-reply-row { gap: 16px; }
-  .att-choice-btn, .att-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
   /* Prefer A, Prefer B, Same and the two icons share one 390px row. */
-  .att-answer .att-choice-btn { padding-inline: 9px; }
-  .att-answer .att-icon-btn { padding-inline: 0; }
+  .att-answer .btn:not(.icon) { padding-inline: 9px; }
   .att-reply-input { min-height: 44px; }
   .att-media-ctx { padding: 2px 4px 2px 10px; gap: 12px; }
   .att-media-ctx-dismiss { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
@@ -2903,8 +2822,6 @@ button.act-row:hover { background: var(--hover); }
   #active-tasks .simq-summary > .simq-col-eta { grid-row: 2; grid-column: 2; align-self: start; }
   #active-tasks .simq-col-head { grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; }
   .order-reply-input { min-height: 44px; }
-  .order-reply-form .att-icon-btn { min-width: 44px; min-height: 44px; }
-  .att-icon-btn { min-width: 44px; min-height: 44px; }
   #active-tasks .order-summary-row,
   .order-summary-row {
     grid-template-columns: minmax(0, 1fr) 104px;
@@ -2976,19 +2893,13 @@ button.act-row:hover { background: var(--hover); }
   .worker-meta.is-job { flex-direction: column; flex-wrap: wrap; overflow: visible; align-items: stretch; gap: 8px; padding: 4px 0 10px; }
   .worker-meta.is-job > * { flex: 0 1 auto; white-space: normal; }
   .worker-tail { padding: 4px 0 14px; line-height: 1.45; }
-  .btn, .search,
-  .att-path, .att-file-row a, .mention-opt, .msg-reply-btn {
+  .search,
+  .att-path, .att-file-row a, .mention-opt {
     min-height: 44px;
     min-width: 44px;
   }
-  .msg-reply-btn { opacity: .38; }
-  .msg-head .msg-reply-btn { margin-block: -12px; }
+  .msg-head .msg-reply-btn { opacity: .38; }
   .msg-foot { margin-top: 16px; }
-  .msg-reply-bottom {
-    opacity: 1;
-    padding: 0 8px;
-    margin: 0 -8px -6px 0;
-  }
   .msg-right { gap: 0; }
   .msg-time-wrap { margin-left: 6px; }
   .msg-who { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 2px 8px; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
@@ -3036,7 +2947,6 @@ button.act-row:hover { background: var(--hover); }
   .mix-takes.is-ab .mix-take { min-height: 44px; margin-top: 0; }
   .mix-takes.is-ab .mix-take span { min-height: 38px; padding: 6px 12px; }
   .mix-votes { gap: 16px; margin-top: 0; }
-  .mix-vote { min-height: 44px; min-width: 44px; padding: 8px 16px; }
   .mix-ask + .mix-takes { margin-top: 4px; }
   .mix-take, .mix-play, .mix-answer { min-width: 44px; min-height: 44px; }
   .mix-take, .mix-answer { margin-top: -10px; }
@@ -3968,9 +3878,9 @@ function renderMix(group, postId, opts = {}) {
       blindFooter = `<div class="mix-reveal" data-blind-revealed="1"><span class="mix-reveal-pick">${esc(vote.choice)}</span><span class="mix-reveal-key">A: ${esc(vote.aName)} · B: ${esc(vote.bName)}</span></div>`;
     } else if (LIVE && postId && !opts.hideBlindVotes) {
       blindFooter = `<div class="mix-votes" role="group" aria-label="Choose which sounds better">
-        <button type="button" class="btn mix-vote" data-blind-vote="Prefer A" data-blind-post="${postId}">Prefer A</button>
-        <button type="button" class="btn mix-vote" data-blind-vote="Prefer B" data-blind-post="${postId}">Prefer B</button>
-        <button type="button" class="btn mix-vote" data-blind-vote="Same" data-blind-post="${postId}">Same</button>
+        <button type="button" class="btn" data-blind-vote="Prefer A" data-blind-post="${postId}">Prefer A</button>
+        <button type="button" class="btn" data-blind-vote="Prefer B" data-blind-post="${postId}">Prefer B</button>
+        <button type="button" class="btn" data-blind-vote="Same" data-blind-post="${postId}">Same</button>
       </div>`;
     }
   }
@@ -4099,10 +4009,10 @@ function renderAttachments(atts, asked, postId, opts = {}) {
         : (reviewBase ? `${reviewBase}?source=${encodeURIComponent(`board:post:${postId}`)}` : '');
       const only = pooledAudios.length === 1 ? pooledAudios[0] : null;
       const fileBtns = only
-        ? `<a class="aud-btn" href="${fileHref(only.rel)}" target="_blank" rel="noopener noreferrer">Open</a><a class="aud-btn" href="${fileHref(only.rel)}" download="${esc(only.name || 'audio')}">Download</a>`
+        ? `<a class="btn" href="${fileHref(only.rel)}" target="_blank" rel="noopener noreferrer">Open</a><a class="btn" href="${fileHref(only.rel)}" download="${esc(only.name || 'audio')}">Download</a>`
         : '';
       const reviewBtn = reviewHref
-        ? `<a class="aud-btn is-main" href="${esc(reviewHref)}" target="_blank" rel="noopener noreferrer">Review on Continuo</a>`
+        ? `<a class="btn main" href="${esc(reviewHref)}" target="_blank" rel="noopener noreferrer">Review on Continuo</a>`
         : '';
       if (reviewBtn || fileBtns) reviewRow = `<div class="aud-actions">${reviewBtn}${fileBtns}</div>`;
     }
@@ -4913,6 +4823,10 @@ const REPLY_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" s
 const YES_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5"/></svg>';
 const CLOSE_X_SVG = '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg>';
 
+const iconButton = (says, svg, attrs, look = 'quiet') => `<button type="button" class="btn icon ${look}" ${attrs} title="${says}" aria-label="${says}">${svg}</button>`;
+const replyButton = (attrs, look) => iconButton('Reply', REPLY_SVG, attrs, look);
+const sendButton = `<button type="submit" class="btn icon primary" title="Send reply" aria-label="Send reply">${SEND_SVG}</button>`;
+
 function renderReplyBanner() {
   const el = $('reply-bar');
   if (!LIVE || state.worker || (!WIDE_2_MQ.matches && (state.view !== 'room' || !!state.job))) {
@@ -4939,7 +4853,7 @@ function renderReplyBanner() {
     el.hidden = false;
     if (el.dataset.bannerSig !== sig) {
       el.dataset.bannerSig = sig;
-      el.innerHTML = `<button type="button" class="reply-jump" id="reply-jump" title="Scroll to #${state.replyTo.id}" aria-label="Scroll to message #${state.replyTo.id}"><span class="reply-icon" aria-hidden="true"></span><strong class="reply-id">#${state.replyTo.id}</strong>${who}${where}${mediaInline}</button><button type="button" class="reply-cancel" id="cancel-reply" aria-label="Cancel reply" title="Cancel reply">${CLOSE_X_SVG}</button>`;
+      el.innerHTML = `<button type="button" class="reply-jump" id="reply-jump" title="Scroll to #${state.replyTo.id}" aria-label="Scroll to message #${state.replyTo.id}">${REPLY_SVG}<strong class="reply-id">#${state.replyTo.id}</strong>${who}${where}${mediaInline}</button><button type="button" class="reply-cancel" id="cancel-reply" aria-label="Cancel reply" title="Cancel reply">${CLOSE_X_SVG}</button>`;
       const jumpBtn = $('reply-jump');
       const cancelBtn = $('cancel-reply');
       jumpBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
@@ -5197,12 +5111,12 @@ function answerRowHtml(it, replyAttrs, voted) {
   // The checkmark stands only on a plain yes or done: it is the word beside it, and that is what it sends.
   const check = it.payload?.choices?.length ? '' : YES_SVG;
   const choiceBtnsHtml = choices.length
-    ? `<div class="att-picks">${choices.map((c) => `<button type="button" class="att-choice-btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${check}${esc(c)}</button>`).join('')}</div>`
+    ? `<div class="att-picks">${choices.map((c) => `<button type="button" class="btn" data-att-choice="${esc(c)}" data-att-uid="${esc(it.uid)}">${check}${esc(c)}</button>`).join('')}</div>`
     : '';
   return `<div class="att-actions att-answer">
         ${choiceBtnsHtml}
-        <button type="button" class="att-btn att-btn-quiet att-icon-btn" ${replyAttrs} title="Reply" aria-label="Reply">${REPLY_SVG}</button>
-        <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-dismiss="${esc(it.uid)}" title="Dismiss" aria-label="Dismiss">${CLOSE_X_SVG}</button>
+        ${replyButton(replyAttrs)}
+        ${iconButton('Dismiss', CLOSE_X_SVG, `data-att-dismiss="${esc(it.uid)}"`)}
       </div>`;
 }
 
@@ -5249,8 +5163,8 @@ function attentionItemHtml(it, byId) {
         <div class="att-media-ctx" hidden><span class="att-media-ctx-text"><span>About:</span><span class="att-media-ctx-clip"></span><span class="att-media-ctx-at"></span></span><button type="button" class="att-media-ctx-dismiss" data-att-media-dismiss="${esc(it.uid)}" aria-label="Clear audio context" title="Clear audio context">${CLOSE_X_SVG}</button></div>
         <textarea class="att-reply-input" rows="2" placeholder="Reply…" aria-label="Reply to ${esc(titleText)}"></textarea>
         <div class="att-reply-row">
-          <button type="submit" class="att-btn att-btn-primary att-icon-btn" title="Send reply" aria-label="Send reply">${SEND_SVG}</button>
-          <button type="button" class="att-btn att-btn-quiet att-icon-btn" data-att-reply-cancel="${esc(it.uid)}" title="Cancel reply" aria-label="Cancel reply">${CLOSE_X_SVG}</button>
+          ${sendButton}
+          ${iconButton('Cancel reply', CLOSE_X_SVG, `data-att-reply-cancel="${esc(it.uid)}"`)}
         </div>
       </form>`
     : '';
@@ -5405,8 +5319,9 @@ function messageHtml(p, byId, showRoom, unread = false) {
   // What waits for him looks the same in every list (#531): marked, and answered in the row under it.
   const asks = waits(p) ? findOpenAttentionForPost(p.id) : null;
   const asksMark = asks ? '<span class="msg-re needs-ben">Needs reply</span>' : '';
-  const replyBtn = LIVE && !asks ? `<button type="button" class="msg-reply-btn" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}" title="Reply" aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button>` : '';
-  const bottomReply = LIVE && !asks ? `<div class="msg-foot" hidden><button type="button" class="msg-reply-btn msg-reply-bottom" data-reply-id="${p.id}" data-reply-author="${esc(p.author)}" title="Reply" aria-label="Reply"><span class="reply-icon" aria-hidden="true"></span></button></div>` : '';
+  const replyTo = `data-reply-id="${p.id}" data-reply-author="${esc(p.author)}"`;
+  const replyBtn = LIVE && !asks ? replyButton(replyTo, 'quiet msg-reply-btn') : '';
+  const bottomReply = LIVE && !asks ? `<div class="msg-foot" hidden>${replyButton(replyTo, 'quiet msg-reply-btn msg-reply-bottom')}</div>` : '';
   const unreadDot = unread ? '<span class="dot unread-dot" title="Unread" aria-label="Unread"></span>' : '';
   const { text, asked } = takeQuestions(p.body, (p.attachments || []).flatMap((a) => a.files || []));
   const hasBlind = postHasBlindAttachment(p);
@@ -5423,7 +5338,7 @@ function messageHtml(p, byId, showRoom, unread = false) {
       </div>
       ${bodyDisplay ? `<div class="msg-body">${renderMarkdown(bodyDisplay)}</div>` : ''}
       ${renderAttachments(p.attachments, asked, p.id, { bodyHasPrompt })}
-      ${asks ? answerRowHtml(asks, `data-reply-id="${p.id}" data-reply-author="${esc(p.author)}"`, hasBlind) : ''}
+      ${asks ? answerRowHtml(asks, replyTo, hasBlind) : ''}
       ${bottomReply}
     </li>`;
 }
@@ -7160,7 +7075,7 @@ function renderWorkers() {
       const orderReplyHtml = LIVE
         ? `<form class="order-reply-form" data-order-reply-form="${esc(o.id)}" data-order-room="${esc(o.room || '')}" data-order-post="${esc(o.post_id || '')}">
             <textarea class="order-reply-input" rows="1" placeholder="Reply…" aria-label="Reply about order ${esc(oTitleShort)}">${esc(simqUi.orderReplyDrafts[idStr] || '')}</textarea>
-            <button type="submit" class="att-btn att-btn-primary att-icon-btn" title="Send reply" aria-label="Send reply">${SEND_SVG}</button>
+            ${sendButton}
           </form>`
         : '';
       const detailHtml = isExpanded
