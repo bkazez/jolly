@@ -195,7 +195,7 @@ if want overlord; then
   "$root/bin/board" worker kill aardvark >/dev/null
   tmux kill-session -t w-overlord
 fi
-"$root/bin/board" worker kill demo >/dev/null
+"$root/bin/board" worker kill demo --ben-asked >/dev/null   # the page just wrote to it as Ben
 python3 - <<'PY'
 import os, sqlite3
 c = sqlite3.connect(os.environ["BOARD_DB"])

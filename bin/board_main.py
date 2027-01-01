@@ -115,6 +115,7 @@ mix_steps = _lazy('mix_steps')
 net_resume = _lazy('net_resume')
 node_caps = _lazy('node_caps')
 final_message = _lazy('final_message')
+ben_writing = _lazy('ben_writing')
 order_waits = _lazy('order_waits')
 subscription_usage = _lazy('subscription_usage')
 tmux_reaper = _lazy('tmux_reaper')
@@ -262,7 +263,7 @@ TABLE host_state (live remote host snapshot synced via board sync, 5m TTL):
 TABLE remote_actions (queued cross-host worker/simq actions executed on target_host during sync):
   uid          TEXT PK    globally unique action ID
   target_host  TEXT       host that executes the action
-  kind         TEXT       worker_send | worker_migrate | worker_kill | worker_remind_eta | close_tab | send_tab | list_tabs | prune_tabs | self_update | simq_priority | simq_reorder | simq_due | simq_rm
+  kind         TEXT       worker_send | worker_draft | worker_migrate | worker_kill | worker_remind_eta | close_tab | send_tab | list_tabs | prune_tabs | self_update | simq_priority | simq_reorder | simq_due | simq_rm
   payload_json TEXT       JSON action parameters
   created_at   TEXT       UTC ISO-8601
   done_at      TEXT       UTC ISO-8601 once executed (NULL while pending)
@@ -2292,10 +2293,11 @@ def _mix_route_send(conn: sqlite3.Connection, w: dict, text: str) -> str:
     short = _worker_short_name(str(w.get("name") or w.get("session") or ""))
     host = str(w.get("host") or "").strip()
     if host and host.lower() != local_host().lower():
-        enqueue_remote_action(conn, host, "worker_send", {"name": short, "text": text})
+        enqueue_remote_action(conn, host, "worker_send", {"name": short, "text": text, "from_ben": True})
         trigger_bg_sync()
         return "queued"
     send_to_tmux_worker(short, text)
+    ben_writing.note(conn, f"w-{short}")
     return "sent"
 
 
@@ -3754,6 +3756,10 @@ def dispatch_self_update(conn: sqlite3.Connection, *, host: str = "", restart_we
     return run_self_update(restart_web=rw, sync_jobs=sj)
 
 
+# A kill the other computer refused leaves its agent alive, and the lists must go on showing it.
+NOT_REFUSED_SQL = "NOT (kind = 'worker_kill' AND done_at IS NOT NULL AND result_json LIKE '%\"ok\": false%')"
+
+
 def enqueue_remote_action(conn: sqlite3.Connection, target_host: str, kind: str, payload: dict) -> dict:
     uid = f"{local_host()}-{uuid.uuid4().hex[:12]}"
     ts = now_utc()
@@ -3809,7 +3815,7 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                     """SELECT uid, target_host, kind, payload_json, result_json
                        FROM remote_actions
                        WHERE done_at IS NULL
-                       ORDER BY CASE WHEN kind = 'self_update' THEN 0 ELSE 1 END, created_at ASC"""
+                       ORDER BY CASE WHEN kind = 'self_update' THEN 0 ELSE 1 END, created_at ASC, rowid ASC"""
                 ).fetchall()
                 for r in pending:
                     if not _is_local_host(r["target_host"]):
@@ -3822,6 +3828,12 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                             raise ValueError("invalid action payload")
                         if kind == "worker_send":
                             sess = send_to_tmux_worker(str(payload.get("name") or ""), str(payload.get("text") or ""))
+                            if payload.get("from_ben"):
+                                ben_writing.note(conn, sess)
+                            result = {"ok": True, "session": sess, "host": local_host()}
+                        elif kind == "worker_draft":
+                            sess = _worker_session(str(payload.get("name") or ""))
+                            ben_writing.note(conn, sess, str(payload["page"]), writing=bool(payload.get("draft")))
                             result = {"ok": True, "session": sess, "host": local_host()}
                         elif kind == "worker_spawn":
                             if payload.get("overflow") and not is_cloud_compute_host(local_host()) and not _is_local_host("homebase"):
@@ -3882,7 +3894,7 @@ def execute_pending_remote_actions(conn: sqlite3.Connection) -> list[dict]:
                                 )
                             result = {"ok": True, "session": sess, "migrate_to": target, "host": local_host()}
                         elif kind == "worker_kill":
-                            result = kill_tmux_worker(conn, str(payload.get("name") or ""))
+                            result = kill_tmux_worker(conn, str(payload.get("name") or ""), by_ben=bool(payload.get("by_ben")))
                             result["ok"] = True
                             result["host"] = local_host()
                         elif kind == "worker_remind_eta":
@@ -7476,7 +7488,7 @@ def merged_workers(conn: sqlite3.Connection, *, local_workers: list[dict] | None
                     orders_by_host_worker.setdefault((str(d["host"]).lower(), d["worker"]), d)
             elif d["status"] in ("delivered", "cancelled"):
                 finished_by_worker.setdefault(d["worker"], d)
-        for r in conn.execute("SELECT target_host, kind, payload_json, done_at FROM remote_actions WHERE kind IN ('worker_migrate', 'worker_kill') ORDER BY created_at ASC"):
+        for r in conn.execute(f"SELECT target_host, kind, payload_json, done_at FROM remote_actions WHERE kind IN ('worker_migrate', 'worker_kill') AND {NOT_REFUSED_SQL} ORDER BY created_at ASC"):
             with contextlib.suppress(ValueError, TypeError):
                 p = json.loads(r["payload_json"] or "{}")
                 if not isinstance(p, dict) or not p.get("name"):
@@ -10444,7 +10456,7 @@ def run_network_auto_resume(
                 finished_orders_by_worker.setdefault(wkey, d)
         for r in conn.execute(
             "SELECT target_host, kind, payload_json, done_at FROM remote_actions "
-            "WHERE kind IN ('worker_send', 'worker_kill') ORDER BY created_at ASC"
+            f"WHERE kind IN ('worker_send', 'worker_kill') AND {NOT_REFUSED_SQL} ORDER BY created_at ASC"
         ):
             with contextlib.suppress(ValueError, TypeError):
                 p = json.loads(r["payload_json"] or "{}")
@@ -11213,9 +11225,12 @@ def spawn_worker(
     return res
 
 
-def kill_tmux_worker(conn: sqlite3.Connection, name: str) -> dict:
+def kill_tmux_worker(conn: sqlite3.Connection, name: str, *, by_ben: bool = False) -> dict:
+    """End w-<name>; while Ben is writing to it, only he can (raises BenIsWriting)."""
     short = _worker_short_name(name)
     sess = f"w-{short}"
+    if not by_ben:
+        ben_writing.refuse(sess, db_path=db_path())
     # Capture live tool & conversation/session ID BEFORE terminating the tmux session so follow-ups can resume it.
     captured_tool, captured_sid = _record_order_worker_identity(
         conn, worker_sess=sess, inspect_live=True, include_delivered_empty=True,
@@ -11247,7 +11262,7 @@ def kill_tmux_worker(conn: sqlite3.Connection, name: str) -> dict:
     return out
 
 
-def kill_worker(conn: sqlite3.Connection, name: str, *, host: str = "") -> dict:
+def kill_worker(conn: sqlite3.Connection, name: str, *, host: str = "", by_ben: bool = False) -> dict:
     """Kill a local or remote `w-*` worker (queuing `worker_kill` via remote_actions for peer hosts)."""
     short = _worker_short_name(name)
     sess = f"w-{short}"
@@ -11255,18 +11270,18 @@ def kill_worker(conn: sqlite3.Connection, name: str, *, host: str = "") -> dict:
     if req_host and not _is_local_host(req_host):
         remote = find_remote_worker(conn, short, host=req_host)
         target_host = remote[1] if remote else req_host
-        queued = enqueue_remote_action(conn, target_host, "worker_kill", {"name": short})
+        queued = enqueue_remote_action(conn, target_host, "worker_kill", {"name": short, "by_ben": by_ben})
         _close_tabs_for_worker(conn, sess)
         refresh_html_snapshot(conn)
         trigger_bg_sync()
         return {"ok": True, "name": short, "session": sess, "killed": False, "queued": True, "host": target_host, "uid": queued["uid"]}
-    res = kill_tmux_worker(conn, short)
+    res = kill_tmux_worker(conn, short, by_ben=by_ben)
     if res["killed"] or res["reopened_orders"]:
         return {"ok": True, "host": local_host(), **res}
     remote = find_remote_worker(conn, short)
     if remote:
         _, rhost, _ = remote
-        queued = enqueue_remote_action(conn, rhost, "worker_kill", {"name": short})
+        queued = enqueue_remote_action(conn, rhost, "worker_kill", {"name": short, "by_ben": by_ben})
         _close_tabs_for_worker(conn, sess)
         refresh_html_snapshot(conn)
         trigger_bg_sync()
@@ -11342,6 +11357,8 @@ def run_worker(
             "decision": decision,
         }
 
+    if action == "rollover":
+        ben_writing.refuse(sess, db_path=db_path())
     me = local_host()
     norm_rm = norm_board(room) if room else ""
     eff_order_id = order_id
@@ -11598,6 +11615,14 @@ def cmd_worker(args) -> int:
             w_extra = f"{w_wait} waiting, {h['parked_workers']} parked" if w_wait else f"{h['parked_workers']} parked"
             print(f"  {h['host']}: {state_s} | workers {w_act} active{res_s} ({w_extra}) | {cpu_s}{disk_s}{flag_s}")
         return 0
+    if action == "writing":
+        sess = args.name or os.environ.get("BOARD_WORKER", "")
+        if not any(s["session"] == sess for s in tmux_reaper.list_tmux_sessions()):
+            sess = _worker_session(sess)
+        while (why := ben_writing.reason(sess, db_path=db_path())) and args.wait:
+            time.sleep(5)
+        print(why or f"{NAME} is not writing to {sess}")
+        return 1 if why else 0
     if action == "tail":
         try:
             sys.stdout.write(tail_tmux_worker(args.name, lines=args.lines))
@@ -11836,9 +11861,11 @@ def cmd_worker(args) -> int:
             return 0
         if action == "kill":
             try:
-                res = kill_worker(conn, args.name, host=getattr(args, "host", "") or "")
+                res = kill_worker(conn, args.name, host=getattr(args, "host", "") or "", by_ben=args.ben_asked)
             except KeyError as exc:
                 sys.exit(f"board worker kill: {exc.args[0]}")
+            except ben_writing.BenIsWriting as exc:
+                sys.exit(f"board worker kill: {exc}. --ben-asked ends it all the same, when he has asked for that")
             except ValueError as exc:
                 sys.exit(f"board worker kill: {exc}")
             if args.json:
@@ -17006,13 +17033,30 @@ def cmd_serve(args) -> int:
                     if _is_overlord_worker(m.group(1)):
                         raise ValueError("w-overlord cannot be deleted")
                     with contextlib.closing(connect()) as c:
-                        res = kill_worker(c, m.group(1), host=req_host)
+                        res = kill_worker(c, m.group(1), host=req_host, by_ben=True)
                         local_w = list_tmux_workers(c)
                         res["workers"] = merged_workers(c, local_workers=local_w)
                         res["orders"] = enrich_orders_with_est_eta(c, list_orders(c, reconcile=False), workers=res["workers"])
                     self.send_bytes(200, "application/json", json.dumps(res).encode())
                 except KeyError as exc:
                     self.send_bytes(404, "application/json", json.dumps({"error": str(exc.args[0] if exc.args else exc)}).encode())
+                except (ValueError, TypeError) as exc:
+                    self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
+                return
+            if (m := re.fullmatch(r"/api/workers/([A-Za-z0-9._-]+)/draft", path_only)):
+                try:
+                    data = self.read_json()
+                    page, draft, short = str(data.get("page") or ""), data.get("draft"), _worker_short_name(m.group(1))
+                    if not page or not isinstance(draft, bool):
+                        raise ValueError("page and draft (true or false) are required")
+                    req_host = str(data.get("host") or "").strip()
+                    with contextlib.closing(connect()) as c:
+                        if not req_host or _is_local_host(req_host):
+                            ben_writing.note(c, f"w-{short}", page, writing=draft)
+                        else:
+                            enqueue_remote_action(c, req_host, "worker_draft", {"name": short, "page": page, "draft": draft})
+                            trigger_bg_sync()
+                    self.send_bytes(200, "application/json", b'{"ok": true}')
                 except (ValueError, TypeError) as exc:
                     self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
                 return
@@ -17027,6 +17071,8 @@ def cmd_serve(args) -> int:
                     req_host = str(data.get("host") or "").strip()
                     if (not req_host or _is_local_host(req_host)) and f"w-{short}" in (tmux_worker_names() or set()):
                         sess = send_to_tmux_worker(short, text)
+                        with contextlib.closing(connect()) as c:
+                            ben_writing.note(c, sess)
                         self.send_bytes(200, "application/json", json.dumps({"ok": True, "session": sess, "host": local_host()}).encode())
                         return
                     with contextlib.closing(connect()) as c:
@@ -17035,7 +17081,7 @@ def cmd_serve(args) -> int:
                             self.send_bytes(404, "application/json", json.dumps({"error": f"worker w-{short} not running"}).encode())
                             return
                         _, rhost, _ = remote
-                        queued = enqueue_remote_action(c, rhost, "worker_send", {"name": short, "text": text})
+                        queued = enqueue_remote_action(c, rhost, "worker_send", {"name": short, "text": text, "from_ben": True})
                     trigger_bg_sync()
                     self.send_bytes(200, "application/json", json.dumps({"ok": True, "queued": True, "session": f"w-{short}", "host": rhost, "uid": queued["uid"]}).encode())
                 except KeyError as exc:
@@ -18086,7 +18132,11 @@ def build_parser() -> argparse.ArgumentParser:
     w_kl = wsub.add_parser("kill", help="kill w-<name> and reopen any running order (works cross-host)")
     w_kl.add_argument("name")
     w_kl.add_argument("--host", default="", help="target host if worker runs on another Mac")
+    w_kl.add_argument("--ben-asked", action="store_true", help=f"{NAME} asked for this; without it nothing ends an agent he is writing to")
     w_kl.add_argument("--json", action="store_true")
+    w_wr = wsub.add_parser("writing", help=f"is {NAME} writing to w-<name> (or any tmux session) on this computer? exit 0 no, 1 yes")
+    w_wr.add_argument("name", nargs="?", default="", help="default: $BOARD_WORKER")
+    w_wr.add_argument("--wait", action="store_true", help="return only when he no longer is")
     w_ar = wsub.add_parser("auto-resume", help="detect and auto-resume running-order workers parked by transient network errors")
     w_ar.add_argument("--host", default="", help="limit sweep to a specific host")
     w_ar.add_argument("--dry-run", action="store_true", help="report which workers would be resumed without sending")

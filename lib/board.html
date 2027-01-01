@@ -8353,6 +8353,27 @@ function onDeleteClick(btn, name, host) {
   deleteWorker(name, host).finally(() => { if (document.body.contains(btn)) resetDeleteBtn(btn); });
 }
 
+// Tells the agent's computer that a message to it is being written here, so nothing ends the agent meanwhile. Never the words.
+const DRAFT_PAGE = Math.random().toString(36).slice(2) + Date.now().toString(36);
+let draftFor = null, draftCalls = Promise.resolve(), draftHeld = 0;
+function tellDraft({ name, host }, draft, { leaving = false } = {}) {
+  const url = `/api/workers/${encodeURIComponent(name)}/draft`;
+  const body = JSON.stringify({ page: DRAFT_PAGE, draft, host });
+  if (leaving) { navigator.sendBeacon(url, new Blob([body], { type: 'application/json' })); return; }
+  draftCalls = draftCalls.then(() => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })).catch(() => {});
+}
+function syncWorkerDraft() {
+  if (!LIVE || draftHeld) return;
+  const writing = state.worker && (dictation.on || $('msg-input').value.trim());
+  const now = writing ? { name: state.worker, host: state.workerHost || '' } : null;
+  if (now?.name === draftFor?.name && now?.host === draftFor?.host) return;
+  if (draftFor) tellDraft(draftFor, false);
+  if (now) tellDraft(now, true);
+  draftFor = now;
+}
+addEventListener('pagehide', () => { if (draftFor) tellDraft(draftFor, false, { leaving: true }); draftFor = null; });
+addEventListener('pageshow', (e) => { if (e.persisted) syncWorkerDraft(); });
+
 function openWorker(name, host = '', { push = true, from = '' } = {}) {
   const origin = from || (state.view === 'ci' ? 'ci' : ((state.worker || state.job) ? state.workerReturn : 'active'));
   if (origin === 'ci') {
@@ -8379,6 +8400,7 @@ function openWorker(name, host = '', { push = true, from = '' } = {}) {
 const WIDE_2_MQ = matchMedia('(min-width: 1100px)');
 
 function render(scrollToBottom = false) {
+  syncWorkerDraft();
   const posts = activePosts();
   const rooms = getRooms(posts);
   if (!state.room || !rooms.some((r) => r.name === state.room)) {
@@ -10410,6 +10432,7 @@ if (LIVE) {
     micBtn.hidden = showSend;
     if (stopBtn) stopBtn.hidden = !recording;
     bar.classList.toggle('is-recording', recording);
+    syncWorkerDraft();
   };
   syncComposeAction();
   // A tap on Send must not take the focus, or the keyboard closes after every message.
@@ -10463,6 +10486,7 @@ if (LIVE) {
     if (state.worker) {
       const targetWorker = state.worker;
       const targetHost = state.workerHost || '';
+      draftHeld += 1;  // still his draft until the agent has it
       ta.value = '';
       syncComposeAction();
       if (keepFocus) ta.focus({ preventScroll: true });
@@ -10482,8 +10506,11 @@ if (LIVE) {
           setTimeout(refreshWorkerTail, 250);
         }
       } catch {
-        ta.value = body;
+        ta.value = [body, ta.value].filter(Boolean).join('\n');
         syncComposeAction();
+      } finally {
+        draftHeld -= 1;
+        syncWorkerDraft();
       }
       return;
     }
