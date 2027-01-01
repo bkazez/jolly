@@ -36,7 +36,6 @@
   --gem-working: var(--ok);
   --gem-waiting: #e3a008;
   --gem-blocked: var(--bad);
-  --gem-total: var(--acc);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -349,10 +348,6 @@ button, input, textarea, select, pre, code, h1, h2, h3, h4, h5, h6, small, sub, 
 }
 .dot.blocked, .active-badge.blocked {
   background: var(--gem-blocked);
-  opacity: 1;
-}
-.dot.total {
-  background: var(--gem-total);
   opacity: 1;
 }
 .dot.parked {
@@ -3355,7 +3350,6 @@ button.act-row:hover { background: var(--hover); }
 .ag-plot { grid-area: plot; position: relative; margin-top: 20px; touch-action: pan-y; cursor: crosshair; user-select: none; -webkit-user-select: none; }
 .ag-plot svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; overflow: visible; }
 .ag-lane[data-s="running"] { color: var(--gem-working); }
-.ag-lane[data-s="total"] { color: var(--gem-total); }
 .ag-lane[data-s="waiting"] { color: var(--gem-waiting); }
 .ag-lane[data-s="queued"] { color: var(--gem-idle); }
 .ag-lane[data-s="blocked"] { color: var(--gem-blocked); }
@@ -6562,9 +6556,8 @@ function tickActiveTimes(nowMs = Date.now()) {
 
 const agUi = { range: 6 * 3600, sig: '', scrubbing: false };
 // Each state, its column in a sample, and the gem its rows wear. Every row of the page is in one state, so they add up
-// to the total. One with onlyIfAny has no lane while it is zero throughout.
+// to the count on the tab. One with onlyIfAny has no lane while it is zero throughout.
 const AG_SERIES = [
-  { k: 'total', i: 5, label: 'Total', gem: 'total' },
   { k: 'running', i: 1, label: 'Running', gem: 'working' },
   { k: 'waiting', i: 2, label: 'Waiting', gem: 'waiting' },
   { k: 'queued', i: 3, label: 'Not started', gem: '' },
@@ -6581,7 +6574,7 @@ function agWindow() {
   // The last sample is the count of the page as it stands, the one its tab shows.
   const live = DATA.active_work?.counts;
   const rows = (DATA.active_metrics || []).filter((r) => !live || r[0] < live.ts);
-  if (live) rows.push([live.ts, ...['running', 'waiting', 'queued', 'blocked', 'total'].map((k) => live[k])]);
+  if (live) rows.push([live.ts, ...['running', 'waiting', 'queued', 'blocked'].map((k) => live[k])]);
   const step = AG_RANGES.find(([sec]) => sec === agUi.range)[2];
   const now = Math.max(Date.now() / 1000, rows.length ? rows[rows.length - 1][0] : 0);
   const end = (Math.floor(now / step) + 1) * step;

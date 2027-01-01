@@ -136,8 +136,8 @@ with tempfile.TemporaryDirectory() as tmp:
         version = lambda: json.loads(ask(there, "GET", "/api/version", headers=me)[1])["v"]
         old = state()
         am = old.get("active_metrics") or []
-        check("the front passes the Active graph history (24h, 6-column rows, ascending, under 360 points)",
-              len(am) >= 6 and all(len(r) == 6 for r in am) and [r[0] for r in am] == sorted(r[0] for r in am) and len(am) <= 360 and am[-1][0] >= time.time() - 86400,
+        check("the front passes the Active graph history (24h, 5-column rows, ascending, under 360 points)",
+              len(am) >= 6 and all(len(r) == 5 for r in am) and [r[0] for r in am] == sorted(r[0] for r in am) and len(am) <= 360 and am[-1][0] >= time.time() - 86400,
               len(am))
         board("post", "-b", "team", "--from", "ann", "news from homebase")
         t = time.time()

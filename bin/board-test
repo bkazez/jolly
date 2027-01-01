@@ -12747,8 +12747,8 @@ def test_active_metrics_345(tmp):
         check("first sample is stored", mod.record_active_metrics(conn, c1, now=base) is True)
         check("sample under 60s later is throttled", mod.record_active_metrics(conn, c1, now=base + 59) is False)
         check("sample at 60s is stored", mod.record_active_metrics(conn, {**c1, "queued": 9}, now=base + 60) is True)
-        row = conn.execute("SELECT ts, running, waiting, queued, blocked, total FROM active_metrics WHERE ts = ?", (base,)).fetchone()
-        check("sample keeps every count", tuple(row) == (base, 2, 5, 3, 1, 11), tuple(row))
+        row = conn.execute("SELECT ts, running, waiting, queued, blocked FROM active_metrics WHERE ts = ?", (base,)).fetchone()
+        check("sample keeps the count of every lane", tuple(row) == (base, 2, 5, 3, 1), tuple(row))
         mod.record_active_metrics(conn, c1, now=base + 8 * 86400)
         left = [r[0] for r in conn.execute("SELECT ts FROM active_metrics ORDER BY ts")]
         check("rows older than 7 days are pruned", left == [base + 8 * 86400], left)
@@ -12773,25 +12773,25 @@ def test_active_metrics_345(tmp):
         check("backfill shows order a running then done", at(now - 15 * 3600)[1] == 1 and at(now - 8 * 3600)[1] == 0, (at(now - 15 * 3600), at(now - 8 * 3600)))
         check("backfill shows order b running and order c queued", at(now - 1800)[1] == 1 and at(now - 1800)[3] == 1, at(now - 1800))
         for i in range(8):
-            mod.record_active_metrics(conn, {"running": 1, "blocked": 2, "total": 3}, now=now - 600 + i * 60)
+            mod.record_active_metrics(conn, {"running": 1, "waiting": 3, "blocked": 2}, now=now - 600 + i * 60)
         series = mod.active_metrics_series(conn, now=now)
         real = [r for r in series if r[4] == 2]
         synth = [r for r in series if r[4] == 0]
         check("real samples keep their counts", len(real) == 8 and all(r[1] == 1 for r in real), len(real))
         check("backfill joins seamlessly before the first real sample", bool(synth) and max(r[0] for r in synth) < min(r[0] for r in real) and len(synth) >= 80, (len(synth), len(real)))
         check("series stays within ~360 points", len(series) <= 360, len(series))
-        check("history from before the total was counted says so, it is not zero", all(r[5] is None and r[2] is None for r in synth) and all(r[5] == 3 for r in real), (synth[-1], real[0]))
+        check("history from before waiting was counted says so, it is not zero", all(r[2] is None for r in synth) and all(r[2] == 3 for r in real), (synth[-1], real[0]))
         conn.execute("DELETE FROM active_metrics")
         for i in range(24 * 60):
-            conn.execute("INSERT INTO active_metrics(ts, running, queued, blocked, total) VALUES (?,1,1,0,?)", (int(now) - i * 60, None if i > 700 else 2))
+            conn.execute("INSERT INTO active_metrics(ts, running, queued, blocked, waiting) VALUES (?,1,1,0,?)", (int(now) - i * 60, None if i > 700 else 2))
         conn.commit()
         full = mod.active_metrics_series(conn, now=now)
-        check("a full day of samples needs no backfill and is downsampled", all(r[4] == 0 for r in full) and full[0][5] is None and full[-1][5] == 2 and len(full) <= 360 and full[-1][0] >= now - 60, len(full))
+        check("a full day of samples needs no backfill and is downsampled", all(r[4] == 0 for r in full) and full[0][2] is None and full[-1][2] == 2 and len(full) <= 360 and full[-1][0] >= now - 60, len(full))
         conn.close()
         page = Path(tmp) / "m.html"
         run(env, "web", "--no-open", "-o", str(page))
         data = json.loads(page.read_text().split('<script id="board-data" type="application/json">')[1].split("</script>")[0])
-        check("snapshot JSON carries DATA.active_metrics rows of 6 columns", bool(data.get("active_metrics")) and all(len(r) == 6 for r in data["active_metrics"]))
+        check("snapshot JSON carries DATA.active_metrics rows of 5 columns", bool(data.get("active_metrics")) and all(len(r) == 5 for r in data["active_metrics"]))
     finally:
         if saved is None:
             os.environ.pop("BOARD_DB", None)

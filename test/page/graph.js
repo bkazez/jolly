@@ -79,24 +79,24 @@ async function openGraphOrder(page) {
     assert(ranges === '15m 1h 6h* 24h', `opens on 6h, with 15m, 1h and 24h to choose: ${ranges}`);
     const d = await page.evaluate(measure);
     assert(!d.hidden && d.points >= 6, `graph needs real points: ${JSON.stringify(d)}`);
-    assert(d.paths.length === 5 && d.paths.every(([, n]) => n > 20), `five series must draw real paths: ${JSON.stringify(d.paths)}`);
-    assert(d.plotH === 180 && d.plotW > d.graphW / 2, `five lanes of 36px, most of the Active column wide: ${d.plotW}x${d.plotH}`);
+    assert(d.paths.length === 4 && d.paths.every(([, n]) => n > 20), `four series must draw real paths: ${JSON.stringify(d.paths)}`);
+    assert(d.plotH === 144 && d.plotW > d.graphW / 2, `four lanes of 36px, most of the Active column wide: ${d.plotW}x${d.plotH}`);
     assert(!d.docOverflow && !d.viewOverflow && !d.graphOverflow && !d.clipped.length, `desktop overflow/clipping: ${JSON.stringify(d)}`);
     assert(d.sizes.length <= 2, `at most 2 font sizes on Active: ${d.sizes}`);
     // Child simq jobs that belong to a running Order are its own queue line, not extra rows
     assert(!d.ids.includes('104') && !d.ids.includes('105') && d.ids.includes('106'), `owned simq jobs must not be top-level rows: ${d.ids}`);
     assert(d.orderSimq.length === 1 && !d.closedSimq && /simq 2 queued/.test(d.orderSimq[0]) && !d.orderSimqClipped, `order row carries its simq status: ${JSON.stringify(d.orderSimq)}`);
-    // One count: the tab, the total of the graph, the sum of its lanes and the rows of the page
+    // One count: the tab, the sum of the graph's lanes and the rows of the page
     const sums = await page.evaluate(() => {
       renderWorkers();
       const val = (k) => Number(document.querySelector(`[data-ag-val="${k}"]`).textContent);
       return {
-        tab: Number(document.getElementById('active-count').textContent), total: val('total'),
+        tab: Number(document.getElementById('active-count').textContent),
         lanes: ['running', 'waiting', 'queued', 'blocked'].reduce((n, k) => n + (document.querySelector(`[data-ag-val="${k}"]`) ? val(k) : 0), 0),
         rows: [...document.querySelectorAll('#active-tasks .act-sec-count, #active-workers .act-sec-count')].reduce((n, e) => n + Number(e.textContent), 0),
       };
     });
-    assert(sums.tab > 0 && new Set(Object.values(sums)).size === 1, `the tab, the total, the lanes and the rows agree: ${JSON.stringify(sums)}`);
+    assert(sums.tab > 0 && new Set(Object.values(sums)).size === 1, `the tab, the lanes and the rows agree: ${JSON.stringify(sums)}`);
     // The legend is a gem, a very small label and a number. Each lane is filled from its line down to its own x axis, clear of the next lane.
     const look = await page.evaluate(() => ({
       legend: [...document.querySelectorAll('.ag-name')].map((e) => `${e.querySelector('.dot') ? '' : 'no gem '}${e.querySelector('.ag-label').textContent}:${/^\d+$/.test(e.querySelector('b').textContent)}`).join(' '),
@@ -105,7 +105,7 @@ async function openGraphOrder(page) {
       axes: [...document.querySelectorAll('.ag-fill')].map((e) => { const b = e.getBBox(); return getComputedStyle(e).fill === getComputedStyle(e.nextElementSibling).stroke ? b.y + b.height : 'another color'; }),
       apart: [...document.querySelectorAll('.ag-fill')].every((e, n, all) => !n || e.getBBox().y > all[n - 1].getBBox().y + all[n - 1].getBBox().height),
     }));
-    assert.deepStrictEqual(look, { legend: 'Total:true Running:true Waiting:true Not started:true Blocked:true', small: true, text: '', axes: [32, 68, 104, 140, 176], apart: true }, 'gem, small label and number; filled down to the x axis of each lane; no scale numbers');
+    assert.deepStrictEqual(look, { legend: 'Running:true Waiting:true Not started:true Blocked:true', small: true, text: '', axes: [32, 68, 104, 140], apart: true }, 'gem, small label and number; filled down to the x axis of each lane; no scale numbers');
     // Each lane is drawn in the color of the gem beside its name, which is the gem of its rows; in light and in dark.
     for (const value of ['dark', 'light']) {
       await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value }]);
@@ -116,8 +116,8 @@ async function openGraphOrder(page) {
           return { k: l.dataset.s, line: getComputedStyle(l.querySelector('.ag-line')).stroke, gem: getComputedStyle(gem).backgroundColor, tone: gem.className.replace('dot', '').trim(), val: names[n].querySelector('b').dataset.agVal };
         });
       });
-      assert(ink.every((l) => l.line === l.gem && l.k === l.val) && new Set(ink.map((l) => l.line)).size === 5, `${value}: lanes wear their gems: ${JSON.stringify(ink)}`);
-      assert(ink.map((l) => `${l.k}:${l.tone}`).join(' ') === 'total:total running:working waiting:waiting queued: blocked:blocked', `${value}: each state has the gem of its rows: ${JSON.stringify(ink)}`);
+      assert(ink.every((l) => l.line === l.gem && l.k === l.val) && new Set(ink.map((l) => l.line)).size === 4, `${value}: lanes wear their gems: ${JSON.stringify(ink)}`);
+      assert(ink.map((l) => `${l.k}:${l.tone}`).join(' ') === 'running:working waiting:waiting queued: blocked:blocked', `${value}: each state has the gem of its rows: ${JSON.stringify(ink)}`);
     }
     const noBlocked = await page.evaluate(() => /\b(share|banner|promo|sponsor|popup)\b|(^|[\s-_])ad([\s-_]|$)/i.test([...document.querySelectorAll('#active-graph *')].map((e) => `${e.className?.baseVal ?? e.className} ${e.id}`).join(' ')));
     assert(!noBlocked, 'graph class/id names must avoid ad-blocker words');
@@ -149,13 +149,13 @@ async function openGraphOrder(page) {
       (rows) => rows.map((r, i) => (i === rows.length - 8 ? r.map((v, c) => (c ? 77 : v)) : r)),
       (draw) => Object.fromEntries(AG_RANGES.map(([sec, label]) => { draw(sec); return [label, [...document.querySelectorAll('[data-ag-top]')].map((e) => e.dataset.agTop).join()]; })),
     ));
-    assert(Object.keys(peaks).length === 4 && Object.values(peaks).every((v) => v === '77,77,77,77,77'), `no range hides a peak: ${JSON.stringify(peaks)}`);
-    // Samples from before the total was counted do not draw it: its line starts at the first that holds it
+    assert(Object.keys(peaks).length === 4 && Object.values(peaks).every((v) => v === '77,77,77,77'), `no range hides a peak: ${JSON.stringify(peaks)}`);
+    // Samples from before waiting was counted do not draw it: its line starts at the first that holds it
     const begins = await page.evaluate(() => withSamples(
-      (rows) => rows.map((r) => (r[0] < Date.now() / 1000 - 1800 ? [...r.slice(0, 5), null] : r)),
-      (draw) => { draw(3600); return ['total', 'running'].map((k) => parseFloat(document.querySelector(`.ag-lane[data-s="${k}"] .ag-line`).getAttribute('d').slice(1))); },
+      (rows) => rows.map((r) => (r[0] < Date.now() / 1000 - 1800 ? r.map((v, c) => (c === 2 ? null : v)) : r)),
+      (draw) => { draw(3600); return ['waiting', 'running'].map((k) => parseFloat(document.querySelector(`.ag-lane[data-s="${k}"] .ag-line`).getAttribute('d').slice(1))); },
     ));
-    assert(begins[0] > 400 && begins[0] < 600 && begins[1] === 0, `the total starts where it was first counted: ${begins}`);
+    assert(begins[0] > 400 && begins[0] < 600 && begins[1] === 0, `waiting starts where it was first counted: ${begins}`);
     // Blocked has a lane only where the range shown holds a blocked job, and gets it back as soon as there is one
     const blocked = await page.evaluate(() => {
       const look = (range, count) => withSamples((rows) => rows.map((r) => r.map((v, c) => (c === 4 ? count(Date.now() / 1000 - r[0]) : v))), (draw) => {
@@ -166,7 +166,7 @@ async function openGraphOrder(page) {
       });
       return { never: look(21600, () => 0), longAgo1h: look(3600, (age) => (age > 7200 ? 1 : 0)), longAgo6h: look(21600, (age) => (age > 7200 ? 1 : 0)), now: look(900, (age) => (age < 90 ? 1 : 0)) };
     });
-    assert.deepStrictEqual(blocked, { never: 'true false 4 144', longAgo1h: 'true false 4 144', longAgo6h: 'true true 5 180', now: 'true true 5 180' }, 'the blocked lane shows only when something was blocked');
+    assert.deepStrictEqual(blocked, { never: 'true false 3 108', longAgo1h: 'true false 3 108', longAgo6h: 'true true 4 144', now: 'true true 4 144' }, 'the blocked lane shows only when something was blocked');
     await page.click('[data-ag-range="900"]');
     const quarter = await page.$eval('#active-graph', (e) => Number(e.dataset.points));
     assert(quarter === 15, `15m draws a step a minute: ${quarter}`);

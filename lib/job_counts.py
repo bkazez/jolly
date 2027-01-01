@@ -9,7 +9,6 @@ import re
 from collections import Counter
 
 LANES = ("running", "waiting", "queued", "blocked")
-COUNTS = (*LANES, "total")
 
 
 def _low(v) -> str:

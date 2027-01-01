@@ -228,7 +228,7 @@ for i in range(180):
     t = int(now - (179 - i) * 60)
     wave = 6 if 60 < i < 120 else 1
     lanes = (2 + (i // 40) % 2, wave * 3 + (i // 20) % 3, wave + (i // 30) % 3, 1 if i > 140 else 0)
-    c.execute("INSERT INTO active_metrics(ts, running, waiting, queued, blocked, total) VALUES (?,?,?,?,?,?)", (t, *lanes, sum(lanes)))
+    c.execute("INSERT INTO active_metrics(ts, running, waiting, queued, blocked) VALUES (?,?,?,?,?)", (t, *lanes))
 c.commit(); c.close()
 print(json.dumps([
     {"id": 107, "state": "running", "kind": "heavy", "priority": "normal", "session": "", "label": "Fills the machine, so the jobs below stay waiting", "cwd": "/tmp/full", "started": now - 60, "enqueued": now - 70},

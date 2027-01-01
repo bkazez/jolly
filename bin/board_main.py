@@ -15776,10 +15776,10 @@ def record_active_metrics(conn: sqlite3.Connection, counts: dict[str, int], *, n
     last = conn.execute("SELECT MAX(ts) FROM active_metrics").fetchone()[0]
     if last is not None and 0 <= ts - int(last) < ACTIVE_METRICS_MIN_GAP_SEC:
         return False
-    vals = [max(0, int(counts.get(k) or 0)) for k in job_counts.COUNTS]
+    vals = [max(0, int(counts.get(k) or 0)) for k in job_counts.LANES]
     with conn:
         conn.execute(
-            f"INSERT OR REPLACE INTO active_metrics(ts, {', '.join(job_counts.COUNTS)}) VALUES (?{', ?' * len(vals)})",
+            f"INSERT OR REPLACE INTO active_metrics(ts, {', '.join(job_counts.LANES)}) VALUES (?{', ?' * len(vals)})",
             (ts, *vals),
         )
         conn.execute("DELETE FROM active_metrics WHERE ts < ?", (ts - ACTIVE_METRICS_KEEP_SEC,))
@@ -15801,7 +15801,7 @@ def maybe_record_active_metrics(conn: sqlite3.Connection, counts: dict[str, int]
 
 
 def _backfill_active_metrics(conn: sqlite3.Connection, start: float, end: float, step: int = 900) -> list[list[int | None]]:
-    """Reconstruct running/queued history from order timestamps (what waited, and so the total, is not recoverable: None)."""
+    """Reconstruct running/queued history from order timestamps (what waited is not recoverable: None)."""
     spans: list[tuple[float, float, float]] = []
     for r in conn.execute(
         "SELECT created_at, started_at, delivered_at, status FROM orders WHERE status IN ('open','running','waiting','blocked','delivered')"
@@ -15823,13 +15823,13 @@ def _backfill_active_metrics(conn: sqlite3.Connection, start: float, end: float,
                 run += 1
             else:
                 que += 1
-        rows.append([t, run, None, que, 0, None])
+        rows.append([t, run, None, que, 0])
         t += step
     return rows
 
 
 def active_metrics_series(conn: sqlite3.Connection, *, now: float | None = None) -> list[list[int | None]]:
-    """Last 24h as [ts, running, waiting, queued, blocked, total] rows; None where a sample from before #537 lacks a count.
+    """Last 24h as [ts, running, waiting, queued, blocked] rows; None where a sample from before #537 lacks a count.
 
     Older data is bucketed (10m beyond 6h, 2m from 1h to 6h, native in the last hour: ~320 points). Wherever sampling
     has not yet covered the 24h window, the earlier part is reconstructed from orders (running/queued only) and joined
@@ -15838,7 +15838,7 @@ def active_metrics_series(conn: sqlite3.Connection, *, now: float | None = None)
     start = end - ACTIVE_METRICS_WINDOW_SEC
     try:
         raw = [list(r) for r in conn.execute(
-            f"SELECT ts, {', '.join(job_counts.COUNTS)} FROM active_metrics WHERE ts >= ? ORDER BY ts", (int(start),))]
+            f"SELECT ts, {', '.join(job_counts.LANES)} FROM active_metrics WHERE ts >= ? ORDER BY ts", (int(start),))]
     except sqlite3.Error:
         raw = []
     out: list[list[int | None]] = []
