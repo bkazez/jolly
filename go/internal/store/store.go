@@ -10,6 +10,7 @@
 //	requests/*.json   what people ask of a job: {id, set: {...}} or {id, rm: true}. The leader applies and deletes them
 //	ended/ID.json     {started, ended, pgid, code}
 //	learned.json, learned_cores.json  the memory and cores of the last runs of a kind of command
+//	events.jsonl      a line for each moment a job was queued, started or ended, only ever added to (see Record)
 package store
 
 import (
@@ -64,13 +65,14 @@ func (j Job) Map(k string) map[string]any {
 type Dirs struct {
 	Root, Locks, Jobs, Runs, Requests, Ended               string
 	Leader, LeaderInfo, Line, Learned, LearnedCores, Spawn string
+	Events                                                 string
 }
 
 func New(root string) Dirs {
 	j := func(n string) string { return filepath.Join(root, n) }
 	return Dirs{Root: root, Locks: j("locks"), Jobs: j("jobs"), Runs: j("runs"), Requests: j("requests"), Ended: j("ended"),
 		Leader: j("leader"), LeaderInfo: j("leader.json"), Line: j("line.json"), Learned: j("learned.json"),
-		LearnedCores: j("learned_cores.json"), Spawn: j("spawn")}
+		LearnedCores: j("learned_cores.json"), Spawn: j("spawn"), Events: j("events.jsonl")}
 }
 
 // Default is SIMQ_DIR or ~/.cache/simq.
@@ -303,4 +305,37 @@ func (d Dirs) Ask(requests []map[string]any, wait float64, ensure func()) bool {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// Record adds event of job to events.jsonl: "queued" (again, when it goes back in line or to another computer's),
+// "started", and once "ended". A computer that ran it for another says "done", as its files still have to go back. at 0
+// is now; more may name another host.
+func (d Dirs) Record(j Job, event string, at float64, more map[string]any) error {
+	uid := j.S("uid")
+	if uid == "" { // queued by a version from before the record
+		return nil
+	}
+	if event == "ended" && j.B("guest") {
+		event = "done"
+	}
+	if at == 0 {
+		at = float64(time.Now().UnixNano()) / 1e9
+	}
+	t := time.Unix(0, int64(at*1e9)).UTC()
+	line := map[string]any{"at": t.Format("2006-01-02T15:04:05") + fmt.Sprintf(".%03dZ", t.Nanosecond()/1e6), "job": uid, "event": event,
+		"id": j.ID(), "host": machine.Hostname(), "worker": j.S("worker")}
+	for k, v := range more {
+		line[k] = v
+	}
+	b, err := json.Marshal(line)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(d.Events, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(b, '\n')) // one write: lines of two processes never mix
+	return err
 }
