@@ -1,6 +1,7 @@
 """The health of the whole system in four numbers, each with its limit and, past it, the one thing to act on.
 
 `health` takes plain jobs, so any queue can supply them; `of_orders` is how the board's orders do.
+The p95 number is the time of one job that occurred, so its split into kinds of time is that job's own and adds up to it.
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ class Job(NamedTuple):
     ended: float | None = None
     delivered: bool = False
     waits_on: tuple[int | str, ...] = ()
+    spent: tuple[tuple[str, float], ...] = ()   # (kind, seconds) of its whole life, for one on the exact record
 
 
 def _hours(h: float | None) -> str:
@@ -71,6 +73,7 @@ def health(jobs: list[Job], now: float) -> list[dict]:
     took = {j: (j.ended or now) - j.submitted for j in live + [j for j in delivered if now - j.ended < WEEK]}
     ranked = sorted(took.values())
     p95 = ranked[math.ceil(0.95 * len(ranked)) - 1] / HOUR if ranked else 0.0
+    split = next((j.spent for j, t in took.items() if t / HOUR == p95 and j.spent), ())
     asks = [j for j in live if any(map(order_waits.is_ben, j.waits_on))]
     clear = 0.0 if not unstarted else len(unstarted) / done * 24 if done else None
 
@@ -91,10 +94,10 @@ def health(jobs: list[Job], now: float) -> list[dict]:
         oldest = min(among, key=lambda j: (j.ended is not None, j.submitted))
         return {"order": oldest.id, "action": f"the oldest is #{oldest.id} {oldest.title}"}
 
-    def number(key, label, value, text, limit, unit, says, among, questions=False) -> dict:
+    def number(key, label, value, text, limit, unit, says, among, questions=False, **more) -> dict:
         over = value is None or value > limit
         return {"key": key, "label": label, "value": value and round(value, 1), "text": text, "limit": limit, "unit": unit, "over": over, "says": says,
-                **(blocker(among, questions) if over else {})}
+                **(blocker(among, questions) if over else {}), **more}
 
     growth = came - done
     return [
@@ -103,8 +106,8 @@ def health(jobs: list[Job], now: float) -> list[dict]:
         number("growth", "Growth", growth, f"{growth:+d}".replace("-", "−") if growth else "0", GROWTH_LIMIT, "jobs",
                f"{came} jobs submitted and {done} delivered in the last 24 h; limit {GROWTH_LIMIT}", [j for j in live if now - j.submitted < DAY]),
         number("p95", "p95", p95, _hours(p95), P95_LIMIT_H, "h",
-               f"95% of jobs took no longer than this from submitted to delivered, over 7 days, unfinished ones at their age so far; limit {P95_LIMIT_H} h",
-               [j for j, t in took.items() if t > P95_LIMIT_H * HOUR]),
+               f"95% of jobs took no longer than this from submitted to delivered, over 7 days, unfinished ones at their age so far; limit {P95_LIMIT_H} h" + ("; of it " + ", ".join(f"{kind} {_hours(sec / HOUR)}" for kind, sec in split if sec) if split else ""),
+               [j for j, t in took.items() if t > P95_LIMIT_H * HOUR], split=dict(split)),
         number("asks", "Need you", len(asks), str(len(asks)), ASKS_LIMIT, "jobs",
                f"{len(asks)} unfinished jobs wait for an answer to a question; limit {ASKS_LIMIT}", live, questions=True),
     ]
@@ -127,7 +130,8 @@ def of_orders(conn: sqlite3.Connection, now: float) -> list[dict]:
         ended = {"delivered": delivered or updated, "cancelled": updated}.get(status, "")
         life = lives.get(uid)
         first = life.picked_up and life.picked_up / 1000 if life else _ts(started)
-        jobs.append(Job(oid, title, _ts(created), first, _ts(ended), status == "delivered", tuple(order_waits.ids_of({"after_ids": after}))))
+        jobs.append(Job(oid, title, _ts(created), first, _ts(ended), status == "delivered", tuple(order_waits.ids_of({"after_ids": after})),
+                        tuple((k, life.ms(int(now * 1000), k) / 1000) for k in work_record.KINDS) if life else ()))
     return health(jobs, now)
 
 

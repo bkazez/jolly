@@ -12795,6 +12795,12 @@ def test_health_580(tmp):
     check("growth counts a day's jobs in and out, and a shrinking queue is not past its limit",
           (got["growth"]["value"], got["growth"]["over"]) == (0, False) and numbers([Job(1, "old", ago(40), ago(39), ago(3), True)])["growth"]["text"] == "\u22121", got["growth"])
     check("p95 counts an unfinished job at its age so far", (got["p95"]["text"], got["p95"]["over"]) == ("30 h", True) and numbers(done)["p95"]["text"] == "5 h", got["p95"])
+    spent = (("hold", 20 * hour), ("ready", 6 * hour), ("run", 4 * hour), ("line", 0), ("idle", 0))
+    split = numbers([Job(1, "slow", ago(30), spent=spent), Job(2, "quick", ago(2), spent=(("run", 2 * hour),))])["p95"]
+    check("p95 is split into the kinds of time of the job it comes from, and they add up to it",
+          (sum(split["split"].values()), split["says"].split("; of it ")[1]) == (split["value"] * hour, "hold 20 h, ready 6 h, run 4 h"), split)
+    old = numbers([Job(1, "before the record", ago(30)), Job(2, "quick", ago(2), spent=(("run", 2 * hour),))])["p95"]
+    check("a job from before the exact record gives no split, not another job's", old["split"] == {} and "of it" not in old["says"], old)
     check("p95 leaves out what was delivered over 7 days ago", numbers([Job(1, "old", ago(400), ago(390), ago(200), True)])["p95"]["value"] == 0)
     stuck = numbers([Job(1, "new", ago(1))])["clear"]
     check("a queue from which nothing was delivered never clears", (stuck["value"], stuck["text"], stuck["over"], stuck["order"]) == (None, "\u221e", True, 1), stuck)
