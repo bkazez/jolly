@@ -2,23 +2,26 @@
 
 Only which order starts next differs. When an order was submitted, its holds before it started, what its agent did from then on
 and how many agents worked at each moment are taken from the exact record (`work_record`). What is not recorded, and so not
-replayed: a change of tier (each order has the tier it has now) and Ben's own moves.
+replayed: a change of tier (each order was given the tier it has now) and Ben's own moves. An order that waited for another
+is taken to have waited as long as it really did, so what it gains when that one is done sooner does not show.
 
 The control: picking in the order in which things really started must give the real times back. It found two faults that gave
 false results, an order on hold that kept its slot and one that never started and so could never finish. `report` refuses when it fails.
 """
 from __future__ import annotations
 
+import bisect
 import heapq
 import multiprocessing
 import random
 import sqlite3
 import statistics
 from collections import defaultdict
-from typing import Callable, NamedTuple
+from typing import Callable, Iterable, NamedTuple
 
 import health
 import order_queue
+import order_waits
 import work_record
 
 TIERS = tuple(order_queue.PRIORITY_RANK)
@@ -40,10 +43,16 @@ class Job(NamedTuple):
     delivered: bool
     held: Spans           # before it started
     busy: Spans           # when it had an agent at work; empty: nobody knows how long its work takes
+    goes: tuple[tuple[int, int], ...] = ()   # (from when, the tier it goes by), for one that others waited for
 
     @property
     def start(self) -> int | None:
         return self.busy[0][0] if self.busy else None
+
+    def tier_at(self, t: int) -> int:
+        """As `order_queue.goes_by` gives it at T."""
+        i = bisect.bisect_right(self.goes, t, key=lambda g: g[0])
+        return self.goes[i - 1][1] if i else self.tier
 
     def free_since(self, t: int) -> int:
         """As `work_record.free_since` gives it at T."""
@@ -77,11 +86,11 @@ class Now:
     def gone(self, j: Job) -> None: ...
 
     def pick(self, ready: list[Job], t: int) -> Job:
-        return min(_passing(ready), key=lambda j: order_queue.turn(j.tier, j.free_since(t), t, j.id))
+        return min(_passing(ready), key=lambda j: order_queue.turn(j.tier_at(t), j.free_since(t), t, j.id))
 
 
 class Before(Now):
-    """The rule of 1 January 2027: a new order goes behind the last one of its tier or a higher one and keeps that place, held or not."""
+    """The rule of 1 January 2027, by each order's own tier: a new order goes behind the last one of its tier or a higher one and keeps that place, held or not."""
     def __init__(self) -> None:
         self.line: list[Job] = []
 
@@ -221,12 +230,38 @@ def compare(jobs: list[Job], now: int, draws: int) -> dict:
     return out
 
 
+def inherited(events: Iterable[tuple[int, int, str, str]], own: dict[int, int]) -> dict[int, tuple[tuple[int, int], ...]]:
+    """`Job.goes` of each order that others waited for, from EVENTS as (at, order id, status, after_ids), oldest first. What an
+    order went by when it was delivered stays: under another rule it may still be in the queue then, with the others waiting."""
+    going: dict[int, int] = {}
+    waits: dict[int, list[int | str]] = {}
+    goes: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    for at, oid, status, after in events:
+        before = oid in going, waits.get(oid, [])
+        if status in work_record.OVER:
+            going.pop(oid, None)
+            waits[oid] = []
+        else:
+            going[oid] = own[oid]
+            waits[oid] = order_waits.ids_of({"after_ids": after})
+        if before == (oid in going, waits[oid]):
+            continue
+        for i, source in order_queue.goes_by(going, waits).items():
+            if own[source] != (goes[i][-1][1] if goes[i] else own[i]):
+                goes[i].append((at, own[source]))
+    return {i: tuple(steps) for i, steps in goes.items() if steps}
+
+
 def read(conn: sqlite3.Connection, now: int, days: float) -> list[Job]:
     """The orders submitted in the last DAYS. One from before the record has no times and is left out, with the agent it had."""
     first = now - round(days * health.DAY * 1000)
     lives = work_record.read(conn, health._stamp(first / 1000))
-    return [job(lives[r["uid"]], int(r["id"]), order_queue.rank(r), bool(r["live_fault"]), now)
-            for r in conn.execute("SELECT id, uid, priority, live_fault FROM orders ORDER BY id") if r["uid"] in lives and lives[r["uid"]].submitted >= first]
+    orders = conn.execute("SELECT id, uid, priority, live_fault FROM orders ORDER BY id").fetchall()
+    goes = inherited(((work_record.ms_of(at), oid, status, after) for at, oid, status, after in conn.execute(
+        "SELECT e.at, o.id, e.new, e.after_ids FROM work_events e JOIN orders o ON o.uid = e.subject WHERE e.what = 'order' ORDER BY e.at, e.origin, e.seq")),
+        {int(r["id"]): order_queue.rank(r) for r in orders})
+    return [job(lives[r["uid"]], int(r["id"]), order_queue.rank(r), bool(r["live_fault"]), now)._replace(goes=goes.get(int(r["id"]), ()))
+            for r in orders if r["uid"] in lives and lives[r["uid"]].submitted >= first]
 
 
 def report(conn: sqlite3.Connection, now: int, *, days: float, draws: int) -> dict:

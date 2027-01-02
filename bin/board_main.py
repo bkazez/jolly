@@ -5247,7 +5247,13 @@ def list_orders(conn: sqlite3.Connection, *, include_all: bool = False, reconcil
         if r["status"] == "running":
             return 0, order_queue.rank(r), r["id"]
         return (1, place[r["id"]], 0) if r["id"] in place else (2, -r["id"], 0)
-    return [row_to_dict(r) for r in sorted(conn.execute(f"SELECT * FROM orders {where}").fetchall(), key=key)]
+    out = [row_to_dict(r) for r in sorted(conn.execute(f"SELECT * FROM orders {where}").fetchall(), key=key)]
+    source = order_queue.sources(conn)
+    for o in out:
+        s = source.get(o["id"])
+        if o["status"] in order_queue.QUEUED and order_queue.rank(s) != order_queue.rank(o):
+            o["goes_by"] = {"id": int(s["id"]), "priority": _norm_order_priority(s["priority"], strict=False)}
+    return out
 
 
 def _next_order_updated_at(prev_ts: str, now_ts: str) -> str:
@@ -6489,6 +6495,7 @@ def cmd_order(args) -> int:
             w = f" @{o['worker']}" if o["worker"] else ""
             pr_val = _norm_order_priority(o.get("priority"), strict=False)
             pr = f" [{pr_val}]" if pr_val != "normal" else ""
+            pr += f" [goes as {g['priority']}: #{g['id']} waits for it]" if (g := o.get("goes_by")) else ""
             ht = f" @{o['host']}" if o.get("host") and not _is_local_host(o["host"]) else ""
             mig = f" [-> {o['migrate_to']}]" if o.get("migrate_to") else ""
             rm = f" [#{o['room']}]" if o["room"] else ""

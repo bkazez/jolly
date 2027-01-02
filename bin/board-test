@@ -16034,6 +16034,90 @@ def test_queue_replay_589(tmp: str):
     check("and its table says that the numbers are replayed", "Replayed, not measured" in said and "multiplier" in said and "p95" in said, said)
 
 
+def test_queue_inherits_603(tmp: str):
+    """Order #603: an order that others wait for goes by the highest tier among them, for as long as they wait."""
+    import order_queue as Q
+    import queue_replay as R
+    import watchdog as wd
+    U, M, N, L = range(4)
+    by = lambda own, waits: {i: own[s] for i, s in Q.goes_by(own, waits).items()}
+    check("a blocker goes by the tier of what waits for it, through others too, and never by a lower one",
+          by({1: L, 2: N, 3: U, 4: M, 5: L}, {2: [1], 3: [2], 5: [4]}) == {1: U, 2: U, 3: U, 4: M, 5: L})
+    check("a circle ends, and so does one that waits for itself, for Ben or for an order that is over",
+          by({1: L, 2: N, 3: M, 4: L}, {1: [2], 2: [3], 3: [1], 4: [4, 99, "ben:7"]}) == {1: M, 2: M, 3: M, 4: L})
+    long = 5000
+    check("a chain of 5000 has no depth limit", set(by({i: U if i == long else L for i in range(1, long + 1)}, {i: [i - 1] for i in range(2, long + 1)}).values()) == {U})
+
+    bmod, env, conn, put, now = queue_board(tmp)
+    ids = lambda at=now: [o["id"] for o in Q.queued(conn, at)]
+
+    def write(oid, **columns):
+        with conn:
+            conn.execute(f"UPDATE orders SET {', '.join(c + ' = ?' for c in columns)} WHERE id = ?", (*columns.values(), oid))
+
+    def may_start(oid):
+        try:
+            Q.refuse_jump(conn, oid)
+            return True
+        except ValueError:
+            return False
+
+    put(1, "low", (2,))
+    put(2, "normal", (3,))
+    put(3, "normal", status="waiting", submitted=1)
+    put(4, "low", status="waiting", submitted=1)
+    put(5, "multiplier", (1,))
+    check("without a wait the low order is behind the normal one", ids() == [5, 2, 3, 1, 4] and not may_start(1), ids())
+    write(3, after_ids="1")
+    check("a low order that a normal one waits for stands among the normal ones, by its own free time", ids() == [5, 2, 1, 3, 4], ids())
+    hours = lambda h: now + h * 3600 * 1000
+    check("after 12 free hours it goes before newer multipliers like any normal order", ids(hours(9)) == [2, 5, 1, 3, 4] and ids(hours(10)) == [2, 1, 5, 3, 4], [ids(hours(9)), ids(hours(10))])
+    write(3, after_ids="4")
+    write(4, after_ids="1")
+    write(3, priority="multiplier")
+    check("so does one at the end of a chain, and every link of it", ids() == [1, 5, 3, 4, 2] or ids()[:2] == [1, 5] and set(ids()[2:4]) == {3, 4}, ids())
+    check("the order it passes is now refused, and the blocker may start", may_start(1) and not may_start(5) and not may_start(2))
+    with unittest.mock.patch.dict(os.environ, env):
+        want = ids()
+        listed = json.loads(run(env, "order", "ls", "--json").stdout)
+        picked = [o["id"] for o in wd._select_eligible_open_orders(conn, workers=[])]
+        text = run(env, "order", "ls").stdout
+    check("`order ls` and the hourly check agree, and the list says why it stands there",
+          [o["id"] for o in listed] == want and picked == [i for i in want if i in picked] and picked[0] == 1
+          and {o["id"]: o["goes_by"] for o in listed if "goes_by" in o} == {1: {"id": 3, "priority": "multiplier"}, 4: {"id": 3, "priority": "multiplier"}}
+          and "[low] [goes as multiplier: #3 waits for it]" in text, [want, listed, picked, text])
+
+    # Everything that ends the wait gives the tier back.
+    for how, off, on in (("cancelled", {"status": "cancelled"}, {"status": "waiting"}), ("delivered", {"status": "delivered"}, {"status": "waiting"}),
+                         ("no longer waiting", {"after_ids": ""}, {"after_ids": "4"}), ("lower itself", {"priority": "low"}, {"priority": "multiplier"})):
+        write(3, **off)
+        ended = [i for i in ids() if i in (1, 2, 5)]
+        write(3, **on)
+        check(f"it goes by its own tier again when the order that waited is {how}", ended == [5, 2, 1] and ids()[0] == 1, [ended, ids()])
+
+    put(6, "urgent", status="waiting", submitted=1)
+    put(7, "low", (1,))
+    write(6, after_ids="7")
+    write(1, priority="multiplier")
+    check("what an urgent order waits for is first and may start at once", ids()[0] == 7 and may_start(7) and not may_start(5), ids())
+    write(6, after_ids="")
+    check("and no longer when it does not wait for it", not may_start(7))
+    write(6, after_ids="7")
+    with unittest.mock.patch.dict(os.environ, env):
+        line = ids()
+        bmod.reorder_orders(conn, order_ids=[i for i in line if i != 7] + [7], moved_id=7)
+    check("Ben's own move still beats the rule", ids() == [i for i in line if i != 7] + [7], [line, ids()])
+    conn.close()
+
+    got = R.inherited([(0, 3, "waiting", "1"), (0, 1, "open", ""), (5, 3, "open", ""), (6, 1, "delivered", "")], {1: L, 3: N})
+    check("the replay knows from when to when others waited", got == {1: ((0, N), (5, L))}, got)
+    got = R.inherited([(0, 1, "open", ""), (2, 2, "waiting", "1"), (2, 3, "waiting", "2"), (6, 1, "delivered", ""), (6, 2, "open", ""), (7, 2, "delivered", ""), (7, 3, "open", "")], {1: L, 2: N, 3: U})
+    check("a tier it was delivered with stays, for a rule that starts it later", {i: steps[-1] for i, steps in got.items()} == {1: (2, U), 2: (2, U)}, got)
+    low, normal = R.Job(1, L, False, 0, None, False, (), (), ((5, N),)), R.Job(2, N, False, 1, None, False, (), ())
+    picks = lambda rule, t: [rule.add(j) for j in (low, normal)] and rule.pick([low, normal], t).id
+    check("the new rule inherits in the replay, and the old one does not", [picks(R.Now(), 4), picks(R.Now(), 6), picks(R.Before(), 6)] == [2, 1, 2])
+
+
 def test_order_priority_dnd_361(tmp: str):
     """Order #361: order priority tiers (urgent > multiplier > normal > low), auto-enqueue, JSONL sync, simq reorder, and browser desktop+touch DnD."""
     from datetime import datetime, timezone
@@ -17505,6 +17589,7 @@ GROUPS = {
     "queue_rule_589": test_queue_rule_589,
     "ben_moves_589": test_ben_moves_589,
     "queue_replay_589": test_queue_replay_589,
+    "queue_inherits_603": test_queue_inherits_603,
     "one_result_per_task": test_one_result_per_task,
     "action_titles_576": test_action_titles_576,
     "session_held": test_session_held,

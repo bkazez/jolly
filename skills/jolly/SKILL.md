@@ -27,7 +27,7 @@ board order cancel <id> ["<why>"]
 ```
 
 - **Priority & leverage**: Tag any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it queues ahead of `normal` and `low`.
-- **One queue**: in a tier the order that has been free to start longest is next; time on hold does not count, and a `normal` one that has been free for 12 h goes before newer `multiplier` ones. Only Ben moves an order by hand. No agent starts on an order while one ahead of it could start and has none. An order that cannot start now says so: `board order wait <id> "<why>"`. Only `urgent` or `--live-fault "<what is broken>"` (on `add`, `assign`, `spawn`) lets one pass.
+- **One queue**: in a tier the order that has been free to start longest is next; time on hold does not count, and a `normal` one that has been free for 12 h goes before newer `multiplier` ones. An order that others wait for (`--after`), directly or through others, goes by the highest tier among them, for as long as they wait. Only Ben moves an order by hand. No agent starts on an order while one ahead of it could start and has none. An order that cannot start now says so: `board order wait <id> "<why>"`. Only `urgent` or `--live-fault "<what is broken>"` (on `add`, `assign`, `spawn`) lets one pass.
 
 ## 2. Detached `tmux` workers (`board worker`)
 
