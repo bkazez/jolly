@@ -16,7 +16,6 @@
   --font-size-sm: 14px;
   --font-size-nav: 17px;
   --font-size-axis: 11px;
-  --font-size-figure: 28px;
   --queue-line-height: 20px;
   --font-sans: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -3204,16 +3203,16 @@ button.act-row:hover { background: var(--hover); }
   .host-item { padding: 10px 2px; min-height: 44px; }
 }
 
-/* The health of the system: four numbers across, on a phone too */
-.health { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); column-gap: 8px; margin: 0; padding: 0 6px; list-style: none; font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
-.health[hidden] { display: none; }
-.health a, .health div { display: block; color: var(--dim); text-decoration: none; }
-.health a:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; border-radius: 6px; }
-.active-view .health b { display: block; font-size: var(--font-size-figure) !important; line-height: 34px; font-weight: 600; letter-spacing: -.02em; color: var(--fg); }
-.active-view .health .over b { color: var(--bad); }
-.health span { display: block; line-height: 21px; }
-.health .health-act { color: var(--acc); }
-@media (max-width: 600px) { .health { padding-inline: 2px; column-gap: 2px; } .active-view .health b { letter-spacing: -.05em; } }
+/* The time per job, by kind: four columns, on a phone too */
+.pace { padding: 0 6px; color: var(--dim); line-height: 21px; font-variant-numeric: lining-nums tabular-nums; }
+.pace[hidden] { display: none; }
+.pace-head { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 16px; }
+.pace b { font-weight: 600; }
+.pace ul { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); column-gap: 8px; margin: 0; padding: 4px 0 0; list-style: none; white-space: nowrap; }
+.pace li b, .pace li span { display: block; }
+.pace li b, .order-times b { font-weight: 600; color: var(--fg); }
+.order-times { display: flex; flex-wrap: wrap; gap: 2px 16px; color: var(--dim); font-variant-numeric: tabular-nums; }
+@media (max-width: 600px) { .pace { padding-inline: 2px; } .pace ul { column-gap: 4px; } }
 /* Active subscriptions 7-day pace graph (#364) */
 .active-usage {
   display: flex;
@@ -3356,7 +3355,7 @@ __SMOOTH_CORNERS__</script></head>
 
     <section class="pane pane-active" id="active-pane" aria-label="Jobs" hidden>
       <div class="active-view" id="active-view" hidden>
-        <ul class="health" id="health" aria-label="Health" hidden></ul>
+        <section class="pace" id="pace" aria-label="Time per job" hidden></section>
         <div class="act-eta" id="act-eta" hidden></div>
         <div class="active-body" id="active-body"></div>
         <section class="act-sec active-usage" id="active-usage" aria-label="Subscriptions" hidden></section>
@@ -6426,20 +6425,16 @@ function tickActiveTimes(nowMs = Date.now()) {
   }
 }
 
-// The health of the system: a number, its name and, past its limit, the job or question to act on
-let healthHtml = '';
-function renderHealth() {
-  const el = $('health');
-  const numbers = DATA.health || [];
-  el.hidden = !numbers.length;
-  const html = numbers.map((n) => {
-    const id = n.order || n.question;
-    const says = esc(`${n.label} ${n.text}: ${n.says}${n.action ? `. ${n.action}` : ''}`);
-    const body = `<b>${esc(n.text)}</b><span>${esc(n.label)}</span>${id ? `<span class="health-act">#${id}</span>` : ''}`;
-    const link = n.order ? `href="#active/${id}" data-order-link="${id}"` : `href="#${id}" data-go="${id}"`;
-    return `<li${n.over ? ' class="over"' : ''}>${id ? `<a ${link} title="${says}" aria-label="${says}">${body}</a>` : `<div title="${says}">${body}</div>`}</li>`;
-  }).join('');
-  if (html !== healthHtml) el.innerHTML = healthHtml = html;
+// How long jobs take, by kind of time: median / p95
+let paceHtml = '';
+function renderPace() {
+  const el = $('pace');
+  const pace = DATA.pace;
+  el.hidden = !pace;
+  if (!pace) return;
+  const html = `<div class="pace-head"><b>Time per job, median / p95</b><span>${esc(pace.covers)}</span></div><ul>${pace.times.map((t) =>
+    `<li title="${esc(t.says)}"><b>${esc(t.text)}</b><span>${esc(t.label)}</span></li>`).join('')}</ul>`;
+  if (html !== paceHtml) el.innerHTML = paceHtml = html;
 }
 
 function renderWorkers() {
@@ -6500,7 +6495,7 @@ function renderWorkers() {
   }
   renderNextEta();
 
-  renderHealth();
+  renderPace();
   const host = $('active-body');
   if (!host) return;
   const sections = [];
@@ -6954,6 +6949,7 @@ function renderWorkers() {
             ${oTitleShort.endsWith('…') ? `<div class="order-detail-title">${esc(o.title)}</div>` : ''}
             ${briefText ? `<div class="order-detail-brief${briefIsDim ? ' is-dim' : ''}" title="${esc(briefText)}">${esc(briefText)}</div>` : ''}
             ${detailReasons.map((t, i) => `<div class="order-detail-note${noteDetailCls && !i ? ` ${noteDetailCls}` : ''}">${esc(t)}</div>`).join('')}
+            ${(o.times || []).length ? `<div class="order-times">${o.times.map((t) => `<span>${esc(t.label)} ${t.since ? `<b data-elapsed-since="${esc(t.since)}">${fmtElapsed(t.since, nowMs)}</b>` : `<b>${fmtDuration(t.ms / 1000)}</b>`}</span>`).join('')}</div>` : ''}
             ${oSimqLine ? `<div class="order-detail-simq">${esc(oSimqLine)}</div>` : ''}
             ${workersHtml}
             ${orderReplyHtml}
@@ -7572,10 +7568,11 @@ async function refreshActive({ force = false } = {}) {
   if (Array.isArray(d.orders)) DATA.orders = d.orders;
   if (Array.isArray(d.hosts)) DATA.hosts = d.hosts;
   if (d.usage && typeof d.usage === 'object') DATA.usage = d.usage;
+  if (d.pace) DATA.pace = d.pace;
   if (force ? simqIsEditing() : simqIsInteracting()) return;
   let sig = '';
   try {
-    sig = JSON.stringify([DATA.workers, DATA.active_work, DATA.orders, DATA.hosts, DATA.usage, DATA.health]);
+    sig = JSON.stringify([DATA.workers, DATA.active_work, DATA.orders, DATA.hosts, DATA.usage, DATA.pace]);
   } catch {}
   if (!force && sig && sig === lastActiveRenderSig) return;
   lastActiveRenderSig = sig;

@@ -148,10 +148,15 @@ def spread(values: list[int]) -> tuple[int, int] | None:
     return (ranked[math.ceil(0.5 * len(ranked)) - 1], ranked[math.ceil(0.95 * len(ranked)) - 1]) if ranked else None
 
 
+def _counted(lives: Iterable[work_record.Life], now: int) -> list[work_record.Life]:
+    """The orders the times are taken from: unfinished, or delivered in the last 7 days. A cancelled one is not among them."""
+    return [x for x in lives if x.ended is None or x.delivered and now - x.ended < WEEK * 1000]
+
+
 def pace(lives: Iterable[work_record.Life], now: int) -> list[dict]:
     """Median and p95 of each kind of time over 7 days, in seconds. Hold and first pickup count an unfinished order at its time
     so far, or the stuck ones would look quick; the others are known only once an order is delivered."""
-    recent = [x for x in lives if x.ended is None or x.delivered and now - x.ended < WEEK * 1000]
+    recent = _counted(lives, now)
     done = [x for x in recent if x.delivered]
     pickups = [(x.ms(now, work_record.READY, until=x.picked_up), x) for x in recent]
     values = {"hold": [x.ms(now, work_record.HOLD) for x in recent],
@@ -170,8 +175,46 @@ def _span(sec: float | None) -> str:
 
 
 def pace_of_orders(conn: sqlite3.Connection, now: float) -> dict:
-    lives = work_record.read(conn, _stamp(now - WEEK))
-    return {"since": work_record.began(conn), "orders": len(lives), "times": pace(lives.values(), int(now * 1000))}
+    lives, ms = work_record.read(conn, _stamp(now - WEEK)).values(), int(now * 1000)
+    return {"since": work_record.began(conn), "orders": len(_counted(lives, ms)), "times": pace(lives, ms)}
+
+
+_ORDER_TIMES = (("hold", "On hold"), ("pickup", "First pickup"), ("ready", "Ready"), ("run", "Running"), ("line", "In line"), ("idle", "Idle"))
+
+
+def order_times(life: work_record.Life) -> list[dict]:
+    """Each kind of time ORDER has had, for a page to show: `ms` of one that is over, and for the one that goes on `since`,
+    when it would have begun had it never been interrupted. So nothing here changes while only the clock runs."""
+    had: dict[str, int] = defaultdict(int)
+    for s in life.spans:
+        first = life.picked_up is None or s.start < life.picked_up
+        key = s.kind if s.kind != work_record.READY else "pickup" if first else "ready"
+        if s.end is None:
+            going, start = key, s.start
+        else:
+            had[key] += s.end - s.start
+    out = []
+    for key, label in _ORDER_TIMES:
+        if life.ended is None and key == going:
+            out.append({"label": label, "since": _stamp((start - had[key]) / 1000)})
+        elif had[key] >= 1000:
+            out.append({"label": label, "ms": had[key]})
+    return out
+
+
+def for_page(conn: sqlite3.Connection, orders: list[dict], now: float) -> dict:
+    """Give each of ORDERS that is on the exact record its `times`, and return the row at the top of the Jobs page."""
+    lives, ms = work_record.read(conn, _stamp(now - WEEK)), int(now * 1000)
+    for o in orders:
+        if life := lives.get(o.get("uid")):
+            o["times"] = order_times(life)
+    began, n = work_record.began(conn), len(_counted(lives.values(), ms))
+    start = _ts(began) if began else now   # no order yet
+    covers = "7 days" if now - start >= WEEK else f"since {datetime.fromtimestamp(start).strftime('%-d %b')}"
+    compact = lambda sec: _span(sec).replace(" ", "")
+    return {"covers": f"{covers}, {n} job{'' if n == 1 else 's'}",
+            "times": [{"label": t["label"], "says": t["says"], "text": "—" if t["median"] is None else f"{compact(t['median'])} / {compact(t['p95'])}"}
+                      for t in pace(lives.values(), ms) if t["key"] != "idle"]}
 
 
 def pace_lines(p: dict) -> list[str]:

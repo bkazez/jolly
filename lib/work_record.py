@@ -376,7 +376,7 @@ def read(conn: sqlite3.Connection, since: str = "") -> dict[str, Life]:
 
 def began(conn: sqlite3.Connection) -> str | None:
     """When the record starts: an order submitted before that has no times."""
-    return conn.execute("SELECT MIN(at) FROM work_events WHERE what = 'order' AND old = ?", (SNAPSHOT,)).fetchone()[0]
+    return conn.execute("SELECT MIN(at) FROM work_events WHERE what = 'order'").fetchone()[0]
 
 
 class Queued(NamedTuple):

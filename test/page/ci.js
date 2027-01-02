@@ -873,9 +873,8 @@ c.commit()`, status, newest, mixRun]);
             rows: root.querySelectorAll('.ci-row, .act-item').length,
           };
         }, sel);
-        const text = m.sizes.filter((x) => view !== 'Active' || x !== '28px'); // the health numbers
-        check(`#339 ${label} ${view}: compact scale (14px, 11px for badges, 28px for the health numbers), zero clipped/ellipsised text, no horizontal overflow, no nested boxes or left stripes${vp.width <= 780 ? ', all buttons >=44px' : ''}`,
-          m.hasText && m.rows > 0 && text.length <= 2 && m.fontPx === 14 && text.every((x) => x === '14px' || x === '11px')
+        check(`#339 ${label} ${view}: compact scale (14px, 11px for badges), zero clipped/ellipsised text, no horizontal overflow, no nested boxes or left stripes${vp.width <= 780 ? ', all buttons >=44px' : ''}`,
+          m.hasText && m.rows > 0 && m.sizes.length <= 2 && m.fontPx === 14 && m.sizes.every((x) => x === '14px' || x === '11px')
           && !m.clipped.length && !m.ellipsis.length && !m.small.length && !m.boxClip.length && !m.nestedBoxes.length && !m.stripes.length
           && !m.docOverflow && !m.rootOverflow,
           m);

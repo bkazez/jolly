@@ -15932,7 +15932,7 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
         "active_work": active_work,
         "orders": orders_enriched,
         "hosts": active_work["hosts"],
-        "health": health.of_orders(conn, time.time()),
+        "pace": health.for_page(conn, orders_enriched, time.time()),
         "usage": subscription_usage.collect_usage(),
         "ci": _build_ci_state(conn, workers=workers, orders=orders_enriched, active_work=active_work, include_live=include_os_scan),
         "limits": {k: {"value": limit(conn, k), "original": o, "min": lo, "max": hi} for k, (o, lo, hi) in LIMITS.items()},
@@ -16618,15 +16618,15 @@ def cmd_serve(args) -> int:
                     local_w = list_tmux_workers(c)
                     workers = merged_workers(c, local_workers=local_w)
                     active_work = merged_active_work(c, local_workers=local_w, workers=workers, include_live=True)
+                    orders = enrich_orders_with_est_eta(c, list_orders(c, reconcile=False), workers=workers)
                     payload = {
                         "workers": workers,
                         "active_work": active_work,
-                        "orders": enrich_orders_with_est_eta(c, list_orders(c, reconcile=False), workers=workers),
+                        "orders": orders,
+                        "pace": health.for_page(c, orders, time.time()),
                         "hosts": active_work["hosts"],
                         "usage": subscription_usage.collect_usage(),
                     }
-                    if path_only == "/api/active":
-                        payload["health"] = health.of_orders(c, time.time())
                     self.send_bytes(200, "application/json", json.dumps(payload).encode())
                 return
             if path_only == "/api/usage":
@@ -18448,7 +18448,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci_sh.add_argument("--no-simq", action="store_true", help="run cno render directly without simq")
     ci_sh.add_argument("--json", action="store_true")
     p_ci.add_argument("--json", action="store_true")
-    p_health = sub.add_parser("health", help="the health of the whole system in four numbers, as at the top of the Jobs page")
+    p_health = sub.add_parser("health", help="the health of the whole system in four numbers, and the exact times per job")
     p_health.add_argument("--json", action="store_true")
     p_health.add_argument("--order", type=int, metavar="N", help="the exact times of one order and of its jobs in the queue")
     p_wd = sub.add_parser("watchdog", help="deterministic hourly fleet & performance watchdog (zero LLM tokens when healthy)")

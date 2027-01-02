@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory() as tmp:
         state = lambda q="": json.loads(ask(there, "GET", "/api/state" + q, headers=me)[1])
         version = lambda: json.loads(ask(there, "GET", "/api/version", headers=me)[1])["v"]
         old = state()
-        check("the front passes the four health numbers", [n["label"] for n in old.get("health") or []] == ["To clear", "Growth", "p95", "Need you"], old.get("health"))
+        check("the front passes the times per job", [t["label"] for t in old["pace"]["times"]] == ["On hold", "First pickup", "Running", "In line"], old["pace"])
         board("post", "-b", "team", "--from", "ann", "news from homebase")
         t = time.time()
         new = until(lambda: [p for p in state(f"?after={max(p['arrived'] for p in old['posts'])}&since={old['generated_at']}")["posts"] if p["body"] == "news from homebase"])

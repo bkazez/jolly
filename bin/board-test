@@ -2881,7 +2881,7 @@ def test_scripts(stmp):
 
     # Two-font-size design invariant (#6208, #6266): lib/board.html defines strictly 2 tokens (--font-size + --font-size-sm) and zero extra literal font-size / font shorthand sizes
     board_html_src = (repo_root / "lib/board.html").read_text(encoding="utf-8")
-    _allowed_fs_props = ("--font-size", "--font-size-sm", "--font-size-nav", "--font-size-axis", "--font-size-figure")
+    _allowed_fs_props = ("--font-size", "--font-size-sm", "--font-size-nav", "--font-size-axis")
     _allowed_fs_tokens = ("inherit", *(f"var({p})" for p in _allowed_fs_props))
     def _find_rogue_font_sizes(src: str) -> list[str]:
         rogues = []
@@ -11058,11 +11058,10 @@ def test_ab_card(tmp):
         .replace("--font-size-sm: 14px", "")
         .replace("--font-size-nav: 17px", "")
         .replace("--font-size-axis: 11px", "")
-        .replace("--font-size-figure: 28px", "")
         .replace("--font-size: 16px", "")
     )
     check("board.html uses only intentional font-size tokens with zero stray literal sizes",
-          len(_re.findall(r"--font-size[\w-]*:", html)) == 7 and not _re.search(r"font-size:\s*\d", _style_stripped))
+          len(_re.findall(r"--font-size[\w-]*:", html)) == 6 and not _re.search(r"font-size:\s*\d", _style_stripped))
 
 
 def test_blind_ab(tmp):
@@ -12605,12 +12604,12 @@ def test_ui_font_sizes_333(tmp):
     import urllib.request as _ureq
     html = (BOARD.parent.parent / "lib" / "board.html").read_text()
     # Static (runs on CI without a browser)
-    check("font-size tokens only: the text sizes, --font-size-nav, --font-size-axis and --font-size-figure",
-          len(re.findall(r"^\s*--font-size[\w-]*:", html, re.M)) == 7
+    check("font-size tokens only: the text sizes, --font-size-nav and --font-size-axis",
+          len(re.findall(r"^\s*--font-size[\w-]*:", html, re.M)) == 6
           and "--font-size: 14px;" in html
           and "--font-size-sm: 14px;" in html
           and "--font-size-nav: 17px;" in html
-          and "--font-size-axis: 11px;" in html and "--font-size-figure: 28px;" in html)
+          and "--font-size-axis: 11px;" in html)
     check("Jobs queue poll interval >= 20s and skips unchanged/interacting re-renders (#8860)",
           "}, 20000);" in html and "sig === lastActiveRenderSig" in html and "activePointerDown" in html)
     check("Mix CI sorts finished projects needing approval to top (#8846)",
@@ -12620,8 +12619,8 @@ def test_ui_font_sizes_333(tmp):
     check("graph axes on the Jobs page use small --font-size-axis (#8876)",
           ".active-view .usage-svg .axis { font-size: var(--font-size-axis) !important; }" in html)
     bad = [m for m in re.findall(r"font-size:\s*([^;}\n]+)", html)
-           if not re.match(r"(var\(--font-size(-sm|-nav|-axis|-figure)?\)|inherit)(\s*!important)?$", m.strip())]
-    bad = [b for b in bad if b.strip() not in ("14px", "16px", "17px", "13px", "12px", "11px", "28px")]  # only the token definitions
+           if not re.match(r"(var\(--font-size(-sm|-nav|-axis)?\)|inherit)(\s*!important)?$", m.strip())]
+    bad = [b for b in bad if b.strip() not in ("14px", "16px", "17px", "13px", "12px", "11px")]  # only the token definitions
     check("no stray literal font-size values in CSS", not bad, str(bad[:5]))
     check("Active and CI views force one inherited font size", ".active-view *, .ci-view * { font-size: inherit !important; }" in html)
     if not has_chrome("ui_font_sizes_333"):
@@ -12704,10 +12703,10 @@ const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"]
         for key, v in out.items():
             n = len(v["sizes"])
             # Allowed intentional sizes: 14px standardized site UI, 17px navbar (#8886),
-            # 11px usage graph axes (#8876) and 28px health numbers (#580) on Jobs, 16px iOS-safe mobile form inputs only.
+            # 11px usage graph axes (#8876) on Jobs, 16px iOS-safe mobile form inputs only.
             allowed = {"14", "17"}
             if key.endswith(":active"):
-                allowed |= {"11", "28"}
+                allowed.add("11")
             if key.startswith("mobile:"):
                 allowed.add("16")
             unexpected = set(v["sizes"]) - allowed
@@ -12718,8 +12717,8 @@ const views = [["ben", "#For%20you"], ["room", "#team"], ["room+reply", "#team"]
             check(f"{key}: planted 3rd font size is detected (control)", v["plantedCount"] == n + (0 if "19" in v["sizes"] else 1))
             if v["paneSizes"] is not None:
                 pn = len(v["paneSizes"])
-                max_pn = 3 if key.endswith(":active") else 1
-                check(f"{key}: Active/CI pane uses uniform font size (plus small graph axes and the health numbers on Active)",
+                max_pn = 2 if key.endswith(":active") else 1
+                check(f"{key}: Active/CI pane uses uniform font size (plus small graph axes on Active)",
                       1 <= pn <= max_pn, {"sizes": {k: x[:6] for k, x in v["paneSizes"].items()}})
                 check(f"{key}: planted 3rd font size inside the Active/CI pane is detected (control)", v["plantedPane"] == pn + 1)
     finally:
@@ -12781,7 +12780,7 @@ console.log(loose.length + orders.length + p.unownedSubs.length + p.unownedSimq.
 
 
 def test_health_580(tmp):
-    """Order #580: the health of the system in four numbers, on the Jobs page and for agents."""
+    """Order #580: the health of the system in four numbers, for agents."""
     mod = load_board_module()
     Job, hour, now = mod.health.Job, 3600, 1_800_000_000.0
     ago = lambda h: now - h * hour
@@ -12861,6 +12860,13 @@ def test_work_record_583(tmp):
     got = {p["key"]: p for p in H.pace([made("a", 1000, 2000), made("b", 1000, 0, over=False)], 60000)}
     check("an order nobody picked up yet counts at its wait so far, and not as run", (got["pickup"]["p95"], got["run"]["orders"]) == (60, 1), got)
     check("no orders: no numbers", {p["median"] for p in H.pace([], 0)} == {None})
+    busy = W.Life("x", 0, 5000, None, False, tuple(W.Span(*x) for x in (("ready", 0, 2000), ("hold", 2000, 4000), ("ready", 4000, 5000), ("run", 5000, 9000),
+                                                                             ("ready", 9000, 12000), ("line", 12000, 12400), ("run", 12400, None))), True, ())
+    shown = H.order_times(busy)
+    check("a page shows an order's times: READY is first pickup until an agent worked on it, and what goes on is a start moved back by what it had",
+          shown == [{"label": "On hold", "ms": 2000}, {"label": "First pickup", "ms": 3000}, {"label": "Ready", "ms": 3000}, {"label": "Running", "since": "1970-01-01T00:00:08Z"}], shown)
+    over = H.order_times(busy._replace(ended=20000, spans=(*busy.spans[:-1], W.Span("run", 12400, 20000))))
+    check("and one that is over counts no further", over[-1] == {"label": "Running", "ms": 11600}, over)
 
     env = {**board_env(tmp), "HOME": tmp}
     db = Path(env["BOARD_DB"])
@@ -12887,6 +12893,11 @@ def test_work_record_583(tmp):
         check("and ends as its row says", {u: x.delivered for u, x in lives.items()} == {first["uid"]: True, second["uid"]: False})
         check("what is read for the orders asked for gives the same as the whole record", lives == W.lives(c.execute(
             "SELECT at, what, subject, old, new, worker, after_ids, cause FROM work_events ORDER BY at, origin, seq")), lives)
+        rows = [{"uid": first["uid"]}, {"uid": "from before the record"}]
+        page = H.for_page(c, rows, time.time())
+        check("the page says since when and how many jobs", page["covers"] == f"since {time.strftime('%-d %b')}, 2 jobs", page)
+        check("after a week it covers 7 days, and a job delivered before that is not counted", H.for_page(c, [], time.time() + 8 * 86400)["covers"] == "7 days, 1 job")
+        check("an order from before the record gets no times", "times" in rows[0] and "times" not in rows[1], rows)
         for sql in ("DELETE FROM work_events", "UPDATE work_events SET at = ''"):
             try:
                 c.execute(sql)
@@ -14598,9 +14609,9 @@ def test_jobs_usage_364(tmp):
         usage_only = get_json("/api/usage")
         workers_data = get_json("/api/workers")
         state_data = get_json("/api/state")
-        check("GET /api/active returns active_work, orders, health, and both active subscription usages",
+        check("GET /api/active returns active_work, orders, the times per job, and both active subscription usages",
               isinstance(active_data.get("orders"), list)
-              and [n["key"] for n in active_data.get("health") or []] == ["clear", "growth", "p95", "asks"]
+              and [t["label"] for t in active_data["pace"]["times"]] == ["On hold", "First pickup", "Running", "In line"] == [t["label"] for t in workers_data["pace"]["times"]]
               and abs((active_data.get("usage") or {}).get("plan", {}).get("seven_day", -1) - 0.42) < 1e-6
               and abs((active_data.get("usage") or {}).get("gemini", {}).get("seven_day", -1) - 0.78) < 1e-6
               and abs((active_data.get("usage") or {}).get("plan", {}).get("five_hour", -1) - 0.15) < 1e-6

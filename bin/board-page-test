@@ -236,7 +236,7 @@ print(json.dumps([
 PY
 )
 simq_pids="$simq_pids $health_pids"
-page health
+page pace
 python3 - "$work/ci-seed.json" <<'PY'
 import json, sys
 from pathlib import Path
