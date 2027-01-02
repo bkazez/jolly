@@ -12810,9 +12810,9 @@ def test_health_580(tmp):
     env = board_env(tmp)
     first = json.loads(run(env, "order", "add", "Ship the first part", "--deliverable", "x", "--json").stdout)["id"]
     run(env, "order", "add", "Ship the second part", "--deliverable", "x", "--after", str(first))
-    told = {n["key"]: n for n in json.loads(run(env, "health", "--json").stdout)}
+    told = {n["key"]: n for n in json.loads(run(env, "health", "--json").stdout)["numbers"]}
     check("board health reads the orders", (told["growth"]["text"], told["growth"]["order"]) == ("+2", first), told)
-    check("board health says it in a line for each number", "PAST LIMIT Growth +2" in (out := run(env, "health").stdout) and len(out.splitlines()) == 4, out)
+    check("board health says it in a line for each number", "PAST LIMIT Growth +2" in (out := run(env, "health").stdout) and len(out.splitlines()) == 10 and "On hold: median " in out, out)
     wd = json.loads(run(env, "watchdog", "--json", "--no-record", "--no-alert", "--exit-zero").stdout)
     check("the hourly check carries the same numbers", [n["text"] for n in wd["metrics"]["health"]] == [n["text"] for n in told.values()], wd["metrics"]["health"])
     body = mod.watchdog.format_alert_body("ok", [], [], {}, {"delivered_24h": 0, "stalled_count": 0}, None, None, health_numbers=list(told.values()))
@@ -12847,6 +12847,15 @@ def test_work_record_583(tmp):
     check("a change that does not follow from the one before it is marked", not W.lives([(T(0), "order", "a", "", "open", "", "", ""), (T(1), "order", "a", "running", "delivered", "", "", "")])["a"].sound)
     check("an order from before the record has no times", W.lives([(T(0), "order", "a", W.SNAPSHOT, "running", "w", "", "")]) == {})
 
+    import health as H
+    made = lambda uid, ready, run_, held=0, over=True: W.Life(uid, 0, held + ready if run_ else None, held + ready + run_ if over else None, over,
+        tuple(W.Span(k, a, b if over or k != (W.RUN if run_ else W.READY) else None) for k, a, b in ((W.HOLD, 0, held), (W.READY, held, held + ready), (W.RUN, held + ready, held + ready + run_)) if b > a), True, ())
+    got = {p["key"]: p for p in H.pace([made(str(i), i * 1000, 5000, held=7000) for i in range(1, 21)], 60000)}
+    check("median and p95 of 20 first pickups, with the hold left out", (got["pickup"]["median"], got["pickup"]["p95"], got["hold"]["median"]) == (10, 19, 7), got)
+    got = {p["key"]: p for p in H.pace([made("a", 1000, 2000), made("b", 1000, 0, over=False)], 60000)}
+    check("an order nobody picked up yet counts at its wait so far, and not as run", (got["pickup"]["p95"], got["run"]["orders"]) == (60, 1), got)
+    check("no orders: no numbers", {p["median"] for p in H.pace([], 0)} == {None})
+
     env = {**board_env(tmp), "HOME": tmp}
     db = Path(env["BOARD_DB"])
     add = lambda title, *more: json.loads(run(env, "order", "add", title, "--deliverable", "x", *more, "--json").stdout)
@@ -12870,6 +12879,8 @@ def test_work_record_583(tmp):
         ms = W.ms_of(c.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").fetchone()[0]) + 1
         check("every recorded order adds up", len(lives) == 2 and all(W.faults(x, ms) == [] and x.sound for x in lives.values()), lives)
         check("and ends as its row says", {u: x.delivered for u, x in lives.items()} == {first["uid"]: True, second["uid"]: False})
+        check("what is read for the orders asked for gives the same as the whole record", lives == W.lives(c.execute(
+            "SELECT at, what, subject, old, new, worker, after_ids, cause FROM work_events ORDER BY at, origin, seq")), lives)
         for sql in ("DELETE FROM work_events", "UPDATE work_events SET at = ''"):
             try:
                 c.execute(sql)
@@ -12925,13 +12936,15 @@ def test_work_record_583(tmp):
         queue = Path(tmp) / "events.jsonl"
         said = lambda event, **more: json.dumps({"at": "2027-01-01T00:00:01.500Z", "job": "testbox-1", "event": event, "id": 7, "host": "testbox", "worker": "w-t", **more}) + "\n"
         check("no queue, no events", W.copy_queue(c, queue) == 0)
-        queue.write_text(said("queued", label="x") + said("started", why="cores")[:-9])
+        queue.write_text(said("queued", label="x") + said("started", why="cores", at="2027-01-01T00:00:02.500Z")[:-9])
         check("half a line is left for later", W.copy_queue(c, queue) == 1 == len(events(what="job")), events(what="job"))
-        queue.write_text(said("queued", label="x") + said("started", why="cores") + "{broken\n" + said("ended", exit=0, cpu_sec=1.5))
+        queue.write_text(said("queued", label="x") + said("started", why="cores", at="2027-01-01T00:00:02.500Z") + "{broken\n" + said("ended", exit=0, cpu_sec=1.5, at="2027-01-01T00:00:05.000Z"))
         check("each line is copied once", [W.copy_queue(c, queue) for _ in range(2)] == [2, 0], events(what="job"))
         job = events(what="job")
         check("with what it waited for", [e[2] for e in job] == ["queued", "started", "ended"] and job[1][3:] == ("w-t", "cores"), job)
         queue.write_text(said("queued"))
+        q = W.queued(c, ["testbox-1"], W.ms_of("2027-01-01T00:00:09.000Z"))[0]
+        check("a queue job's times, and what it waited for", (q.label, q.waited, q.ran, q.waited_for, q.cpu_sec, q.over) == ("x", 1000, 2500, "cores", 1.5, True), q)
         check("a record that began again is read from its start", W.copy_queue(c, queue) == 1)
 
 

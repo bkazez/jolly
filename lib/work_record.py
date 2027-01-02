@@ -228,6 +228,7 @@ class Life(NamedTuple):
     delivered: bool
     spans: tuple[Span, ...]
     sound: bool             # every change follows from the one before it
+    jobs: tuple[str, ...]   # what its agent queued while it worked on it
 
     def ms(self, now: int, *kinds: str, until: int | None = None) -> int:
         """How long it was of KINDS, up to UNTIL."""
@@ -264,6 +265,7 @@ class _Order:
         self.ended: int | None = None
         self.sound = True
         self.spans: list[Span] = []
+        self.jobs: list[str] = []
 
     def put(self, at: int, kind: str, why: str) -> None:
         """From AT on it is KIND; '' ends its life."""
@@ -343,12 +345,65 @@ def lives(events: Iterable[tuple]) -> dict[str, Life]:
                 w.jobs.pop(subject, None)
             elif new != "done":   # its files are still on their way back
                 w.jobs[subject] = new
+                if w.orders and not any(subject in o.jobs for o in w.orders):
+                    w.orders[0].jobs.append(subject)
         for t in touched:
             for o in t.orders:
                 o.put(at, *_kind(o, t))
-    return {o.uid: Life(o.uid, o.submitted, o.picked_up, o.ended, o.status == "delivered", tuple(o.spans), o.sound)
+    return {o.uid: Life(o.uid, o.submitted, o.picked_up, o.ended, o.status == "delivered", tuple(o.spans), o.sound, tuple(o.jobs))
             for o in orders.values() if o.known}
 
 
-def read(conn: sqlite3.Connection) -> dict[str, Life]:
-    return lives(conn.execute("SELECT at, what, subject, old, new, worker, after_ids, cause FROM work_events ORDER BY at, origin, seq"))
+def read(conn: sqlite3.Connection, since: str = "") -> dict[str, Life]:
+    """The life of each order that is not over, or that changed after SINCE. Only what bears on those is read: their agents'
+    events, and every order those agents ever had, so the time it takes does not grow with the record."""
+    marks = lambda items: ",".join("?" * len(items))
+    wanted = [u for u, in conn.execute(f"SELECT uid FROM orders WHERE status NOT IN ({marks(OVER)}) OR updated_at >= ?", (*OVER, since))]
+    workers = [w for w, in conn.execute(f"SELECT DISTINCT worker FROM work_events WHERE what = 'order' AND worker != '' AND subject IN ({marks(wanted)})", wanted)]
+    rows = conn.execute(
+        f"""SELECT at, what, subject, old, new, worker, after_ids, cause FROM work_events
+            WHERE what = 'order' AND (subject IN ({marks(wanted)}) OR subject IN (SELECT subject FROM work_events WHERE what = 'order' AND worker IN ({marks(workers)})))
+               OR what IN ('agent', 'job') AND worker IN ({marks(workers)}) ORDER BY at, origin, seq""", [*wanted, *workers, *workers])
+    found = lives(rows)
+    return {u: found[u] for u in wanted if u in found}
+
+
+def began(conn: sqlite3.Connection) -> str | None:
+    """When the record starts: an order submitted before that has no times."""
+    return conn.execute("SELECT MIN(at) FROM work_events WHERE what = 'order' AND old = ?", (SNAPSHOT,)).fetchone()[0]
+
+
+class Queued(NamedTuple):
+    """One job of the queue, in milliseconds; `waited` and `ran` are so far for one that is not over."""
+    uid: str
+    label: str
+    host: str
+    waited: int
+    ran: int
+    waited_for: str
+    cpu_sec: float | None
+    exit: int | None
+    over: bool
+
+
+def queued(conn: sqlite3.Connection, uids: Iterable[str], now: int) -> list[Queued]:
+    out = []
+    for uid in uids:
+        spent, state, since, label, host, why, end = {"queued": 0, "started": 0}, "", 0, "", "", "", {}
+        for stamp, new, cause, detail in conn.execute("SELECT at, new, cause, detail FROM work_events WHERE what = 'job' AND subject = ? ORDER BY at, origin, seq", (uid,)):
+            at, d = ms_of(stamp), json.loads(detail or "{}")
+            label, host = label or d.get("label", ""), d.get("host", host) if new in spent else host
+            if new == "done":
+                end = d
+                continue
+            if state in spent:
+                spent[state] += max(0, at - since)
+            if new == "started":
+                why = cause or why
+            elif new == "ended":
+                end = {**d, **{k: end[k] for k in ("cpu_sec", "peak_gb") if k in end}}   # what it used is known where it ran
+            state, since = new, at
+        if state in spent:
+            spent[state] += max(0, now - since)
+        out.append(Queued(uid, label, host, spent["queued"], spent["started"], why, end.get("cpu_sec"), end.get("exit"), state == "ended"))
+    return out

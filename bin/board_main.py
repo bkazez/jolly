@@ -5509,8 +5509,31 @@ def _maybe_reexec_ci(conn: sqlite3.Connection) -> bool:
 
 def cmd_health(args) -> int:
     with contextlib.closing(connect(readonly=True)) as conn:
-        numbers = health.of_orders(conn, time.time())
-    print(json.dumps(numbers) if args.json else "\n".join(health.lines(numbers)))
+        if args.order:
+            return _print_order_times(conn, args.order, args.json)
+        numbers, pace = health.of_orders(conn, time.time()), health.pace_of_orders(conn, time.time())
+    print(json.dumps({"numbers": numbers, "pace": pace}) if args.json else "\n".join([*health.lines(numbers), *health.pace_lines(pace)]))
+    return 0
+
+
+def _print_order_times(conn: sqlite3.Connection, order_id: int, as_json: bool) -> int:
+    row = conn.execute("SELECT uid FROM orders WHERE id = ?", (order_id,)).fetchone()
+    if not row:
+        sys.exit(f"board health: no order #{order_id}")
+    life, now = work_record.read(conn).get(row[0]), int(time.time() * 1000)
+    if not life:
+        sys.exit(f"board health: #{order_id} is from before the exact record, which starts at {work_record.began(conn)}")
+    queue = work_record.queued(conn, life.jobs, now)
+    sec = {k: life.ms(now, k) / 1000 for k in work_record.KINDS}
+    if as_json:
+        print(json.dumps({"order": order_id, "seconds": sec, "sound": life.sound, "spans": [s._asdict() for s in life.spans], "queue": [q._asdict() for q in queue]}))
+        return 0
+    at = lambda ms: datetime.fromtimestamp(ms / 1000).astimezone().strftime("%H:%M:%S %Z") if ms else "now"
+    print(f"#{order_id}: " + ", ".join(f"{k} {v:.0f} s" for k, v in sec.items()) + f"; together {sum(sec.values()):.0f} s")
+    for s in life.spans:
+        print(f"  {at(s.start)} to {at(s.end)}  {s.kind}{': ' + s.why if s.why else ''}")
+    for q in queue:
+        print(f"  queue job {q.label}: waited {q.waited / 1000:.0f} s{' (' + q.waited_for + ')' if q.waited_for else ''}, ran {q.ran / 1000:.0f} s on {q.host}")
     return 0
 
 
@@ -18429,6 +18452,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ci.add_argument("--json", action="store_true")
     p_health = sub.add_parser("health", help="the health of the whole system in four numbers, as at the top of the Jobs page")
     p_health.add_argument("--json", action="store_true")
+    p_health.add_argument("--order", type=int, metavar="N", help="the exact times of one order and of its jobs in the queue")
     p_wd = sub.add_parser("watchdog", help="deterministic hourly fleet & performance watchdog (zero LLM tokens when healthy)")
     p_wd.add_argument("--overlord", action="store_true", help="fast deterministic overlord liveness & unanswered @ben SLA check only")
     p_wd.add_argument("--ben-grace-min", dest="ben_grace_min", type=float, default=DEFAULT_BEN_UNANSWERED_MIN, help="minutes before an unanswered @ben post trips the watchdog (default 5)")
