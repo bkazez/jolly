@@ -15,11 +15,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"jolly/internal/cno"
 	"jolly/internal/lead"
 	"jolly/internal/machine"
+	"jolly/internal/place"
 	"jolly/internal/qlog"
 	"jolly/internal/sched"
 	"jolly/internal/store"
@@ -113,6 +116,21 @@ var leaderlessSince time.Time
 
 func beatStale() float64 { return machine.ForcedFloat("beat_stale_sec", 30) }
 
+// leaderProgram is what the leader runs: for the queue everybody shares, the installed one; this program otherwise.
+func leaderProgram(d store.Dirs) string {
+	exe, _ := os.Executable()
+	home, _ := os.UserHomeDir()
+	if filepath.Clean(d.Root) != filepath.Join(home, ".cache/simq") {
+		return exe
+	}
+	if installed, err := filepath.EvalSymlinks(filepath.Join(home, "bin", types.Name)); err == nil {
+		if st, err := os.Stat(installed); err == nil && st.Mode().IsRegular() {
+			return installed
+		}
+	}
+	return exe
+}
+
 // EnsureLeader starts the leader if there is none, and replaces one that has stopped working: a frozen process keeps its lock.
 func EnsureLeader(d store.Dirs) {
 	age, has := d.BeatAge()
@@ -140,7 +158,7 @@ func EnsureLeader(d store.Dirs) {
 	if !store.TryLock(turn, syscall.LOCK_EX) && time.Since(leaderlessSince).Seconds() < 2*spawnSec {
 		return
 	}
-	exe, _ := os.Executable()
+	exe := leaderProgram(d)
 	var env []string
 	for _, kv := range os.Environ() {
 		k := strings.SplitN(kv, "=", 2)[0]
@@ -167,10 +185,11 @@ func EnsureLeader(d store.Dirs) {
 // ---- options
 
 type Opts struct {
-	Label, Priority, Due, Class, Kind, OpsSlug, Needs string
-	Timeout                                           float64
-	Cores, RAM, MaxRAM, Calm                          float64
-	NoAutoOffload, ReadsOnly                          bool
+	Label, Priority, Due, Class, Kind, OpsSlug string
+	Needs                                      []string
+	Timeout                                    float64
+	Cores, RAM, MaxRAM, Calm                   float64
+	NoAutoOffload, ReadsOnly                   bool
 }
 
 func amount(text string) (float64, bool) {
@@ -204,7 +223,7 @@ func Parse(argv []string, verb string) (Opts, []string) {
 		}
 		switch flag {
 		case "-h", "--help":
-			fmt.Println(usage)
+			fmt.Print(Usage())
 			os.Exit(0)
 		case "--label":
 			o.Label = val("text")
@@ -242,7 +261,11 @@ func Parse(argv []string, verb string) (Opts, []string) {
 		case "--ops-slug":
 			o.OpsSlug = val("a slug")
 		case "--needs":
-			o.Needs = val("names")
+			names, err := place.KnownNeeds(val("names"))
+			if err != nil {
+				die("%s %s: %s: %v", types.Name, verb, flag, err)
+			}
+			o.Needs = names
 		case "--heavy":
 			o.Kind = "heavy"
 		case "--calm":
@@ -450,8 +473,8 @@ func workerName() string {
 		}
 		return "w-" + name
 	}
-	if os.Getenv("TMUX") != "" {
-		name = strings.TrimSpace(machine.Output(5*time.Second, "tmux", "display-message", "-p", "#S"))
+	if pane := os.Getenv("TMUX_PANE"); pane != "" && os.Getenv("TMUX") != "" { // unnamed, tmux answers with the session somebody used last
+		name = strings.TrimSpace(machine.Output(5*time.Second, "tmux", "display-message", "-p", "-t", pane, "#S"))
 	}
 	if strings.HasPrefix(name, "w-") {
 		return name
@@ -488,18 +511,19 @@ func publish(d store.Dirs, j store.Job) *os.File {
 	return lock
 }
 
-// waitForRoom returns the job once the leader has started it, or nil if it was taken out of line.
-func waitForRoom(d store.Dirs, j store.Job, waitLimit float64, stillWanted func() bool) store.Job {
+// waitForRoom returns the job once the leader has started it, or nil if it was taken out of line. elsewhere is asked
+// every pass: it may run the job on another computer, and then its end is returned instead.
+func waitForRoom(d store.Dirs, j store.Job, waitLimit float64, stillWanted func() bool, elsewhere func() *placed) (store.Job, *placed) {
 	var said string
 	warned := false
 	for {
 		EnsureLeader(d)
 		cur := d.ReadJob(j.ID())
 		if cur == nil || !stillWanted() {
-			return nil
+			return nil, nil
 		}
 		if cur.S("state") == "running" {
-			return cur
+			return cur, nil
 		}
 		var line struct {
 			Order   []int             `json:"order"`
@@ -527,6 +551,9 @@ func waitForRoom(d store.Dirs, j store.Job, waitLimit float64, stillWanted func(
 				}
 				say("#%d waiting, %d in line%s; running: %s", id, i+1, held, strings.Join(run, "; "))
 			}
+		}
+		if p := elsewhere(); p != nil {
+			return nil, p
 		}
 		if w := now() - j.F("enqueued"); w > waitLimit && !warned {
 			warned = true
@@ -679,16 +706,23 @@ func execute(d store.Dirs, j store.Job, argv []string, runLimit float64) int {
 	cmd.Env = JobEnv(j)
 	cmd.ExtraFiles = []*os.File{pr}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	so, _ := cmd.StdoutPipe()
-	se, _ := cmd.StderrPipe()
-	if err := cmd.Start(); err != nil {
+	// Pipes of its own: Wait closes those of StdoutPipe as the command exits, and what a short job wrote was lost.
+	so, sow, _ := os.Pipe()
+	se, sew, _ := os.Pipe()
+	cmd.Stdout, cmd.Stderr = sow, sew
+	err := cmd.Start()
+	sow.Close()
+	sew.Close()
+	if err != nil {
+		so.Close()
+		se.Close()
 		say("%s: %v", argv[0], err)
 		return 127
 	}
 	pr.Close()
 	done := make(chan struct{}, 2)
-	go func() { qlog.Tee(so, &syncOut{os.Stdout}, lg); done <- struct{}{} }()
-	go func() { qlog.Tee(se, &syncOut{os.Stderr}, lg); done <- struct{}{} }()
+	go func() { qlog.Tee(so, &syncOut{os.Stdout}, lg); so.Close(); done <- struct{}{} }()
+	go func() { qlog.Tee(se, &syncOut{os.Stderr}, lg); se.Close(); done <- struct{}{} }()
 	_ = store.WriteJSON(filepath.Join(d.Runs, strconv.Itoa(j.ID())+".json"), map[string]any{"pgid": cmd.Process.Pid, "start": machine.Started(cmd.Process.Pid)})
 	if stopMarkOf(d, j) == nil {
 		_, _ = pw.Write([]byte("1\n"))
@@ -700,7 +734,6 @@ func execute(d store.Dirs, j store.Job, argv []string, runLimit float64) int {
 	warned := false
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	var err error
 loop:
 	for {
 		select {
@@ -761,13 +794,24 @@ func finish(d store.Dirs, j store.Job, code int, lock *os.File) {
 	ended := now()
 	if j.Has("started") {
 		_ = store.WriteJSON(filepath.Join(d.Ended, strconv.Itoa(j.ID())+".json"), map[string]any{"id": j.ID(), "started": j["started"], "ended": ended, "code": code})
+	} else if _, err := os.Stat(d.JobPath(j.ID())); err == nil {
+		_ = store.WriteJSON(filepath.Join(d.Runs, strconv.Itoa(j.ID())+".json"), map[string]any{"ended": ended, "code": code})
+	}
+	if v := d.ReadJob(j.ID()).F("idle_sec"); v != 0 {
+		j["idle_sec"] = v
 	}
 	lock.Close()
 	started := j.F("started")
 	if started == 0 {
 		started = ended
 	}
-	say("#%d on %s done: waited %ds, ran %ds, exit %d", j.ID(), machine.Hostname(), int(started-j.F("enqueued")), int(ended-started), code)
+	idle := ""
+	if j.F("idle_sec") >= 1 {
+		idle = fmt.Sprintf(" (%ds of it waiting for other work)", int(j.F("idle_sec")))
+	}
+	say("#%d on %s done: waited %ds, ran %ds%s, exit %d", j.ID(), machine.Hostname(), int(started-j.F("enqueued")), int(ended-started), idle, code)
+	record(j, code, ended)
+	Reap(d)
 	os.Exit(code)
 }
 
@@ -781,6 +825,9 @@ func Run(d store.Dirs, args []string) {
 	if err != nil {
 		say("%s: no such command", argv[0])
 		os.Exit(127)
+	}
+	if code := cno.RefuseOnRedMain(argv); code >= 0 {
+		os.Exit(code)
 	}
 	table := machine.Processes()
 	if os.Getenv("SIMQ") == "off" || os.Getenv("SIMQ_JOB") != "" {
@@ -808,8 +855,17 @@ func Run(d store.Dirs, args []string) {
 		label = trunc(strings.Join(argv, " "), 160)
 	}
 	cwd, _ := os.Getwd()
+	prog := Program(argv)
+	if found, err := exec.LookPath(prog); err == nil && prog != "" {
+		prog = found
+	}
+	need := place.Needs(argv, cwd, o.Needs, o.Calm != 0, prog)
+	if o.NoAutoOffload {
+		need.Stay = "asked for with --no-auto-offload"
+	}
+	waitLimit, runLimit := limits(label)
 	job := store.Job{"pid": os.Getpid(), "priority": o.Priority, "kind": o.Kind, "label": label, "cwd": cwd,
-		"session": sessionName(os.Getpid(), table), "timeout_min": o.Timeout, "est_sec": round(o.Timeout*60, 1), "needs": map[string]any{},
+		"session": sessionName(os.Getpid(), table), "timeout_min": o.Timeout, "est_sec": round(math.Min(o.Timeout*60, runLimit), 1), "needs": need,
 		"session_id": nil, "caller": nil}
 	if v := os.Getenv("CLAUDE_CODE_SESSION_ID"); v != "" {
 		job["session_id"] = v
@@ -834,8 +890,41 @@ func Run(d store.Dirs, args []string) {
 	if o.MaxRAM != 0 {
 		job["max_ram_gb"] = o.MaxRAM
 	}
+	readying := cno.NeedsCurrentCno(argv, cwd)
+	if readying {
+		job["readying"] = "checking homebase's cno against origin/main"
+	}
+	cloud := cno.CloudPlan(argv, o.Kind, cwd, o.OpsSlug, o.NoAutoOffload)
 	lock := publish(d, job)
-	granted := waitForRoom(d, job, math.Inf(1), func() bool { return true })
+	var refused atomic.Int64
+	refused.Store(-1)
+	ready := make(chan struct{})
+	if readying {
+		go func() { // homebase's cno is brought up to origin/main while the job stands in line, held back until it is
+			defer close(ready)
+			set := func(why any) {
+				d.Ask([]map[string]any{{"id": job.ID(), "set": map[string]any{"readying": why}}}, 5, func() { EnsureLeader(d) })
+			}
+			code := cno.MakeCurrent(func(why string) { set(why) })
+			refused.Store(int64(code))
+			if code < 0 {
+				set(nil)
+			}
+		}()
+	} else {
+		close(ready)
+	}
+	granted, done := waitForRoom(d, job, waitLimit, func() bool { return refused.Load() < 0 }, elsewhereFor(d, job, argv, need, cloud))
+	if done != nil {
+		say("#%d ran on %s, not on %s", job.ID(), done.host, machine.Hostname())
+		finish(d, job, done.code, lock)
+	}
+	if granted != nil {
+		<-ready // a leader from before readying could start the job first
+	}
+	if code := refused.Load(); code >= 0 {
+		finish(d, job, int(code), lock)
+	}
 	if granted == nil {
 		say("#%d was removed from the queue", job.ID())
 		finish(d, job, Removed, lock)
@@ -844,7 +933,10 @@ func Run(d store.Dirs, args []string) {
 	if job.B("calm") && !calmWithin(job.F("calm_minutes"), func() bool { return stopMarkOf(d, job) == nil }) {
 		finish(d, job, exitCode(d, job, NotCalm), lock)
 	}
-	finish(d, job, exitCode(d, job, execute(d, job, argv, math.Inf(1))), lock)
+	if job.S("kind") == "sim" {
+		Reap(d) // a killed job's simulators, before this one can start using them
+	}
+	finish(d, job, exitCode(d, job, execute(d, job, argv, runLimit)), lock)
 }
 
 // ---- looking and asking
@@ -1005,7 +1097,11 @@ func Ls(d store.Dirs, args []string) {
 		fmt.Printf("%s%s  [placed on %v for %s: %v]  in %s\n", describe(j), needsTag(j), p["host"], span(now()-since), p["why"], j.S("cwd"))
 	}
 	for _, j := range running {
-		fmt.Printf("%s  [running %s, %.2g cores, %g GB]  in %s\n", describe(j), span(now()-j.F("started")), j.F("req_cores"), j.F("req_ram_gb"), j.S("cwd"))
+		books := fmt.Sprintf("%.2g cores, %g GB", j.F("req_cores"), j.F("req_ram_gb"))
+		if j.B("idle") {
+			books = fmt.Sprintf("waiting for other work, %.1f GB", j.F("now_gb"))
+		}
+		fmt.Printf("%s  [running %s, %s]  in %s\n", describe(j), span(now()-j.F("started")), books, j.S("cwd"))
 	}
 	why, _ := line["why"].(map[string]any)
 	for _, j := range waiting {
@@ -1312,7 +1408,7 @@ func Hold(d store.Dirs, args []string) {
 	}
 	job["req_cores"] = res["cores"] // all of it, until what runs in it has been measured
 	lock := publish(d, job)
-	if waitForRoom(d, job, math.Inf(1), func() bool { return !machine.Gone(pid, start) }) == nil {
+	if granted, _ := waitForRoom(d, job, math.Inf(1), func() bool { return !machine.Gone(pid, start) }, func() *placed { return nil }); granted == nil {
 		os.Exit(0)
 	}
 	say("#%d holds room until process %d exits", job.ID(), pid)
@@ -1342,4 +1438,53 @@ func Calm(args []string) {
 	}
 }
 
-const usage = "run, hold, ls, status, log, priority, due, reorder, rm, calm: see bin/simq --help for each"
+// Usage is the whole command's help, with the name it was built under.
+func Usage() string { return strings.ReplaceAll(helpText, "{name}", types.Name) }
+
+const helpText = `One queue for the heavy work on this machine, shared by every session on it.
+
+  {name} run [OPTIONS] -- CMD ARGS...   wait for room, run CMD, free the room
+      --label TEXT        what people see
+      --timeout MIN       stop CMD after this long (30)
+      --priority LEVEL    low, normal, high or urgent: a head start in line of -6 h, 0, 6 h or 7 days
+      --due SPEC          a deadline ("22:00 CET", "+90m", ISO-8601) the place in line allows for
+      --heavy             CPU work (a build, tests, a mix): runs under ` + "`" + `nice` + "`" + `, is allowed on battery
+      --cores N --ram GB  what CMD gets for its whole run (heavy 4 and 4, else 1 and 1.5; memory is learned). Its thread
+                          counts follow N. In the queue it books the cores its kind is known to use (never seen: N,
+                          or 2 where N is the default), and after three minutes those it uses itself
+      --max-ram GB        stop CMD above this
+      --class NAME        heavy, mix, build or light: the default cores and memory
+      --reads-only        CMD writes nothing in its checkout: it may run beside others there that say so too. A script says
+                          it for itself with a line "# simq: reads-only" among its first hundred
+      --calm              a recording: runs alone, once half the CPU is idle over a minute; exit 76 if it
+                          never is within --calm-minutes MIN (60)
+      --ops-slug SLUG     where a cno job may run instead
+      --no-auto-offload   CMD runs on this computer, whichever has room
+  {name} hold PID [OPTIONS]             wait for room and keep it until process PID exits (a CI job's runner), with the
+                                      --label, --priority, --heavy, --class, --cores and --ram of ` + "`" + `run` + "`" + `; a ` + "`" + `{name} run` + "`" + `
+                                      under PID runs inside it at once, its thread counts within the room held.
+                                      After three minutes it books the cores PID and all under it use
+  {name} ls [--json]                    what runs, what waits and why
+  {name} status [--json]                how much of the machine is in use
+  {name} log ID [--tail N | --all]      a job's output
+  {name} priority ID... LEVEL           change the head start
+  {name} due ID... SPEC|--clear         set or clear the deadline
+  {name} reorder ID...                  put these waiting jobs first, in this order
+  {name} reorder --moved ID ID...       put job ID right after the one before it in this list
+  {name} rm ID...                       take a job out of line, or stop it
+  {name} reap                           shut down simulators nobody is using
+  {name} calm [MIN]                     wait until half the CPU is idle over a minute; exit 76 if it never is
+
+  {name} run -- bin/test
+  ssh homebase '~/bin/{name} run --heavy -- bash -c "cd ~/Projects/app && bin/test"'
+
+A job's place in line is the time it was queued less its head start, and never changes by waiting, so every job's turn
+comes. The first job without room gets a reservation; later ones run meanwhile only where they cannot delay it. Nothing
+starts beside other work while the CPU is busy, whatever is booked, but a job that has waited ten minutes does. No job
+is ever paused or restarted for another. Wrap a whole sequence (build, install, launch) in one ` + "`" + `{name} run` + "`" + `: each step
+alone would wait behind other people's work. Simulators booted while a job ran are shut down when it ends.
+
+One process, the leader, decides; see go/internal/lead, and go/internal/store for the files. CMD runs with SIMQ_JOB set,
+so a script that queues itself does not wait behind itself. ` + "`" + `SIMQ=off` + "`" + ` runs CMD at once. Exit codes: CMD's own, 124 past
+its timeout, 137 stopped for memory, 75 removed while waiting, 76 never calm.
+`

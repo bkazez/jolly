@@ -360,40 +360,87 @@ func (p *Plan) Command() []string {
 	return append(cmd, "--dir", p.Cwd, "--media-only")
 }
 
-// Preflight: before a cno job is queued here, homebase must run the latest cno. The exit code to stop with, or -1.
-func Preflight(argv []string) int {
-	if testing() || len(Commands(argv)) == 0 {
-		return -1
+// installed is whether exe, as a command names it, is the cno installed here: a worktree's ./bin/cno is its own.
+func installed(exe, cwd string) bool {
+	if !strings.Contains(exe, "/") {
+		return true
 	}
-	ar := audioRoute()
-	if ar == "" {
-		return -1
+	found, err := exec.LookPath(filepath.Base(exe))
+	if err != nil {
+		home, _ := os.UserHomeDir()
+		found = filepath.Join(home, "bin/cno")
 	}
-	// No limit: an install waits in line, and the queue limits it once it runs.
-	code, out, errText := run(0, "", "python3", ar, "ensure-cno", "--target", "homebase", "--json")
-	if code == -1 && out == "" {
-		say("warning: cno pre-flight check failed (%s); continuing", strings.TrimSpace(errText))
-		return -1
+	if strings.HasPrefix(exe, "~/") {
+		home, _ := os.UserHomeDir()
+		exe = filepath.Join(home, exe[2:])
 	}
-	if code == 0 {
-		return -1
+	if !filepath.IsAbs(exe) {
+		exe = filepath.Join(cwd, exe)
 	}
-	detail := ""
+	return realPath(exe) == realPath(found)
+}
+
+func realPath(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
+}
+
+// NeedsCurrentCno is whether argv runs homebase's installed cno, which must match continuo's origin/main before the job may start.
+func NeedsCurrentCno(argv []string, cwd string) bool {
+	if testing() || audioRoute() == "" {
+		return false
+	}
+	for _, c := range Commands(argv) {
+		if installed(c[0], cwd) {
+			return true
+		}
+	}
+	return false
+}
+
+func ensure(ar string, flags ...string) (int, string, string) {
+	code, out, errText := run(0, "", append([]string{"python3", ar, "ensure-cno", "--target", "homebase", "--json"}, flags...)...)
 	var info struct {
 		Homebase, Origin map[string]any
 	}
+	hb, orig := "missing", "unknown"
 	if json.Unmarshal([]byte(out), &info) == nil {
-		hb, _ := info.Homebase["short_sha"].(string)
-		orig, _ := info.Origin["short_sha"].(string)
-		if hb == "" {
-			hb = "missing"
+		if s, _ := info.Homebase["short_sha"].(string); s != "" {
+			hb = s
 		}
-		if orig == "" {
-			orig = "unknown"
+		if s, _ := info.Origin["short_sha"].(string); s != "" {
+			orig = s
 		}
-		detail = fmt.Sprintf(" (installed %s != origin/main %s)", hb, orig)
 	}
-	say("refusing to start cno on stale build%s; run ~/Projects/arc-build/bin/install-app or set SIMQ_SKIP_CNO_CHECK=1", detail)
+	if code == -1 && out == "" {
+		return -1, "", strings.TrimSpace(errText)
+	}
+	return code, fmt.Sprintf("installed %s, origin/main %s", hb, orig), ""
+}
+
+// MakeCurrent brings homebase's cno up to origin/main while the job stands in line, telling said why it waits. The exit
+// code to stop with, or -1. Jobs that wait for one cno share its install: audio-route runs one at a time, and the rest find it done.
+func MakeCurrent(said func(string)) int {
+	ar := audioRoute()
+	code, versions, failed := ensure(ar, "--check-only")
+	if code == 0 {
+		return -1
+	}
+	if code != -1 {
+		said("waiting for homebase's cno to be installed (" + versions + ")")
+		// No limit: an install waits in line, and the queue limits it once it runs.
+		code, versions, failed = ensure(ar, "--no-fetch")
+	}
+	switch {
+	case code == 0:
+		return -1
+	case code == -1 && failed != "":
+		say("warning: cno pre-flight check failed (%s); continuing", failed)
+		return -1
+	}
+	say("refusing to start cno on stale build (%s); run ~/Projects/arc-build/bin/install-app or set SIMQ_SKIP_CNO_CHECK=1", versions)
 	if code > 0 {
 		return code
 	}

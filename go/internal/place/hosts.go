@@ -108,7 +108,8 @@ func Hosts() []Host {
 	return out
 }
 
-func onOps() bool { return strings.HasPrefix(strings.ToLower(machine.Hostname()), "ops") }
+// onOps is a variable so a test may be on ops.
+var onOps = func() bool { return strings.HasPrefix(strings.ToLower(machine.Hostname()), "ops") }
 
 // noRoute: this computer cannot reach h at all. The Mac is behind a home router and opens its doors to nobody, so only
 // it reaches out. That is a fact of the network, not a failure, and is said as such.

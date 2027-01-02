@@ -25,7 +25,8 @@ board order done <id>                         # runs verify_cmd and refuses to c
 board order cancel <id> ["<why>"]
 ```
 
-- **Priority & leverage**: Tag any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it auto-enqueues right below `urgent` and above `normal`/`low` items.
+- **Priority & leverage**: Tag any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it queues ahead of `normal` and `low`.
+- **One queue**: a new order goes behind its whole tier, and no agent starts on an order while one ahead of it could start and has none. An order that cannot start now says so: `board order wait <id> "<why>"`. Only `urgent` or `--live-fault "<what is broken>"` (on `add`, `assign`, `spawn`) lets one pass.
 
 ## 2. Detached `tmux` workers (`board worker`)
 

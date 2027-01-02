@@ -213,8 +213,8 @@ def worker_name():
     name = os.environ.get("BOARD_WORKER", "").strip()
     if name:
         return name if name.startswith("w-") else f"w-{name}"
-    if os.environ.get("TMUX"):
-        name = machine.output("tmux", "display-message", "-p", "#S").strip()
+    if os.environ.get("TMUX") and (pane := os.environ.get("TMUX_PANE")):   # unnamed, tmux answers with the session somebody used last
+        name = machine.output("tmux", "display-message", "-p", "-t", pane, "#S").strip()
     return name if name.startswith("w-") else ""
 
 
@@ -232,6 +232,21 @@ def publish(job):
         store.record(job, "queued", job["enqueued"], label=job["label"], cores=job["req_cores"], ram_gb=job["req_ram_gb"])
     store.write_json(store.job_path(job["id"]), job)
     return lock
+
+
+class make_cno_current(threading.Thread):
+    """Brings homebase's cno up to origin/main while JOB stands in line, held back until it is; `refused` is the exit code
+    to stop with if it cannot be."""
+
+    def __init__(self, job):
+        super().__init__(daemon=True)
+        self.job, self.refused = job, None
+        self.start()
+
+    def run(self):
+        self.refused = simq_cno.make_cno_current(lambda why: store.ask([{"id": self.job["id"], "set": {"readying": why}}]))
+        if self.refused is None:
+            store.ask([{"id": self.job["id"], "set": {"readying": None}}])
 
 
 class Placed(Exception):
@@ -512,9 +527,12 @@ def finish(job, code, lock):
             store.write_json(store.ENDED / f"{job['id']}.json", {"id": job["id"], "started": job["started"], "ended": ended, "code": code})
         elif store.job_path(job["id"]).exists():
             store.write_json(store.RUNS / f"{job['id']}.json", {"ended": ended, "code": code})
+    if idle := (store.read_json(store.job_path(job["id"])) or {}).get("idle_sec"):
+        job["idle_sec"] = idle
     lock.close()
     started = job.get("started", ended)
-    say(f"#{job['id']} on {machine.HOST} done: waited {int(started - job['enqueued'])}s, ran {int(ended - started)}s, exit {code}")
+    idle = f" ({int(job['idle_sec'])}s of it waiting for other work)" if job.get("idle_sec", 0) >= 1 else ""
+    say(f"#{job['id']} on {machine.HOST} done: waited {int(started - job['enqueued'])}s, ran {int(ended - started)}s{idle}, exit {code}")
     try:
         profiler().record_simq(job, code, ended)
     except Exception:
@@ -600,9 +618,6 @@ def run(args):
     if opts["kind"] == "sim" and machine.read()["on_battery"]:
         sys.exit("simq: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\n"
                  "Push your branch and run it on homebase: ssh homebase '~/bin/simq run -- bash -c \"cd DIR && CMD\"'")
-    handled = simq_cno.preflight_cno(argv)
-    if handled is not None:
-        sys.exit(handled)
     label = opts["label"] or " ".join(argv)[:160]
     need = place.needs(argv, os.getcwd(), asked=opts["needs"], calm=bool(opts["calm"]),
                        program_path=shutil.which(program(argv) or "") or program(argv))
@@ -621,13 +636,22 @@ def run(args):
            **({"calm": True, "calm_minutes": opts["calm"]} if opts["calm"] else {}),
            **({"due_at": opts["due"]} if opts["due"] else {}), **({"max_ram_gb": opts["max_ram"]} if opts["max_ram"] else {})}
     job["needs"] = need
+    readying = simq_cno.needs_current_cno(argv, os.getcwd())
+    if readying:
+        job["readying"] = "checking homebase's cno against origin/main"
     cloud = simq_cno.cloud_plan(argv, kind=opts["kind"], cwd=os.getcwd(), ops_slug=opts["ops_slug"], no_auto_offload=opts["no_auto_offload"])
     lock = publish(job)
+    ready = make_cno_current(job) if readying else None
     try:
-        granted = wait_for_room(job, wait_limit, elsewhere=elsewhere_for(job, argv, need, cloud))
+        granted = wait_for_room(job, wait_limit, still_wanted=lambda: not (ready and ready.refused),
+                                elsewhere=elsewhere_for(job, argv, need, cloud))
     except Placed as done:
         say(f"#{job['id']} ran on {done.args[1]}, not on {machine.HOST}")
         finish(job, done.args[0], lock)
+    if ready and granted:
+        ready.join()   # a leader from before readying could start the job first
+    if ready and ready.refused:
+        finish(job, ready.refused, lock)
     if not granted:
         say(f"#{job['id']} was removed from the queue")
         finish(job, REMOVED, lock)
@@ -687,7 +711,8 @@ def ls(args):
         names = (j.get("needs") or {}).get("names")
         print(f"{describe(j)}{' {needs ' + ', '.join(names) + '}' if names else ''}  [placed on {p.get('host')} for {span(time.time() - p.get('since', time.time()))}: {p.get('why', '')}]  in {j.get('cwd')}")
     for j in running:
-        print(f"{describe(j)}  [running {span(time.time() - j['started'])}, {j['req_cores']:.2g} cores, {j['req_ram_gb']:g} GB]  in {j.get('cwd')}")
+        books = f"waiting for other work, {j.get('now_gb') or 0:.1f} GB" if j.get("idle") else f"{j['req_cores']:.2g} cores, {j['req_ram_gb']:g} GB"
+        print(f"{describe(j)}  [running {span(time.time() - j['started'])}, {books}]  in {j.get('cwd')}")
     for j in waiting:
         why = line["why"].get(str(j["id"]))
         where = j.get("placement") or (j.get("needs") or {}).get("stay") or ""

@@ -1,5 +1,6 @@
 """What simq does for a cno job before it queues: refuse a mix while continuo's tests are red, send eligible work to
 ops, and keep a stale cno from starting."""
+import contextlib
 import json
 import os
 import re
@@ -216,26 +217,43 @@ def cloud_command(plan):
     return cmd + (["--commit", plan["commit"]] if plan["commit"] else ["--dir", plan["cwd"], "--media-only"])
 
 
-def preflight_cno(argv):
-    """Before a cno job is queued here: homebase must run the latest cno (#5758). Returns an exit code to stop with, or None."""
-    if _testing() or not extract_cno_commands(argv):
-        return None
-    ar_bin = _audio_route_bin()
-    if not ar_bin:
-        return None
+def _installed(exe, cwd):
+    """Whether EXE, as a command names it, is the cno installed here: a worktree's ./bin/cno is its own."""
+    if "/" not in exe:
+        return True
+    found = shutil.which(Path(exe).name) or str(HOME / "bin/cno")
+    return os.path.realpath(os.path.join(cwd, os.path.expanduser(exe))) == os.path.realpath(found)
+
+
+def needs_current_cno(argv, cwd):
+    """Whether ARGV runs homebase's installed cno, which must match continuo's origin/main (#5758) before the job may start."""
+    return not _testing() and bool(_audio_route_bin()) and any(_installed(c[0], cwd) for c in extract_cno_commands(argv))
+
+
+def _ensure(ar_bin, *flags):
+    res = subprocess.run([sys.executable, ar_bin, "ensure-cno", "--target", "homebase", "--json", *flags], capture_output=True, text=True)
     try:
-        res = subprocess.run([sys.executable, ar_bin, "ensure-cno", "--target", "homebase", "--json"], capture_output=True, text=True)   # an install waits in line; simq limits it once it runs
-        if res.returncode != 0:
-            detail = ""
-            try:
-                info = json.loads(res.stdout or "{}")
-                hb = info.get("homebase") or {}
-                orig = info.get("origin") or {}
-                detail = f" (installed {hb.get('short_sha') or 'missing'} != origin/main {orig.get('short_sha') or 'unknown'})"
-            except ValueError:
-                pass
-            print(f"simq: refusing to start cno on stale build{detail}; run ~/Projects/arc-build/bin/install-app or set SIMQ_SKIP_CNO_CHECK=1", file=sys.stderr)
-            return res.returncode or 3
+        info = json.loads(res.stdout or "{}")
+    except ValueError:
+        info = {}
+    hb, orig = info.get("homebase") or {}, info.get("origin") or {}
+    return res.returncode, f"installed {hb.get('short_sha') or 'missing'}, origin/main {orig.get('short_sha') or 'unknown'}"
+
+
+def make_cno_current(said):
+    """Brings homebase's cno up to origin/main while the job stands in line, telling SAID why it waits. An exit code to stop
+    with, or None. Jobs that wait for one cno share its install: audio-route runs one at a time, and the rest find it done."""
+    ar_bin = _audio_route_bin()
+    try:
+        code, versions = _ensure(ar_bin, "--check-only")
+        if code == 0:
+            return None
+        said(f"waiting for homebase's cno to be installed ({versions})")
+        code, versions = _ensure(ar_bin, "--no-fetch")   # an install waits in line; simq limits it once it runs
+        if code == 0:
+            return None
+        print(f"simq: refusing to start cno on stale build ({versions}); run ~/Projects/arc-build/bin/install-app or set SIMQ_SKIP_CNO_CHECK=1", file=sys.stderr)
+        return code or 3
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"simq: warning: cno pre-flight check failed ({exc}); continuing", file=sys.stderr)
     return None

@@ -1905,6 +1905,7 @@ def test_multihost(tmp):
             hb_o1 = json.loads(run(mh_hb_env, "order", "add", "Finish the Homebase Chamber order", "--deliverable", "Takes 1-11", "--room", "continuo", "--json").stdout)
             lap_o1 = json.loads(run(mh_lap_env, "order", "add", "Finish the Laptop Order One", "--deliverable", "Sync check", "--room", "agent-ops", "--json").stdout)
             lap_o2 = json.loads(run(mh_lap_env, "order", "add", "Finish the Laptop Running Order", "--deliverable", "Live worker task", "--room", "agent-ops", "--json").stdout)
+            run(mh_lap_env, "order", "reorder", str(lap_o2["id"]), str(lap_o1["id"]))
             run({**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo LAPTOP_READY; while IFS= read -r line; do echo ECHO:$line; done'"}, "worker", "spawn", "lap-worker", "--dir", tmp, "--order", str(lap_o2["id"]))
             for _ in waiting():
                 if "LAPTOP_READY" in run(mh_lap_env, "worker", "tail", "lap-worker").stdout:
@@ -2687,6 +2688,7 @@ def test_eta(etmp):
 
     # order assign sets started_at, and subsequent order eta / worker eta updates never clobber started_at
     o_st = json.loads(run(eenv, "order", "add", "Finish the Anchor start order", "--deliverable", "started_at check", "--json").stdout)
+    run(eenv, "order", "reorder", str(o_st["id"]), str(o_eta["id"]))
     o_asgn = json.loads(run(eenv, "order", "assign", str(o_st["id"]), "anchor-w", "--json").stdout)
     time.sleep(1.1)
     o_eta2 = json.loads(run(eenv, "order", "eta", str(o_st["id"]), "+30m", "--json").stdout)
@@ -3546,27 +3548,36 @@ def test_overflow(atmp):
             scr = atmp_p / f"{nm}.txt"
             scr.write_text(text + "\n")
             subprocess.run(["tmux", "new-session", "-d", "-s", f"w-{nm}", "sh", "-c", f"cat {scr}; exec cat >/dev/null"], env=hb_env, check=True)
-        # Redraws itself whenever its window changes size, as an agent does.
-        (atmp_p / "notice.sh").write_text(f"trap 'printf \"\\033[2J\\033[H\"; cat {atmp_p / 'pushed-agy.txt'}' WINCH\ncat <<'N'\n{notice}\nN\nwhile :; do sleep 0.1; done\n")
+        # Redraws itself whenever its window changes size, as an agent does. It always has a child running: a shell caught
+        # between two short sleeps reads as a bare shell whose agent exited.
+        (atmp_p / "notice.sh").write_text(f"trap 'printf \"\\033[2J\\033[H\"; cat {atmp_p / 'pushed-agy.txt'}' WINCH\ncat <<'N'\n{notice}\nN\nsleep 600 &\nwhile :; do wait; done\n")
         subprocess.run(["tmux", "new-session", "-d", "-s", "w-pushed-notice", "sh", str(atmp_p / "notice.sh")], env=hb_env, check=True)
         held = str(json.loads(run(hb_env, "order", "add", "Finish the Waits on Ben", "--deliverable", "x", "--json").stdout)["id"])
         run(hb_env, "order", "assign", held, "w-pushed-order")
         run(hb_env, "order", "wait", held, "Ben's yes")
         time.sleep(0.5)
         listed = lambda: {w["name"]: w for w in json.loads(run(hb_env, "worker", "ls", "--json").stdout) if w["name"] in screens or w["name"] == "pushed-notice"}
-        first = listed()
-        time.sleep(1)
-        second = listed()
+        first = second = listed()
+        for _ in waiting():
+            if "pushed-notice" not in second:   # only its own screen, drawn again, makes it leave; it may before the first look
+                break
+            time.sleep(0.2)
+            second = listed()
         stay = {"pushed-order", "pushed-busy", "pushed-typed", "pushed-then-more", "holding"}
         check("an agent that pushed its work leaves the list; one with an Order, a running command, a typed message, more to say or no PUSHED line stays",
               set(second) == stay and second["holding"]["parked"] and second["holding"]["last_line"].startswith("Standing by"),
               json.dumps({"first": sorted(first), "second": {k: (v["state"], v["last_line"]) for k, v in second.items()}}))
         check("a reboot notice written over an agent's screen is never its last word, and the agent is made to draw its screen again",
-              "pushed-notice" in first and "Broadcast" not in first["pushed-notice"]["last_line"] and "reboot" not in first["pushed-notice"]["last_line"],
+              "pushed-notice" not in second and not re.search("Broadcast|reboot", first.get("pushed-notice", {}).get("last_line", "")),
               json.dumps(first.get("pushed-notice")))
         gone = {"w-pushed-claude", "w-pushed-agy", "w-pushed-notice"}
         tidy = lambda ttl: {c["session"] for c in json.loads(run({**hb_env, "BOARD_TMUX_FINISHED_TTL_SEC": ttl}, "tidy-tmux", "--json").stdout)["killed"]}
-        too_soon, later = tidy("600"), tidy("0")
+        too_soon, later = tidy("600"), set()
+        for _ in waiting():
+            later |= tidy("0")
+            if gone <= later:
+                break
+            time.sleep(0.2)
         check("it ends by itself once its wait is over, not before, and nobody else is ended", not too_soon and later == gone,
               json.dumps({"too_soon": sorted(too_soon), "later": sorted(later)}))
         for nm in stay:
@@ -4134,6 +4145,7 @@ def test_overflow(atmp):
                 )
             c_rs.close()
             o_full_r2 = json.loads(run(rs_env, "order", "add", "Finish the Silenzio r2", "--deliverable", "remix", "--json").stdout)["id"]
+            run(rs_env, "order", "reorder", str(o_full_r2))   # its turn: the two Dover orders are open again since their worker ended
             sp_fb = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; printf \"%s\\n\" \"$PROMPT\"; sleep 60'"},
                 "worker", "spawn", "silenzio-r2", "--order", str(o_full_r2), "--resume-order", str(o_full), "--prompt", "Fix predelay", "--json",
@@ -4148,6 +4160,7 @@ def test_overflow(atmp):
 
             o_nosid = json.loads(run(rs_env, "order", "add", "Finish the Legacy no sid", "--deliverable", "old", "--json").stdout)["id"]
             o_nosid_r2 = json.loads(run(rs_env, "order", "add", "Finish the Legacy r2", "--deliverable", "fix", "--json").stdout)["id"]
+            run(rs_env, "order", "reorder", str(o_nosid_r2))
             sp_nosid = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; sleep 60'"},
                 "worker", "spawn", "legacy-r2", "--dir", str(rs_repo), "--order", str(o_nosid_r2), "--resume-order", str(o_nosid), "--prompt", "Try again", "--json",
@@ -4173,6 +4186,7 @@ def test_overflow(atmp):
 
             def _resume_follow_up(name: str, prior: int, cmd: str) -> tuple[dict, str]:
                 oid = json.loads(run(rs_env, "order", "add", f"Finish the {name} follow-up", "--deliverable", "remix", "--json").stdout)["id"]
+                run(rs_env, "order", "reorder", str(oid))
                 info = json.loads(run({**rs_env, "BOARD_WORKER_CMD": cmd}, "worker", "spawn", name, "--order", str(oid),
                                       "--resume-order", str(prior), "--prompt", "Go on", "--json").stdout)
                 tail = ""
@@ -4220,6 +4234,7 @@ def test_overflow(atmp):
             #     different-repo orders on a shared mega-thread do not falsely cross-resume.
             p_followup = json.loads(run(rs_env, "reply", str(dpost_1["id"]), "--from", "ben", "Make the dunes linger more", "--json").stdout)
             o_auto = json.loads(run(rs_env, "order", "add", "Finish the Dover Beach auto-resume", "--from-post", str(p_followup["id"]), "--deliverable", "r4", "--json").stdout)["id"]
+            run(rs_env, "order", "reorder", str(o_auto))
             # (1) Plain spawn WITHOUT --resume-order MUST auto-resume o_warm!
             sp_auto = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; sleep 60'"},
@@ -4235,6 +4250,7 @@ def test_overflow(atmp):
 
             # (2) Attempting cold spawn via --no-resume or empty --fresh "" MUST be refused!
             o_refuse = json.loads(run(rs_env, "order", "add", "Finish the Dover Beach refuse-cold", "--from-post", str(p_followup["id"]), "--deliverable", "r5", "--json").stdout)["id"]
+            run(rs_env, "order", "reorder", str(o_refuse))
             r_nores = run(rs_env, "worker", "spawn", "dover-nores", "--dir", str(rs_repo), "--order", str(o_refuse), "--no-resume", expect_ok=False)
             r_empty_fresh = run(rs_env, "worker", "spawn", "dover-empty", "--dir", str(rs_repo), "--order", str(o_refuse), "--fresh", "   ", expect_ok=False)
 
@@ -4258,6 +4274,7 @@ def test_overflow(atmp):
             subprocess.run(["git", "init", "-q", str(rs_other_repo)], check=True)
             subprocess.run(["git", "-C", str(rs_other_repo), "remote", "add", "origin", "https://github.com/demo/agent-ops.git"], check=True)
             o_cross = json.loads(run(rs_env, "order", "add", "Finish the Other repo order", "--from-post", str(p_followup["id"]), "--deliverable", "ops", "--json").stdout)["id"]
+            run(rs_env, "order", "reorder", str(o_cross))
             sp_cross = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; sleep 60'"},
                 "worker", "spawn", "cross-repo", "--dir", str(rs_other_repo), "--order", str(o_cross), "--prompt", "Ops task", "--json",
@@ -4393,6 +4410,7 @@ def test_overflow(atmp):
 
             # Worker session_id propagation in list_tmux_workers & merged_workers
             sp_sid_ord = json.loads(run(rs_env, "order", "add", "Finish the Session propagation test", "--deliverable", "ok", "--json").stdout)["id"]
+            run(rs_env, "order", "reorder", str(sp_sid_ord))
             sp_sid_w = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo READY; sleep 60'"},
                 "worker", "spawn", "sid-prop", "--dir", str(rs_repo), "--order", str(sp_sid_ord), "--fresh", "unit test", "--json",
@@ -7126,6 +7144,9 @@ def test_liveness(_tmp):
         try:
             # (a) Bare interactive shell with no child agent must be refused by send_to_tmux_worker
             subprocess.run(["tmux", "new-session", "-d", "-s", _shell_sess, "/bin/sh"], check=True, capture_output=True)
+            _socket = subprocess.run(["tmux", "display-message", "-p", "-t", _shell_sess, "#{socket_path}"], capture_output=True, text=True).stdout.strip()
+            check("the liveness sessions run on the test's own tmux socket, never the live server",
+                  bool(_socket) and all(os.path.realpath(_socket).startswith(os.path.realpath(d) + "/") for d in (os.environ["TMUX_TMPDIR"], _tmp)), _socket)
             time.sleep(0.2)
             _shell_err = ""
             try:
@@ -7179,6 +7200,9 @@ def test_liveness(_tmp):
         finally:
             for _s in (_live_sess, _shell_sess, _stuck_sess):
                 subprocess.run(["tmux", "kill-session", "-t", _s], capture_output=True)
+        _left = [_s for _s in (_live_sess, _shell_sess, _stuck_sess)
+                 if subprocess.run(["tmux", "has-session", "-t", _s], capture_output=True).returncode == 0]
+        check("the liveness sessions are gone from the test's tmux server afterwards", not _left, _left)
 
 
 # 29. ops-cno-worker version-lag subsystem eligibility, file_count=0 guard, code auto-reload, and deterministic `board watchdog` (#6546)
@@ -7992,6 +8016,15 @@ def test_watchdog(_wd_tmp_s):
             and "protected" in _prot_res["error"],
             json.dumps({"s_blk": _s_cpp_blk, "p_ops": _p_cpp_ops, "prot": _prot_res}),
         )
+        _one_waits = [dict(w, state="waiting", waiting=True) if i == 0 else w for i, w in enumerate(_three_cpp)]
+        _p_cpp_wait, _s_cpp_wait = _wd29.plan_remediation_spawns(
+            _dup_f, conn=_ac, now_dt=_t0, active_work={"hosts": _hb_only, "workers": _one_waits}, cpp_cap=3,
+        )
+        check(
+            "a C++ worker that only waits holds no slot: a 4th continuo worker starts on homebase beside it",
+            len(_p_cpp_wait) == 1 and _p_cpp_wait[0]["resolved_host"] == "homebase",
+            json.dumps({"p": _p_cpp_wait, "s": _s_cpp_wait}),
+        )
 
         # 9) Healthy ok run with act=True spawns ZERO fix workers
         _ac.execute("DELETE FROM ci_runs")
@@ -8518,9 +8551,9 @@ def test_queue(qtmp):
     qdone = json.loads(run(q_env, "order", "add", "Finish the Done order", "--deliverable", "D", "--room", "agent-ops", "--json").stdout)["id"]
     run(q_env, "order", "done", str(qdone))
 
-    # Default order before manual ranking is newest first (id DESC)
+    # Before anybody ranks them, orders stand in the order they came
     ls_def = [o["id"] for o in json.loads(run(q_env, "order", "ls", "--json").stdout)]
-    check("default open order list starts in id DESC order", ls_def == [qc, qb, qa], ls_def)
+    check("open orders stand oldest first", ls_def == [qa, qb, qc], ls_def)
 
     # CLI reorder persists sort_order and changes `board order ls` immediately
     reo_cli = json.loads(run(q_env, "order", "reorder", str(qa), str(qc), str(qb), "--json").stdout)
@@ -13268,6 +13301,21 @@ def test_mix_feedback_route(tmp):
             conn.commit()
             r4 = bmod.route_mix_feedback(conn, p4, auto_spawn=True, workers_fn=lambda c: [], spawn_fn=lambda a, b: spawned.append((a, b)))
         check("auto_spawn respects host cap: over cap -> queued only, no spawn", r4 and r4["action"] == "queued-order" and not spawned)
+        with tempfile.TemporaryDirectory() as _cpp:
+            (Path(_cpp) / "CMakeLists.txt").write_text("")
+            _at_cap = [{"session": f"w-c{i}", "cwd": _cpp, "state": "active", "waiting": False} for i in range(3)]
+            with patch.dict(os.environ, {"BOARD_CPP_CAP_HOSTS": bmod.local_host()}), patch.object(bmod, "_repo_identity", lambda d: d):
+                with patch.object(bmod, "list_tmux_workers", lambda *a, **k: _at_cap):
+                    _full = None
+                    try:
+                        bmod.enforce_cpp_worker_cap("w-new", _cpp)
+                    except RuntimeError as e:
+                        _full = str(e)
+                _at_cap[0].update(state="waiting", waiting=True)
+                with patch.object(bmod, "list_tmux_workers", lambda *a, **k: _at_cap):
+                    _room = bmod.enforce_cpp_worker_cap("w-new", _cpp)
+        check("the C++ cap refuses a 4th working worker, and lets one start beside a worker that only waits (#582)",
+              _full is not None and "3/3" in _full and _room is None, repr(_full))
         p5 = mk("Hugo: more width")
         conn.execute("UPDATE orders SET status='delivered' WHERE note LIKE '%mix-feedback:hugo%'")
         conn.commit()
@@ -13326,6 +13374,10 @@ def test_waiting_status_359(tmp):
     cls_sq_wait = bmod.classify_worker_state(plain_active_pane, order={"id": 150, "status": "running"}, simq_jobs=simq_wait, worker_session="w-emma", worker_host="homebase")
     cls_sq_run = bmod.classify_worker_state(active_pane, order={"id": 150, "status": "running"}, simq_jobs=simq_run, worker_session="w-emma", worker_host="homebase")
     cls_ord_wait = bmod.classify_worker_state(plain_active_pane, order={"id": 292, "status": "waiting", "note": "waiting on #251"})
+    cls_sq_idle = bmod.classify_worker_state(active_pane, order={"id": 150, "status": "running"}, worker_session="w-emma", worker_host="homebase",
+                                             simq_jobs=[{**j, "idle": True} for j in simq_run])
+    check("a worker whose running queue job only waits for a lock or another job waits too (#582)",
+          cls_sq_idle[0] == "waiting" and "waiting for other work" in cls_sq_idle[1] and cls_sq_run == ("active", ""), repr(cls_sq_idle))
     cls_pane_bw = bmod.classify_worker_state(["● [06:00:00] board wait --orders running", "? for shortcuts · 1 task(s)"])
     cls_pane_cloud = bmod.classify_worker_state(["audio-route: job #99 queued on ops-cno-worker", "● [06:00:00] audio-route mix running"])
     overlord_waits = [
@@ -13430,6 +13482,7 @@ def test_waiting_status_359(tmp):
     wdir = Path(tmp) / "emma-work"
     wdir.mkdir(parents=True, exist_ok=True)
     o_emma = json.loads(run(env, "order", "add", "Finish the Emma recital fixes", "--deliverable", "Clean recital", "--json").stdout)
+    run(env, "order", "reorder", str(o_emma["id"]))
     spawn_env = {**env, "BOARD_WORKER_CMD": "sh -c 'echo READY; sleep 120'"}
     try:
         run(spawn_env, "worker", "spawn", "emma-wait", "--dir", str(wdir), "--order", str(o_emma["id"]))
@@ -15495,6 +15548,110 @@ def test_urgent_needs_ben(tmp: str):
           json.dumps([no.stderr, wrong.stderr, still, yes.stdout]))
 
 
+def test_queue_turn(tmp: str):
+    """Order #515: one queue for every kind of work. A new order goes to the back of its tier, and no agent starts ahead of its turn."""
+    from unittest.mock import patch
+    import watchdog as wd
+    bmod = load_board_module()
+    env = board_env(tmp)
+
+    def add(title, *more):
+        return json.loads(run(env, "order", "add", f"Finish the {title}", "--deliverable", title, *more, "--json").stdout)["id"]
+
+    def queue():
+        return [o["id"] for o in json.loads(run(env, "order", "ls", "--json").stdout)]
+
+    def refused(*args):
+        res = run(env, *args, expect_ok=False)
+        return res.stderr if res.returncode else ""
+
+    def spawn(oid, *more):
+        return refused("worker", "spawn", f"t{oid}", "--dir", tmp, "--order", str(oid), *more)
+
+    def wait_all():
+        for o in json.loads(run(env, "order", "ls", "--json").stdout):
+            if o["status"] == "open":
+                run(env, "order", "wait", str(o["id"]), "not now")
+
+    # A low order that was moved up stands before older normal ones, as #379 did before #264 and #280.
+    asked = json.loads(run(env, "post", "-b", "team", "--from", "ann", "--needs-reply", "--json", "@ben Which option: A or B?").stdout)["id"]
+    low, old1, old2 = add("low one", "--priority", "low"), add("first old one"), add("second old one", "--after", f"ben:{asked}")
+    run(env, "order", "reorder", str(low), str(old1), str(old2))
+    new = add("new one")
+    check("a new order goes behind every open and waiting order of its tier, past a low one that stands earlier", queue() == [low, old1, old2, new], queue())
+    row = json.loads(run(env, "sql", "--json", f"SELECT created_at, updated_at FROM orders WHERE id = {new}").stdout)[0]
+    check("a new order is not stamped ahead of the clock, or its start on another computer would look older than it", row["created_at"] == row["updated_at"], row)
+    low2, mult, new2 = add("second low one", "--priority", "low"), add("one that helps the others", "--improves-others"), add("newest one")
+    check("each tier fills from its back, and nothing that stood there changes place", queue() == [mult, low, old1, old2, new, new2, low2], queue())
+
+    said = refused("order", "assign", str(new), "zed")
+    check("an agent cannot take an order while one ahead of it could start, and is told which", f"order #{mult} " in said and "is ahead" in said, said)
+    check("starting an agent is refused the same way", f"order #{mult} " in spawn(new), spawn(new))
+    far = refused("worker", "spawn", "far", "--dir", tmp, "--order", str(new), "--host", "ops")
+    check("so is starting one on another computer", f"order #{mult} " in far, far)
+    check("the front order starts", not refused("order", "assign", str(mult), "one"))
+    run(env, "order", "wait", str(low), "waits for a part")
+    check("an order that waits for a reason blocks nobody; the next open one does", f"order #{old1} " in spawn(new), spawn(new))
+    run(env, "order", "block", str(old1), "broken part")
+    check("a blocked order and one that waits for Ben block nobody", not refused("order", "assign", str(new), "two"))
+
+    # An order that ran before had its turn: its agent may come back, whatever stands ahead now.
+    ahead = add("one ahead", "--improves-others")
+    conn = sqlite3.connect(env["BOARD_DB"])
+    conn.execute("UPDATE orders SET status = 'open', worker = '' WHERE id = ?", (new,))
+    conn.commit()
+    conn.close()
+    check("the agent of an order that already ran may resume", not refused("order", "assign", str(new), "two") and bool(spawn(new2)))
+
+    urgent = json.loads(run(env, "order", "add", "Finish the one Ben ranked", "--deliverable", "x", *ben_ranks_urgent(env), "--json").stdout)["id"]
+    run(env, "order", "reorder", str(ahead), str(urgent))
+    check("Ben's own words ranking an order first let it through", not refused("order", "assign", str(urgent), "three"))
+    empty = refused("order", "assign", str(new2), "four", "--live-fault", " ")
+    check("a live fault needs its reason", "what is broken" in empty, empty)
+    ok = not refused("order", "assign", str(new2), "four", "--live-fault", "continuo.fm serves no audio")
+    kept = json.loads(run(env, "sql", "--json", f"SELECT live_fault FROM orders WHERE id = {new2}").stdout)[0]["live_fault"]
+    check("something live that is broken lets it through, and the reason stays on the order",
+          ok and kept == "continuo.fm serves no audio" and f"[live fault: {kept}]" in run(env, "order", "ls").stdout, kept)
+    peer = {**env, "BOARD_DB": str(Path(tmp) / "peer.db"), "BOARD_HOST": "peer-laptop"}
+    run(peer, "import", stdin=run(env, "export").stdout)
+    there = json.loads(run(peer, "sql", "--json", "SELECT live_fault FROM orders WHERE live_fault != ''").stdout)
+    check("the reason travels to the other computer", [r["live_fault"] for r in there] == [kept], there)
+
+    wait_all()
+    first, second = add("first one"), add("second one")
+    with patch.dict(os.environ, env):
+        conn = bmod.connect()
+        try:
+            picked = [o["id"] for o in wd._select_eligible_open_orders(conn, workers=[])]
+            check("the hourly check takes them in queue order", picked == [first, second], picked)
+            uid = conn.execute("SELECT uid FROM orders WHERE id = ?", (first,)).fetchone()["uid"]
+            with conn:
+                conn.execute("INSERT INTO remote_actions (uid, target_host, kind, payload_json, created_at) VALUES ('a1', 'ops', 'worker_spawn', ?, ?)",
+                             (json.dumps({"name": "x", "order_uid": uid}), bmod.now_utc()))
+            bmod.order_queue.refuse_jump(conn, second)
+            check("an order whose agent is starting on another computer blocks nobody", True)
+            with conn:
+                conn.execute("DELETE FROM remote_actions")
+            n = conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+            sent = []
+            with patch.object(bmod, "spawn_tmux_worker", side_effect=lambda c, **kw: sent.append(kw["order_id"])):
+                go = lambda day: bmod.run_worker(conn, name="daily", directory=tmp, order_title=f"Check the news (2027-01-0{day})", deliverable=f"News of day {day}", prompt="p", inspected_state={"running": False})
+                one, two = go(1), go(2)
+                check("a scheduled run joins the back of the queue once and waits there",
+                      one["action"] == two["action"] == "queued" and one["order_id"] == two["order_id"] and not sent
+                      and f"order #{first} " in one["reason"] and conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == n + 1, [one, two, sent])
+                asked = tuple(conn.execute("SELECT title, deliverable FROM orders WHERE id = ?", (one["order_id"],)).fetchone())
+                check("the order it left says what the latest run asks", asked == ("Check the news (2027-01-02)", "News of day 2"), asked)
+                with conn:
+                    conn.execute("UPDATE orders SET status = 'waiting' WHERE id IN (?, ?)", (first, second))
+                three = go(3)
+                check("it starts when its turn comes", three["action"] == "spawn" and sent == [one["order_id"]], [three, sent])
+            made = bmod._ci_create_order(conn, title="Fix red Mix CI", deliverable="green")
+            check("an order that Mix CI makes goes to the back too", queue()[-2:] == [made["id"], low2], queue())
+        finally:
+            conn.close()
+
+
 def test_order_priority_dnd_361(tmp: str):
     """Order #361: order priority tiers (urgent > multiplier > normal > low), auto-enqueue, JSONL sync, simq reorder, and browser desktop+touch DnD."""
     from datetime import datetime, timezone
@@ -15512,7 +15669,7 @@ def test_order_priority_dnd_361(tmp: str):
     listed = json.loads(run(env, "order", "ls", "--json").stdout)
     listed_ids = [o["id"] for o in listed]
     check("order add auto-enqueues urgent > multiplier (improves-others/enabler) > normal > low",
-          listed_ids == [u1["id"], m1["id"], m2["id"], m3["id"], n2["id"], n1["id"], l1["id"]]
+          listed_ids == [u1["id"], m1["id"], m2["id"], m3["id"], n1["id"], n2["id"], l1["id"]]
           and [o["priority"] for o in listed] == ["urgent", "multiplier", "multiplier", "multiplier", "normal", "normal", "low"],
           json.dumps([(o["id"], o["priority"], o["sort_order"]) for o in listed]))
 
@@ -17008,6 +17165,7 @@ GROUPS = {
     "zero_sec_dead_jobs_363": test_zero_sec_dead_jobs_363,
     "order_priority_dnd_361": test_order_priority_dnd_361,
     "urgent_needs_ben": test_urgent_needs_ben,
+    "queue_turn": test_queue_turn,
     "one_result_per_task": test_one_result_per_task,
     "action_titles_576": test_action_titles_576,
     "session_held": test_session_held,
@@ -17034,23 +17192,28 @@ def main():
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="btest-") as tmp:
             usage_iso = Path(tmp) / "usage-cache"
             usage_iso.mkdir(exist_ok=True)
-            prev_usage_dir = os.environ.get("BOARD_USAGE_CACHE_DIR")
-            prev_continuo_dir = os.environ.get("BOARD_CI_CONTINUO_DIR")
-            # A check that loads the board in this process, or forgets BOARD_DB, gets this empty board and never the real one.
-            os.environ["BOARD_DB"] = str(Path(tmp) / "unnamed-board" / "board.db")
-            os.environ["BOARD_USAGE_CACHE_DIR"] = str(usage_iso)
-            os.environ["BOARD_CI_CONTINUO_DIR"] = str(Path(tmp) / "no-continuo")
+            tmux_iso = Path(tmp) / "group-tmux"
+            tmux_iso.mkdir()
+            # A check that loads the board in this process, or forgets BOARD_DB or TMUX_TMPDIR, gets this empty board and
+            # this tmux server of its own, never the real ones: a worker session on the live server is a live worker.
+            isolated = {
+                "BOARD_DB": str(Path(tmp) / "unnamed-board" / "board.db"),
+                "BOARD_USAGE_CACHE_DIR": str(usage_iso),
+                "BOARD_CI_CONTINUO_DIR": str(Path(tmp) / "no-continuo"),
+                "TMUX_TMPDIR": str(tmux_iso),
+                "TMUX": None,
+                "TMUX_PANE": None,
+            }
+            before = {k: os.environ.get(k) for k in isolated}
+            for k, v in isolated.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
             try:
                 GROUPS[name](tmp)
             finally:
-                if prev_usage_dir is None:
-                    os.environ.pop("BOARD_USAGE_CACHE_DIR", None)
-                else:
-                    os.environ["BOARD_USAGE_CACHE_DIR"] = prev_usage_dir
-                if prev_continuo_dir is None:
-                    os.environ.pop("BOARD_CI_CONTINUO_DIR", None)
-                else:
-                    os.environ["BOARD_CI_CONTINUO_DIR"] = prev_continuo_dir
+                if shutil.which("tmux"):
+                    subprocess.run(["tmux", "kill-server"], capture_output=True, env={**os.environ, "TMUX_TMPDIR": str(tmux_iso)})
+                for k, v in before.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
     report_skips("board-test")
     return 1 if failures else 0
 

@@ -43,7 +43,8 @@ HOUR = 3600.0
 AT_ONCE = 6
 WAIT_SEC = 45   # how long a case waits for something that should take a second or two, on a loaded machine
 MACHINE = {"cpus": 6, "ram_gb": 16, "memory_pressure": 1, "disk_free_gb": 100, "cpu_busy_pct": 10,
-           "kill_after_sec": 2, "unlaunched_sec": 20, "empty_sec": 5, "beat_stale_sec": 4}
+           "kill_after_sec": 2, "unlaunched_sec": 20, "empty_sec": 5, "beat_stale_sec": 4,
+           "idle_sec": 3600}   # the jobs cases hold room with only sleep: they must not be seen to wait
 failures, printing = [], threading.Lock()
 
 
@@ -306,7 +307,7 @@ class Queue:
         path.chmod(0o755)
 
     def env(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("SIMQ") and k not in ("BOARD_WORKER", "TMUX")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SIMQ") and k not in ("BOARD_WORKER", "TMUX", "TMUX_PANE")
                and not k.endswith(("_THREADS", "_JOBS", "_PARALLEL_LEVEL"))}   # the simq this may run in sets them
         return {**env, **getattr(self, "extra", {}), "SIMQ_DIR": str(self.dir), "HOME": str(self.root), "PATH": f"{self.root}/bin:{env['PATH']}",
                 "SIMQ_QUIET_SEC": "0.3", "SIMQ_NO_CGROUP": "1", "SIMQ_TEST_MACHINE": json.dumps(self.machine)}
@@ -323,7 +324,8 @@ class Queue:
     @property
     def cli(self):
         """SIMQ_BIN runs the same cases against another build of the queue (the Go one); the files it keeps are the same."""
-        return [os.environ["SIMQ_BIN"]] if os.environ.get("SIMQ_BIN") else [sys.executable, str(self.script)]
+        built = getattr(self, "built", None) or os.environ.get("SIMQ_BIN")
+        return [built] if built else [sys.executable, str(self.script)]
 
     def run(self, *opts, sh=None, cmd=None, cwd=None):
         """A `simq run`, once it is in the queue, with .id set."""
@@ -461,7 +463,8 @@ def case_coming(_):
     check("a job that has just started has all of it coming", coming([]) == 4)
     check("one busy for ten of the thirty seconds has two thirds of it coming", coming([4]) == 2.67)
     check("one busy for all thirty has none", coming([4] * 3) == 0)
-    check("one still quiet has all of it, within its first minute", coming([0] * 5) == 4 and coming([0] * 6) == 0)
+    check("one quiet for less than the wait it is allowed has all of it", coming([0]) == 4)
+    check("one quiet longer only waits, and has none coming", coming([0] * 3) == 0 and lead_after([0] * 3)[1].get("idle"))
     lead = simq_lead.Leader()
     lead.machine = {**MACHINE, "cpus": 10}
     lead.stretch.extend([(0.0, (0, 0)), (30.0, (400, 1000))])
@@ -506,6 +509,32 @@ def case_idle_booking(q):
     q.empty()
     learned = q.read("learned_cores.json").get("burner", [0])
     check("a run teaches the cores of its kind", 0.9 * least < learned[-1] < 1.3, f"{learned}, at least {least:.2f}")
+
+
+def case_waits_for_others(q):
+    """A job that only waits for a lock gives back its cores and memory until it goes on; one that works keeps them."""
+    q.machine.update(idle_sec=2)
+    lock, holder = q.root / "build.lock", q.root / "hold.py"
+    holder.write_text("import fcntl, os, sys\nf = open(sys.argv[1], 'a')\nfcntl.flock(f, fcntl.LOCK_EX)\n"
+                      "while not os.path.exists(sys.argv[2]): os.read(os.open('/dev/zero', 0), 0) or __import__('time').sleep(0.2)\n")
+    gate = q.spawn([sys.executable, holder, lock, q.root / "free"])
+    busy = q.run("--cores", "4", "--ram", "10", sh=f"until [ -e {q.root}/go ]; do :; done")
+    q.is_running(busy)
+    after = q.run("--cores", "4", "--ram", "8", sh="exit 0")
+    check("beside a job that works, one that needs its room waits", bool(why := q.why(after)), why)
+    (q.root / "go").touch()
+    check("and runs once it ends", [q.end(p)[0] for p in (busy, after)] == [0, 0])
+    waiter = q.run("--cores", "4", "--ram", "10", cmd=[sys.executable, holder, lock, q.root / "free"])
+    q.is_running(waiter)
+    check("a job that waits for a lock is seen to wait", until(lambda: q.job(waiter).get("idle")), str(q.job(waiter)))
+    after = q.run("--cores", "4", "--ram", "8", sh="exit 0")
+    check("and a job that needs its cores and memory runs meanwhile", q.end(after)[0] == 0 and waiter.poll() is None,
+          q.read("line.json").get("why"))
+    check("it is listed as waiting", "waiting for other work" in q.ask("ls")[1], q.ask("ls")[1])
+    (q.root / "free").touch()
+    q.end(gate)
+    code, out = q.end(waiter)
+    check("once it goes on, its waiting is told apart from its work", code == 0 and "s of it waiting for other work" in out, out)
 
 
 def case_crowded(q):
@@ -677,9 +706,12 @@ def case_leader(q):
 def case_installed_leader(q):
     """A simq run from some worktree leaves the machine's queue to the installed one."""
     copy, q.dir = q.root / "installed", q.root / ".cache/simq"
-    shutil.copytree(ROOT / "lib", copy / "lib", ignore=shutil.ignore_patterns("__pycache__"))
-    (copy / "bin").mkdir()
-    shutil.copy(ROOT / "bin/simq", copy / "bin/simq")
+    (copy / "bin").mkdir(parents=True)
+    if os.environ.get("SIMQ_BIN"):
+        shutil.copy(os.environ["SIMQ_BIN"], copy / "bin/simq")
+    else:
+        shutil.copytree(ROOT / "lib", copy / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(ROOT / "bin/simq", copy / "bin/simq")
     (q.root / "bin/simq").symlink_to(copy / "bin/simq")
     p = q.run("--heavy", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
     q.is_running(p)
@@ -929,6 +961,14 @@ def case_urgent(q):
     check("they run once there is room", [q.end(p)[0] for p in (first, urgent, normal, memory)] == [0] * 4)
 
 
+def replace_file(path, data):
+    """Writes PATH anew, as an install does: a running program cannot be written in place."""
+    new = path.with_name(path.name + ".new")
+    new.write_bytes(data)
+    new.chmod(0o755)
+    os.replace(new, path)
+
+
 def case_replaced(q):
     copy = q.root / "copy"
     (copy / "bin").mkdir(parents=True)
@@ -937,25 +977,42 @@ def case_replaced(q):
     for f in (ROOT / "lib").glob("*.py"):
         shutil.copy(f, copy / "lib")
     q.script = copy / "bin/simq"
+    built = os.environ.get("SIMQ_BIN")
+    if built:   # the Go queue is one file: a newer build is that file changed, a broken one is not a program
+        q.built = copy / "bin/simq-built"
+        shutil.copy(built, q.built)
+        good = Path(built).read_bytes()
+        newer = lambda: replace_file(q.built, good + b"\0")
+        broken = lambda: replace_file(q.built, b"this is not a program\n")
+        restored = lambda: replace_file(q.built, good)
+    else:
+        def newer():
+            with open(copy / "lib/simq_sched.py", "a") as f:
+                f.write("\n# a newer version\n")
+
+        def broken():
+            with open(copy / "lib/simq_lead.py", "a") as f:
+                f.write("\nthis is not python\n")
+            for f in (copy / "lib").glob("*.py"):
+                f.write_text("this is not python either\n")
+
+        def restored():
+            for f in (ROOT / "lib").glob("*.py"):
+                shutil.copy(f, copy / "lib")
     p = q.run("--heavy", "--cores", "4", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
     after = q.run("--cores", "4", sh="exit 0")
     q.is_running(p)
     pid = until(q.leader)
     command = lambda: machine.output("ps", "-ww", "-o", "command=", "-p", str(pid))
-    with open(copy / "lib/simq_sched.py", "a") as f:
-        f.write("\n# a newer version\n")
+    newer()
     check("the leader becomes the new simq when the file changes", until(lambda: "--serve" in command()), command())
     changed = machine.clock()
     until(lambda: (q.dir / "leader").stat().st_mtime > changed)
-    with open(copy / "lib/simq_lead.py", "a") as f:
-        f.write("\nthis is not python\n")
+    broken()
     check("and refuses a broken one", until(lambda: "fails its own check" in (q.dir / "leader.log").read_text()) and q.leader() == pid)
-    for f in (copy / "lib").glob("*.py"):
-        f.write_text("this is not python either\n")
     (q.root / "go").touch()
     check("a job that ends under changed files keeps its exit code", q.end(p)[0] == 0)
-    for f in (ROOT / "lib").glob("*.py"):
-        shutil.copy(f, copy / "lib")
+    restored()
     check("jobs in line then still run", q.end(after)[0] == 0)
 
 
@@ -1335,7 +1392,7 @@ class Far:
         (q.root / f"far-{name}").mkdir()
         self.far = Queue(q.root / f"far-{name}")
         self.far.machine.update(machine_)
-        self.far.tool("simq", f'exec {sys.executable} {ROOT / "bin/simq"} "$@"')
+        self.far.tool("simq", f'exec {shlex.join(map(str, self.far.cli))} "$@"')
         env = self.far.env()
         exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
         self.rsh = q.root / f"rsh-{name}"
@@ -1571,6 +1628,16 @@ def case_no_offload(q):
         far.close()
 
 
+def case_worker_of_its_pane(q):
+    q.tool("tmux", 'case " $* " in *" -t %7 "*) echo w-mine;; *" -t "*) exit 1;; *) echo w-used-last;; esac')
+    for pane, worker in (("%7", "w-mine"), ("%8", ""), (None, "")):
+        q.extra = {"TMUX": "/tmp/x,1,0", **({"TMUX_PANE": pane} if pane else {})}
+        p = q.run(sh="true")
+        q.end(p)
+        got = [l["worker"] for l in until(lambda: [l for l in q.told() if l["event"] == "queued"][-1:])]
+        check(f"a job from pane {pane} is its own worker's, never that of the session used last", got == [worker], got)
+
+
 def case_rm_placed(q):
     far = Far(q, cpu_busy_pct=5)
     try:
@@ -1650,6 +1717,46 @@ elif a[0] == "run":
     q.end(blocker)
 
 
+def case_cno_install(q):
+    """A job that runs homebase's cno stands in line while that cno is installed, and says so; one that brings its own never waits for it."""
+    fake = q.root / "audio-route"
+    fake.write_text("""import os, sys, time
+a = sys.argv[1:]
+open(%r, "a").write(" ".join(a) + "\\n")
+if a[0] == "ensure-cno" and "--check-only" in a:
+    print('{"homebase": {"short_sha": "aaaaaaa"}, "origin": {"short_sha": "bbbbbbb"}}'); sys.exit(3)
+if a[0] == "ensure-cno":
+    while not os.path.exists(%r):
+        time.sleep(0.1)
+    sys.exit(int(open(%r).read() or 0))
+""" % (str(q.root / "audio-route.log"), str(q.root / "installed"), str(q.root / "installed")))
+    q.tool("cno", "echo installed cno")
+    q.extra = {"SIMQ_AUDIO_ROUTE_BIN": str(fake), "SIMQ_FORCE_CNO_CHECK": "1", "SIMQ_HOSTS": "[]", "SIMQ_AUTO_OFFLOAD": "0"}
+    (q.root / "worktree/bin").mkdir(parents=True)
+    own = repo(q.root / "worktree", {"bin/cno": "#!/bin/bash\necho own cno\n"})
+    (own / "bin/cno").chmod(0o755)
+    code, out = q.end(q.run("--cores", "1", cwd=own, cmd=["./bin/cno", "render", "song.cno"]))
+    check("a job that brings its own cno runs at once, asking nothing of homebase's", code == 0 and "own cno" in out
+          and not (q.root / "audio-route.log").exists(), f"{code} {out[-300:]}")
+    first = q.run("--cores", "1", cmd=["cno", "render", "a.cno"])
+    second = q.run("--cores", "1", cmd=["cno", "render", "b.cno"])
+    check("a job that needs homebase's cno joins the line at once, held back by the install",
+          all("waiting for homebase's cno to be installed (installed aaaaaaa, origin/main bbbbbbb)" in q.why(p) for p in (first, second)),
+          f"{q.why(first)!r} {q.why(second)!r}")
+    code, listed = q.ask("ls")
+    check("simq ls says why", listed.count("waiting for homebase's cno to be installed") == 2, listed)
+    check("and neither has started", first.poll() is None and second.poll() is None and q.job(first)["state"] == "waiting")
+    (q.root / "installed").write_text("0")
+    ends = [q.end(first), q.end(second)]
+    check("once it is installed both run", all(c == 0 and "installed cno" in o for c, o in ends), f"{ends}")
+    (q.root / "installed").unlink()
+    refused = q.run("--cores", "1", cmd=["cno", "render", "c.cno"])
+    (q.root / "installed").write_text("3")
+    code, out = q.end(refused)
+    check("one whose install fails leaves the line with its code, and cno never ran",
+          code == 3 and "refusing to start cno on stale build" in out and "installed cno" not in out, f"{code} {out[-300:]}")
+
+
 CASES = {n[5:]: f for n, f in list(globals().items()) if n.startswith("case_")}
 CASES.update({f"simulator {how}": simulator_case(how) for how in SIMULATOR_ENDS})
 
@@ -1672,7 +1779,7 @@ def attempt(name, case):
 def build_go():
     out = Path(tempfile.mkdtemp(prefix="simq-go-")) / "simq"
     subprocess.run(["go", "build", "-ldflags", "-X jolly/internal/types.Name=simq", "-o", str(out), "./cmd/queue"], cwd=ROOT / "go",
-                   env={**os.environ, "CGO_ENABLED": "0"}, check=True)
+                   check=True)
     os.environ["SIMQ_BIN"] = str(out)
 
 

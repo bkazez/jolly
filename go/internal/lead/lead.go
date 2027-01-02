@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"jolly/internal/qlog"
 	"jolly/internal/sched"
 	"jolly/internal/store"
+	"jolly/internal/types"
 )
 
 const (
@@ -29,6 +31,7 @@ const (
 	KeepLocks    = 200
 	KeepRuns     = 50
 	LeastCores   = 0.5
+	IdleCores    = 0.05 // what a job that only waits still uses: its polling
 	BusySec      = 30.0
 	YoungSec     = 60.0
 	RunawayShare = 0.75
@@ -50,6 +53,7 @@ func unlaunched() float64 { return machine.ForcedFloat("unlaunched_sec", 120) }
 func emptySec() float64   { return machine.ForcedFloat("empty_sec", 60) }
 func settled() float64    { return machine.ForcedFloat("settled_sec", 180) }
 func taught() float64     { return machine.ForcedFloat("taught_sec", 10) }
+func idleAfter() float64  { return machine.ForcedFloat("idle_sec", 20) }
 
 func note(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format("2006-01-02 15:04:05 MST"), fmt.Sprintf(format, a...))
@@ -95,7 +99,7 @@ func CeilingGB(j store.Job) float64 {
 // Job converts to the scheduler's view of it.
 func ToSched(j store.Job) sched.Job {
 	s := sched.Job{ID: j.ID(), At: j.F("at"), ReqCores: j.F("req_cores"), ReqRAM: j.F("req_ram_gb"), NowGB: j.F("now_gb"),
-		TimeoutMin: j.F("timeout_min"), Ran: j.F("ran"), Calm: j.B("calm"), Cwd: j.S("cwd"), ReadsOnly: j.B("reads_only")}
+		TimeoutMin: j.F("timeout_min"), Ran: j.F("ran"), Calm: j.B("calm"), Cwd: j.S("cwd"), ReadsOnly: j.B("reads_only"), Idle: j.B("idle")}
 	if j.Has("enqueued") {
 		e := j.F("enqueued")
 		s.Enqueued = &e
@@ -262,6 +266,14 @@ func (l *Leader) book(j store.Job, ran float64, pids map[int]bool, t machine.Tab
 	l.used[id] = u
 	since, before, total := u[0].ran, u[0].cpu, u[len(u)-1].cpu
 	j["cpu_sec"] = math.Round(total*10) / 10
+	if idle(u, ran) {
+		j["idle"] = true
+		if len(u) > 1 {
+			j["idle_sec"] = math.Round((j.F("idle_sec")+ran-u[len(u)-2].ran)*10) / 10
+		}
+	} else {
+		delete(j, "idle")
+	}
 	if ran-since >= settled() {
 		uses := math.Max(math.Max(total/ran, (total-before)/(ran-since)), math.Max(j.F("known_cores"), LeastCores))
 		if !j.Has("cores") {
@@ -271,10 +283,23 @@ func (l *Leader) book(j store.Job, ran float64, pids map[int]bool, t machine.Tab
 	}
 }
 
+// idle: the job's processes used next to no CPU over the last idleAfter seconds. It waits for a lock, a shared build
+// or another job, and books only the memory it holds until it goes on: the known cores of its kind would keep others
+// waiting behind a job that waits itself.
+func idle(u []sample, ran float64) bool {
+	w := math.Min(idleAfter(), settled())
+	for i := len(u) - 1; i >= 0; i-- {
+		if u[i].ran <= ran-w {
+			return (u[len(u)-1].cpu-u[i].cpu)/(ran-u[i].ran) < IdleCores
+		}
+	}
+	return false
+}
+
 // coming: the cores a job has booked and the CPU reading over the last sec seconds does not show yet.
 func (l *Leader) coming(j store.Job, sec float64) float64 {
 	ran := j.F("ran")
-	if ran >= YoungSec {
+	if ran >= YoungSec || j.B("idle") {
 		return 0
 	}
 	u := l.used[j.ID()]
@@ -655,6 +680,9 @@ func (l *Leader) onePass() bool {
 		if rank(j.S("priority")) < rank(rules.Floor) {
 			barred[j.ID()] = rules.Reason
 		}
+		if why := j.S("readying"); why != "" { // what its queue client gets ready first, such as cno
+			barred[j.ID()] = why
+		}
 	}
 	wj, rj := toSched(waiting), toSched(running)
 	start, why := sched.Plan(wj, rj, sched.Budget{Cores: rules.Cores, RAM: rules.RAM}, float64(time.Now().UnixNano())/1e9, barred, rules.Stop, l.idleCores(running))
@@ -776,8 +804,11 @@ func holds(d store.Dirs, turn *os.File) bool {
 }
 
 // Lead works until there are no jobs, or until the lock turn is no longer the queue's.
+//
+// It also ends when its own program has been replaced and the new one checks out: then the new one takes over in place.
 func (l *Leader) Lead(turn *os.File) {
 	_ = store.WriteJSON(l.d.LeaderInfo, map[string]any{"pid": os.Getpid(), "start": machine.Started(os.Getpid())})
+	mine, refused := loaded, ""
 	for {
 		busy := true
 		func() {
@@ -795,7 +826,50 @@ func (l *Leader) Lead(turn *os.File) {
 			os.Remove(l.d.LeaderInfo)
 			return
 		}
+		if found := signature(); found != mine && found != refused {
+			time.Sleep(time.Duration(PassSec * float64(time.Second))) // the install may still be writing it
+			if found == signature() {
+				check := exec.Command(program, "lead", "--check")
+				if _, err := runFor(check, 60*time.Second); err == nil {
+					_ = syscall.Exec(program, []string{program, "lead", "--serve"}, os.Environ())
+				}
+				note("the new %s fails its own check; the old one stays", types.Name)
+				refused = found
+			}
+		}
 		time.Sleep(time.Duration(PassSec * float64(time.Second)))
+	}
+}
+
+// program is this leader's own executable, named as it was started: a new build installed there replaces it.
+var program = func() string { p, _ := os.Executable(); return p }()
+
+// signature is the program file's modification time and size, "" when it is missing.
+func signature() string {
+	st, err := os.Stat(program)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d", st.ModTime().UnixNano(), st.Size())
+}
+
+var loaded = signature() // taken before anything can change under a leader that has just started
+
+func runFor(cmd *exec.Cmd, timeout time.Duration) (string, error) {
+	var out strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return out.String(), err
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		<-done
+		return out.String(), os.ErrDeadlineExceeded
 	}
 }
 
@@ -809,9 +883,25 @@ func anyRequests(d store.Dirs) bool {
 	return false
 }
 
-// Main is `lead`: take the leader lock and work.
+// Main is `lead`: take the leader lock and work. `lead --check` plans once, which a new build must pass before it
+// replaces the leader; `lead --serve` is the replacement, which keeps the process, and the session, it is given.
 func Main(d store.Dirs, args []string) {
 	d.Make()
+	if len(args) == 1 && args[0] == "--check" {
+		var waiting, running []store.Job
+		for _, j := range d.ReadJobs() {
+			switch j.S("state") {
+			case "waiting":
+				waiting = append(waiting, j)
+			case "running":
+				running = append(running, j)
+			}
+		}
+		rules := machine.PolicyOf(machine.Read())
+		sched.Plan(toSched(waiting), toSched(running), sched.Budget{Cores: rules.Cores, RAM: rules.RAM}, float64(time.Now().UnixNano())/1e9,
+			map[int]string{}, rules.Stop, 0)
+		return
+	}
 	f, err := os.OpenFile(d.Leader, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return

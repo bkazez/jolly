@@ -58,7 +58,10 @@ def ends(job, now):
 
 
 def used(jobs):
-    return sum(j["req_cores"] for j in jobs), sum(max(j["req_ram_gb"], j.get("now_gb") or 0.0) for j in jobs)
+    """Cores and memory booked. A job that only waits books none of the cores and only the memory it holds."""
+    busy = [j for j in jobs if not j.get("idle")]
+    return (sum(j["req_cores"] for j in busy),
+            sum(max(j["req_ram_gb"], j.get("now_gb") or 0.0) for j in busy) + sum(j.get("now_gb") or 0.0 for j in jobs if j.get("idle")))
 
 
 def clash(a, b):

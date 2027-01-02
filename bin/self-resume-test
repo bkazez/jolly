@@ -7,6 +7,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -725,5 +727,90 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
           r_ok.returncode == 0 and ok_args == ["--json", "--session", "ORIG-TAB-777"] and ok_marker
           and r_fail.returncode != 0 and not fail_called and not fail_marker,
           {"ok": (r_ok.returncode, ok_args, ok_marker, r_ok.stderr), "fail": (r_fail.returncode, fail_called, fail_marker, r_fail.stderr)})
+
+
+# 10. On a headless host claude runs fullscreen in an 80x24 detached tmux window: the alternate screen keeps no
+# history, so the prompt's first line is gone before the first look. The handoff must still be seen, the old pane
+# closed, and a retry must never open a second claude in the same worktree. Runs in a tmux server of its own.
+if shutil.which("tmux") and sys.platform.startswith("linux"):
+    with tempfile.TemporaryDirectory(prefix="sr-tmux-") as ttmp:
+        t = Path(ttmp)
+        fbin, cfg, work, home = t / "bin", t / "claude-config", t / "worktree", t / "home"
+        for d in (fbin, cfg, work, home):
+            d.mkdir()
+        (fbin / "claude").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys, time\n"
+            "sid = sys.argv[sys.argv.index('--session-id') + 1]\n"
+            "sys.stdout.write('\\x1b[?1049h'); print(sys.argv[-1])\n"
+            "for i in range(80): print(f'hook output {i}')\n"
+            "sys.stdout.flush()\n"
+            f"if not os.path.exists({str(t / 'hang')!r}):\n"
+            f"    d = os.path.join({str(cfg)!r}, 'projects', 'slug'); os.makedirs(d, exist_ok=True)\n"
+            "    open(os.path.join(d, sid + '.jsonl'), 'w').write(json.dumps({'type': 'user'}) + '\\n')\n"
+            "time.sleep(120)\n")
+        (fbin / "claude").chmod(0o755)
+        tenv = {**{k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "CLAUDE", "ITERM", "BOARD_"))},
+                "TMUX_TMPDIR": ttmp, "PATH": f"{fbin}:{os.environ['PATH']}", "HOME": str(home), "SHELL": "/bin/sh",
+                "CLAUDE_CONFIG_DIR": str(cfg), "BOARD_DB": str(t / "board.db"), "BOARD_HOST": "homebase",
+                "BOARD_STATE_DIR": str(t / "state"), "BOARD_OVERLORD_HANDOFF": str(t / "state" / "h.md")}
+
+        def tm(*a):
+            return subprocess.run(["tmux", *a], env=tenv, capture_output=True, text=True).stdout
+
+        def panes():
+            return dict(ln.split(" ", 1) for ln in tm("list-panes", "-a", "-F", "#{pane_id} #{@self_resume_from}").splitlines())
+
+        def handoff(*extra, earlier=""):
+            """Run self-resume in a fresh old pane; returns (old pane, rc, output, panes after the closer ran)."""
+            for f in ("rc", "out", "go"):
+                (t / f).unlink(missing_ok=True)
+            cmd = (f"{shlex.join([sys.executable, str(BIN), '--force', '--tool', 'claude', '--cwd', str(work), *extra, 'You are w-test-597, worktree demo. Carry on.'])}"
+                   f" >{t / 'out'} 2>&1; echo $? >{t / 'rc'}; sleep 120")
+            tm("kill-server")
+            while subprocess.run(["tmux", "has-session"], env=tenv, capture_output=True).returncode == 0:
+                time.sleep(0.1)
+            tm("new-session", "-d", "-x", "80", "-y", "24", "-s", "w-test", "/bin/sh", "-c",
+               f"while [ ! -e {t / 'go'} ]; do sleep 0.1; done; {cmd}")
+            old = tm("list-panes", "-a", "-F", "#{pane_id}").split()[0]
+            if earlier:
+                p = tm("new-window", "-d", "-P", "-F", "#{pane_id}", "sleep", "120").strip()
+                tm("set-option", "-p", "-t", p, "@self_resume_from", old)
+                tm("set-option", "-p", "-t", p, "@self_resume_session", earlier)
+            (t / "go").write_text("")
+            for _ in range(200):
+                if (t / "rc").exists():
+                    break
+                time.sleep(0.2)
+            for _ in range(50):
+                if old not in panes() or (t / "rc").read_text().strip() != "0":
+                    break
+                time.sleep(0.2)
+            time.sleep(0.5)
+            return old, (t / "rc").read_text().strip() if (t / "rc").exists() else "?", (t / "out").read_text(), panes()
+
+        try:
+            old, rc, out, after = handoff("--timeout", "20")
+            check("fullscreen claude on tmux: the handoff is seen from its transcript, one new pane opens and the old pane closes",
+                  rc == "0" and "took the prompt" in out and old not in after and len(after) == 1, (rc, out, after))
+
+            (t / "hang").write_text("")
+            old, rc, out, after = handoff("--timeout", "3")
+            check("CONTROL: a claude that never takes the prompt is ended and the old pane stays",
+                  rc != "0" and old in after and len(after) == 1, (rc, out, after))
+            (t / "hang").unlink()
+
+            sid = "11111111-2222-3333-4444-555555555555"
+            (cfg / "projects" / "slug").mkdir(parents=True, exist_ok=True)
+            (cfg / "projects" / "slug" / f"{sid}.jsonl").write_text('{"type": "user"}\n')
+            old, rc, out, after = handoff("--timeout", "20", earlier=sid)
+            check("a retry after an earlier pane took the prompt opens no other claude and closes the old pane",
+                  rc == "0" and "opening no other" in out and old not in after and len(after) == 1, (rc, out, after))
+
+            old, rc, out, after = handoff("--timeout", "20", earlier="00000000-0000-0000-0000-000000000000")
+            check("a retry ends an earlier pane that never took the prompt before opening one new pane",
+                  rc == "0" and "ended" in out and old not in after and len(after) == 1, (rc, out, after))
+        finally:
+            tm("kill-server")
 
 sys.exit(1 if failures else 0)
