@@ -213,8 +213,8 @@ def worker_name():
     name = os.environ.get("BOARD_WORKER", "").strip()
     if name:
         return name if name.startswith("w-") else f"w-{name}"
-    if os.environ.get("TMUX"):
-        name = machine.output("tmux", "display-message", "-p", "#S").strip()
+    if os.environ.get("TMUX") and (pane := os.environ.get("TMUX_PANE")):   # unnamed, tmux answers with the session somebody used last
+        name = machine.output("tmux", "display-message", "-p", "-t", pane, "#S").strip()
     return name if name.startswith("w-") else ""
 
 

@@ -306,7 +306,7 @@ class Queue:
         path.chmod(0o755)
 
     def env(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("SIMQ") and k not in ("BOARD_WORKER", "TMUX")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SIMQ") and k not in ("BOARD_WORKER", "TMUX", "TMUX_PANE")
                and not k.endswith(("_THREADS", "_JOBS", "_PARALLEL_LEVEL"))}   # the simq this may run in sets them
         return {**env, **getattr(self, "extra", {}), "SIMQ_DIR": str(self.dir), "HOME": str(self.root), "PATH": f"{self.root}/bin:{env['PATH']}",
                 "SIMQ_QUIET_SEC": "0.3", "SIMQ_NO_CGROUP": "1", "SIMQ_TEST_MACHINE": json.dumps(self.machine)}
@@ -1569,6 +1569,16 @@ def case_no_offload(q):
               and (here / "out.txt").read_text() == "\n", f"{code} {out[-300:]}")
     finally:
         far.close()
+
+
+def case_worker_of_its_pane(q):
+    q.tool("tmux", 'case " $* " in *" -t %7 "*) echo w-mine;; *" -t "*) exit 1;; *) echo w-used-last;; esac')
+    for pane, worker in (("%7", "w-mine"), ("%8", ""), (None, "")):
+        q.extra = {"TMUX": "/tmp/x,1,0", **({"TMUX_PANE": pane} if pane else {})}
+        p = q.run(sh="true")
+        q.end(p)
+        got = [l["worker"] for l in until(lambda: [l for l in q.told() if l["event"] == "queued"][-1:])]
+        check(f"a job from pane {pane} is its own worker's, never that of the session used last", got == [worker], got)
 
 
 def case_rm_placed(q):

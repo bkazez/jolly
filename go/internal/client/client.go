@@ -450,8 +450,8 @@ func workerName() string {
 		}
 		return "w-" + name
 	}
-	if os.Getenv("TMUX") != "" {
-		name = strings.TrimSpace(machine.Output(5*time.Second, "tmux", "display-message", "-p", "#S"))
+	if pane := os.Getenv("TMUX_PANE"); pane != "" && os.Getenv("TMUX") != "" { // unnamed, tmux answers with the session somebody used last
+		name = strings.TrimSpace(machine.Output(5*time.Second, "tmux", "display-message", "-p", "-t", pane, "#S"))
 	}
 	if strings.HasPrefix(name, "w-") {
 		return name
