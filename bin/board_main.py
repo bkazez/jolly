@@ -14106,7 +14106,8 @@ def cmd_tidy_disk(args) -> int:
     for item in items:
         mb = item["size_bytes"] / (1024 ** 2)
         print(f"tidy-disk: {verb} {item['path']} ({mb:.1f} MiB, {item['reason']})")
-    print(f"tidy-disk: {'would free' if args.dry_run else 'freed'} {res['freed_gb']:.2f} GiB ({res['free_gb_before']} -> {res['free_gb_after']} GB free)")
+    gb = res.get("reclaimable_gb", res["freed_gb"]) if args.dry_run else res["freed_gb"]
+    print(f"tidy-disk: {'would free' if args.dry_run else 'freed'} {gb:.2f} GiB ({res['free_gb_before']} -> {res['free_gb_after']} GB free)")
     return 0
 
 

@@ -8727,6 +8727,7 @@ def test_queue(qtmp):
         now=now_ts,
         open_paths={str((held_demo / "data.bin").resolve())},
         live_commands=[f"cno mix --stems {live_stem.name}"],
+        live_references=[],
     )
     dh_paths = {c["path"] for c in dh_cands}
     def_tmps = {str(p) for p in _dh._default_tmp_dirs()}
@@ -8737,6 +8738,174 @@ def test_queue(qtmp):
           and str(fresh_stem) not in dh_paths and str(live_stem) not in dh_paths
           and str(Path(tempfile.gettempdir()).resolve()) in def_tmps,
           {"mode": dh_mode, "paths": sorted(dh_paths), "def_tmps": sorted(def_tmps)})
+
+    # disk_hygiene: targeted Claude scratchpad & session-task pruning with live-worker/session safety controls (order #608)
+    cl_root = Path(tmp) / "dh-claude-test"
+    cl_tmp = cl_root / "tmpdir"
+    cl_uid = os.getuid()
+    cl_base = cl_tmp / f"claude-{cl_uid}"
+    cl_s = cl_base / "s"
+    cl_proj = cl_base / "-Users-bkazez-Projects-demo"
+    cl_shells = cl_base / "shell-snapshots"
+    cl_vm = cl_base / "vm"
+    cl_diff = cl_base / "bash-edit-diff" / "0-0-deadbeef"
+    for p in (cl_s, cl_proj, cl_shells, cl_vm, cl_diff):
+        p.mkdir(parents=True)
+    (cl_shells / "snap.sh").write_text("# snapshot\n")
+    (cl_vm / "vm.dat").write_bytes(b"v" * 2048)
+    (cl_diff / "diff.txt").write_text("diff\n")
+    (cl_base / "cache-break-state-abc.json").write_text("{}")
+
+    def _mk_age_dir(parent: Path, name: str, age_sec: float, subfile: str = "scratchpad/out.bin", size: int = 4096) -> Path:
+        d = parent / name
+        f = d / subfile
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"z" * size)
+        ts = now_ts - age_sec
+        cur = f
+        while True:
+            os.utime(cur, (ts, ts))
+            if cur == d:
+                break
+            cur = cur.parent
+        return d
+
+    # Stale dead scratchpads at 8h (eligible urgent only), 15h (urgent+proactive), 30h (all modes)
+    s_dead_8h = _mk_age_dir(cl_s, "111111111108", 8 * 3600)
+    s_dead_15h = _mk_age_dir(cl_s, "111111111115", 15 * 3600)
+    s_dead_30h = _mk_age_dir(cl_s, "111111111130", 30 * 3600)
+    # Protected old scratchpads (30h old, each blocked by a distinct safety gate)
+    s_recent_child = _mk_age_dir(cl_s, "222222222222", 30 * 3600)
+    fresh_nested = s_recent_child / "scratchpad" / "sub" / "fresh.log"
+    fresh_nested.parent.mkdir(parents=True, exist_ok=True)
+    fresh_nested.write_text("recent")
+    os.utime(fresh_nested, (now_ts - 600, now_ts - 600))
+    os.utime(s_recent_child, (now_ts - 30 * 3600, now_ts - 30 * 3600))
+
+    s_open_fd = _mk_age_dir(cl_s, "333333333333", 30 * 3600)
+    s_live_cmd = _mk_age_dir(cl_s, "444444444444", 30 * 3600)
+    s_tmux_ref = _mk_age_dir(cl_s, "582477218412", 30 * 3600)
+    s_transcript_ref = _mk_age_dir(cl_s, "957379620308", 30 * 3600)
+    s_dead_pid_ref = _mk_age_dir(cl_s, "666666666666", 30 * 3600)
+    s_simq_ref = _mk_age_dir(cl_s, "777777777777", 30 * 3600)
+
+    # Project session task dirs (-<proj>/<uuid>)
+    dead_uuid = "a951cc4d-62f3-434c-b7a4-d81012400fc6"
+    live_uuid = "798de8c7-da46-41c8-83ed-ee9b26bf68b9"
+    p_dead_tasks = _mk_age_dir(cl_proj, dead_uuid, 30 * 3600, subfile="tasks/bwisaacr5.output", size=8192)
+    p_live_tasks = _mk_age_dir(cl_proj, live_uuid, 30 * 3600, subfile="tasks/active.output", size=8192)
+    p_non_uuid = _mk_age_dir(cl_proj, "not-a-session-uuid", 30 * 3600, subfile="tasks/keep.output")
+
+    # Age the protected top-level folders so only the protection rules spare them
+    for prot in (cl_shells / "snap.sh", cl_shells, cl_vm / "vm.dat", cl_vm, cl_diff / "diff.txt", cl_diff,
+                 cl_base / "bash-edit-diff", cl_base / "cache-break-state-abc.json", cl_s, cl_proj, cl_base):
+        os.utime(prot, (now_ts - 48 * 3600, now_ts - 48 * 3600))
+
+    # Fake ~/.claude config dir with one live PID session (referencing s_transcript_ref) and one dead PID session (referencing s_dead_pid_ref)
+    fake_claude_cfg = cl_root / ".claude"
+    (fake_claude_cfg / "sessions").mkdir(parents=True)
+    fake_cwd = "/Users/bkazez/Projects/demo-live"
+    fake_enc = re.sub(r"[^a-zA-Z0-9]", "-", fake_cwd)
+    (fake_claude_cfg / "projects" / fake_enc).mkdir(parents=True)
+    (fake_claude_cfg / "sessions" / f"{os.getpid()}.json").write_text(json.dumps({
+        "pid": os.getpid(), "sessionId": live_uuid, "cwd": fake_cwd,
+    }))
+    (fake_claude_cfg / "projects" / fake_enc / f"{live_uuid}.jsonl").write_text(
+        json.dumps({"cmd": f"ls /tmp/claude-{cl_uid}/s/{s_transcript_ref.name}/scratchpad"}) + "\n"
+    )
+    (fake_claude_cfg / "sessions" / "99999999.json").write_text(json.dumps({
+        "pid": 99999999, "sessionId": dead_uuid, "cwd": fake_cwd,
+    }))
+    (fake_claude_cfg / "projects" / fake_enc / f"{dead_uuid}.jsonl").write_text(
+        json.dumps({"cmd": f"ls /tmp/claude-{cl_uid}/s/{s_dead_pid_ref.name}/scratchpad"}) + "\n"
+    )
+    fake_simq_jobs = cl_root / "simq-jobs"
+    fake_simq_jobs.mkdir(parents=True)
+    (fake_simq_jobs / "9001.json").write_text(json.dumps({
+        "id": 9001, "cmd": ["bash", "-c", f"cat /tmp/claude-{cl_uid}/s/{s_simq_ref.name}/scratchpad/out.bin"],
+    }))
+
+    # 1) Direct live_references (simulating tmux pane scrollback reference) + TTL tier checks across urgent / proactive / normal
+    m_urg, c_urg = _dh.find_reclaimable_disk(
+        free_gb=20.0, tmp_dirs=[cl_tmp], derived_dir=cl_root / "no-dd", scratch_dir=cl_root / "no-sc",
+        stems_cache_dir=cl_root / "no-st", now=now_ts,
+        open_paths={str((s_open_fd / "scratchpad" / "out.bin").resolve())},
+        live_commands=[f"python3 run.py {s_live_cmd.name}"],
+        live_references=[
+            f"w-voice-mayu pane: cd /tmp/claude-{cl_uid}/s && ls {s_tmux_ref.name}",
+            live_uuid,
+            s_transcript_ref.name,
+            s_simq_ref.name,
+        ],
+        uid=cl_uid,
+    )
+    p_urg = {c["path"] for c in c_urg}
+    m_pro, c_pro = _dh.find_reclaimable_disk(
+        free_gb=30.0, tmp_dirs=[cl_tmp], derived_dir=cl_root / "no-dd", scratch_dir=cl_root / "no-sc",
+        stems_cache_dir=cl_root / "no-st", now=now_ts,
+        open_paths={str((s_open_fd / "scratchpad" / "out.bin").resolve())},
+        live_commands=[f"python3 run.py {s_live_cmd.name}"],
+        live_references=[s_tmux_ref.name, live_uuid, s_transcript_ref.name, s_simq_ref.name],
+        uid=cl_uid,
+    )
+    p_pro = {c["path"] for c in c_pro}
+    m_nor, c_nor = _dh.find_reclaimable_disk(
+        free_gb=50.0, tmp_dirs=[cl_tmp], derived_dir=cl_root / "no-dd", scratch_dir=cl_root / "no-sc",
+        stems_cache_dir=cl_root / "no-st", now=now_ts,
+        open_paths={str((s_open_fd / "scratchpad" / "out.bin").resolve())},
+        live_commands=[f"python3 run.py {s_live_cmd.name}"],
+        live_references=[s_tmux_ref.name, live_uuid, s_transcript_ref.name, s_simq_ref.name],
+        uid=cl_uid,
+    )
+    p_nor = {c["path"] for c in c_nor}
+    check("disk_hygiene Claude TTL tiers (6h urgent / 12h proactive / 24h normal) + safety gates spare recent/open/cmd/tmux/live/top-level",
+          m_urg == "urgent" and m_pro == "proactive" and m_nor == "normal"
+          and str(s_dead_8h) in p_urg and str(s_dead_8h) not in p_pro and str(s_dead_8h) not in p_nor
+          and str(s_dead_15h) in p_urg and str(s_dead_15h) in p_pro and str(s_dead_15h) not in p_nor
+          and str(s_dead_30h) in p_urg and str(s_dead_30h) in p_pro and str(s_dead_30h) in p_nor
+          and str(p_dead_tasks) in p_urg and str(s_dead_pid_ref) in p_urg
+          and all(str(x) not in p_urg for x in (
+              s_recent_child, s_open_fd, s_live_cmd, s_tmux_ref, s_transcript_ref, s_simq_ref,
+              p_live_tasks, p_non_uuid, cl_base, cl_s, cl_proj, cl_shells, cl_vm,
+              cl_base / "bash-edit-diff", cl_base / "cache-break-state-abc.json",
+          )),
+          {"urg": sorted(p_urg), "pro": sorted(p_pro), "nor": sorted(p_nor)})
+
+    # 2) End-to-end live Claude session transcript + live simq job + mocked tmux capture discovery (live_references=None)
+    with unittest.mock.patch.object(_dh, "_live_tmux_texts", return_value=[f"pane: for d in {s_tmux_ref.name} done"]):
+        dry_res = _dh.reclaim_disk(
+            dry_run=True, free_gb=20.0, tmp_dirs=[cl_tmp], derived_dir=cl_root / "no-dd",
+            scratch_dir=cl_root / "no-sc", stems_cache_dir=cl_root / "no-st", now=now_ts,
+            open_paths={str((s_open_fd / "scratchpad" / "out.bin").resolve())},
+            live_commands=[f"python3 run.py {s_live_cmd.name}"],
+            claude_config_dirs=[fake_claude_cfg],
+            simq_jobs_dir=fake_simq_jobs,
+            uid=cl_uid,
+        )
+        live_res = _dh.reclaim_disk(
+            dry_run=False, free_gb=20.0, tmp_dirs=[cl_tmp], derived_dir=cl_root / "no-dd",
+            scratch_dir=cl_root / "no-sc", stems_cache_dir=cl_root / "no-st", now=now_ts,
+            open_paths={str((s_open_fd / "scratchpad" / "out.bin").resolve())},
+            live_commands=[f"python3 run.py {s_live_cmd.name}"],
+            claude_config_dirs=[fake_claude_cfg],
+            simq_jobs_dir=fake_simq_jobs,
+            uid=cl_uid,
+        )
+    dry_paths = {c["path"] for c in dry_res["candidates"]}
+    live_removed = {c["path"] for c in live_res["removed"]}
+    check("disk_hygiene end-to-end dry_run & live reclaim removes dead Claude scratchpads/tasks while preserving tmux/transcript/simq/live/top-level",
+          dry_res["freed_bytes"] == 0 and dry_res["reclaimable_bytes"] > 0
+          and live_res["freed_bytes"] == dry_res["reclaimable_bytes"]
+          and dry_paths == live_removed
+          and {str(s_dead_8h), str(s_dead_15h), str(s_dead_30h), str(s_dead_pid_ref), str(p_dead_tasks)} == live_removed
+          and not s_dead_30h.exists() and not p_dead_tasks.exists() and not s_dead_pid_ref.exists()
+          and all(x.exists() for x in (
+              s_recent_child, s_open_fd, s_live_cmd, s_tmux_ref, s_transcript_ref, s_simq_ref,
+              p_live_tasks, p_non_uuid, cl_base, cl_s, cl_proj, cl_shells / "snap.sh", cl_vm / "vm.dat",
+              cl_diff / "diff.txt", cl_base / "cache-break-state-abc.json",
+          )),
+          {"dry_paths": sorted(dry_paths), "removed": sorted(live_removed),
+           "dry_recl": dry_res["reclaimable_bytes"], "live_freed": live_res["freed_bytes"]})
 
     # 31. Deterministic network-disconnect detection, capped auto-resume, and `--iterm` graphical launch (#6862, #6928)
     import net_resume as _nr
