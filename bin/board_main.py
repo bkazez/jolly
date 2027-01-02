@@ -97,6 +97,7 @@ tempfile = _lazy('tempfile')
 urllib.request = _lazy('urllib.request')
 urllib.error = _lazy('urllib.error')
 jolly_config.load_local_env()
+agent_login = _lazy('agent_login')
 agy_tokens = _lazy('agy_tokens')
 from jolly_identity import USER, NAME, OPERATOR_RE
 apns = _lazy('apns')
