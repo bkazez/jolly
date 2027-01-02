@@ -18,8 +18,10 @@ import (
 	"syscall"
 	"time"
 
+	"jolly/internal/cno"
 	"jolly/internal/lead"
 	"jolly/internal/machine"
+	"jolly/internal/place"
 	"jolly/internal/qlog"
 	"jolly/internal/sched"
 	"jolly/internal/store"
@@ -113,6 +115,21 @@ var leaderlessSince time.Time
 
 func beatStale() float64 { return machine.ForcedFloat("beat_stale_sec", 30) }
 
+// leaderProgram is what the leader runs: for the queue everybody shares, the installed one; this program otherwise.
+func leaderProgram(d store.Dirs) string {
+	exe, _ := os.Executable()
+	home, _ := os.UserHomeDir()
+	if filepath.Clean(d.Root) != filepath.Join(home, ".cache/simq") {
+		return exe
+	}
+	if installed, err := filepath.EvalSymlinks(filepath.Join(home, "bin", types.Name)); err == nil {
+		if st, err := os.Stat(installed); err == nil && st.Mode().IsRegular() {
+			return installed
+		}
+	}
+	return exe
+}
+
 // EnsureLeader starts the leader if there is none, and replaces one that has stopped working: a frozen process keeps its lock.
 func EnsureLeader(d store.Dirs) {
 	age, has := d.BeatAge()
@@ -140,7 +157,7 @@ func EnsureLeader(d store.Dirs) {
 	if !store.TryLock(turn, syscall.LOCK_EX) && time.Since(leaderlessSince).Seconds() < 2*spawnSec {
 		return
 	}
-	exe, _ := os.Executable()
+	exe := leaderProgram(d)
 	var env []string
 	for _, kv := range os.Environ() {
 		k := strings.SplitN(kv, "=", 2)[0]
@@ -167,10 +184,11 @@ func EnsureLeader(d store.Dirs) {
 // ---- options
 
 type Opts struct {
-	Label, Priority, Due, Class, Kind, OpsSlug, Needs string
-	Timeout                                           float64
-	Cores, RAM, MaxRAM, Calm                          float64
-	NoAutoOffload, ReadsOnly                          bool
+	Label, Priority, Due, Class, Kind, OpsSlug string
+	Needs                                      []string
+	Timeout                                    float64
+	Cores, RAM, MaxRAM, Calm                   float64
+	NoAutoOffload, ReadsOnly                   bool
 }
 
 func amount(text string) (float64, bool) {
@@ -242,7 +260,11 @@ func Parse(argv []string, verb string) (Opts, []string) {
 		case "--ops-slug":
 			o.OpsSlug = val("a slug")
 		case "--needs":
-			o.Needs = val("names")
+			names, err := place.KnownNeeds(val("names"))
+			if err != nil {
+				die("%s %s: %s: %v", types.Name, verb, flag, err)
+			}
+			o.Needs = names
 		case "--heavy":
 			o.Kind = "heavy"
 		case "--calm":
@@ -488,18 +510,19 @@ func publish(d store.Dirs, j store.Job) *os.File {
 	return lock
 }
 
-// waitForRoom returns the job once the leader has started it, or nil if it was taken out of line.
-func waitForRoom(d store.Dirs, j store.Job, waitLimit float64, stillWanted func() bool) store.Job {
+// waitForRoom returns the job once the leader has started it, or nil if it was taken out of line. elsewhere is asked
+// every pass: it may run the job on another computer, and then its end is returned instead.
+func waitForRoom(d store.Dirs, j store.Job, waitLimit float64, stillWanted func() bool, elsewhere func() *placed) (store.Job, *placed) {
 	var said string
 	warned := false
 	for {
 		EnsureLeader(d)
 		cur := d.ReadJob(j.ID())
 		if cur == nil || !stillWanted() {
-			return nil
+			return nil, nil
 		}
 		if cur.S("state") == "running" {
-			return cur
+			return cur, nil
 		}
 		var line struct {
 			Order   []int             `json:"order"`
@@ -527,6 +550,9 @@ func waitForRoom(d store.Dirs, j store.Job, waitLimit float64, stillWanted func(
 				}
 				say("#%d waiting, %d in line%s; running: %s", id, i+1, held, strings.Join(run, "; "))
 			}
+		}
+		if p := elsewhere(); p != nil {
+			return nil, p
 		}
 		if w := now() - j.F("enqueued"); w > waitLimit && !warned {
 			warned = true
@@ -761,6 +787,8 @@ func finish(d store.Dirs, j store.Job, code int, lock *os.File) {
 	ended := now()
 	if j.Has("started") {
 		_ = store.WriteJSON(filepath.Join(d.Ended, strconv.Itoa(j.ID())+".json"), map[string]any{"id": j.ID(), "started": j["started"], "ended": ended, "code": code})
+	} else if _, err := os.Stat(d.JobPath(j.ID())); err == nil {
+		_ = store.WriteJSON(filepath.Join(d.Runs, strconv.Itoa(j.ID())+".json"), map[string]any{"ended": ended, "code": code})
 	}
 	lock.Close()
 	started := j.F("started")
@@ -768,6 +796,8 @@ func finish(d store.Dirs, j store.Job, code int, lock *os.File) {
 		started = ended
 	}
 	say("#%d on %s done: waited %ds, ran %ds, exit %d", j.ID(), machine.Hostname(), int(started-j.F("enqueued")), int(ended-started), code)
+	record(j, code, ended)
+	Reap(d)
 	os.Exit(code)
 }
 
@@ -781,6 +811,9 @@ func Run(d store.Dirs, args []string) {
 	if err != nil {
 		say("%s: no such command", argv[0])
 		os.Exit(127)
+	}
+	if code := cno.RefuseOnRedMain(argv); code >= 0 {
+		os.Exit(code)
 	}
 	table := machine.Processes()
 	if os.Getenv("SIMQ") == "off" || os.Getenv("SIMQ_JOB") != "" {
@@ -803,13 +836,25 @@ func Run(d store.Dirs, args []string) {
 	if o.Kind == "sim" && machine.Read().OnBattery {
 		die("%s: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\nPush your branch and run it on homebase: ssh homebase '~/bin/%s run -- bash -c \"cd DIR && CMD\"'", types.Name, types.Name)
 	}
+	if code := cno.Preflight(argv); code >= 0 {
+		os.Exit(code)
+	}
 	label := o.Label
 	if label == "" {
 		label = trunc(strings.Join(argv, " "), 160)
 	}
 	cwd, _ := os.Getwd()
+	prog := Program(argv)
+	if found, err := exec.LookPath(prog); err == nil && prog != "" {
+		prog = found
+	}
+	need := place.Needs(argv, cwd, o.Needs, o.Calm != 0, prog)
+	if o.NoAutoOffload {
+		need.Stay = "asked for with --no-auto-offload"
+	}
+	waitLimit, runLimit := limits(label)
 	job := store.Job{"pid": os.Getpid(), "priority": o.Priority, "kind": o.Kind, "label": label, "cwd": cwd,
-		"session": sessionName(os.Getpid(), table), "timeout_min": o.Timeout, "est_sec": round(o.Timeout*60, 1), "needs": map[string]any{},
+		"session": sessionName(os.Getpid(), table), "timeout_min": o.Timeout, "est_sec": round(math.Min(o.Timeout*60, runLimit), 1), "needs": need,
 		"session_id": nil, "caller": nil}
 	if v := os.Getenv("CLAUDE_CODE_SESSION_ID"); v != "" {
 		job["session_id"] = v
@@ -834,8 +879,13 @@ func Run(d store.Dirs, args []string) {
 	if o.MaxRAM != 0 {
 		job["max_ram_gb"] = o.MaxRAM
 	}
+	cloud := cno.CloudPlan(argv, o.Kind, cwd, o.OpsSlug, o.NoAutoOffload)
 	lock := publish(d, job)
-	granted := waitForRoom(d, job, math.Inf(1), func() bool { return true })
+	granted, done := waitForRoom(d, job, waitLimit, func() bool { return true }, elsewhereFor(d, job, argv, need, cloud))
+	if done != nil {
+		say("#%d ran on %s, not on %s", job.ID(), done.host, machine.Hostname())
+		finish(d, job, done.code, lock)
+	}
 	if granted == nil {
 		say("#%d was removed from the queue", job.ID())
 		finish(d, job, Removed, lock)
@@ -844,7 +894,10 @@ func Run(d store.Dirs, args []string) {
 	if job.B("calm") && !calmWithin(job.F("calm_minutes"), func() bool { return stopMarkOf(d, job) == nil }) {
 		finish(d, job, exitCode(d, job, NotCalm), lock)
 	}
-	finish(d, job, exitCode(d, job, execute(d, job, argv, math.Inf(1))), lock)
+	if job.S("kind") == "sim" {
+		Reap(d) // a killed job's simulators, before this one can start using them
+	}
+	finish(d, job, exitCode(d, job, execute(d, job, argv, runLimit)), lock)
 }
 
 // ---- looking and asking
@@ -1312,7 +1365,7 @@ func Hold(d store.Dirs, args []string) {
 	}
 	job["req_cores"] = res["cores"] // all of it, until what runs in it has been measured
 	lock := publish(d, job)
-	if waitForRoom(d, job, math.Inf(1), func() bool { return !machine.Gone(pid, start) }) == nil {
+	if granted, _ := waitForRoom(d, job, math.Inf(1), func() bool { return !machine.Gone(pid, start) }, func() *placed { return nil }); granted == nil {
 		os.Exit(0)
 	}
 	say("#%d holds room until process %d exits", job.ID(), pid)

@@ -323,7 +323,8 @@ class Queue:
     @property
     def cli(self):
         """SIMQ_BIN runs the same cases against another build of the queue (the Go one); the files it keeps are the same."""
-        return [os.environ["SIMQ_BIN"]] if os.environ.get("SIMQ_BIN") else [sys.executable, str(self.script)]
+        built = getattr(self, "built", None) or os.environ.get("SIMQ_BIN")
+        return [built] if built else [sys.executable, str(self.script)]
 
     def run(self, *opts, sh=None, cmd=None, cwd=None):
         """A `simq run`, once it is in the queue, with .id set."""
@@ -677,9 +678,12 @@ def case_leader(q):
 def case_installed_leader(q):
     """A simq run from some worktree leaves the machine's queue to the installed one."""
     copy, q.dir = q.root / "installed", q.root / ".cache/simq"
-    shutil.copytree(ROOT / "lib", copy / "lib", ignore=shutil.ignore_patterns("__pycache__"))
-    (copy / "bin").mkdir()
-    shutil.copy(ROOT / "bin/simq", copy / "bin/simq")
+    (copy / "bin").mkdir(parents=True)
+    if os.environ.get("SIMQ_BIN"):
+        shutil.copy(os.environ["SIMQ_BIN"], copy / "bin/simq")
+    else:
+        shutil.copytree(ROOT / "lib", copy / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(ROOT / "bin/simq", copy / "bin/simq")
     (q.root / "bin/simq").symlink_to(copy / "bin/simq")
     p = q.run("--heavy", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
     q.is_running(p)
@@ -929,6 +933,14 @@ def case_urgent(q):
     check("they run once there is room", [q.end(p)[0] for p in (first, urgent, normal, memory)] == [0] * 4)
 
 
+def replace_file(path, data):
+    """Writes PATH anew, as an install does: a running program cannot be written in place."""
+    new = path.with_name(path.name + ".new")
+    new.write_bytes(data)
+    new.chmod(0o755)
+    os.replace(new, path)
+
+
 def case_replaced(q):
     copy = q.root / "copy"
     (copy / "bin").mkdir(parents=True)
@@ -937,25 +949,42 @@ def case_replaced(q):
     for f in (ROOT / "lib").glob("*.py"):
         shutil.copy(f, copy / "lib")
     q.script = copy / "bin/simq"
+    built = os.environ.get("SIMQ_BIN")
+    if built:   # the Go queue is one file: a newer build is that file changed, a broken one is not a program
+        q.built = copy / "bin/simq-built"
+        shutil.copy(built, q.built)
+        good = Path(built).read_bytes()
+        newer = lambda: replace_file(q.built, good + b"\0")
+        broken = lambda: replace_file(q.built, b"this is not a program\n")
+        restored = lambda: replace_file(q.built, good)
+    else:
+        def newer():
+            with open(copy / "lib/simq_sched.py", "a") as f:
+                f.write("\n# a newer version\n")
+
+        def broken():
+            with open(copy / "lib/simq_lead.py", "a") as f:
+                f.write("\nthis is not python\n")
+            for f in (copy / "lib").glob("*.py"):
+                f.write_text("this is not python either\n")
+
+        def restored():
+            for f in (ROOT / "lib").glob("*.py"):
+                shutil.copy(f, copy / "lib")
     p = q.run("--heavy", "--cores", "4", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
     after = q.run("--cores", "4", sh="exit 0")
     q.is_running(p)
     pid = until(q.leader)
     command = lambda: machine.output("ps", "-ww", "-o", "command=", "-p", str(pid))
-    with open(copy / "lib/simq_sched.py", "a") as f:
-        f.write("\n# a newer version\n")
+    newer()
     check("the leader becomes the new simq when the file changes", until(lambda: "--serve" in command()), command())
     changed = machine.clock()
     until(lambda: (q.dir / "leader").stat().st_mtime > changed)
-    with open(copy / "lib/simq_lead.py", "a") as f:
-        f.write("\nthis is not python\n")
+    broken()
     check("and refuses a broken one", until(lambda: "fails its own check" in (q.dir / "leader.log").read_text()) and q.leader() == pid)
-    for f in (copy / "lib").glob("*.py"):
-        f.write_text("this is not python either\n")
     (q.root / "go").touch()
     check("a job that ends under changed files keeps its exit code", q.end(p)[0] == 0)
-    for f in (ROOT / "lib").glob("*.py"):
-        shutil.copy(f, copy / "lib")
+    restored()
     check("jobs in line then still run", q.end(after)[0] == 0)
 
 
@@ -1335,7 +1364,7 @@ class Far:
         (q.root / f"far-{name}").mkdir()
         self.far = Queue(q.root / f"far-{name}")
         self.far.machine.update(machine_)
-        self.far.tool("simq", f'exec {sys.executable} {ROOT / "bin/simq"} "$@"')
+        self.far.tool("simq", f'exec {shlex.join(map(str, self.far.cli))} "$@"')
         env = self.far.env()
         exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
         self.rsh = q.root / f"rsh-{name}"
@@ -1672,7 +1701,7 @@ def attempt(name, case):
 def build_go():
     out = Path(tempfile.mkdtemp(prefix="simq-go-")) / "simq"
     subprocess.run(["go", "build", "-ldflags", "-X jolly/internal/types.Name=simq", "-o", str(out), "./cmd/queue"], cwd=ROOT / "go",
-                   env={**os.environ, "CGO_ENABLED": "0"}, check=True)
+                   check=True)
     os.environ["SIMQ_BIN"] = str(out)
 
 

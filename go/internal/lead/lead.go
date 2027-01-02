@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"jolly/internal/qlog"
 	"jolly/internal/sched"
 	"jolly/internal/store"
+	"jolly/internal/types"
 )
 
 const (
@@ -776,8 +778,11 @@ func holds(d store.Dirs, turn *os.File) bool {
 }
 
 // Lead works until there are no jobs, or until the lock turn is no longer the queue's.
+//
+// It also ends when its own program has been replaced and the new one checks out: then the new one takes over in place.
 func (l *Leader) Lead(turn *os.File) {
 	_ = store.WriteJSON(l.d.LeaderInfo, map[string]any{"pid": os.Getpid(), "start": machine.Started(os.Getpid())})
+	mine, refused := loaded, ""
 	for {
 		busy := true
 		func() {
@@ -795,7 +800,50 @@ func (l *Leader) Lead(turn *os.File) {
 			os.Remove(l.d.LeaderInfo)
 			return
 		}
+		if found := signature(); found != mine && found != refused {
+			time.Sleep(time.Duration(PassSec * float64(time.Second))) // the install may still be writing it
+			if found == signature() {
+				check := exec.Command(program, "lead", "--check")
+				if _, err := runFor(check, 60*time.Second); err == nil {
+					_ = syscall.Exec(program, []string{program, "lead", "--serve"}, os.Environ())
+				}
+				note("the new %s fails its own check; the old one stays", types.Name)
+				refused = found
+			}
+		}
 		time.Sleep(time.Duration(PassSec * float64(time.Second)))
+	}
+}
+
+// program is this leader's own executable, named as it was started: a new build installed there replaces it.
+var program = func() string { p, _ := os.Executable(); return p }()
+
+// signature is the program file's modification time and size, "" when it is missing.
+func signature() string {
+	st, err := os.Stat(program)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d", st.ModTime().UnixNano(), st.Size())
+}
+
+var loaded = signature() // taken before anything can change under a leader that has just started
+
+func runFor(cmd *exec.Cmd, timeout time.Duration) (string, error) {
+	var out strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return out.String(), err
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		<-done
+		return out.String(), os.ErrDeadlineExceeded
 	}
 }
 
@@ -809,9 +857,25 @@ func anyRequests(d store.Dirs) bool {
 	return false
 }
 
-// Main is `lead`: take the leader lock and work.
+// Main is `lead`: take the leader lock and work. `lead --check` plans once, which a new build must pass before it
+// replaces the leader; `lead --serve` is the replacement, which keeps the process, and the session, it is given.
 func Main(d store.Dirs, args []string) {
 	d.Make()
+	if len(args) == 1 && args[0] == "--check" {
+		var waiting, running []store.Job
+		for _, j := range d.ReadJobs() {
+			switch j.S("state") {
+			case "waiting":
+				waiting = append(waiting, j)
+			case "running":
+				running = append(running, j)
+			}
+		}
+		rules := machine.PolicyOf(machine.Read())
+		sched.Plan(toSched(waiting), toSched(running), sched.Budget{Cores: rules.Cores, RAM: rules.RAM}, float64(time.Now().UnixNano())/1e9,
+			map[int]string{}, rules.Stop, 0)
+		return
+	}
 	f, err := os.OpenFile(d.Leader, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return

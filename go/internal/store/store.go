@@ -135,8 +135,9 @@ func numbered(dir, suffix string) []int {
 	return ids
 }
 
-func (d Dirs) JobIDs() []int { return numbered(d.Jobs, ".json") }
-func (d Dirs) RunIDs() []int { return numbered(d.Runs, ".json") }
+func (d Dirs) JobIDs() []int   { return numbered(d.Jobs, ".json") }
+func (d Dirs) RunIDs() []int   { return numbered(d.Runs, ".json") }
+func (d Dirs) EndedIDs() []int { return numbered(d.Ended, ".json") }
 
 func (d Dirs) ReadJobs() []Job {
 	var out []Job
