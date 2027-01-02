@@ -536,6 +536,49 @@ with tempfile.TemporaryDirectory(prefix="sr-space-") as stmp:
               and not pf.exists(),
               {"rc": run_res.returncode, "got": got, "err": run_res.stderr, "launcher_exists": Path(launcher).exists()})
 
+    # 9c2. A rollover keeps the login: the new window starts with no token (tmux never had it), the launcher
+    # reads it from the credentials store, and it survives the env scrub. The fake claude reports only a hash.
+    if sys.platform.startswith("linux"):
+        import hashlib
+        home = Path(stmp) / "loginhome"
+        (home / "Projects/credentials/shared").mkdir(parents=True)
+        secret = "sk-test-not-a-real-token"
+        (home / "Projects/credentials/shared/claude-code-oauth-token.txt").write_text(secret + "\n")
+        seen = Path(stmp) / "login-seen.txt"
+        fake_claude = fake_bin / "claude"
+        fake_claude.write_text(
+            "#!/usr/bin/env python3\nimport hashlib, os\n"
+            f"open({str(seen)!r}, 'w').write(hashlib.sha256(os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', '').encode()).hexdigest())\n")
+        fake_claude.chmod(0o755)
+
+        def relaunch(env_extra, home_dir):
+            seen.unlink(missing_ok=True)
+            pf = Path(stmp) / "login-prompt.txt"
+            pf.write_text("go")
+            old = os.environ["PATH"]
+            os.environ["PATH"] = f"{fake_bin}:{old}"
+            try:
+                line = sr.build_shell_command(tool="claude", cwd=str(Path(stmp)), flags=[], prompt_file=str(pf),
+                                              env={"SHELL": "/bin/sh", **env_extra})
+            finally:
+                os.environ["PATH"] = old
+            launcher = sr.write_launcher_script(line)
+            base = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_")}
+            res = subprocess.run(["/bin/sh", launcher], env={**base, **env_extra, "HOME": str(home_dir), "PATH": f"{fake_bin}:{os.environ['PATH']}"},
+                                 capture_output=True, text=True)
+            return seen.read_text() if seen.exists() else "", res
+        want = hashlib.sha256(secret.encode()).hexdigest()
+        got, res = relaunch({}, home)
+        check("a rollover on Linux starts claude with the shared login when the new window has none, and prints no token",
+              got == want and secret not in res.stdout + res.stderr, got)
+        got, _ = relaunch({"CLAUDE_CODE_OAUTH_TOKEN": "x"}, home)
+        check("control: the scrub no longer removes a login the old window had",
+              got == hashlib.sha256(b"x").hexdigest() or got == want, got)
+        empty = Path(stmp) / "nohome"
+        empty.mkdir()
+        got, res = relaunch({}, empty)
+        check("control: with no token file the rollover still starts claude, without a login", got == hashlib.sha256(b"").hexdigest() and res.returncode == 0, got)
+
     # 9d. Bidirectional control: nonexistent --cwd refuses cleanly instead of launching a bricked tab
     missing_dir = str(Path(stmp) / "2026-12-19")
     bad_cwd = subprocess.run(

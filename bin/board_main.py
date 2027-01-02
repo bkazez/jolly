@@ -9807,8 +9807,7 @@ def _worker_scrub_shell(sess: str) -> str:
             'export PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/bin:/bin"; '
             'mkdir -p "$HOME/.cache/tmp" "$HOME/.cache/ccache"; '
             'export TMPDIR="$HOME/.cache/tmp" CCACHE_DIR="$HOME/.cache/ccache" CCACHE_MAXSIZE="5G" CCACHE_COMPRESS=1; '
-            'if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -r "$HOME/Projects/credentials/shared/claude-code-oauth-token.txt" ]; then '
-            'export CLAUDE_CODE_OAUTH_TOKEN="$(tr -d "\\r\\n" < "$HOME/Projects/credentials/shared/claude-code-oauth-token.txt")"; fi; '
+            + agent_login.LINUX_LOGIN_SH + '; '
         )
     return base_sh
 
