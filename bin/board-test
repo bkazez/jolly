@@ -12886,6 +12886,11 @@ def test_work_record_583(tmp):
                     *((T(at), "job", "j", "", new, "w", "", "") for at, new in ((1, "queued"), (2, "queued"), (4, "started"), (7, "done"), (8, "ended")))])["a"]
     check("a job that ran on another computer waits in the line there, and runs until its files are back",
           [(x.kind, x.start - sent.submitted) for x in sent.spans] == [("run", 0), ("line", 1000), ("run", 4000), ("idle", 8000)], sent)
+    bg = W.lives([(T(0), "order", "a", "", "running", "w", "", ""), (T(0), "agent", "s", "", "working", "w", "", ""), (T(2), "agent", "s", "working", "background", "w", "", "Stop: tests"),
+                  (T(3), "job", "j", "", "queued", "w", "", ""), (T(5), "job", "j", "queued", "started", "w", "", ""), (T(6), "job", "j", "started", "ended", "w", "", ""),
+                  (T(8), "agent", "s", "background", "idle", "w", "", "Stop")])["a"]
+    check("a turn that ended while its own command runs is run, not idle; the line, when that command waits in it",
+          [(x.kind, x.start - bg.submitted) for x in bg.spans] == [("run", 0), ("line", 3000), ("run", 5000), ("idle", 8000)], bg)
     check("a change that does not follow from the one before it is marked", not W.lives([(T(0), "order", "a", "", "open", "", "", ""), (T(1), "order", "a", "running", "delivered", "", "", "")])["a"].sound)
     check("an order from before the record has no times", W.lives([(T(0), "order", "a", W.SNAPSHOT, "running", "w", "", "")]) == {})
 
@@ -12984,6 +12989,10 @@ def test_work_record_583(tmp):
         check("a turn that ended without a hook is idle", events(what="agent")[-1][2:] == ("idle", "w-t", "its turn ended"), events(what="agent"))
         W.agent(c, "w-t", "s1", "working")
         say("tool_use")
+        W.agent(c, "w-t", "s1", "background")
+        say("end_turn")
+        mod.note_work(c)
+        check("a command that still runs after the turn is not ended by the quiet", events(what="agent")[-1][2] == "background", events(what="agent"))
         mod.tmux_worker_names = lambda: {"w-other"}
         mod.note_work(c)
         check("so is an agent that is gone", events(what="agent")[-1][4] == "w-t is gone", events(what="agent"))
@@ -12995,6 +13004,10 @@ def test_work_record_583(tmp):
                 os.environ.pop(k, None)
             mod.note_agent("s1", "idle", "SessionEnd")
             check("a session whose pane is gone ends as its own worker's, not another's", events(what="agent")[-1][2:] == ("idle", "w-t", "SessionEnd"), events(what="agent"))
+            stop = lambda *tasks: (mod.note_agent("s1", "working"), run(env, "hook", "--event", "Stop",
+                stdin=json.dumps({"session_id": "s1", "cwd": tmp, "background_tasks": list(tasks)})), events(what="agent")[-1][2:])[-1]
+            check("the Stop hook says when a command of the turn still runs", stop({"type": "shell", "status": "running", "description": "Run the tests"}) == ("background", "w-t", "Stop: Run the tests"), events(what="agent"))
+            check("and a command that is over leaves the agent idle", stop({"type": "shell", "status": "completed"}) == ("idle", "w-t", "Stop"), events(what="agent"))
             panes["%5"] = "w-t2"
             check("an agent in a pane is the worker of that pane", mod._detect_current_worker_session() == "w-t2")
         queue = Path(tmp) / "events.jsonl"

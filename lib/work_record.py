@@ -2,7 +2,8 @@
 
 `work_events` is append-only (the database refuses an UPDATE or DELETE). Three things write to it:
   order  triggers on `orders`, so in the same transaction as the change and for every statement, now and later
-  agent  the hooks of a worker's session: 'working' when it starts a turn or a tool, 'idle' when its turn ends
+  agent  the hooks of a worker's session: 'working' when it starts a turn or a tool, 'background' when its turn ends and a
+         command it started goes on, 'idle' when its turn ends and nothing does
   job    the queue's own record, events.jsonl (simq_store.record), copied line by line: 'queued', 'started', 'ended', and
          'done' where a computer ran it for another
 An event belongs to the computer that wrote it (`origin`) and has the next number there (`seq`), so a sync sends just the
@@ -135,13 +136,13 @@ def copying(conn: sqlite3.Connection) -> contextlib.AbstractContextManager[None]
 
 
 def agent(conn: sqlite3.Connection, worker: str, session: str, new: str, cause: str = "", at: str | None = None) -> bool:
-    """Record that WORKER's session is now 'working' or 'idle', unless the record says so already. A working agent is
+    """Record that WORKER's session is now 'working', 'background' or 'idle', unless the record says so already. A working agent is
     recorded again after one of its orders changed: that is its first work on the order it has now."""
     last = conn.execute("SELECT new, at FROM work_events WHERE what = 'agent' AND subject = ? ORDER BY at DESC, seq DESC LIMIT 1", (session,)).fetchone()
-    if last and last[0] == new and (new == "idle" or not conn.execute(
+    if last and last[0] == new and (new != "working" or not conn.execute(
             "SELECT 1 FROM work_events WHERE worker = ? AND what = 'order' AND at >= ? LIMIT 1", (worker, last[1])).fetchone()):
         return False
-    if last is None and new == "idle":
+    if last is None and new != "working":
         return False
     with conn:
         _add(conn, "agent", session, last[0] if last else "", new, worker, cause=cause, at=max(at, last[1]) if at and last else at)
@@ -174,10 +175,10 @@ def copy_queue(conn: sqlite3.Connection, path: Path) -> int:
     return added
 
 
-def working_sessions(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
-    """(worker, session, since) of each worker whose newest event here says its session works."""
-    rows = conn.execute("SELECT worker, subject, new, MAX(at) FROM work_events WHERE what = 'agent' AND origin = (SELECT host FROM work_writer) GROUP BY worker")
-    return [(w, s, at) for w, s, new, at in rows if new == "working"]
+def busy_sessions(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    """(worker, session, state) of each worker whose newest event here says its session is not idle."""
+    rows = conn.execute("SELECT worker, subject, new, MAX(seq) FROM work_events WHERE what = 'agent' AND origin = (SELECT host FROM work_writer) GROUP BY worker")
+    return [(w, s, new) for w, s, new, _ in rows if new != "idle"]
 
 
 # ---- Between computers
@@ -288,13 +289,13 @@ class _Order:
 
 class _Worker:
     def __init__(self) -> None:
-        self.session, self.working = "", False
+        self.session, self.state = "", "idle"
         self.orders: list[_Order] = []      # those that are its to run, the one it got first in front: it works on that one
         self.jobs: dict[str, str] = {}
 
 
 def _kind(o: _Order, w: _Worker | None) -> tuple[str, str]:
-    """hold: it may not go on. ready: it may, and no agent works on it. run: its agent works, or a job of its agent computes.
+    """hold: it may not go on. ready: it may, and no agent works on it. run: its agent works, or a job or command of its agent computes.
     line: its agent waits for a job that waits in the queue. idle: its agent does nothing, and nobody said why."""
     if o.status in OVER:
         return "", ""
@@ -302,9 +303,11 @@ def _kind(o: _Order, w: _Worker | None) -> tuple[str, str]:
         return HOLD, ("Ben" if "ben" in o.after else "orders" if o.after else o.cause)
     if w is None or o not in w.orders or w.orders[0] is not o or not o.picked:
         return READY, ""
-    if w.working or "started" in w.jobs.values():
+    if w.state == "working" or "started" in w.jobs.values():
         return RUN, ""
-    return (LINE, "") if "queued" in w.jobs.values() else (IDLE, "")
+    if "queued" in w.jobs.values():   # before the command: that is often the one that waits for this job
+        return LINE, ""
+    return (RUN if w.state == "background" else IDLE), ""
 
 
 def lives(events: Iterable[tuple]) -> dict[str, Life]:
@@ -340,12 +343,12 @@ def lives(events: Iterable[tuple]) -> dict[str, Life]:
             o.put(at, *_kind(o, w))
         elif what == "agent" and w:
             if new == "working":
-                w.session, w.working = subject, True
+                w.session, w.state = subject, new
                 if w.orders:
                     w.orders[0].picked = True
                     w.orders[0].picked_up = w.orders[0].picked_up or at
             elif subject == w.session:   # the session it took over from may say so late
-                w.working = False
+                w.state = new
         elif what == "job" and w:
             if new == "ended":
                 w.jobs.pop(subject, None)

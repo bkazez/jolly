@@ -4570,13 +4570,13 @@ def note_work(conn: sqlite3.Connection) -> None:
     """Put on the record of work what its own hooks do not: the queue's jobs, and the turns that ended without a hook (Esc, a
     killed agent), at the moment they ended."""
     work_record.copy_queue(conn, Path(os.environ.get("SIMQ_DIR") or Path.home() / ".cache/simq") / "events.jsonl")
-    working = work_record.working_sessions(conn)
-    live = tmux_worker_names() if working else None
-    for worker, session, _ in working:
+    busy_ones = work_record.busy_sessions(conn)
+    live = tmux_worker_names() if busy_ones else None
+    for worker, session, state in busy_ones:
         with contextlib.suppress(OSError):
             last, busy = final_message.activity(session)
             gone = bool(live) and worker not in live
-            if gone or last and not busy and time.time() - last > TURN_QUIET_SEC:
+            if gone or state == "working" and last and not busy and time.time() - last > TURN_QUIET_SEC:
                 at = datetime.fromtimestamp(last or time.time(), timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
                 work_record.agent(conn, worker, session, "idle", f"{worker} is gone" if gone else "its turn ended", at=at)
 
@@ -14219,7 +14219,7 @@ TURN_ENDS = ("Stop", "StopFailure", "SessionEnd")
 
 
 def note_agent(session_id: str, state: str, cause: str = "", seen: dict | None = None) -> None:
-    """Put it on the record of work that this worker's session is 'working' or 'idle' from now on."""
+    """Put it on the record of work that this worker's session is 'working', 'background' or 'idle' from now on."""
     if not session_id or not db_path().exists():
         return
     worker = _detect_current_worker_session(seen=seen, session_id=session_id)
@@ -14240,7 +14240,8 @@ def cmd_hook(args) -> int:
     hook_tool, session_id = detect_current_session(payload)
 
     if event in TURN_ENDS:
-        note_agent(session_id, "idle", event)
+        running = [t for t in payload.get("background_tasks") or [] if t.get("status") == "running"] if event == "Stop" else []
+        note_agent(session_id, "background" if running else "idle", ": ".join([event, *(str(t.get("description") or t.get("type"))[:80] for t in running[:1])]))
         return 0
     if event == "PreToolUse":
         for reason in (owes_final_message(payload, session_id), simq_bypass_reason(payload), check_subagent_bloat_gate(payload, db_path(), caller_id=session_id), check_verbatim_handoff_gate(payload, dbp=db_path(), caller_id=session_id)):

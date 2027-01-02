@@ -137,7 +137,7 @@ def of_orders(conn: sqlite3.Connection, now: float) -> list[dict]:
 
 PACES = (("hold", "On hold", "time an order waited for another order, for an answer or for a stated reason"),
          ("pickup", "First pickup", "time an order was free to start until an agent first worked on it, holds left out"),
-         ("run", "Running", "time its agent worked or a queued job of it computed"),
+         ("run", "Running", "time its agent worked, or a job or command of it computed"),
          ("line", "In line", "time its agent waited for a job in the queue"),
          ("idle", "Idle", "time its agent did nothing and nobody said why"))
 
