@@ -245,6 +245,13 @@ class Life(NamedTuple):
         stop = now if until is None else until
         return sum(max(0, min(now if s.end is None else s.end, stop) - s.start) for s in self.spans if s.kind in kinds)
 
+    def at(self, t: int) -> Life:
+        """The life as it stood at T."""
+        if self.ended is not None and self.ended <= t:
+            return self
+        return self._replace(picked_up=self.picked_up if self.picked_up and self.picked_up <= t else None, ended=None, delivered=False,
+                             spans=tuple(s if s.end is not None and s.end <= t else s._replace(end=None) for s in self.spans if s.start < t))
+
 
 def faults(life: Life, now: int) -> list[str]:
     """What is wrong with the spans of LIFE: each millisecond from submitted to ended must be in exactly one."""

@@ -1,4 +1,6 @@
-"""The health of the whole system in four numbers, each with its limit and, past it, the one thing to act on.
+"""The health of the whole system over the last 24 hours: each number with its change against the 24 hours before, and what holds it up.
+
+There is no limit at which a number is good enough: lower is better for all of them.
 
 `health` takes plain jobs, so any queue can supply them; `of_orders` is how the board's orders do.
 The p95 number is the time of one job that occurred, so its split into kinds of time is that job's own and adds up to it.
@@ -9,7 +11,7 @@ import math
 import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Iterable, NamedTuple
+from typing import Callable, Iterable, Mapping, NamedTuple
 
 import order_waits
 import work_record
@@ -17,10 +19,7 @@ import work_record
 HOUR = 3600
 DAY = 24 * HOUR
 WEEK = 7 * DAY
-CLEAR_LIMIT_H = 24
-GROWTH_LIMIT = 0
-P95_LIMIT_H = 24
-ASKS_LIMIT = 3
+NO_TREND = "no earlier day on record"
 
 
 class Job(NamedTuple):
@@ -33,6 +32,12 @@ class Job(NamedTuple):
     delivered: bool = False
     waits_on: tuple[int | str, ...] = ()
     spent: tuple[tuple[str, float], ...] = ()   # (kind, seconds) of its whole life, for one on the exact record
+
+    def at(self, t: float, waits_on: tuple[int | str, ...] = ()) -> Job:
+        """The job as it stood at T, when it waited on WAITS_ON."""
+        ended = self.ended if self.ended is not None and self.ended <= t else None
+        return self._replace(started=self.started if self.started is not None and self.started <= t else None, ended=ended,
+                             delivered=self.delivered and ended is not None, waits_on=waits_on)
 
 
 def _hours(h: float | None) -> str:
@@ -61,24 +66,47 @@ def _behind(jobs: list[Job]) -> dict[int | str, set[int]]:
     return out
 
 
-def health(jobs: list[Job], now: float) -> list[dict]:
-    """The four numbers in the order they are shown. `value` is None where nothing was delivered to measure a rate by."""
+def _change(value: float | None, before: float | None, show: Callable[[float], str]) -> str:
+    """How VALUE changed from BEFORE. None is a number without end."""
+    if value is None or before is None:
+        return "same" if value is before else "was ∞" if before is None else f"was {show(before)}"
+    by = show(abs(value - before))
+    return "same" if by == show(0) else f"{'down' if value < before else 'up'} {by}"
+
+
+class _State(NamedTuple):
+    came: int
+    done: int
+    unstarted: list[Job]
+    took: dict[Job, float]
+    asks: int
+    clear: float | None   # in hours; None where nothing was delivered to measure a rate by
+    p95: float
+
+
+def _state(jobs: list[Job], now: float) -> _State:
+    live = [j for j in jobs if j.ended is None]
+    done = [j for j in jobs if j.delivered and j.ended is not None and now - j.ended < DAY]
+    unstarted = [j for j in live if j.started is None]
+    took = {j: (now if j.ended is None else j.ended) - j.submitted for j in live + done}
+    ranked = sorted(took.values())
+    return _State(sum(now - j.submitted < DAY for j in jobs), len(done), unstarted, took, sum(any(map(order_waits.is_ben, j.waits_on)) for j in live),
+                  0.0 if not unstarted else len(unstarted) / len(done) * 24 if done else None,
+                  ranked[math.ceil(0.95 * len(ranked)) - 1] / HOUR if ranked else 0.0)
+
+
+def health(jobs: list[Job], now: float, waited: Mapping[int, tuple[int | str, ...]] | None = None) -> list[dict]:
+    """The four numbers in the order they are shown, each with what holds it up. WAITED has what each job waited on a day ago;
+    None: not known."""
     live = [j for j in jobs if j.ended is None]
     behind = _behind(live)
     by_id = {j.id: j for j in live}
-    delivered = [j for j in jobs if j.delivered and j.ended is not None]
-    done = sum(now - j.ended < DAY for j in delivered)
-    came = sum(now - j.submitted < DAY for j in jobs)
-    unstarted = [j for j in live if j.started is None]
-    took = {j: (j.ended or now) - j.submitted for j in live + [j for j in delivered if now - j.ended < WEEK]}
-    ranked = sorted(took.values())
-    p95 = ranked[math.ceil(0.95 * len(ranked)) - 1] / HOUR if ranked else 0.0
-    split = next((j.spent for j, t in took.items() if t / HOUR == p95 and j.spent), ())
-    asks = [j for j in live if any(map(order_waits.is_ben, j.waits_on))]
-    clear = 0.0 if not unstarted else len(unstarted) / done * 24 if done else None
+    s = _state(jobs, now)
+    old = _state([j.at(now - DAY, (waited or {}).get(j.id, ())) for j in jobs if j.submitted <= now - DAY], now - DAY)
+    split = next((j.spent for j, t in s.took.items() if t / HOUR == s.p95 and j.spent), ())
 
     def blocker(among: list[Job], questions: bool = False) -> dict:
-        """What most of AMONG wait behind, or the one that has taken longest when none of them waits."""
+        """What most of AMONG wait behind, or the oldest of them when none waits."""
         ids = {j.id for j in among}
         held = {item: len(jobs_behind & ids) for item, jobs_behind in behind.items()
                 if (order_waits.is_ben(item) and ":" in str(item) if questions else item in by_id)}
@@ -87,29 +115,29 @@ def health(jobs: list[Job], now: float) -> list[dict]:
             verb = "waits" if held[top] == 1 else "wait"
             if questions:
                 post = int(str(top).partition(":")[2])
-                return {"question": post, "action": f"{held[top]} {'job' if held[top] == 1 else 'jobs'} {verb} for an answer to #{post}"}
+                return {"question": post, "action": f"{held[top]} {'job' if held[top] == 1 else 'jobs'} {verb} for an answer to #{post}, directly or behind another job"}
             return {"order": top, "action": f"{held[top]} of {len(among)} {verb} for #{top} {by_id[top].title}"}
         if questions or not among:
             return {}
-        oldest = min(among, key=lambda j: (j.ended is not None, j.submitted))
+        oldest = min(among, key=lambda j: j.submitted)
         return {"order": oldest.id, "action": f"the oldest is #{oldest.id} {oldest.title}"}
 
-    def number(key, label, value, text, limit, unit, says, among, questions=False, **more) -> dict:
-        over = value is None or value > limit
-        return {"key": key, "label": label, "value": value and round(value, 1), "text": text, "limit": limit, "unit": unit, "over": over, "says": says,
-                **(blocker(among, questions) if over else {}), **more}
+    def number(key, label, value, text, unit, change, says, held_up, **more) -> dict:
+        return {"key": key, "label": label, "value": value and round(value, 1), "text": text, "unit": unit, "change": change, "says": says, **held_up, **more}
 
-    growth = came - done
+    hours, count = lambda h: _span(h * HOUR), lambda n: str(round(n))
+    growth = s.came - s.done
     return [
-        number("clear", "To clear", clear, _hours(clear), CLEAR_LIMIT_H, "h",
-               f"{len(unstarted)} jobs not started, {done} delivered in the last 24 h; limit {CLEAR_LIMIT_H} h", unstarted),
-        number("growth", "Growth", growth, f"{growth:+d}".replace("-", "−") if growth else "0", GROWTH_LIMIT, "jobs",
-               f"{came} jobs submitted and {done} delivered in the last 24 h; limit {GROWTH_LIMIT}", [j for j in live if now - j.submitted < DAY]),
-        number("p95", "p95", p95, _hours(p95), P95_LIMIT_H, "h",
-               f"95% of jobs took no longer than this from submitted to delivered, over 7 days, unfinished ones at their age so far; limit {P95_LIMIT_H} h" + ("; of it " + ", ".join(f"{kind} {_hours(sec / HOUR)}" for kind, sec in split if sec) if split else ""),
-               [j for j, t in took.items() if t > P95_LIMIT_H * HOUR], split=dict(split)),
-        number("asks", "Need you", len(asks), str(len(asks)), ASKS_LIMIT, "jobs",
-               f"{len(asks)} unfinished jobs wait for an answer to a question; limit {ASKS_LIMIT}", live, questions=True),
+        number("clear", "To clear", s.clear, _hours(s.clear), "h", _change(s.clear, old.clear, hours),
+               f"{len(s.unstarted)} jobs not started, {s.done} delivered", blocker(s.unstarted)),
+        number("growth", "Growth", growth, f"{growth:+d}".replace("-", "−") if growth else "0", "jobs", _change(growth, old.came - old.done, count),
+               f"{s.came} jobs submitted, {s.done} delivered", blocker([j for j in live if now - j.submitted < DAY])),
+        number("p95", "p95", s.p95, _hours(s.p95), "h", _change(s.p95, old.p95, hours),
+               "95% of jobs took no longer from submitted to delivered, unfinished ones at their age so far"
+               + ("; of it " + ", ".join(f"{kind} {_hours(sec / HOUR)}" for kind, sec in split if sec) if split else ""),
+               blocker([j for j, t in s.took.items() if j.ended is None and t / HOUR >= s.p95]), split=dict(split)),
+        number("asks", "Need you", s.asks, str(s.asks), "jobs", NO_TREND if waited is None else _change(s.asks, old.asks, count),
+               "unfinished jobs wait for an answer to a question", blocker(live, questions=True)),
     ]
 
 
@@ -123,16 +151,26 @@ def _stamp(t: float) -> str:
 
 def of_orders(conn: sqlite3.Connection, now: float) -> list[dict]:
     """An order on the exact record is started when an agent first worked on it; an older one, when it was assigned."""
-    lives = work_record.read(conn, _stamp(now - WEEK))
-    jobs = []
+    lives = work_record.read(conn, _stamp(now - 2 * DAY))
+    jobs, ids = [], {}
     for uid, oid, title, status, created, started, delivered, updated, after in conn.execute(
             "SELECT uid, id, title, status, created_at, started_at, delivered_at, updated_at, after_ids FROM orders"):
         ended = {"delivered": delivered or updated, "cancelled": updated}.get(status, "")
         life = lives.get(uid)
         first = life.picked_up and life.picked_up / 1000 if life else _ts(started)
+        ids[uid] = oid
         jobs.append(Job(oid, title, _ts(created), first, _ts(ended), status == "delivered", tuple(order_waits.ids_of({"after_ids": after})),
                         tuple((k, life.ms(int(now * 1000), k) / 1000) for k in work_record.KINDS) if life else ()))
-    return health(jobs, now)
+    return health(jobs, now, _waited(conn, now - DAY, ids))
+
+
+def _waited(conn: sqlite3.Connection, t: float, ids: dict[str, int]) -> dict[int, tuple[int | str, ...]] | None:
+    """What each order, by id, waited on at T. None when the record starts later."""
+    began = work_record.began(conn)
+    if not began or _ts(began) > t:
+        return None
+    return {ids[uid]: tuple(order_waits.ids_of({"after_ids": after})) for uid, after in conn.execute(
+        "SELECT subject, after_ids FROM work_events WHERE what = 'order' AND at <= ? ORDER BY at, origin, seq", (_stamp(t),)) if uid in ids}
 
 
 PACES = (("hold", "On hold", "time an order waited for another order, for an answer or for a stated reason"),
@@ -148,26 +186,33 @@ def spread(values: list[int]) -> tuple[int, int] | None:
     return (ranked[math.ceil(0.5 * len(ranked)) - 1], ranked[math.ceil(0.95 * len(ranked)) - 1]) if ranked else None
 
 
-def _counted(lives: Iterable[work_record.Life], now: int) -> list[work_record.Life]:
-    """The orders the times are taken from: unfinished, or delivered in the last 7 days. A cancelled one is not among them."""
-    return [x for x in lives if x.ended is None or x.delivered and now - x.ended < WEEK * 1000]
+def _counted(lives: Iterable[work_record.Life], now: int, window: int) -> list[work_record.Life]:
+    """The orders the times are taken from: unfinished, or delivered in the last WINDOW seconds. A cancelled one is not among them."""
+    return [x for x in lives if x.ended is None or x.delivered and now - x.ended < window * 1000]
 
 
-def pace(lives: Iterable[work_record.Life], now: int) -> list[dict]:
-    """Median and p95 of each kind of time over 7 days, in seconds. Hold and first pickup count an unfinished order at its time
+def _stage_ms(x: work_record.Life, key: str, now: int) -> int:
+    return x.ms(now, work_record.READY, until=min(now, x.picked_up or now)) if key == "pickup" else x.ms(now, key, until=now)
+
+
+def pace(lives: Iterable[work_record.Life], now: int, window: int = WEEK) -> list[dict]:
+    """Median and p95 of each kind of time over WINDOW, in seconds. Hold and first pickup count an unfinished order at its time
     so far, or the stuck ones would look quick; the others are known only once an order is delivered."""
-    recent = _counted(lives, now)
-    done = [x for x in recent if x.delivered]
-    pickups = [(x.ms(now, work_record.READY, until=x.picked_up), x) for x in recent]
-    values = {"hold": [x.ms(now, work_record.HOLD) for x in recent],
-              "pickup": [ms for ms, x in pickups if ms or x.picked_up],   # one on hold since it came could not be picked up
-              **{k: [x.ms(now, k) for x in done] for k in ("run", "line", "idle")}}
+    recent = _counted(lives, now, window)
     out = []
     for key, label, says in PACES:
-        both = spread(values[key])
+        values = [_stage_ms(x, key, now) for x in recent if key == "hold" or x.delivered
+                  or key == "pickup" and (x.picked_up or _stage_ms(x, key, now))]   # one on hold since it came could not be picked up
+        both = spread(values)
         median, p95 = (round(ms / 1000, 3) for ms in both) if both else (None, None)
-        out.append({"key": key, "label": label, "median": median, "p95": p95, "orders": len(values[key]), "says": says})
+        out.append({"key": key, "label": label, "median": median, "p95": p95, "orders": len(values), "says": says})
     return out
+
+
+def _stage_now(x: work_record.Life) -> str:
+    """The kind of time an unfinished order has now; '' for READY after its first pickup, which is none of them."""
+    kind = x.spans[-1].kind if x.ended is None and x.spans else ""
+    return kind if kind != work_record.READY else "" if x.picked_up else "pickup"
 
 
 def _span(sec: float | None) -> str:
@@ -175,8 +220,25 @@ def _span(sec: float | None) -> str:
 
 
 def pace_of_orders(conn: sqlite3.Connection, now: float) -> dict:
-    lives, ms = work_record.read(conn, _stamp(now - WEEK)).values(), int(now * 1000)
-    return {"since": work_record.began(conn), "orders": len(_counted(lives, ms)), "times": pace(lives, ms)}
+    """Each kind of time over the last 24 hours: its change, its part of all the time orders had, and who has it longest now."""
+    lives, ms, began = work_record.read(conn, _stamp(now - 2 * DAY)), int(now * 1000), work_record.began(conn)
+    yesterday = ms - DAY * 1000
+    trend_from = _ts(began) + 2 * DAY if began else None   # an order from before the record has no times, so a day it began in looks quick
+    old = [x.at(yesterday) for x in lives.values() if x.submitted < yesterday] if trend_from and trend_from <= now else None
+    recent = _counted(lives.values(), ms, DAY)
+    had = {key: sum(_stage_ms(x, key, ms) - _stage_ms(x, key, yesterday) for x in recent) for key, _, _ in PACES}
+    total = sum(x.ms(ms, *work_record.KINDS) - x.ms(ms, *work_record.KINDS, until=yesterday) for x in recent)
+    names = {uid: (oid, title) for uid, oid, title in conn.execute("SELECT uid, id, title FROM orders WHERE status NOT IN ('delivered', 'cancelled')")}
+    times = pace(lives.values(), ms, DAY)
+    for t, before in zip(times, pace(old, yesterday, DAY) if old is not None else times):
+        known = old is not None and before["orders"] and t["orders"]
+        t["change"] = {k: _change(t[k], before[k], _span) for k in ("median", "p95")} if known else None
+        t["share"] = round(100 * had[t["key"]] / total) if total else 0
+        going = {uid: _stage_ms(x, t["key"], ms) for uid, x in lives.items() if _stage_now(x) == t["key"] and uid in names}
+        if going:
+            uid = max(going, key=lambda u: (going[u], u))
+            t.update(now=len(going), order=names[uid][0], action=f"{len(going)} now, longest #{names[uid][0]} {_span(going[uid] / 1000)} {names[uid][1]}")
+    return {"since": began, "trend_from": _stamp(trend_from) if trend_from else "", "orders": len(recent), "times": times}
 
 
 _ORDER_TIMES = (("hold", "On hold"), ("pickup", "First pickup"), ("ready", "Ready"), ("run", "Running"), ("line", "In line"), ("idle", "Idle"))
@@ -208,7 +270,7 @@ def for_page(conn: sqlite3.Connection, orders: list[dict], now: float) -> dict:
     for o in orders:
         if life := lives.get(o.get("uid")):
             o["times"] = order_times(life)
-    began, n = work_record.began(conn), len(_counted(lives.values(), ms))
+    began, n = work_record.began(conn), len(_counted(lives.values(), ms, WEEK))
     start = _ts(began) if began else now   # no order yet
     covers = "7 days" if now - start >= WEEK else f"since {datetime.fromtimestamp(start).strftime('%-d %b')}"
     compact = lambda sec: _span(sec).replace(" ", "")
@@ -217,10 +279,17 @@ def for_page(conn: sqlite3.Connection, orders: list[dict], now: float) -> dict:
                       for t in pace(lives.values(), ms) if t["key"] != "idle"]}
 
 
+def _local(stamp: str) -> str:
+    return datetime.fromtimestamp(_ts(stamp)).astimezone().strftime("%-d %b %H:%M %Z")
+
+
 def pace_lines(p: dict) -> list[str]:
-    since = datetime.fromtimestamp(_ts(p["since"])).astimezone().strftime("%-d %b %H:%M %Z") if p["since"] else "its first order"
-    return [f"Exact times since {since}, {p['orders']} orders; orders from before are left out"] + [
-        f"{t['label']}: median {_span(t['median'])}, p95 {_span(t['p95'])} ({t['orders']} orders; {t['says']})" for t in p["times"]]
+    def both(t: dict) -> str:
+        return ", ".join(f"{k} {_span(t[k])}" + (f" ({t['change'][k]})" if t["change"] else "") for k in ("median", "p95"))
+    top = max(p["times"], key=lambda t: t["share"])
+    note = "" if any(t["change"] for t in p["times"]) or not p["trend_from"] else f"; no trend yet: the exact record began {_local(p['since'])}, two whole days are there {_local(p['trend_from'])}"
+    return [f"Stages of {p['orders']} orders" + (f"; most of their time went to {top['label']}" if top["share"] else "") + note] + [
+        f"{t['label']} {t['share']}% of the time, {both(t)}" + (f": {t['action']}" if t.get("action") else "") for t in p["times"]]
 
 
 def report(conn: sqlite3.Connection, now: float) -> dict:
@@ -229,9 +298,9 @@ def report(conn: sqlite3.Connection, now: float) -> dict:
 
 
 def report_lines(r: dict) -> list[str]:
-    return [*lines(r["numbers"]), *pace_lines(r["pace"])]
+    return ["Last 24 h, and the change against the 24 h before; lower is better", *lines(r["numbers"]), *pace_lines(r["pace"])]
 
 
 def lines(numbers: list[dict]) -> list[str]:
     """A line for each number, for an agent to read."""
-    return [f"{'PAST LIMIT' if n['over'] else 'ok'} {n['label']} {n['text']} ({n['says']})" + (f": {n['action']}" if n.get("action") else "") for n in numbers]
+    return [f"{n['label']} {n['text']}, {n['change']} ({n['says']})" + (f": {n['action']}" if n.get("action") else "") for n in numbers]

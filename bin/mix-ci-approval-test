@@ -1066,16 +1066,21 @@ echo '{"assertions": [], "passed": 1, "failed": 0}'
             self.pause()
             self.assertEqual(mix_ci.sweep_ci_fixes(self.conn)["dispatched"], [])
 
-    def test_the_hourly_check_sends_no_speed_fixer_while_paused(self):
+    def test_the_hourly_check_leaves_old_speed_out_while_paused(self):
         import watchdog
-        slow = [{"code": "ci_budget_exceeded", "severity": "degraded", "summary": "slow", "details": {}}]
-        planned, measured = [], watchdog.analyze_ci_performance(self.conn, now_dt=watchdog.datetime.now(watchdog.timezone.utc))[0]
-        for _ in range(2):
+        slow = [{"code": c, "severity": "degraded", "summary": "slow", "details": {}} for c in watchdog.CI_PERF_CODES]
+        measured = {**watchdog.analyze_ci_performance(self.conn, now_dt=watchdog.datetime.now(watchdog.timezone.utc))[0], "median_s": 900, "p95_s": 950, "median_rtf": 2}
+        planned, posts = [], []
+        for change in (lambda: None, self.pause, lambda: mix_ci.resume_ci(self.conn)):
+            change()
+            planned.append([])
             with mock.patch.object(watchdog, "analyze_ci_performance", return_value=(measured, list(slow))), \
-                    mock.patch.object(watchdog, "plan_remediation_spawns", side_effect=lambda f, **kw: planned.append([x["code"] for x in f]) or ([], [])):
-                self.hourly([])
-            self.pause()
-        self.assertEqual([("ci_budget_exceeded" in p) for p in planned], [True, False])
+                    mock.patch.object(watchdog, "plan_remediation_spawns", side_effect=lambda f, **kw: planned[-1].extend(x["code"] for x in f) or ([], [])):
+                posts.append(self.hourly([])[1])
+        for codes, post, speed in zip(planned, posts, (True, False, True)):
+            self.assertEqual([c in codes for c in watchdog.CI_PERF_CODES], [speed] * 2)
+            self.assertEqual([c in post for c in (*watchdog.CI_PERF_CODES, "CI Stage A median 900 s")], [speed] * 3)
+            self.assertEqual("- Mix CI paused since " in post, not speed)
 
     def test_a_pause_and_a_resume_reach_the_other_computer(self):
         loader = importlib.machinery.SourceFileLoader("board_pause", str(ROOT / "bin/board_main.py"))

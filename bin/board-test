@@ -8135,6 +8135,7 @@ def test_watchdog(_wd_tmp_s):
                         "order_id": 202,
                         "tail": "retrying\nretrying\nretrying\ncommand not found",
                     },
+                    {"session": "w-idle-9", "host": "homebase", "state": "waiting", "tail": "done"},
                 ],
                 "subagents": [{"short_id": "sa99", "host": "homebase", "state": "running", "role": "Mix Profiler"}],
                 "simq": [{"id": 888, "state": "running", "heavy": True, "elapsed_s": 600, "host": "homebase", "command": "cno mix full-album benchmark"}],
@@ -8161,8 +8162,8 @@ def test_watchdog(_wd_tmp_s):
             and "command not found: cno-bench" in _wi_prompt
             and "cno mix full-album benchmark" in _wi_prompt
             and "Mix Profiler" in _wi_prompt
-            and "Active worker & command introspection" in _wi_alert
-            and "w-speedup-240" in _wi_alert,
+            and "**1 stuck**: `w-speedup-240@homebase` #240 (heavy_queue_spec, heavy_loop, broken_spec); 1 working: `w-nessie-archive@homebase` #202" in _wi_alert
+            and not any(x in _wi_alert for x in ("w-idle-9", "Mix Profiler", "spec:")),
             json.dumps({"kinds": sorted(_wi_kinds), "flagged": sorted(_wi_workers_flagged), "spawns": [s["worker"] for s in _intro_spawns]}),
         )
 
@@ -8198,7 +8199,7 @@ def test_watchdog(_wd_tmp_s):
             _res_intro_ok["status"] == "ok"
             and _res_intro_ok["metrics"]["worker_introspection"]["anomalies"] == []
             and _clean_spawns == []
-            and "Active worker & command introspection" not in (_clean_alerts[0][1] if _clean_alerts else ""),
+            and "- 1 working: `w-clean-301@homebase` #301" in _clean_alerts[0][1] and "stuck" not in _clean_alerts[0][1],
             json.dumps({"status": _res_intro_ok["status"], "anomalies": _res_intro_ok["metrics"]["worker_introspection"]["anomalies"]}),
         )
 
@@ -12858,53 +12859,99 @@ console.log(loose.length + orders.length + p.unownedSubs.length + p.unownedSimq.
     check("the page lays out as many rows as are counted", rows == got == 24, (rows, got))
 
 
-def test_health_580(tmp):
-    """Order #580: the health of the system in four numbers, for agents."""
+def test_health(tmp):
+    """Orders #580, #606: the health of the system over 24 h, each number with its change and what holds it up, and no limit."""
+    import health as H
+    import work_record as W
+    from unittest import mock
     mod = load_board_module()
-    Job, hour, now = mod.health.Job, 3600, 1_800_000_000.0
+    Job, hour, now = H.Job, 3600, 1_800_000_000.0
     ago = lambda h: now - h * hour
-    numbers = lambda jobs: {n["key"]: n for n in mod.health.health(jobs, now)}
+    numbers = lambda jobs, waited=None: {n["key"]: n for n in H.health(jobs, now, waited)}
 
     calm = numbers([])
-    check("no jobs: four zeros, none past its limit", [(n["text"], n["over"]) for n in calm.values()] == [("0 h", False), ("0", False), ("0 h", False), ("0", False)], calm)
+    check("no jobs: four zeros that did not change", [(n["text"], n["change"]) for n in calm.values()] == [("0 h", "same"), ("0", "same"), ("0 h", "same"), ("0", H.NO_TREND)], calm)
+    check("no number has a limit", not [k for n in calm.values() for k in n if k in ("limit", "over")], calm)
     done = [Job(100 + i, "done", ago(10), ago(9), ago(5), True) for i in range(4)]
     got = numbers([*done, Job(1, "new", ago(30)), Job(2, "runs", ago(30), ago(29)), Job(3, "dropped", ago(30), None, ago(2))])
-    check("to clear: jobs never started, at the rate of the last 24 h; one that runs or was cancelled is not among them", got["clear"]["text"] == "6 h", got["clear"])
-    check("growth counts a day's jobs in and out, and a shrinking queue is not past its limit",
-          (got["growth"]["value"], got["growth"]["over"]) == (0, False) and numbers([Job(1, "old", ago(40), ago(39), ago(3), True)])["growth"]["text"] == "\u22121", got["growth"])
-    check("p95 counts an unfinished job at its age so far", (got["p95"]["text"], got["p95"]["over"]) == ("30 h", True) and numbers(done)["p95"]["text"] == "5 h", got["p95"])
+    check("to clear: jobs never started, at the rate of the last 24 h; one that runs or was cancelled is not among them",
+          (got["clear"]["text"], got["clear"]["change"]) == ("6 h", "was \u221e"), got["clear"])
+    check("growth counts a day's jobs in and out", (got["growth"]["value"], got["growth"]["change"]) == (0, "down 3")
+          and numbers([Job(1, "old", ago(40), ago(39), ago(3), True)])["growth"]["text"] == "\u22121", got["growth"])
+    check("p95 counts an unfinished job at its age so far", (got["p95"]["text"], got["p95"]["change"]) == ("30 h", "up 24 h") and numbers(done)["p95"]["text"] == "5 h", got["p95"])
+    day = [*(Job(i, "done the day before", ago(40), ago(39), ago(30), True) for i in (1, 2)), *(Job(i, "began since", ago(40), ago(20)) for i in (3, 4)),
+           Job(5, "new", ago(1)), Job(6, "done", ago(40), ago(39), ago(10), True)]
+    check("the same time to clear is no change", (numbers(day)["clear"]["text"], numbers(day)["clear"]["change"]) == ("24 h", "same"), numbers(day)["clear"])
+    faster = numbers([*day, Job(7, "done too", ago(23), ago(22), ago(9), True)])["clear"]
+    check("one more delivery halves it, and it says by how much", (faster["text"], faster["change"]) == ("12 h", "down 12 h"), faster)
+    job = Job(1, "x", ago(40), ago(20), ago(2), True)
+    check("a job as it stood at a time has nothing that came later",
+          [(j.started, j.ended, j.delivered) for j in (job.at(ago(24)), job.at(ago(10)), job.at(now))] == [(None, None, False), (ago(20), None, False), (ago(20), ago(2), True)])
     spent = (("hold", 20 * hour), ("ready", 6 * hour), ("run", 4 * hour), ("line", 0), ("idle", 0))
     split = numbers([Job(1, "slow", ago(30), spent=spent), Job(2, "quick", ago(2), spent=(("run", 2 * hour),))])["p95"]
     check("p95 is split into the kinds of time of the job it comes from, and they add up to it",
           (sum(split["split"].values()), split["says"].split("; of it ")[1]) == (split["value"] * hour, "hold 20 h, ready 6 h, run 4 h"), split)
     old = numbers([Job(1, "before the record", ago(30)), Job(2, "quick", ago(2), spent=(("run", 2 * hour),))])["p95"]
     check("a job from before the exact record gives no split, not another job's", old["split"] == {} and "of it" not in old["says"], old)
-    check("p95 leaves out what was delivered over 7 days ago", numbers([Job(1, "old", ago(400), ago(390), ago(200), True)])["p95"]["value"] == 0)
+    check("p95 leaves out what was delivered over a day ago", numbers([Job(1, "old", ago(400), ago(390), ago(25), True)])["p95"]["value"] == 0)
     stuck = numbers([Job(1, "new", ago(1))])["clear"]
-    check("a queue from which nothing was delivered never clears", (stuck["value"], stuck["text"], stuck["over"], stuck["order"]) == (None, "\u221e", True, 1), stuck)
+    check("a queue from which nothing was delivered never clears", (stuck["value"], stuck["text"], stuck["order"]) == (None, "\u221e", 1), stuck)
 
     chain = [Job(1, "root", ago(50), ago(49)), Job(2, "a", ago(40), waits_on=(1,)), Job(3, "b", ago(40), waits_on=(2,)), Job(4, "c", ago(60)),
-             *[Job(10 + i, "asks", ago(2), waits_on=("ben:7",)) for i in range(3)], Job(13, "asks too", ago(2), waits_on=("ben:8", 10))]
-    got = numbers(chain)
-    check("past its limit a number names the job most of the late ones wait behind, through others too", got["p95"]["order"] == 1 and "2 of 4 wait for #1 root" in got["p95"]["action"], got["p95"])
-    check("the jobs that need Ben name the question most wait behind", (got["asks"]["value"], got["asks"]["question"]) == (4, 7) and "4 jobs wait for an answer to #7" in got["asks"]["action"], got["asks"])
-    check("three jobs that need him are within the limit and name none", "question" not in numbers(chain[:-1])["asks"])
+             *[Job(10 + i, "asks", ago(30), waits_on=("ben:7",)) for i in range(3)], Job(13, "asks too", ago(2), waits_on=("ben:8", 10))]
+    got = numbers(chain, {})
+    check("a number names the job most of its jobs wait behind, through others too", (got["clear"]["order"], got["clear"]["action"]) == (1, "2 of 7 wait for #1 root"), got["clear"])
+    check("the jobs that need Ben name the question most wait behind",
+          (got["asks"]["value"], got["asks"]["change"], got["asks"]["question"]) == (4, "up 4", 7) and got["asks"]["action"] == "4 jobs wait for an answer to #7, directly or behind another job", got["asks"])
+    check("they are compared with what waited a day ago", numbers(chain, {i: ("ben:7",) for i in (2, 3, 4, 10, 11, 12)})["asks"]["change"] == "down 2")
+    check("one question is named as well, there is no number of them that is fine", numbers(chain[4:5])["asks"]["question"] == 7)
     check("when none of them waits, the oldest is named", numbers([Job(5, "x", ago(30)), Job(6, "y", ago(31))])["p95"]["order"] == 6)
+
+    ms = int(now * 1000)
+    def life(uid, came, *kinds, over=True):
+        """An order that came CAME hours ago and then had KINDS, (kind, hours) each."""
+        spans, at = [], ms - came * hour * 1000
+        for kind, h in kinds:
+            spans.append(W.Span(kind, at, at + h * hour * 1000))
+            at = spans[-1].end
+        if not over:
+            spans[-1] = spans[-1]._replace(end=None)
+        return W.Life(uid, spans[0].start, next((x.start for x in spans if x.kind == W.RUN), None), at if over else None, over, tuple(spans), True, ())
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE orders (uid, id, title, status)")
+    db.executemany("INSERT INTO orders VALUES (?, ?, ?, 'waiting')", [("w", 31, "Wait long"), ("v", 32, "Wait less")])
+    def stages(began_h, before=1, today=4):
+        lives = [life("o", 40, (W.READY, 1), (W.RUN, before)), life("n", 10, (W.READY, 2), (W.RUN, today)), life("w", 3, (W.HOLD, 3), over=False), life("v", 1, (W.HOLD, 1), over=False)]
+        with mock.patch.object(W, "read", lambda *a: {x.uid: x for x in lives}), mock.patch.object(W, "began", lambda *a: H._stamp(ago(began_h))):
+            p = H.pace_of_orders(db, now)
+        return {t["key"]: t for t in p["times"]}, H.pace_lines(p)
+    (slow, said), (quick, _), (short, unsaid) = stages(49), stages(49, 4, 1), stages(47)
+    check("a stage is compared with the day before, up and down", (slow["pickup"]["change"]["median"], slow["run"]["change"]["p95"], quick["run"]["change"]["median"]) == ("up 1 h", "up 3 h", "down 3 h"), slow)
+    check("but not before two whole days are on record, and then it says so", all(t["change"] is None for t in short.values()) and "no trend yet" in unsaid[0] and "no trend yet" not in said[0], unsaid)
+    check("each stage has its part of the last 24 hours", [slow[k]["share"] for k in ("hold", "pickup", "run", "line", "idle")] == [40, 20, 40, 0, 0], slow)
+    check("and names the order that has been in it longest", (slow["hold"]["order"], slow["hold"]["action"], "order" in slow["run"]) == (31, "2 now, longest #31 3 h Wait long", False), slow["hold"])
 
     env = board_env(tmp)
     first = json.loads(run(env, "order", "add", "Ship the first part", "--deliverable", "x", "--json").stdout)["id"]
     run(env, "order", "add", "Ship the second part", "--deliverable", "x", "--after", str(first))
     told = {n["key"]: n for n in json.loads(run(env, "health", "--json").stdout)["numbers"]}
-    check("board health reads the orders", (told["growth"]["text"], told["growth"]["order"]) == ("+2", first), told)
-    check("board health says it in a line for each number", "PAST LIMIT Growth +2" in (out := run(env, "health").stdout) and len(out.splitlines()) == 10 and "On hold: median " in out, out)
+    check("board health reads the orders", (told["growth"]["text"], told["growth"]["change"], told["growth"]["order"]) == ("+2", "up 2", first), told)
+    out = run(env, "health").stdout
+    check("board health says it in a line for each number and each stage", "Growth +2, up 2 (" in out and "On hold " in out and len(out.splitlines()) == 11, out)
+    check("and no limit", "limit" not in out.lower(), out)
     with contextlib.closing(sqlite3.connect(env["BOARD_DB"])) as c:
-        texts = [t["text"] for t in mod.health.for_page(c, [], time.time())["times"]]
-    check("the page shows a dash for a time no job has yet", texts[2:] == ["\u2014", "\u2014"] and " / " in texts[0], texts)
+        texts = [t["text"] for t in H.for_page(c, [], time.time())["times"]]
+        check("the page shows a dash for a time no job has yet", texts[2:] == ["\u2014", "\u2014"] and " / " in texts[0], texts)
+        uid, t = c.execute("SELECT uid FROM orders WHERE id = ?", (first,)).fetchone()[0], time.time()
+        check("what waited a day ago is not known when the record began since", H._waited(c, t - H.DAY, {uid: first}) is None)
+        for h, after in ((72, "ben:7"), (48, "ben:8"), (2, "")):
+            c.execute("INSERT INTO work_events (origin, seq, at, what, subject, old, new, after_ids) VALUES ('x', ?, ?, 'order', ?, 'waiting', 'waiting', ?)", (100 - h, H._stamp(t - h * hour), uid, after))
+        check("else it is the last wait noted before then", H._waited(c, t - H.DAY, {uid: first}) == {first: ("ben:8",)}, H._waited(c, t - H.DAY, {uid: first}))
     wd = json.loads(run(env, "watchdog", "--json", "--no-record", "--no-alert", "--exit-zero").stdout)
     check("the hourly check carries the same numbers", [n["text"] for n in wd["metrics"]["health"]["numbers"]] == [n["text"] for n in told.values()], wd["metrics"]["health"])
-    check("and the same kinds of time", [t["label"] for t in wd["metrics"]["health"]["pace"]["times"]] == [label for _, label, _ in mod.health.PACES], wd["metrics"]["health"])
-    body = mod.watchdog.format_alert_body("ok", [], [], {}, {"delivered_24h": 0, "stalled_count": 0}, None, None, health_report=wd["metrics"]["health"])
-    check("and so does its hourly post", "- PAST LIMIT Growth +2" in body and "- First pickup: median " in body, body)
+    check("and the same kinds of time", [t["label"] for t in wd["metrics"]["health"]["pace"]["times"]] == [label for _, label, _ in H.PACES], wd["metrics"]["health"])
+    body = mod.watchdog.format_alert_body("ok", [], [], {}, None, health_report=wd["metrics"]["health"])
+    check("and so does its hourly post", "- Growth +2, up 2 (" in body and "- First pickup " in body and "limit" not in body.lower(), body)
 
 
 def test_work_record_583(tmp):
@@ -14184,10 +14231,7 @@ def test_order_waits_427(tmp):
     e = add("Finish sixth", "--after", str(d))
     conn = sqlite3.connect(env["BOARD_DB"])
     conn.row_factory = sqlite3.Row
-    from datetime import datetime, timezone
-    metrics, _ = wd.analyze_orders(conn, now_dt=datetime.now(timezone.utc))
-    body = wd.format_alert_body("ok", [], [], {}, metrics, None, None)
-    check("the hourly post says which order waits for which", f"#{e} waits for #{d}" in body, body)
+    check("the list of orders says which order waits for which", f"waits for #{d}" in run(env, "order", "ls").stdout)
 
     # The other computer numbers the same orders differently, and delivers the one that is waited for.
     other = board_env(str(Path(tmp, "other").mkdir() or Path(tmp, "other")))
@@ -17565,7 +17609,7 @@ GROUPS = {
     "ui_readmore_327": test_ui_readmore_327,
     "ui_font_sizes_333": test_ui_font_sizes_333,
     "auto_project_room": test_auto_project_room,
-    "health_580": test_health_580,
+    "health": test_health,
     "work_record_583": test_work_record_583,
     "job_counts_537": test_job_counts_537,
     "continuo_two_way_sync": test_continuo_two_way_sync,

@@ -34,7 +34,7 @@
   board export / import         JSONL export/import for cross-machine sync
   board hook                    SessionStart/UserPromptSubmit/PreInvocation/PreToolUse hook
   board status                  board overview and active rooms
-  board health [--json]         four numbers with their limits and what to act on past them, and the median and p95 of each kind of time a job has
+  board health [--json]         four numbers and the time of each stage over 24 h, each with its change against the day before and what holds it up
   board watchdog [--act] [--json]  deterministic hourly fleet & perf check; --act wakes @overlord hourly with per-host CPU/RAM/queue table
   board sql [QUERY]             read-only SQL query, or schema + column hints when omitted
 
@@ -5717,7 +5717,7 @@ def cmd_watchdog(args) -> int:
             ord_m = m["orders"]
             ops_m = m["ops"]
             dk_m = m["disk"]
-            ci_str = (
+            ci_str = ops_m["ci_pause_note"] or (
                 f"CI med={ci_m['median_s']}s p95={ci_m['p95_s']}s ({ci_m['median_rtf']}× RT"
                 + (f", top={ci_m['top_phase']}" if ci_m.get("top_phase") else "")
                 + ")"
@@ -18496,7 +18496,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci_sh.add_argument("--no-simq", action="store_true", help="run cno render directly without simq")
     ci_sh.add_argument("--json", action="store_true")
     p_ci.add_argument("--json", action="store_true")
-    p_health = sub.add_parser("health", help="the health of the whole system in four numbers, and the exact times per job")
+    p_health = sub.add_parser("health", help="the health of the whole system over 24 h: each number and stage time, its change, and what holds it up")
     p_health.add_argument("--json", action="store_true")
     p_health.add_argument("--order", type=int, metavar="N", help="the exact times of one order and of its jobs in the queue")
     p_wd = sub.add_parser("watchdog", help="deterministic hourly fleet & performance watchdog (zero LLM tokens when healthy)")

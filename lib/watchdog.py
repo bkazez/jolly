@@ -31,7 +31,6 @@ import mix_steps
 import net_resume
 import ben_writing
 import order_queue
-import order_waits
 import subscription_usage
 
 WATCHDOG_SCHEMA_SQL = """
@@ -543,7 +542,6 @@ def analyze_orders(
         "open_count": sum(1 for r in active_rows if r["status"] == "open"),
         "running_count": sum(1 for r in active_rows if r["status"] == "running"),
         "waiting_count": waiting_count,
-        "waits_for": [f"#{r['id']} {order_waits.label(r)}" for r in active_rows if r["after_ids"]],
         "stalled_count": len(stalled),
         "stalled": stalled,
         "open_unassigned_ready": open_unassigned_ready,
@@ -2047,7 +2045,7 @@ def unseen_held_sessions(
 
 
 def format_worker_introspection_brief(introspection: dict[str, Any] | None, *, max_workers: int = 8) -> str:
-    """Format compact, deterministic worker/spec/tail/command introspection for alerts and fix-worker prompts."""
+    """Format compact, deterministic worker/spec/tail/command introspection for fix-worker prompts."""
     if not isinstance(introspection, dict):
         return ""
     workers = introspection.get("workers") or []
@@ -2669,8 +2667,18 @@ def run_watchdog(
             actions.append({"action": "end_dead_mix_runs", **reaped})
 
     # 1. Throughput & Performance: Mix CI + Orders
+    origin_sha = str(
+        cno.get("origin_sha")
+        or (ops_worker.get("origin") or {}).get("sha")
+        or (ops_worker.get("origin") or {}).get("short_sha")
+        or ""
+    ).strip()
+    target_sha = str(cno.get("installed_sha") or origin_sha or "").strip()
+    ci_pause_chk = mix_ci.check_ci_pause(conn, current_cno_sha=target_sha, auto_clear=act)
+    ci_paused = bool(ci_pause_chk.get("paused"))
     ci_metrics, ci_findings = analyze_ci_performance(conn, now_dt=now, budget_s=ci_budget_s)
-    findings.extend(ci_findings)
+    # While paused its last runs only get older: their speed says nothing of today's code.
+    findings.extend(f for f in ci_findings if not (ci_paused and f["code"] in CI_PERF_CODES))
 
     order_metrics, order_findings = analyze_orders(
         conn,
@@ -2693,15 +2701,6 @@ def run_watchdog(
     # 2. Runner utilization: ops-cno-worker + stale CI daemon + AC laptop
     projects = mix_ci.list_projects(conn)
     active_projects = [p for p in projects if p.get("status") == "active"]
-    origin_sha = str(
-        cno.get("origin_sha")
-        or (ops_worker.get("origin") or {}).get("sha")
-        or (ops_worker.get("origin") or {}).get("short_sha")
-        or ""
-    ).strip()
-    target_sha = str(cno.get("installed_sha") or origin_sha or "").strip()
-    ci_pause_chk = mix_ci.check_ci_pause(conn, current_cno_sha=target_sha, auto_clear=act)
-    ci_paused = bool(ci_pause_chk.get("paused"))
 
     stale_ci_projects = [
         p for p in active_projects
@@ -3131,7 +3130,7 @@ def run_watchdog(
         # 4b. Deterministic fix-worker auto-spawning for unresolved degraded findings (#358)
         if findings:
             planned_spawns, skipped_spawns = plan_remediation_spawns(
-                [f for f in findings if not (ci_paused and f.get("code") in CI_PERF_CODES)],
+                findings,
                 conn=conn,
                 active_work=aw,
                 local_host=local_host,
@@ -3180,7 +3179,7 @@ def run_watchdog(
         codes = ", ".join(sorted({f["code"] for f in findings}))[:80]
         title = f"Hourly fleet {status}" + (f": {codes}" if codes else " - all clear")
         body = format_alert_body(
-            status, findings, actions, ci_metrics, order_metrics, hb_disk_gb, ops_cpu,
+            status, findings, actions, ci_metrics, hb_disk_gb, ci_pause=ci_pause_chk,
             fleet_rows=fleet_rows, worker_introspection=worker_introspection, health_report=health_report,
         )
         alert_post_id = post_alert_fn(title, body)
@@ -3203,6 +3202,7 @@ def run_watchdog(
             "lag_partial": bool(ops_runner.get("lag_partial")),
             "idle_flagged": ops_idle_flagged,
             "ci_paused": ci_paused,
+            "ci_pause_note": ci_pause_note(ci_pause_chk),
             "causes": ops_causes,
             "missing_cloud_media": missing_cloud_active,
             "underutilized": ops_underutilized,
@@ -3363,14 +3363,32 @@ def _recently_alerted(
     return False
 
 
+def ci_pause_note(pause: dict[str, Any]) -> str:
+    if not pause.get("paused"):
+        return ""
+    since = _parse_iso(pause.get("paused_at"))
+    return ("Mix CI paused" + (f" since {since.astimezone():%-d %b %H:%M %Z}" if since else "")
+            + (f": {pause['reason']}" if pause.get("reason") else ""))
+
+
+def format_working(introspection: dict[str, Any]) -> str:
+    """Who works now, in one line, the stuck ones first. An idle worker is left out, and the overlord, who reads it."""
+    def name(w: dict[str, Any]) -> str:
+        return f"`{w['session']}@{w['host']}`" + (f" #{w['order_id']}" if w.get("order_id") is not None else "")
+    stuck = [w for w in introspection["workers"] if w["flags"]]
+    working = [w for w in introspection["workers"] if not w["flags"] and w["state"].lower() != "waiting" and not is_overlord_name(w["session"])]
+    parts = [f"**{len(stuck)} stuck**: " + ", ".join(f"{name(w)} ({', '.join(w['flags'])})" for w in stuck)] if stuck else []
+    return "; ".join([*parts, f"{len(working)} working" + (": " if working else "") + ", ".join(map(name, working))])
+
+
 def format_alert_body(
     status: str,
     findings: list[dict[str, Any]],
     actions: list[dict[str, Any]],
     ci_metrics: dict[str, Any],
-    order_metrics: dict[str, Any],
     hb_disk_gb: float | None,
-    ops_cpu: Any,
+    *,
+    ci_pause: dict[str, Any] | None = None,
     fleet_rows: list[dict[str, Any]] | None = None,
     worker_introspection: dict[str, Any] | None = None,
     health_report: dict[str, Any] | None = None,
@@ -3400,23 +3418,17 @@ def format_alert_body(
                 for a in failed_spawns
             ]
             lines.append("- **Fix worker spawn errors**: " + ", ".join(e_bits))
-        act_bits = ", ".join(str(a.get("action") or "?") for a in actions)
-        lines.append(f"- **Auto-remediations run**: {act_bits}")
-    if status != "ok" and worker_introspection:
-        brief = format_worker_introspection_brief(worker_introspection)
-        if brief:
-            lines.append("- **Active worker & command introspection**:\n" + brief)
-    if order_metrics.get("waits_for"):
-        lines.append("- **Orders that wait**: " + "; ".join(order_metrics["waits_for"]))
-    stat_bits = []
-    if ci_metrics.get("median_s") is not None:
-        stat_bits.append(f"CI Stage A med={ci_metrics['median_s']}s p95={ci_metrics['p95_s']}s ({ci_metrics['median_rtf']}× RT)")
-    stat_bits.append(f"orders 24h={order_metrics['delivered_24h']} stalled={order_metrics['stalled_count']}")
-    if ops_cpu is not None:
-        stat_bits.append(f"ops CPU={ops_cpu}%")
+        others = [str(a.get("action") or "?") for a in actions if a.get("action") != "spawn_fix_worker"]
+        if others:
+            lines.append("- **Auto-remediations run**: " + ", ".join(others))
+    if worker_introspection:
+        lines.append("- " + format_working(worker_introspection))
+    if note := ci_pause_note(ci_pause or {}):
+        lines.append(f"- {note}")
+    elif ci_metrics.get("median_s") is not None:
+        lines.append(f"- CI Stage A median {ci_metrics['median_s']} s, p95 {ci_metrics['p95_s']} s ({ci_metrics['median_rtf']}× RT)")
     if hb_disk_gb is not None:
-        stat_bits.append(f"homebase disk={hb_disk_gb:.1f} GB")
-    lines.append("Snapshot: " + " | ".join(stat_bits))
+        lines.append(f"- homebase disk {hb_disk_gb:.1f} GB free")
     return "\n".join(lines)
 
 

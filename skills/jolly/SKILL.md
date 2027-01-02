@@ -60,7 +60,7 @@ board search "<query>" [-b <room>]             # FTS5 BM25 search
 board resolve <id> ["closing note"]
 board sync [host]                              # bidirectional SSH sync + remote action execution
 board self-update [--host <peer|all>] [--restart-web]
-board health [--json]                          # the whole system in four numbers, and the median and p95 of each kind of time; start every regular check with it
+board health [--json]                          # the whole system over 24 h: four numbers and the time of each stage, each with its change and what holds it up; start every regular check with it
 board health --order N                         # the exact seconds of one order (hold, ready, run, line, idle) and of its queue jobs
 board sql "SELECT ..."                         # read-only SQL (no query prints schema)
 ```
