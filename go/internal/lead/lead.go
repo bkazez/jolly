@@ -196,7 +196,13 @@ func (l *Leader) drop(j store.Job) {
 		why = "killed"
 	}
 	at, _ := end["ended"].(float64)
-	l.record(j, "ended", at, map[string]any{"exit": end["code"], "cpu_sec": round(cpu, 1), "peak_gb": round(peak, 2), "why": why})
+	more := map[string]any{"exit": end["code"], "cpu_sec": round(cpu, 1), "peak_gb": round(peak, 2), "why": why}
+	for _, k := range []string{"image", "image_id"} {
+		if v, _ := end[k].(string); v != "" {
+			more[k] = v
+		}
+	}
+	l.record(j, "ended", at, more)
 	if j.Has("started") {
 		if _, err := os.Stat(filepath.Join(l.d.Ended, fmt.Sprintf("%d.json", id))); err != nil {
 			rec := map[string]any{"id": id, "started": j["started"], "ended": float64(time.Now().UnixNano()) / 1e9, "pgid": j["pgid"]}

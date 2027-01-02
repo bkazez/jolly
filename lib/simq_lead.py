@@ -121,7 +121,8 @@ class Leader:
         end = store.read_json(store.ENDED / f"{jid}.json") or store.read_json(store.RUNS / f"{jid}.json", {})
         _, cpu_sec, peak = self.usage(job)
         self.record(job, "ended", end.get("ended"), exit=end.get("code"), cpu_sec=round(cpu_sec, 1), peak_gb=round(peak, 2),
-                    why=(job.get("stop") or {}).get("why") or ("" if "code" in end else "killed"))
+                    why=(job.get("stop") or {}).get("why") or ("" if "code" in end else "killed"),
+                    **{k: end[k] for k in ("image", "image_id") if end.get(k)})
         with contextlib.suppress(OSError):   # a full disk must not keep its room taken
             if job.get("started") and not (store.ENDED / f"{jid}.json").exists():
                 store.write_json(store.ENDED / f"{jid}.json", {"id": jid, "started": job["started"], "ended": time.time(),

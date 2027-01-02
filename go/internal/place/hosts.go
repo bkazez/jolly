@@ -1,6 +1,9 @@
 package place
 
 import (
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -46,12 +49,18 @@ func PlaceAfterSec() float64 { return envFloat("SIMQ_PLACE_AFTER", 10) }
 func PlaceEverySec() float64 { return envFloat("SIMQ_PLACE_EVERY", 5) }
 func probeSec() float64      { return envFloat("SIMQ_PROBE_SEC", 15) }
 
-// Image is what a job that needs nothing named runs in: docker/simq-portable.Dockerfile.
+// Dockerfile defines what a job that needs nothing named runs in. A computer that lacks the image builds it from this.
+//
+//go:embed portable.Dockerfile
+var Dockerfile string
+
+// Image is that image, named by its definition's hash.
 func Image() string {
 	if v := os.Getenv("SIMQ_IMAGE"); v != "" {
 		return v
 	}
-	return "simq-portable:20270101"
+	sum := sha256.Sum256([]byte(Dockerfile))
+	return "simq-portable:" + hex.EncodeToString(sum[:])[:12]
 }
 
 // Host is another computer that may take work.

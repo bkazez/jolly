@@ -792,10 +792,17 @@ func exitCode(d store.Dirs, j store.Job, code int) int {
 
 func finish(d store.Dirs, j store.Job, code int, lock *os.File) {
 	ended := now()
+	rec := map[string]any{"ended": ended, "code": code}
+	for _, k := range []string{"image", "image_id"} {
+		if v := j.S(k); v != "" {
+			rec[k] = v
+		}
+	}
 	if j.Has("started") {
-		_ = store.WriteJSON(filepath.Join(d.Ended, strconv.Itoa(j.ID())+".json"), map[string]any{"id": j.ID(), "started": j["started"], "ended": ended, "code": code})
+		rec["id"], rec["started"] = j.ID(), j["started"]
+		_ = store.WriteJSON(filepath.Join(d.Ended, strconv.Itoa(j.ID())+".json"), rec)
 	} else if _, err := os.Stat(d.JobPath(j.ID())); err == nil {
-		_ = store.WriteJSON(filepath.Join(d.Runs, strconv.Itoa(j.ID())+".json"), map[string]any{"ended": ended, "code": code})
+		_ = store.WriteJSON(filepath.Join(d.Runs, strconv.Itoa(j.ID())+".json"), rec)
 	}
 	if v := d.ReadJob(j.ID()).F("idle_sec"); v != 0 {
 		j["idle_sec"] = v

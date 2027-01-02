@@ -7,6 +7,7 @@ take work; a host is asked `simq status --json` (at most every PROBE_SEC, shared
 only when it has idle cores, booked room and no line of its own."""
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -32,7 +33,9 @@ CLOUD_USER, CLOUD_HOME = "bkazez", "/srv/ops-home"
 CLOUD_WRAP = ["sudo", "-H", "-u", CLOUD_USER, "env", f"HOME={CLOUD_HOME}",
               f"PATH={CLOUD_HOME}/.local/bin:{CLOUD_HOME}/bin:/usr/local/bin:/usr/bin:/bin"]
 MAC_PATH = "$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin"
-IMAGE = os.environ.get("SIMQ_IMAGE", "simq-portable:20270101")   # docker/simq-portable.Dockerfile; a job that needs nothing named runs in it
+# What a job that needs nothing named runs in, named by its definition's hash: a computer that lacks it builds it from that.
+DOCKERFILE = (Path(__file__).resolve().parent.parent / "go/internal/place/portable.Dockerfile").read_text()
+IMAGE = os.environ.get("SIMQ_IMAGE") or "simq-portable:" + hashlib.sha256(DOCKERFILE.encode()).hexdigest()[:12]
 
 # What a job may ask for by name, and what each computer offers. The one table: a job goes only to a computer that offers all it
 # needs, and a name not here is refused. A job that names none may run on any computer.
@@ -480,7 +483,7 @@ def remote_command(h, job, argv, rel, dest, origin_id, portable=False):
                 f"{env} exec simq run {shlex.join(opts)} -- {shlex.join(argv)}")
     # In the image, with the cores the job was given, as the user who owns the copy. It may grow to the same memory ceiling as
     # outside one, which that computer's simq puts in the environment. The image's id is printed after: it is what the result
-    # was made with. A computer without the image runs the job as it is.
+    # was made with. A computer without the image builds it, and one that cannot runs the job as it is.
     inner = f'command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; exec "$@"'
     boxed = shlex.join(["docker", "run", "--rm", "--network", "none" if job.get("offline") else "bridge",
                         "--cpus", f"{job['cores'] if job.get('cores') else job['req_cores']:g}",
@@ -494,10 +497,18 @@ def remote_command(h, job, argv, rel, dest, origin_id, portable=False):
               '(--max-ram sets it)" >&2; exit $c')
     bare = f"{env} simq run {shlex.join(opts)} -- {shlex.join(argv)}"
     boxed = f"{env} simq run {shlex.join(opts)} -- sh -c {shlex.quote(boxed)}"
-    return (f"cd {shlex.quote(cwd)} && if docker image inspect {shlex.quote(image)} >/dev/null 2>&1; then {boxed}; c=$?; "
+    build = (f"docker image inspect {shlex.quote(image)} >/dev/null 2>&1 || {{ echo 'simq: building image {image} there' >&2; "
+             f"printf %s {shlex.quote(DOCKERFILE)} | docker build -q -t {shlex.quote(image)} - >/dev/null 2>&1; }}; ")
+    return (f"cd {shlex.quote(cwd)} && {build}if docker image inspect {shlex.quote(image)} >/dev/null 2>&1; then {boxed}; c=$?; "
             f"echo \"simq: ran in image {image} $(docker image inspect --format '{{{{.Id}}}}' {shlex.quote(image)})\" >&2; exit $c; "
             f"else echo 'simq: no image {image} there, ran as it is' >&2; command -v {shlex.quote(prog)} >/dev/null 2>&1 || exit {MISSING}; "
             f"{bare.replace('simq run', 'exec simq run', 1)}; fi")
+
+
+def image_of(output):
+    """{'image', 'image_id'} of the image a job's output says it ran in, or {}: what its result was made with."""
+    found = re.findall(r"(?m)^\S+: ran in image (\S+) (sha256:[0-9a-f]+)", output)
+    return {"image": found[-1][0], "image_id": found[-1][1]} if found else {}
 
 
 def execute(h, job, argv, *, spawn, say):

@@ -128,6 +128,9 @@ func elsewhereFor(d store.Dirs, j store.Job, argv []string, need place.Need, clo
 			d.Ask([]map[string]any{{"id": j.ID(), "unplace": true,
 				"set": map[string]any{"refused": append(refused, chosen.Name), "placement": chosen.Name + ": " + unfit.Why}}}, 5, func() { EnsureLeader(d) })
 		default:
+			for k, v := range place.ImageOf(qlog.Tail(j.S("log_path"), 120)) { // written down beside its exit code
+				j[k] = v
+			}
 			return &placed{code, chosen.Name}
 		}
 		return nil

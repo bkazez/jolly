@@ -372,6 +372,7 @@ def elsewhere_for(job, argv, need, cloud=None):
             store.ask([{"id": job["id"], "unplace": True,
                         "set": {"refused": [*(current.get("refused") or []), chosen["name"]], "placement": f"{chosen['name']}: {e}"}}])
         else:
+            job.update(place.image_of(simq_log.read_log_tail(job["log_path"])))   # written down beside its exit code
             raise Placed(code, chosen["name"])
     return step
 
@@ -523,10 +524,11 @@ def finish(job, code, lock):
     """Writes down how JOB ended, frees its room, and tells the session that queued it. The exit code is CODE whatever fails here."""
     ended = time.time()
     with contextlib.suppress(OSError):
+        made_in = {k: job[k] for k in ("image", "image_id") if job.get(k)}
         if job.get("started"):
-            store.write_json(store.ENDED / f"{job['id']}.json", {"id": job["id"], "started": job["started"], "ended": ended, "code": code})
+            store.write_json(store.ENDED / f"{job['id']}.json", {"id": job["id"], "started": job["started"], "ended": ended, "code": code, **made_in})
         elif store.job_path(job["id"]).exists():
-            store.write_json(store.RUNS / f"{job['id']}.json", {"ended": ended, "code": code})
+            store.write_json(store.RUNS / f"{job['id']}.json", {"ended": ended, "code": code, **made_in})
     if idle := (store.read_json(store.job_path(job["id"])) or {}).get("idle_sec"):
         job["idle_sec"] = idle
     lock.close()

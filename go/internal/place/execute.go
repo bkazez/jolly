@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -194,7 +195,7 @@ func command(h Host, j Sent, argv []string, rel, dest string) string {
 	}
 	// In the image, with the cores the job was given, as the user who owns the copy. It may grow to the same memory
 	// ceiling as outside one, which that computer's queue puts in the environment. The image's id is printed after: it is
-	// what the result was made with. A computer without the image runs the job as it is.
+	// what the result was made with. A computer without the image builds it, and one that cannot runs the job as it is.
 	network := "bridge"
 	if j.Offline {
 		network = "none"
@@ -210,10 +211,24 @@ func command(h Host, j Sent, argv []string, rel, dest string) string {
 		`(--max-ram sets it)" >&2; exit $c`
 	boxed = fmt.Sprintf("%s %s run %s -- sh -c %s", env, q, shell.Join(opts), shell.Quote(boxed))
 	qi := shell.Quote(image)
-	return fmt.Sprintf(`cd %s && if docker image inspect %s >/dev/null 2>&1; then %s; c=$?; `+
+	build := fmt.Sprintf(`docker image inspect %s >/dev/null 2>&1 || { echo '%s: building image %s there' >&2; `+
+		`printf %%s %s | docker build -q -t %s - >/dev/null 2>&1; }; `, qi, q, image, shell.Quote(Dockerfile), qi)
+	return fmt.Sprintf(`cd %s && %sif docker image inspect %s >/dev/null 2>&1; then %s; c=$?; `+
 		`echo "%s: ran in image %s $(docker image inspect --format '{{.Id}}' %s)" >&2; exit $c; `+
 		`else echo '%s: no image %s there, ran as it is' >&2; %s; %s; fi`,
-		shell.Quote(cwd), qi, boxed, q, image, qi, q, image, has, strings.Replace(run, q+" run", "exec "+q+" run", 1))
+		shell.Quote(cwd), build, qi, boxed, q, image, qi, q, image, has, strings.Replace(run, q+" run", "exec "+q+" run", 1))
+}
+
+var ranIn = regexp.MustCompile(`(?m)^\S+: ran in image (\S+) (sha256:[0-9a-f]+)`)
+
+// ImageOf is {image, image_id} of the image a job's output says it ran in, or nothing: what its result was made with.
+func ImageOf(output string) map[string]any {
+	found := ranIn.FindAllStringSubmatch(output, -1)
+	if len(found) == 0 {
+		return map[string]any{}
+	}
+	last := found[len(found)-1]
+	return map[string]any{"image": last[1], "image_id": last[2]}
 }
 
 // Spawn starts the ssh that runs the job there: its exit code once it and its output are done.

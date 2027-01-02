@@ -976,6 +976,8 @@ def case_replaced(q):
     shutil.copy(ROOT / "bin/simq", copy / "bin/simq")
     for f in (ROOT / "lib").glob("*.py"):
         shutil.copy(f, copy / "lib")
+    (copy / "go/internal/place").mkdir(parents=True)
+    shutil.copy(ROOT / "go/internal/place/portable.Dockerfile", copy / "go/internal/place")
     q.script = copy / "bin/simq"
     built = os.environ.get("SIMQ_BIN")
     if built:   # the Go queue is one file: a newer build is that file changed, a broken one is not a program
@@ -1657,11 +1659,13 @@ def case_rm_placed(q):
 
 
 def case_image(q):
-    """A job that needs nothing named runs in the image where there is one, and says which; a computer without it runs the job as is."""
+    """A job that needs nothing named runs in the image, built from its definition where it is missing, and its record says which;
+    a computer that cannot have it runs the job as is."""
     far = Far(q, cpu_busy_pct=5)
     far.host["image"] = "img:1"
     far.far.tool("docker", f'echo "$*" >> {q.root}/docker.log\n'
-                           'if [ "$1" = image ]; then echo sha256:beef; exit 0; fi\n'
+                           f'if [ "$1" = build ]; then cat > {q.root}/built; exit 0; fi\n'
+                           f'if [ "$1" = image ]; then [ -e {q.root}/built ] || exit 1; echo sha256:beef; exit 0; fi\n'
                            'while [ "$1" != img:1 ]; do shift; done; shift; exec "$@"')
     try:
         placing(q, far)
@@ -1671,6 +1675,11 @@ def case_image(q):
         p = q.run("--cores", "1", cwd=here, cmd=["bash", "box.sh"])
         code, out = q.end(p)
         check("the job ran in the image, whose id is said", code == 4 and "ran in image img:1 sha256:beef" in out, f"{code} {out[-400:]}")
+        check("built there first from the definition the job brought", "building image img:1 there" in out
+              and (q.root / "built").read_text() == (ROOT / "go/internal/place/portable.Dockerfile").read_text(), out[-400:])
+        ended = until(lambda: [l for l in q.told(p) if l["event"] == "ended"])
+        check("its record says which image it was made in", ended and ended[0].get("image") == "img:1" and ended[0].get("image_id") == "sha256:beef",
+              ended)
         check("and its files came back", (here / "out.txt").read_text() == "in the box\n")
         check("with a home it can write to", "-e HOME=/tmp" in (q.root / "docker.log").read_text(), (q.root / "docker.log").read_text())
         (here / "killed.sh").write_text("#!/bin/bash\n# simq: portable\nkill -9 $$\n")
