@@ -101,6 +101,23 @@ func number(pattern, text string, def int) int {
 	return n
 }
 
+// signedNumber reads an integer that macOS ioreg may print as a 64-bit unsigned two's-complement value (e.g. negative InstantAmperage).
+func signedNumber(pattern, text string) int64 {
+	m := regexp.MustCompile(pattern).FindStringSubmatch(text)
+	if m == nil {
+		return 0
+	}
+	if strings.HasPrefix(m[1], "-") {
+		n, _ := strconv.ParseInt(m[1], 10, 64)
+		return n
+	}
+	u, err := strconv.ParseUint(m[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return int64(u)
+}
+
 var ramOnce sync.Once
 var ramGB float64
 
@@ -157,8 +174,8 @@ func laptopPower(m *State) {
 	if p := number(`(\d{1,3})%`, text, -1); p >= 0 {
 		m.BatteryPct = &p
 	}
-	amps := number(`"InstantAmperage"\s*=\s*(\d+)`, Output(5*time.Second, "ioreg", "-r", "-c", "AppleSmartBattery", "-d", "1"), 0)
-	m.NotCharging = !m.OnBattery && int64(uint64(amps)) <= -50
+	amps := signedNumber(`"InstantAmperage"\s*=\s*(-?\d+)`, Output(5*time.Second, "ioreg", "-r", "-c", "AppleSmartBattery", "-d", "1"))
+	m.NotCharging = !m.OnBattery && amps <= -50
 	var idle []float64
 	for _, f := range regexp.MustCompile(`"HIDIdleTime"\s*=\s*(\d+)`).FindAllStringSubmatch(Output(5*time.Second, "ioreg", "-c", "IOHIDSystem", "-d", "4"), -1) {
 		n, _ := strconv.ParseFloat(f[1], 64)

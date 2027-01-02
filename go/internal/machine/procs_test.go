@@ -1,8 +1,10 @@
 package machine
 
 import (
+	"math"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -58,5 +60,70 @@ func TestProcessesAsPsHasThem(t *testing.T) {
 	}
 	if n, most := ProcessCount(); n < len(table)/2 || most < n {
 		t.Errorf("process count %d of %d, table %d", n, most, len(table))
+	}
+}
+
+func TestCPUTicksAndClock(t *testing.T) {
+	t.Setenv("SIMQ_TEST_MACHINE", "")
+	t1 := CPUTicks()
+	if t1 == nil || t1[1] == 0 || t1[0] > t1[1] {
+		t.Fatalf("CPUTicks: %v", t1)
+	}
+	c1 := Clock()
+	own1, _, ok1 := CPUSeconds(os.Getpid())
+	if !ok1 {
+		t.Fatalf("CPUSeconds(self) not ok")
+	}
+	// Burn enough CPU and wall time for 100 Hz tick counters on both macOS and Linux to advance.
+	until := time.Now().Add(60 * time.Millisecond)
+	var sink uint64
+	for time.Now().Before(until) {
+		sink += 1
+	}
+	_ = sink
+	time.Sleep(20 * time.Millisecond)
+
+	t2 := CPUTicks()
+	if t2 == nil || t2[1] <= t1[1] {
+		t.Fatalf("CPUTicks did not advance: %v -> %v", t1, t2)
+	}
+	if pct := BusyPct(t1, t2); pct < 0 || pct > 100 {
+		t.Errorf("BusyPct out of range: %v (%v -> %v)", pct, t1, t2)
+	}
+	if c2 := Clock(); c2 <= c1 {
+		t.Errorf("Clock did not advance: %v -> %v", c1, c2)
+	}
+	if own2, _, ok2 := CPUSeconds(os.Getpid()); !ok2 || own2 <= own1 {
+		t.Errorf("CPUSeconds did not advance: %v -> %v (ok=%v)", own1, own2, ok2)
+	}
+	if p := MemoryPressure(); p < 1 || p > 4 {
+		t.Errorf("MemoryPressure out of range: %d", p)
+	}
+	if runtime.GOOS == "darwin" {
+		if out, err := exec.Command("sysctl", "-n", "vm.loadavg").Output(); err == nil {
+			f := strings.Fields(strings.Trim(string(out), "{}\n\r\t "))
+			if len(f) > 0 {
+				if want, err := strconv.ParseFloat(f[0], 64); err == nil && math.Abs(load1()-want) > 1.0 {
+					t.Errorf("load1 %v disagrees with sysctl vm.loadavg %v", load1(), want)
+				}
+			}
+		}
+	}
+}
+
+func TestSignedNumber(t *testing.T) {
+	pat := `"InstantAmperage"\s*=\s*(-?\d+)`
+	for _, c := range []struct {
+		text string
+		want int64
+	}{
+		{`"InstantAmperage" = 18446744073709551116`, -500},
+		{`"InstantAmperage" = 1200`, 1200},
+		{`"InstantAmperage" = -500`, -500},
+		{`"Other" = 10`, 0},
+	} {
+		if got := signedNumber(pat, c.text); got != c.want {
+			t.Errorf("signedNumber(%q) = %d, want %d", c.text, got, c.want)
+		}
 	}
 }
