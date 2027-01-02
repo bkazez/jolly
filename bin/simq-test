@@ -703,15 +703,24 @@ def case_leader(q):
     check("the jobs never noticed", q.end(p)[0] == 5 and q.end(after)[0] == 6)
 
 
+def install_copy(copy):
+    """A copy of the Python simq with everything it reads, as an install has it."""
+    (copy / "bin").mkdir(parents=True)
+    shutil.copy(ROOT / "bin/simq", copy / "bin/simq")
+    shutil.copytree(ROOT / "lib", copy / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+    (copy / "go/internal/place").mkdir(parents=True)
+    shutil.copy(ROOT / "go/internal/place/portable.Dockerfile", copy / "go/internal/place")
+    return copy
+
+
 def case_installed_leader(q):
     """A simq run from some worktree leaves the machine's queue to the installed one."""
     copy, q.dir = q.root / "installed", q.root / ".cache/simq"
-    (copy / "bin").mkdir(parents=True)
     if os.environ.get("SIMQ_BIN"):
+        (copy / "bin").mkdir(parents=True)
         shutil.copy(os.environ["SIMQ_BIN"], copy / "bin/simq")
     else:
-        shutil.copytree(ROOT / "lib", copy / "lib", ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copy(ROOT / "bin/simq", copy / "bin/simq")
+        install_copy(copy)
     (q.root / "bin/simq").symlink_to(copy / "bin/simq")
     p = q.run("--heavy", sh=f"until [ -e {q.root}/go ]; do sleep 0.2; done")
     q.is_running(p)
@@ -970,14 +979,7 @@ def replace_file(path, data):
 
 
 def case_replaced(q):
-    copy = q.root / "copy"
-    (copy / "bin").mkdir(parents=True)
-    (copy / "lib").mkdir()
-    shutil.copy(ROOT / "bin/simq", copy / "bin/simq")
-    for f in (ROOT / "lib").glob("*.py"):
-        shutil.copy(f, copy / "lib")
-    (copy / "go/internal/place").mkdir(parents=True)
-    shutil.copy(ROOT / "go/internal/place/portable.Dockerfile", copy / "go/internal/place")
+    copy = install_copy(q.root / "copy")
     q.script = copy / "bin/simq"
     built = os.environ.get("SIMQ_BIN")
     if built:   # the Go queue is one file: a newer build is that file changed, a broken one is not a program
