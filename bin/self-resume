@@ -40,6 +40,7 @@ LIB_DIR = BIN_DIR.parent / "lib"
 if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
+import agent_login  # noqa: E402
 import agy_tokens  # noqa: E402
 import ben_writing  # noqa: E402
 import iterm_tab_title  # noqa: E402
@@ -177,7 +178,7 @@ def scrub_env_args(env: dict[str, str] | None = None) -> list[str]:
     keys = sorted({
         *(k for k in env if k.startswith(SCRUB_ENV_PREFIXES)),
         *SCRUB_ENV_EXACT,
-    })
+    } - {agent_login.TOKEN_ENV})  # the login is not a stale session variable
     out: list[str] = ["env"]
     for k in keys:
         out.extend(["-u", k])
@@ -532,6 +533,8 @@ def build_shell_command(
         launch.append("-i")
 
     prefix_parts = [f"cd {shlex.quote(cwd_abs)}"]
+    if sys.platform.startswith("linux"):
+        prefix_parts.append(agent_login.LINUX_LOGIN_SH)
     if title.strip():
         title_args = shlex.join(title.split()[:2])
         prefix_parts.append(
