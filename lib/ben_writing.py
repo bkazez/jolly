@@ -174,7 +174,7 @@ def reason_for_pid(pid: int, **kw) -> str:
     """`reason` for the tmux session whose terminal process `pid` runs in; '' outside tmux."""
     try:
         tty = _ask("ps", "-o", "tty=", "-p", str(pid)).strip()
-        panes = _tmux("list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}").splitlines() if tty.startswith("tty") else []
+        panes = _tmux("list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}").splitlines() if tty.strip("?") else []   # ttys003 on a Mac, pts/3 on Linux, ? without a terminal
     except NoAnswer as exc:
         return str(exc)
     for pane_tty, _, session in (line.partition("\t") for line in panes):
