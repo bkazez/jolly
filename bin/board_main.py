@@ -4476,7 +4476,7 @@ def hand_order_off(conn: sqlite3.Connection, row: sqlite3.Row, target: str, note
     with conn:
         with work_record.because(conn, f"moved to {target}"):
             conn.execute(
-                "UPDATE orders SET status = 'open', worker = '', worktree = '', host = ?, migrate_to = '', eta_at = '', delivered_at = '', "
+                "UPDATE orders SET status = 'open', worker = '', worktree = '', host = ?, migrate_to = '', eta_at = '', delivered_at = '', closed_by = '', "
                 "note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ? WHERE id = ?",
                 (target, note, note, _next_order_updated_at(str(row["updated_at"] or ""), now_utc()), row["id"]),
             )
@@ -4620,7 +4620,8 @@ def _linked_to_sibling_message(conn: sqlite3.Connection, row: sqlite3.Row) -> bo
         return False  # the agent is here: its own turns say which message covers the order
     sibling = conn.execute(
         "SELECT o.delivery_post_id FROM orders o JOIN posts p ON p.id = o.delivery_post_id "
-        "WHERE o.worker_session_id = ? AND o.id != ? AND o.status = 'delivered' AND p.created_at >= ? ORDER BY p.created_at LIMIT 1",
+        "WHERE o.worker_session_id = ? AND o.id != ? AND o.status = 'delivered' AND p.created_at >= ? "
+        "AND COALESCE(p.uid, '') NOT LIKE 'nofinal-%' ORDER BY p.created_at LIMIT 1",
         (sid, row["id"], row["delivered_at"]),
     ).fetchone()
     if not sibling:
@@ -4631,18 +4632,45 @@ def _linked_to_sibling_message(conn: sqlite3.Connection, row: sqlite3.Row) -> bo
     return True
 
 
+def _order_closer(conn: sqlite3.Connection, *, by_worker: bool, row_worker: str, caller_worker: str, caller_sid: str) -> str:
+    """Who ran `board order done`: the order's own worker, or the handle of whoever closed it for them."""
+    if by_worker:
+        return row_worker
+    who = caller_worker
+    if not who and caller_sid:
+        prow = conn.execute("SELECT handle FROM presence WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1", (caller_sid,)).fetchone()
+        if prow:
+            who = str(prow["handle"] or "").strip()
+    if not who:
+        who = detect_meta(None)[0]
+    if watchdog.is_overlord_name(who):
+        return "overlord"
+    return "" if who == row_worker else who
+
+
+def _no_final_message_line(row: sqlite3.Row) -> str:
+    closer = str(row["closed_by"] or "").strip()
+    worker = str(row["worker"] or "").strip()
+    if closer and closer == worker:
+        return f"Order #{row['id']} ({row['title']}) is done. Its agent stopped before it wrote a final message."
+    if closer:
+        return f"Order #{row['id']} ({row['title']}) was closed by {closer}; no final message followed."
+    return f"Order #{row['id']} ({row['title']}) is done. No final message followed."
+
+
 def _final_message_of(row: sqlite3.Row) -> tuple[str, str] | None:
     """The key and the text of the message that delivers this order; orders closed in one turn share it."""
     sid, closed_at = str(row["worker_session_id"]), _epoch(row["delivered_at"])
     session = final_message.read(str(row["worker_tool"] or "") or infer_session_tool(sid), sid)
     turn = session.first_since(closed_at)
-    if turn is None and session.turns and not session.busy:
+    closer = str(row["closed_by"] or "").strip()
+    if turn is None and closer != str(row["worker"] or "").strip() and session.turns and not session.busy:
         turn = session.turns[-1]  # somebody else closed the order after its worker had finished
     if turn:
         return f"{sid}:{turn.message_id}", turn.text
     if not row["host"] or min(time.time() - closed_at, session.quiet_sec if session.found else float("inf")) < NO_FINAL_MESSAGE_SEC:
         return None
-    return str(row["uid"]), f"Order #{row['id']} ({row['title']}) is done. Its agent stopped before it wrote a final message."
+    return f"nofinal:{row['uid']}", _no_final_message_line(row)
 
 
 def _post_final_message(conn: sqlite3.Connection, said: str, body: str, orders: list[sqlite3.Row]) -> list[int]:
@@ -4664,7 +4692,8 @@ def _post_final_message(conn: sqlite3.Connection, said: str, body: str, orders: 
 
     def put(key: str, text: str, asked: sqlite3.Row | None, row: sqlite3.Row, *, for_ben: bool) -> dict | sqlite3.Row:
         # The same words in the same place are one post, however often and wherever this runs.
-        uid = f"final-{hashlib.sha256(key.encode()).hexdigest()[:20]}"
+        prefix = "nofinal" if key.startswith("nofinal:") else "final"
+        uid = f"{prefix}-{hashlib.sha256(key.encode()).hexdigest()[:20]}"
         if post := conn.execute("SELECT * FROM posts WHERE uid = ?", (uid,)).fetchone():
             return post
         asks = for_ben and attention.text_asks(text)
@@ -6590,17 +6619,22 @@ def cmd_order(args) -> int:
             status = "waiting" if order_waits.ids_of(row) else "running"
             wt = str(Path(args.worktree).expanduser().resolve()) if args.worktree else row["worktree"]
             me = local_host()
-            next_mig = "" if (me.lower().startswith("homebase") and row["migrate_to"] == "homebase") else (row["migrate_to"] or "")
+            remote = None if sess in (tmux_worker_names() or set()) else find_remote_worker(conn, _worker_short_name(sess))
+            target_host = remote[1] if remote else me
+            next_mig = "" if (target_host.lower().startswith("homebase") and row["migrate_to"] == "homebase") else (row["migrate_to"] or "")
             ts = now_utc()
-            det_tool, det_sid = _resolve_worker_identity(conn, worker_sess=sess, inspect_live=True)
+            det_tool, det_sid = _resolve_worker_identity(conn, worker_sess=sess, inspect_live=(target_host == me))
+            if not det_sid and remote and remote[0].get("session_id"):
+                det_sid = str(remote[0]["session_id"]).strip()
+                det_tool = det_tool or infer_session_tool(det_sid)
             same_worker = sess == row["worker"]
             eff_tool = det_tool or str((row["worker_tool"] if same_worker else "") or "")
             eff_sid = det_sid or str((row["worker_session_id"] if same_worker else "") or "")
             with conn:
                 conn.execute(
-                    "UPDATE orders SET status = ?, worker = ?, worker_tool = ?, worker_session_id = ?, worktree = ?, host = ?, migrate_to = ?, "
+                    "UPDATE orders SET status = ?, worker = ?, worker_tool = ?, worker_session_id = ?, worktree = ?, host = ?, migrate_to = ?, closed_by = '', "
                     "started_at = CASE WHEN started_at = '' OR status != 'running' THEN ? ELSE started_at END, updated_at = ? WHERE id = ?",
-                    (status, sess, eff_tool, eff_sid, wt, me, next_mig, ts, ts, oid),
+                    (status, sess, eff_tool, eff_sid, wt, target_host, next_mig, ts, ts, oid),
                 )
             updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
             refresh_html_snapshot(conn)
@@ -6802,6 +6836,14 @@ def cmd_order(args) -> int:
                         f"`board order handoff {oid} --to homebase --note \"...\"` so homebase finishes it automatically (#8388)"
                     )
             ts = now_utc()
+            closed_by = _order_closer(conn, by_worker=by_worker, row_worker=row_worker, caller_worker=caller_worker, caller_sid=caller_sid)
+            done_host = local_host() if by_worker else (str(row["host"] or "").strip() or local_host())
+            remote_w = None
+            if not by_worker and row_worker and row_worker not in (tmux_worker_names() or set()):
+                with contextlib.suppress(ValueError):
+                    remote_w = find_remote_worker(conn, _worker_short_name(row_worker))
+                    if remote_w:
+                        done_host = remote_w[1]
             # Capture worker tool & conversation/session ID deterministically before closing tabs.
             done_tool = str(row["worker_tool"] or "").strip().lower()
             done_sid = str(row["worker_session_id"] or "").strip()
@@ -6809,8 +6851,10 @@ def cmd_order(args) -> int:
                 done_tool, done_sid = caller_tool, caller_sid
             if not done_sid and delivery_row is not None:  # whoever closes an order is often not its worker
                 done_sid = _workers_post_session(conn, row, delivery_pid)
+            if not done_sid and remote_w and remote_w[0].get("session_id"):
+                done_sid = str(remote_w[0]["session_id"]).strip()
             if (not done_sid or not done_tool) and row_worker:
-                det_tool, det_sid = _resolve_worker_identity(conn, worker_sess=row_worker, tool=done_tool, session_id=done_sid, inspect_live=_is_local_host(row["host"]))
+                det_tool, det_sid = _resolve_worker_identity(conn, worker_sess=row_worker, tool=done_tool, session_id=done_sid, inspect_live=_is_local_host(done_host))
                 done_tool = done_tool or det_tool
                 done_sid = done_sid or det_sid
             if done_sid and not done_tool:
@@ -6834,10 +6878,11 @@ def cmd_order(args) -> int:
                         )
                 conn.execute(
                     "UPDATE orders SET status = 'delivered', after_ids = '', migrate_to = '', eta_at = '', "
+                    "host = ?, closed_by = ?, "
                     "worker_tool = COALESCE(NULLIF(?, ''), worker_tool), "
                     "worker_session_id = COALESCE(NULLIF(?, ''), worker_session_id), "
                     "delivery_post_id = CASE WHEN ? THEN NULL ELSE COALESCE(?, delivery_post_id) END, delivered_at = ?, updated_at = ? WHERE id = ?",
-                    (done_tool, done_sid, software_posts, delivery_pid, ts, _next_order_updated_at(str(row["updated_at"] or ""), ts), oid),
+                    (done_host, closed_by, done_tool, done_sid, software_posts, delivery_pid, ts, _next_order_updated_at(str(row["updated_at"] or ""), ts), oid),
                 )
                 freed = settle_order_waits(conn)
             attention.close_for_order(conn, row)
@@ -14756,7 +14801,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                         o_started = str(o.get("started_at") or "").strip()
                         o_wtool = str(o.get("worker_tool") or "").strip().lower()
                         o_wsid = str(o.get("worker_session_id") or "").strip()
-                        existing_o = conn.execute("SELECT id, updated_at, started_at, delivery_post_id, worker, worker_tool, worker_session_id, live_fault FROM orders WHERE uid = ?", (o_uid,)).fetchone()
+                        o_closed_by = str(o.get("closed_by") or "").strip()
+                        existing_o = conn.execute("SELECT id, updated_at, started_at, delivery_post_id, worker, worker_tool, worker_session_id, live_fault, closed_by FROM orders WHERE uid = ?", (o_uid,)).fetchone()
                         ours = str(existing_o["updated_at"] or "") if existing_o else ""
                         # A board of before 2027 does not send the list: keep ours. One that was just updated sends every
                         # list empty, under the time of our own row: between equal times only a list that names something counts.
@@ -14769,9 +14815,10 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                                 eff_wtool = o_wtool or str(existing_o["worker_tool"] or "")
                                 same_worker = str(o.get("worker") or "") == existing_o["worker"]
                                 eff_wsid = o_wsid or str((existing_o["worker_session_id"] if same_worker else "") or "")
+                                eff_closed_by = (o_closed_by or str(existing_o["closed_by"] or "")) if str(o.get("status") or "") == "delivered" else o_closed_by
                                 conn.execute(
                                     """UPDATE orders SET post_id=?, title=?, ben_words=?, deliverable=?, verify_cmd=?,
-                                       status=?, worker=?, worker_tool=?, worker_session_id=?, worktree=?, host=?, room=?, note=?, migrate_to=?, priority=?, sort_order=?, live_fault=?, eta_at=?, started_at=?, delivery_post_id=?, updated_at=?, delivered_at=?
+                                       status=?, worker=?, worker_tool=?, worker_session_id=?, worktree=?, host=?, room=?, note=?, migrate_to=?, priority=?, sort_order=?, live_fault=?, eta_at=?, started_at=?, delivery_post_id=?, updated_at=?, delivered_at=?, closed_by=?
                                        WHERE uid=?""",
                                     (
                                         resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
@@ -14779,7 +14826,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                                         str(o.get("status") or "open"), str(o.get("worker") or ""),
                                         eff_wtool, eff_wsid,
                                         str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
-                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, str(o.get("live_fault", existing_o["live_fault"]) or ""), o_eta, eff_started, eff_dpid, inc_upd, str(o.get("delivered_at") or ""), o_uid,
+                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, str(o.get("live_fault", existing_o["live_fault"]) or ""), o_eta, eff_started, eff_dpid, inc_upd, str(o.get("delivered_at") or ""), eff_closed_by, o_uid,
                                     ),
                                 )
                                 if o.get("worker") and _is_local_host(o_host):
@@ -14798,8 +14845,8 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                             if use_id is not None:
                                 conn.execute(
                                     """INSERT INTO orders (id, uid, post_id, title, ben_words, deliverable, verify_cmd,
-                                       status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, live_fault, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at)
-                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                       status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, live_fault, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at, closed_by)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                                     (
                                         use_id, o_uid, resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
                                         str(o.get("deliverable") or ""), str(o.get("verify_cmd") or ""),
@@ -14807,14 +14854,14 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                                         o_wtool, o_wsid,
                                         str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
                                         str(o.get("note") or ""), o_migrate, o_prio, o_sort, str(o.get("live_fault") or ""), o_eta, eff_started, resolved_dpid, str(o.get("created_at") or inc_upd), inc_upd,
-                                        str(o.get("delivered_at") or ""),
+                                        str(o.get("delivered_at") or ""), o_closed_by,
                                     ),
                                 )
                             else:
                                 conn.execute(
                                     """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd,
-                                       status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, live_fault, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at)
-                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                       status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, live_fault, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at, closed_by)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                                     (
                                         o_uid, resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
                                         str(o.get("deliverable") or ""), str(o.get("verify_cmd") or ""),
@@ -14822,7 +14869,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                                         o_wtool, o_wsid,
                                         str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
                                         str(o.get("note") or ""), o_migrate, o_prio, o_sort, str(o.get("live_fault") or ""), o_eta, eff_started, resolved_dpid, str(o.get("created_at") or inc_upd), inc_upd,
-                                        str(o.get("delivered_at") or ""),
+                                        str(o.get("delivered_at") or ""), o_closed_by,
                                     ),
                                 )
                             if o.get("worker") and _is_local_host(o_host):

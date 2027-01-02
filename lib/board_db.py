@@ -138,7 +138,8 @@ CREATE TABLE IF NOT EXISTS orders (
     delivery_post_id INTEGER,
     created_at       TEXT NOT NULL,
     updated_at   TEXT NOT NULL,
-    delivered_at TEXT NOT NULL DEFAULT ''
+    delivered_at TEXT NOT NULL DEFAULT '',
+    closed_by    TEXT NOT NULL DEFAULT ''
 );
 
 -- This computer's running orders whose worker the last look did not find. A second look decides.
@@ -297,6 +298,8 @@ def migrate_schema(conn: sqlite3.Connection, local_host: Callable[[], str]) -> N
             conn.execute("ALTER TABLE orders ADD COLUMN worker_tool TEXT NOT NULL DEFAULT ''")
         if "worker_session_id" not in ocols:
             conn.execute("ALTER TABLE orders ADD COLUMN worker_session_id TEXT NOT NULL DEFAULT ''")
+        if "closed_by" not in ocols:
+            conn.execute("ALTER TABLE orders ADD COLUMN closed_by TEXT NOT NULL DEFAULT ''")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_uid ON orders(uid)")
         missing_orders = conn.execute("SELECT id, host FROM orders WHERE uid IS NULL OR uid = ''").fetchall()
         for r in missing_orders:

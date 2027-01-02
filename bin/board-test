@@ -13961,8 +13961,77 @@ def test_final_message_440(tmp):
           order(two)["delivery_post_id"] == said_on_ops and posts() == before_split
           and not rows("SELECT 1 FROM posts WHERE body LIKE '%stopped before it wrote%' AND body LIKE ?", f"%#{two}%"), repr(order(two)))
 
-    # A worker on ops that could not finish there.
+    # Order #602: say who closed an order when no final message follows, and keep orders on the worker's own host.
     ops = {**env, "BOARD_HOST": "ops"}
+    by_overlord = add("Finish by overlord", "w-by-overlord", "--from-post", str(asked))
+    claude("sid-by-overlord", told("go"), works("m1"))
+    rows("UPDATE orders SET worker_tool = 'claude', worker_session_id = 'sid-by-overlord' WHERE id = ?", by_overlord)
+    run({**env, "BOARD_WORKER": "w-overlord", "CLAUDE_CODE_SESSION_ID": "sid-overlord"}, "order", "done", str(by_overlord))
+    os.utime(project / "sid-by-overlord.jsonl", (clock - 4000,) * 2)
+    rows("UPDATE orders SET delivered_at = ? WHERE id = ?", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock - 3700)), by_overlord)
+    sweep()
+    got_ov = delivery(by_overlord)
+    check("when overlord closes an order with no final message, the post names overlord and does not say the agent stopped",
+          order(by_overlord).get("closed_by") == "overlord" and got_ov is not None
+          and "overlord" in got_ov["body"] and "stopped before it wrote a final message" not in got_ov["body"]
+          and got_ov["to_agent"] == "ben", repr((order(by_overlord).get("closed_by"), got_ov)))
+
+    # Agent closes an order itself after an earlier turn, then stops without a final message: must NOT reuse the old turn.
+    self_died = add("Finish after earlier turn", "w-self-died")
+    claude("sid-self-died", told("earlier"), {**said("m0", "An unrelated earlier turn."), "timestamp": stamp(-3800)}, ended, told("now"), works("m1"))
+    run(as_worker("sid-self-died", "w-self-died"), "order", "done", str(self_died))
+    claude("sid-self-died", told("[Request interrupted by user]"))
+    os.utime(project / "sid-self-died.jsonl", (clock - 4000,) * 2)
+    rows("UPDATE orders SET delivered_at = ? WHERE id = ?", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock - 3700)), self_died)
+    sweep()
+    got_self = delivery(self_died)
+    check("when an agent closes an order itself and ends without a message, it gets the stopped line instead of an older turn",
+          order(self_died).get("closed_by") == "w-self-died" and got_self is not None
+          and "stopped before it wrote a final message" in got_self["body"]
+          and "An unrelated earlier turn." not in got_self["body"], repr((order(self_died).get("closed_by"), got_self)))
+
+    # closed_by survives export/import sync between computers.
+    peer_dir = Path(tmp, "peer-602")
+    peer_dir.mkdir()
+    peer_env = {**board_env(str(peer_dir)), "BOARD_HOST": "ops"}
+    exported = run(env, "_sync-exchange", stdin="").stdout
+    run(peer_env, "_sync-exchange", stdin=exported)
+    peer_ov = rows("SELECT closed_by FROM orders WHERE uid = ?", order(by_overlord)["uid"], db=peer_env["BOARD_DB"])
+    check("closed_by syncs to peers", len(peer_ov) == 1 and peer_ov[0]["closed_by"] == "overlord", repr(peer_ov))
+
+    # Order created/assigned on homebase, closed by its own worker on ops (#582, #594, #527, #559, #511).
+    cross = add("Finish on ops after homebase assign", "w-ops-worker", "--from-post", str(asked))
+    claude("sid-ops-worker", told("go"), works("m1"))
+    run({**as_worker("sid-ops-worker", "w-ops-worker"), "BOARD_HOST": "ops"}, "order", "done", str(cross))
+    claude("sid-ops-worker", said("m2", "Finished cleanly on ops."), ended)
+    hb_before = posts()
+    sweep()
+    sweep(ops)
+    got_cross = delivery(cross)
+    check("an order closed by its worker on ops moves to ops so ops posts its final message and homebase posts nothing",
+          order(cross)["host"] == "ops" and order(cross).get("closed_by") == "w-ops-worker"
+          and got_cross is not None and got_cross["body"] == "Finished cleanly on ops."
+          and got_cross["host"] == "ops" and posts() == hb_before + 1, repr((order(cross), got_cross)))
+
+    # Assigning from homebase to a remote worker already live on ops keeps the order on ops.
+    rows("INSERT OR REPLACE INTO host_state (host, payload_json, updated_at) VALUES (?, ?, ?)",
+         "ops", json.dumps({"host": "ops", "updated_at": stamp(), "workers": [{"name": "remote-ops", "session": "w-remote-ops", "session_id": "sid-remote-ops"}]}), stamp())
+    assigned_remote = add("Run on remote ops worker", "w-remote-ops")
+    check("assigning on homebase to a worker live on ops sets the order host to ops",
+          order(assigned_remote)["host"] == "ops" and order(assigned_remote)["worker_session_id"] == "sid-remote-ops", repr(order(assigned_remote)))
+
+    # A fallback 'no final message' post never counts as a sibling's real final message (#594 -> #595).
+    sib_a, sib_b = add("Check first sibling", "w-nofinal-sib"), add("Check second sibling", "w-nofinal-sib")
+    rows("UPDATE orders SET status = 'delivered', worker_tool = 'claude', worker_session_id = 'sid-nofinal-sib', delivered_at = ?, closed_by = 'w-nofinal-sib' WHERE id = ?",
+         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock - 3700)), sib_a)
+    sweep()
+    rows("UPDATE orders SET status = 'delivered', worker_tool = 'claude', worker_session_id = 'sid-nofinal-sib', delivered_at = ?, closed_by = 'w-nofinal-sib' WHERE id = ?",
+         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock - 300)), sib_b)
+    sweep()
+    check("a no-final-message fallback post is never linked to a second order as its sibling message",
+          delivery(sib_a) is not None and order(sib_b)["delivery_post_id"] is None, repr((delivery(sib_a), order(sib_b))))
+
+    # A worker on ops that could not finish there.
     eleven = json.loads(run(ops, "order", "add", "Finish the Floor guard", "--deliverable", "x", "--from-post", str(asked), "--json").stdout)["id"]
     run(ops, "order", "assign", str(eleven), "w-ops")
     claude("sid-ops", told("go"), works("m1"))
