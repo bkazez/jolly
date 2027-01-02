@@ -33,6 +33,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
@@ -632,13 +633,45 @@ def read_iterm_title(session_id: str, env: dict[str, str] | None = None) -> str:
     return name
 
 
-def wait_for_text(read_fn, expect: str, timeout: int) -> bool:
+def claude_took_prompt(session_id: str, env: dict[str, str] | None = None) -> bool:
+    """Whether the claude started with `--session-id session_id` has the prompt in its transcript.
+    The screen cannot tell: fullscreen claude draws on the alternate screen, which keeps no history,
+    so a long prompt scrolls off an 80x24 detached window before the first look."""
+    if not session_id:
+        return False
+    env = os.environ if env is None else env
+    root = Path(env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or Path.home()) / ".claude") / "projects"
+    for transcript in root.glob(f"*/{session_id}.jsonl"):
+        with contextlib.suppress(OSError):
+            for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
+                with contextlib.suppress(ValueError):
+                    if json.loads(line).get("type") == "user":
+                        return True
+    return False
+
+
+def wait_for_start(read_fn, expect: str, timeout: int, session_id: str = "") -> bool:
     deadline = time.monotonic() + max(1, timeout)
     while time.monotonic() < deadline:
-        if shows(read_fn(), expect):
+        if claude_took_prompt(session_id) or shows(read_fn(), expect):
             return True
         time.sleep(2)
     return False
+
+
+def _tmux_out(*args: str) -> str:
+    return subprocess.run(["tmux", *args], capture_output=True, text=True).stdout
+
+
+def earlier_handoff_panes(old_pane: str) -> list[tuple[str, str]]:
+    """(pane, session id) of every live pane an earlier run of self-resume opened for `old_pane`."""
+    out = []
+    for row in _tmux_out("list-panes", "-a", "-F", "#{pane_id}\t#{@self_resume_from}\t#{@self_resume_session}").splitlines():
+        pane, _, rest = row.partition("\t")
+        origin, _, sid = rest.partition("\t")
+        if origin == old_pane and pane != old_pane:
+            out.append((pane, sid))
+    return out
 
 
 def current_host(env: dict[str, str] | None = None) -> str:
@@ -1037,6 +1070,20 @@ def main(argv: list[str] | None = None) -> int:
 
     trust.wait_for_login_keychain()
 
+    if in_tmux:
+        # A run cut short (a tool timeout, a screen check that missed) leaves its pane running: a second pane in
+        # the same worktree would edit the same files, so the earlier one is adopted if it took the prompt, else ended.
+        old_pane = os.environ["TMUX_PANE"]
+        for pane, sid in earlier_handoff_panes(old_pane):
+            if claude_took_prompt(sid):
+                print(f"self-resume: the {tool} an earlier run opened in {pane} is already running; opening no other.")
+                if not args.no_close:
+                    schedule_tmux_pane_close(old_pane)
+                    print("self-resume: closing old tmux pane in 3s.")
+                return 0
+            _tmux_out("kill-pane", "-t", pane)
+            print(f"self-resume: ended {pane}, which an earlier run opened and which never took the prompt.")
+
     fd, tmp_path = tempfile.mkstemp(prefix="self-resume-", suffix=".txt")
     try:
         os.fchmod(fd, 0o600)
@@ -1047,6 +1094,9 @@ def main(argv: list[str] | None = None) -> int:
             os.unlink(tmp_path)
         raise
 
+    new_session_id = str(uuid.uuid4()) if tool == "claude" else ""
+    if new_session_id:
+        flags = [*flags, "--session-id", new_session_id]
     shell_line = build_shell_command(
         tool=tool, cwd=cwd, flags=flags, prompt_file=tmp_path,
         title=title, board_agent=board_agent, board_room=board_room, board_task=board_task,
@@ -1061,7 +1111,6 @@ def main(argv: list[str] | None = None) -> int:
     tab_cmd = build_tab_command(shell_bin, launcher_path)
 
     if in_tmux:
-        old_pane = os.environ["TMUX_PANE"]
         res = subprocess.run(
             ["tmux", "new-window", "-P", "-F", "#{pane_id}", "-c", cwd, shell_bin, "-li", launcher_path],
             capture_output=True,
@@ -1074,13 +1123,16 @@ def main(argv: list[str] | None = None) -> int:
                 os.unlink(launcher_path)
             sys.exit(f"self-resume: failed to open new tmux window: {(res.stderr or res.stdout).strip()}")
         new_pane = res.stdout.strip()
+        _tmux_out("set-option", "-p", "-t", new_pane, "@self_resume_from", old_pane)
+        _tmux_out("set-option", "-p", "-t", new_pane, "@self_resume_session", new_session_id)
         read_fn = lambda: subprocess.run(
             ["tmux", "capture-pane", "-p", "-J", "-S", "-200", "-t", new_pane],
             capture_output=True,
             text=True,
         ).stdout
-        if not wait_for_text(read_fn, expect, args.timeout):
-            sys.exit(f"self-resume: new tmux pane ({new_pane}) never showed {expect!r} within {args.timeout}s; keeping old pane open")
+        if not wait_for_start(read_fn, expect, args.timeout, new_session_id) and not claude_took_prompt(new_session_id):
+            _tmux_out("kill-pane", "-t", new_pane)
+            sys.exit(f"self-resume: new tmux pane ({new_pane}) never took the prompt within {args.timeout}s; ended it and kept this pane open")
         print(f"self-resume: new {tool} tmux window ({new_pane}) started and took the prompt.")
         if not args.no_close:
             schedule_tmux_pane_close(old_pane)
@@ -1097,7 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.exit(f"self-resume: failed to open new iTerm2 tab: {(res.stderr or res.stdout).strip()}")
         new_sid = res.stdout.strip()
         read_fn = lambda: subprocess.run(["osascript", "-e", ITERM_SESSION_TEXT, new_sid], capture_output=True, text=True).stdout
-        if not wait_for_text(read_fn, expect, args.timeout):
+        if not wait_for_start(read_fn, expect, args.timeout, new_session_id):
             sys.exit(f"self-resume: new iTerm2 tab ({new_sid}) never showed {expect!r} within {args.timeout}s; keeping old tab open")
         print(f"self-resume: new {tool} tab ({new_sid}) started and took the prompt.")
         if not args.no_close:
