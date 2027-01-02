@@ -16,7 +16,7 @@ func main() {
 	d := store.Default()
 	d.Make()
 	if len(args) == 0 {
-		fmt.Fprintf(os.Stderr, "usage: %s run|hold|ls|status|log|priority|due|reorder|rm|calm\n", types.Name)
+		fmt.Fprintf(os.Stderr, "usage: %s run|hold|ls|status|log|priority|due|reorder|rm|reap|calm|lead\n", types.Name)
 		os.Exit(2)
 	}
 	cmd, rest := args[0], args[1:]
@@ -41,10 +41,12 @@ func main() {
 		client.Log(d, rest)
 	case "calm":
 		client.Calm(rest)
+	case "reap":
+		client.Reap(d)
 	case "lead":
 		lead.Main(d, rest)
 	case "-h", "--help", "help":
-		fmt.Println("see bin/simq --help")
+		fmt.Print(client.Usage())
 	default:
 		fmt.Fprintf(os.Stderr, "%s: no command %s\n", types.Name, cmd)
 		os.Exit(2)
