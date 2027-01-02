@@ -42,16 +42,54 @@ def check(name: str, cond: bool, detail: object = "") -> None:
         print(f"FAIL  {name}: {detail}")
 
 
-# 1. Resume marker and expect derivation
+# 1. Resume marker and agy launch tag / transcript detection
 check("ensure_resume_marker prepends marker when missing",
       sr.ensure_resume_marker("Resume overlord work").startswith("<!-- resume-prompt -->\nResume overlord work"))
 check("ensure_resume_marker does not double-prepend",
       sr.ensure_resume_marker("<!-- resume-prompt -->\nAlready marked").count("<!-- resume-prompt -->") == 1)
-check("derive_expect skips marker and markdown bullets",
-      sr.derive_expect("<!-- resume-prompt -->\n\n- Resume overlord coordination in agent-ops")
-      == "Resume overlord coordination in agent-op")
-check("shows matches wrapped text across whitespace",
-      sr.shows("  Resume  overlord\ncoordination   in agent-ops ", "Resume overlord coordination"))
+tagged = sr.tag_agy_prompt("<!-- resume-prompt -->\nResume overlord work", "lid-1234")
+check("tag_agy_prompt puts launch id right after resume marker and does not double-tag",
+      tagged == "<!-- resume-prompt -->\n<!-- self-resume-id: lid-1234 -->\nResume overlord work"
+      and sr.tag_agy_prompt(tagged, "lid-1234") == tagged,
+      tagged)
+
+with tempfile.TemporaryDirectory(prefix="sr-agy-unit-") as utmp:
+    ubrain = Path(utmp) / "brain"
+    uenv = {"AGY_BRAIN_DIR": str(ubrain), "ANTIGRAVITY_CONVERSATION_ID": "caller-cid"}
+    check("missing_startup_detail names missing brain dir when absent",
+          "does not exist" in sr.missing_startup_detail("agy", "lid-miss", env=uenv),
+          sr.missing_startup_detail("agy", "lid-miss", env=uenv))
+    ubrain.mkdir()
+    check("missing_startup_detail names missing transcript when brain dir is empty",
+          "no agy transcript.jsonl created" in sr.missing_startup_detail("agy", "lid-miss", env=uenv),
+          sr.missing_startup_detail("agy", "lid-miss", env=uenv))
+
+    def write_agy_tp(cid: str, records: list[dict]) -> Path:
+        tp = ubrain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        tp.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+        return tp
+
+    # Caller's own conversation and non-USER_INPUT records must never satisfy agy_took_prompt.
+    write_agy_tp("caller-cid", [{"type": "USER_INPUT", "content": "<USER_REQUEST>\n<!-- self-resume-id: lid-ok -->\n</USER_REQUEST>"}])
+    write_agy_tp("other-same-folder", [
+        {"type": "GENERIC", "content": "stdout echoed <!-- self-resume-id: lid-ok -->"},
+        {"type": "USER_INPUT", "content": "<USER_REQUEST>\n<!-- resume-prompt -->\nSame folder other session\n</USER_REQUEST>"},
+    ])
+    check("agy_took_prompt ignores caller's own conversation, GENERIC records, and other sessions in the same folder",
+          sr.agy_took_prompt("lid-ok", env=uenv) == ""
+          and "1 other recent transcript" in sr.missing_startup_detail("agy", "lid-ok", env=uenv),
+          (sr.agy_took_prompt("lid-ok", env=uenv), sr.missing_startup_detail("agy", "lid-ok", env=uenv)))
+
+    # Real agy truncates long prompts around 4096 chars in transcript.jsonl; launch id near top still matches.
+    long_body = sr.tag_agy_prompt("<!-- resume-prompt -->\n" + ("long line\n" * 600), "lid-ok")[:4096]
+    write_agy_tp("new-launch-cid", [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+         "content": "<USER_REQUEST>\n" + long_body, "truncated_fields": ["content"]},
+    ])
+    check("agy_took_prompt matches truncated USER_INPUT transcript by launch id",
+          sr.agy_took_prompt("lid-ok", env=uenv) == "new-launch-cid",
+          sr.agy_took_prompt("lid-ok", env=uenv))
 
 # 2. Tool detection
 check("detect_tool prefers ANTIGRAVITY_CONVERSATION_ID -> agy",
@@ -207,7 +245,7 @@ dry = subprocess.run(
 )
 check("CLI --dry-run exits 0 and emits structured JSON plan",
       dry.returncode == 0 and json.loads(dry.stdout).get("title") == "overlord"
-      and json.loads(dry.stdout).get("expect") == "Resume task 42"
+      and json.loads(dry.stdout).get("tool") == "agy"
       and json.loads(dry.stdout).get("migration") is None,
       dry.stdout + dry.stderr)
 
@@ -644,12 +682,14 @@ check("self-resume --dry-run picks tmux backend when both TMUX and stale ITERM_S
       dry_tmux.returncode == 0 and json.loads(dry_tmux.stdout).get("backend") == "tmux",
       dry_tmux.stdout + dry_tmux.stderr)
 
-# Bidirectional end-to-end iTerm2 handoff: closes origin tab + writes .close.json when destination takes prompt,
-# and NEVER closes origin tab when destination never shows expected prompt.
+# Bidirectional end-to-end iTerm2 handoff: closes origin tab + writes .close.json when destination agy records
+# USER_INPUT for this launch, and NEVER closes origin tab when destination fails to record startup.
 with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
     ep = Path(etmp)
     fake_bin = ep / "bin"
     fake_bin.mkdir()
+    fake_home = ep / "home"
+    fake_home.mkdir()
     title_dir = ep / "titles"
     title_dir.mkdir()
     close_log = ep / "close.json"
@@ -661,20 +701,40 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
     )
     fake_close.chmod(0o755)
 
-    def write_fake_osascript(screen_text: str) -> None:
-        osa = fake_bin / "osascript"
-        osa.write_text(
-            "#!/usr/bin/env python3\nimport sys\nscript = sys.argv[2] if len(sys.argv) > 2 else ''\n"
-            "if 'create tab' in script:\n    print('NEW-TAB-888')\n"
-            f"elif 'contents of s' in script:\n    print({screen_text!r})\n"
-        )
-        osa.chmod(0o755)
+    fake_agy = fake_bin / "agy"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys, uuid\n"
+        f"if os.path.exists({str(ep / 'agy-hang')!r}):\n"
+        "    sys.exit(1)\n"
+        "prompt = sys.argv[sys.argv.index('-i') + 1]\n"
+        "cid = str(uuid.uuid4())\n"
+        "logs = os.path.join(os.environ['HOME'], '.gemini', 'antigravity-cli', 'brain', cid, '.system_generated', 'logs')\n"
+        "os.makedirs(logs, exist_ok=True)\n"
+        "rec = {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE', 'content': '<USER_REQUEST>\\n' + prompt + '\\n</USER_REQUEST>'}\n"
+        "open(os.path.join(logs, 'transcript.jsonl'), 'w').write(json.dumps(rec) + '\\n')\n"
+        "sys.exit(1)\n"
+    )
+    fake_agy.chmod(0o755)
+
+    osa = fake_bin / "osascript"
+    osa.write_text(
+        "#!/usr/bin/env python3\nimport subprocess, sys\n"
+        "script = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+        "if 'create tab' in script:\n"
+        "    if len(sys.argv) > 4:\n"
+        "        subprocess.Popen(sys.argv[4].split(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "    print('NEW-TAB-888')\n"
+    )
+    osa.chmod(0o755)
 
     base_e2e_env = {
         k: v for k, v in os.environ.items()
-        if k not in ("TMUX", "TMUX_PANE", "CLAUDE_CODE_SESSION_ID", "BOARD_WORKER", "BOARD_AGENT")
+        if k not in ("TMUX", "TMUX_PANE", "CLAUDE_CODE_SESSION_ID", "BOARD_WORKER", "BOARD_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "AGY_BRAIN_DIR")
     }
     base_e2e_env.update({
+        "HOME": str(fake_home),
+        "SHELL": "/bin/sh",
         "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
         "BOARD_HOST": "homebase",
         "BOARD_STATE_DIR": str(ep / "board-state"),
@@ -684,10 +744,9 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
         "SELF_RESUME_CLOSE_TAB": str(fake_close),
     })
 
-    # Positive direction: new tab shows expected prompt -> closes origin tab and writes .close.json marker
-    write_fake_osascript("<!-- resume-prompt -->\nVerify bidirectional handoff closes origin")
+    # Positive direction: new tab's agy records USER_INPUT -> closes origin tab and writes .close.json marker
     r_ok = subprocess.run(
-        [sys.executable, str(BIN), "--force", "--timeout", "2", "--tool", "agy", "Verify bidirectional handoff closes origin"],
+        [sys.executable, str(BIN), "--force", "--timeout", "4", "--tool", "agy", "Verify bidirectional handoff closes origin"],
         env=base_e2e_env, capture_output=True, text=True,
     )
     ok_args = json.loads(close_log.read_text()) if close_log.is_file() else []
@@ -695,7 +754,7 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
 
     # close-tab exits 0 but closed nothing: say so, never "closing old iTerm2 tab"
     r_none = subprocess.run(
-        [sys.executable, str(BIN), "--force", "--timeout", "2", "--tool", "agy", "Verify bidirectional handoff closes origin"],
+        [sys.executable, str(BIN), "--force", "--timeout", "4", "--tool", "agy", "Verify bidirectional handoff closes origin"],
         env={**base_e2e_env, "NOTHING_CLOSES": "1"}, capture_output=True, text=True,
     )
     check("self-resume reports an old tab that close-tab did not close",
@@ -706,17 +765,16 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
     fake_security = fake_bin / "fake-security"
     fake_security.write_text(f"#!/bin/sh\necho x >> {asked}\n[ $(wc -l < {asked}) -gt 1 ] && echo /x/login.keychain-db || echo /x/signing.keychain-db\n")
     fake_security.chmod(0o755)
-    osa = fake_bin / "osascript"
     osa.write_text(osa.read_text().replace("    print('NEW-TAB-888')", f"    open({str(opened)!r}, 'w').write(open({str(asked)!r}).read())\n    print('NEW-TAB-888')"))
-    subprocess.run([sys.executable, str(BIN), "--force", "--timeout", "2", "--tool", "agy", "Verify bidirectional handoff closes origin"],
+    subprocess.run([sys.executable, str(BIN), "--force", "--timeout", "4", "--tool", "agy", "Verify bidirectional handoff closes origin"],
                    env={**base_e2e_env, "JOLLY_SECURITY": str(fake_security)}, capture_output=True, text=True)
     check("self-resume opens the new tab only once the login keychain is back",
           opened.is_file() and opened.read_text() == "x\nx\n", opened.is_file() and opened.read_text())
 
-    # Negative direction (control): new tab never shows expected prompt -> exits non-zero, does NOT close origin tab or write marker
+    # Negative direction (control): new tab's agy never writes transcript -> exits non-zero, names what was missing, keeps origin tab open
     close_log.unlink(missing_ok=True)
     (title_dir / "ORIG-TAB-777.close.json").unlink(missing_ok=True)
-    write_fake_osascript("still booting...")
+    (ep / "agy-hang").write_text("")
     r_fail = subprocess.run(
         [sys.executable, str(BIN), "--force", "--timeout", "1", "--tool", "agy", "Verify bidirectional handoff closes origin"],
         env=base_e2e_env, capture_output=True, text=True,
@@ -725,15 +783,15 @@ with tempfile.TemporaryDirectory(prefix="sr-iterm-e2e-") as etmp:
     fail_marker = (title_dir / "ORIG-TAB-777.close.json").exists()
     check("BIDIRECTIONAL iTerm2 self-resume closes origin tab when destination starts and keeps it open when destination fails",
           r_ok.returncode == 0 and ok_args == ["--json", "--session", "ORIG-TAB-777"] and ok_marker
-          and r_fail.returncode != 0 and not fail_called and not fail_marker,
+          and r_fail.returncode != 0 and "no agy" in r_fail.stderr and not fail_called and not fail_marker,
           {"ok": (r_ok.returncode, ok_args, ok_marker, r_ok.stderr), "fail": (r_fail.returncode, fail_called, fail_marker, r_fail.stderr)})
 
 
 # 10. On a headless host claude runs fullscreen in an 80x24 detached tmux window: the alternate screen keeps no
 # history, so the prompt's first line is gone before the first look. The handoff must still be seen, the old pane
 # closed, and a retry must never open a second claude in the same worktree. Runs in a tmux server of its own.
-if shutil.which("tmux") and sys.platform.startswith("linux"):
-    with tempfile.TemporaryDirectory(prefix="sr-tmux-") as ttmp:
+if shutil.which("tmux"):
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="sr-tmux-") as ttmp:
         t = Path(ttmp)
         fbin, cfg, work, home = t / "bin", t / "claude-config", t / "worktree", t / "home"
         for d in (fbin, cfg, work, home):
@@ -752,6 +810,7 @@ if shutil.which("tmux") and sys.platform.startswith("linux"):
         (fbin / "claude").chmod(0o755)
         tenv = {**{k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "CLAUDE", "ITERM", "BOARD_"))},
                 "TMUX_TMPDIR": ttmp, "PATH": f"{fbin}:{os.environ['PATH']}", "HOME": str(home), "SHELL": "/bin/sh",
+                "JOLLY_SECURITY": "/usr/bin/true",
                 "CLAUDE_CONFIG_DIR": str(cfg), "BOARD_DB": str(t / "board.db"), "BOARD_HOST": "homebase",
                 "BOARD_STATE_DIR": str(t / "state"), "BOARD_OVERLORD_HANDOFF": str(t / "state" / "h.md")}
 
@@ -812,5 +871,123 @@ if shutil.which("tmux") and sys.platform.startswith("linux"):
                   rc == "0" and "ended" in out and old not in after and len(after) == 1, (rc, out, after))
         finally:
             tm("kill-server")
+
+# 11. agy on tmux with a prompt longer than the 80x24 screen: startup is verified from agy's own transcript,
+# matched to this launch (never fooled by another agy session in the same folder), with clear failure diagnostics.
+if shutil.which("tmux"):
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="sr-agy-tmux-") as atmp:
+        a = Path(atmp)
+        fbin, work, home = a / "bin", a / "worktree", a / "home"
+        for d in (fbin, work, home):
+            d.mkdir()
+        (fbin / "agy").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys, time, uuid\n"
+            "prompt = sys.argv[sys.argv.index('-i') + 1]\n"
+            "sys.stdout.write('\\x1b[?1049h'); print(prompt)\n"
+            "for i in range(60): print(f'agy TUI scrolled line {i}')\n"
+            "sys.stdout.flush()\n"
+            f"if not os.path.exists({str(a / 'hang')!r}):\n"
+            "    cid = str(uuid.uuid4())\n"
+            "    logs = os.path.join(os.environ['HOME'], '.gemini', 'antigravity-cli', 'brain', cid, '.system_generated', 'logs')\n"
+            "    os.makedirs(logs, exist_ok=True)\n"
+            "    rec = {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE', 'content': '<USER_REQUEST>\\n' + prompt[:4096], 'truncated_fields': ['content']}\n"
+            "    open(os.path.join(logs, 'transcript.jsonl'), 'w').write(json.dumps(rec) + '\\n')\n"
+            "time.sleep(120)\n"
+        )
+        (fbin / "agy").chmod(0o755)
+        aenv = {
+            **{k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "CLAUDE", "ITERM", "BOARD_", "ANTIGRAVITY", "AGY_"))},
+            "TMUX_TMPDIR": atmp,
+            "PATH": f"{fbin}:{os.environ['PATH']}",
+            "HOME": str(home),
+            "SHELL": "/bin/sh",
+            "JOLLY_SECURITY": "/usr/bin/true",
+            "BOARD_DB": str(a / "board.db"),
+            "BOARD_HOST": "homebase",
+            "BOARD_STATE_DIR": str(a / "state"),
+            "BOARD_OVERLORD_HANDOFF": str(a / "state" / "h.md"),
+        }
+
+        def atm(*args):
+            return subprocess.run(["tmux", *args], env=aenv, capture_output=True, text=True).stdout
+
+        def apanes():
+            return dict(ln.split(" ", 1) for ln in atm("list-panes", "-a", "-F", "#{pane_id} #{@self_resume_from}").splitlines())
+
+        long_prompt = "You are w-overlord-599, handing off with a prompt longer than the screen.\n" + "\n".join(
+            f"Detail line {i}: status for worker {i} and active orders" for i in range(60)
+        )
+
+        def agy_handoff(*extra, earlier=""):
+            for f in ("rc", "out", "go"):
+                (a / f).unlink(missing_ok=True)
+            cmd = (f"{shlex.join([sys.executable, str(BIN), '--force', '--tool', 'agy', '--cwd', str(work), *extra, long_prompt])}"
+                   f" >{a / 'out'} 2>&1; echo $? >{a / 'rc'}; sleep 120")
+            atm("kill-server")
+            while subprocess.run(["tmux", "has-session"], env=aenv, capture_output=True).returncode == 0:
+                time.sleep(0.1)
+            atm("new-session", "-d", "-x", "80", "-y", "24", "-s", "w-agy-test", "/bin/sh", "-c",
+                f"while [ ! -e {a / 'go'} ]; do sleep 0.1; done; {cmd}")
+            old = atm("list-panes", "-a", "-F", "#{pane_id}").split()[0]
+            if earlier:
+                p = atm("new-window", "-d", "-P", "-F", "#{pane_id}", "sleep", "120").strip()
+                atm("set-option", "-p", "-t", p, "@self_resume_from", old)
+                atm("set-option", "-p", "-t", p, "@self_resume_session", earlier)
+            (a / "go").write_text("")
+            for _ in range(200):
+                if (a / "rc").exists():
+                    break
+                time.sleep(0.2)
+            for _ in range(50):
+                if old not in apanes() or (a / "rc").read_text().strip() != "0":
+                    break
+                time.sleep(0.2)
+            time.sleep(0.5)
+            return old, (a / "rc").read_text().strip() if (a / "rc").exists() else "?", (a / "out").read_text(), apanes()
+
+        try:
+            old, rc, out, after = agy_handoff("--timeout", "15")
+            check("agy on tmux with prompt longer than 80x24 screen: verified from transcript, one new pane opens and old closes",
+                  rc == "0" and "took the prompt" in out and old not in after and len(after) == 1, (rc, out, after))
+
+            # Control 1: agy hangs with no transcript created -> error says what was missing, old pane stays
+            shutil.rmtree(home / ".gemini" / "antigravity-cli" / "brain", ignore_errors=True)
+            (a / "hang").write_text("")
+            old, rc, out, after = agy_handoff("--timeout", "2")
+            check("CONTROL: hung agy with no transcript names missing brain/transcript and keeps old pane open",
+                  rc != "0" and ("does not exist" in out or "no agy transcript.jsonl created" in out)
+                  and old in after and len(after) == 1, (rc, out, after))
+
+            # Control 2: another agy session in the same folder writes a transcript with the same text (different launch) -> still fails
+            other_logs = home / ".gemini" / "antigravity-cli" / "brain" / "other-session-same-cwd" / ".system_generated" / "logs"
+            other_logs.mkdir(parents=True, exist_ok=True)
+            (other_logs / "transcript.jsonl").write_text(json.dumps({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "content": "<USER_REQUEST>\n<!-- resume-prompt -->\n" + long_prompt,
+            }) + "\n")
+            old, rc, out, after = agy_handoff("--timeout", "2")
+            check("CONTROL: another agy session in the same folder does not satisfy this launch; error names missing launch match",
+                  rc != "0" and "no agy USER_INPUT transcript matching launch" in out and "other recent transcript" in out
+                  and old in after and len(after) == 1, (rc, out, after))
+            (a / "hang").unlink()
+
+            # Retry adoption and dead-pane cleanup for agy
+            esid = "22222222-3333-4444-5555-666666666666"
+            elogs = home / ".gemini" / "antigravity-cli" / "brain" / "adopted-agy-cid" / ".system_generated" / "logs"
+            elogs.mkdir(parents=True, exist_ok=True)
+            (elogs / "transcript.jsonl").write_text(json.dumps({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "content": f"<USER_REQUEST>\n<!-- resume-prompt -->\n<!-- self-resume-id: {esid} -->\n{long_prompt}",
+            }) + "\n")
+            old, rc, out, after = agy_handoff("--timeout", "15", earlier=esid)
+            check("agy retry adopts an earlier pane whose transcript recorded its launch id and closes old pane",
+                  rc == "0" and "opening no other" in out and old not in after and len(after) == 1, (rc, out, after))
+
+            old, rc, out, after = agy_handoff("--timeout", "15", earlier="99999999-8888-7777-6666-555555555555")
+            check("agy retry ends an earlier pane that never recorded its launch id before opening one new pane",
+                  rc == "0" and "ended" in out and old not in after and len(after) == 1, (rc, out, after))
+        finally:
+            atm("kill-server")
 
 sys.exit(1 if failures else 0)

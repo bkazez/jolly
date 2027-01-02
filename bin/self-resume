@@ -3,7 +3,7 @@
 
     self-resume "Resume task X..."                open a fresh tab, verify it started, close this tab
     self-resume --prompt-file /tmp/resume.md      read handoff prompt from a file (or stdin if omitted)
-    self-resume --title overlord --expect "..."   carry tab title and custom startup check string
+    self-resume --title overlord "Resume ..."     carry tab title
     self-resume --dry-run "Resume task X..."      show plan without opening or closing tabs
 
 Opens a new iTerm2 tab in the same window (keeping Ben's focus if this tab was active, staying
@@ -86,20 +86,6 @@ PATH_VALUE_FLAGS = ("--add-dir", "--project", "--settings")
 
 ITERM_OPEN_SAME_WINDOW = iterm_tab_title.ITERM_OPEN_SAME_WINDOW
 
-ITERM_SESSION_TEXT = """on run argv
-  set targetId to item 1 of argv
-  tell application "iTerm2"
-    repeat with w in windows
-      repeat with t in tabs of w
-        repeat with s in sessions of t
-          if unique id of s is targetId then return contents of s
-        end repeat
-      end repeat
-    end repeat
-  end tell
-  return ""
-end run"""
-
 ITERM_SESSION_NAME = """on run argv
   set targetId to item 1 of argv
   tell application "iTerm2"
@@ -154,24 +140,19 @@ def ensure_resume_marker(prompt: str) -> str:
     return f"{RESUME_MARKER}\n{text}"
 
 
-def derive_expect(prompt: str) -> str:
-    for line in (prompt or "").splitlines():
-        s = line.strip()
-        if not s or RESUME_MARKER in s.lower():
-            continue
-        # Strip leading markdown bullets/headings for a reliable terminal substring match.
-        s = re.sub(r"^[#>*`\-\d.\s]+", "", s).strip()
-        if len(s) >= 8:
-            return s[:40].strip()
-    compact = " ".join((prompt or "").split())
-    return compact[:40].strip()
+def agy_launch_marker(launch_id: str) -> str:
+    return f"<!-- self-resume-id: {launch_id} -->"
 
 
-def shows(screen: str, text: str) -> bool:
-    if not text:
-        return True
-    squash = lambda s: "".join(s.split())
-    return squash(text) in squash(screen)
+def tag_agy_prompt(prompt: str, launch_id: str) -> str:
+    if not launch_id:
+        return prompt
+    marker = agy_launch_marker(launch_id)
+    if marker in prompt:
+        return prompt
+    if prompt.startswith(RESUME_MARKER + "\n"):
+        return f"{RESUME_MARKER}\n{marker}\n{prompt[len(RESUME_MARKER) + 1:]}"
+    return f"{marker}\n{prompt}"
 
 
 def scrub_env_args(env: dict[str, str] | None = None) -> list[str]:
@@ -633,14 +614,26 @@ def read_iterm_title(session_id: str, env: dict[str, str] | None = None) -> str:
     return name
 
 
+def _claude_projects_dir(env: dict[str, str] | None = None) -> Path:
+    env = os.environ if env is None else env
+    return Path(env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or Path.home()) / ".claude") / "projects"
+
+
+def _agy_brain_dir(env: dict[str, str] | None = None) -> Path:
+    env = os.environ if env is None else env
+    raw = (env.get("AGY_BRAIN_DIR") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path(env.get("HOME") or Path.home()).expanduser() / ".gemini" / "antigravity-cli" / "brain"
+
+
 def claude_took_prompt(session_id: str, env: dict[str, str] | None = None) -> bool:
     """Whether the claude started with `--session-id session_id` has the prompt in its transcript.
     The screen cannot tell: fullscreen claude draws on the alternate screen, which keeps no history,
     so a long prompt scrolls off an 80x24 detached window before the first look."""
     if not session_id:
         return False
-    env = os.environ if env is None else env
-    root = Path(env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or Path.home()) / ".claude") / "projects"
+    root = _claude_projects_dir(env)
     for transcript in root.glob(f"*/{session_id}.jsonl"):
         with contextlib.suppress(OSError):
             for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -650,13 +643,118 @@ def claude_took_prompt(session_id: str, env: dict[str, str] | None = None) -> bo
     return False
 
 
-def wait_for_start(read_fn, expect: str, timeout: int, session_id: str = "") -> bool:
+def agy_took_prompt(
+    launch_id: str,
+    env: dict[str, str] | None = None,
+    *,
+    since: float | None = None,
+) -> str:
+    """Return the conversation ID of the agy launch whose own transcript recorded `launch_id` as USER_INPUT."""
+    if not launch_id:
+        return ""
+    env = os.environ if env is None else env
+    root = _agy_brain_dir(env)
+    if not root.is_dir():
+        return ""
+    needle = agy_launch_marker(launch_id)
+    exclude_cid = (env.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return ""
+    for entry in entries:
+        if not entry.is_dir(follow_symlinks=False) or entry.name == exclude_cid:
+            continue
+        tp = Path(entry.path) / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            st = tp.stat()
+        except OSError:
+            continue
+        if since is not None and st.st_mtime < since:
+            continue
+        with contextlib.suppress(OSError), tp.open("r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(20):
+                line = fh.readline()
+                if not line:
+                    break
+                if needle not in line:
+                    continue
+                with contextlib.suppress(ValueError):
+                    rec = json.loads(line)
+                    if isinstance(rec, dict) and rec.get("type") == "USER_INPUT" and needle in str(rec.get("content") or ""):
+                        return entry.name
+    return ""
+
+
+def session_took_prompt(
+    tool: str,
+    session_id: str,
+    env: dict[str, str] | None = None,
+    *,
+    since: float | None = None,
+) -> bool:
+    if tool == "agy":
+        return bool(agy_took_prompt(session_id, env=env, since=since))
+    return claude_took_prompt(session_id, env=env)
+
+
+def missing_startup_detail(
+    tool: str,
+    session_id: str,
+    env: dict[str, str] | None = None,
+    *,
+    since: float | None = None,
+    pane: str = "",
+) -> str:
+    """Describe which agent-written session/transcript state was missing when startup timed out."""
+    env = os.environ if env is None else env
+    prefix = ""
+    if pane:
+        live_panes = set(_tmux_out("list-panes", "-a", "-F", "#{pane_id}").splitlines())
+        if pane not in live_panes:
+            prefix = "pane exited early; "
+    if tool == "agy":
+        root = _agy_brain_dir(env)
+        if not root.is_dir():
+            return f"{prefix}agy brain dir {root} does not exist"
+        exclude_cid = (env.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+        recent = 0
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(root):
+                if not entry.is_dir(follow_symlinks=False) or entry.name == exclude_cid:
+                    continue
+                tp = Path(entry.path) / ".system_generated" / "logs" / "transcript.jsonl"
+                try:
+                    st = tp.stat()
+                except OSError:
+                    continue
+                if since is None or st.st_mtime >= since:
+                    recent += 1
+        if recent == 0:
+            return f"{prefix}no agy transcript.jsonl created under {root} for launch {session_id}"
+        return f"{prefix}no agy USER_INPUT transcript matching launch {session_id} under {root} ({recent} other recent transcript(s) seen)"
+    root = _claude_projects_dir(env)
+    matches = list(root.glob(f"*/{session_id}.jsonl")) if root.is_dir() else []
+    if not matches:
+        return f"{prefix}no claude transcript {session_id}.jsonl under {root}"
+    return f"{prefix}claude transcript {matches[0]} had no user entry"
+
+
+def wait_for_start(
+    tool: str,
+    session_id: str,
+    timeout: int,
+    *,
+    since: float | None = None,
+) -> bool:
     deadline = time.monotonic() + max(1, timeout)
-    while time.monotonic() < deadline:
-        if claude_took_prompt(session_id) or shows(read_fn(), expect):
+    while True:
+        if session_took_prompt(tool, session_id, since=since):
             return True
-        time.sleep(2)
-    return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.5, remaining))
 
 
 def _tmux_out(*args: str) -> str:
@@ -926,7 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("prompt", nargs="*", help="Resume prompt text (or use --prompt-file / stdin)")
     ap.add_argument("--prompt-file", default="", help="Read resume prompt from file")
     ap.add_argument("--title", default="", help="iTerm2 tab title to carry over")
-    ap.add_argument("--expect", default="", help="Substring to confirm in the new tab before closing the old one")
+    ap.add_argument("--expect", default="", help=argparse.SUPPRESS)
     ap.add_argument("--tool", choices=("agy", "claude"), default="", help="Override detected agent CLI")
     ap.add_argument("--cwd", default="", help="Working directory for the new tab (default: current directory)")
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="Seconds to wait for new tab startup")
@@ -951,7 +1049,6 @@ def main(argv: list[str] | None = None) -> int:
 
     tool = detect_tool(args.tool)
     cwd = os.path.abspath(os.path.expanduser(args.cwd or os.getcwd()))
-    expect = args.expect.strip() or derive_expect(prompt)
 
     own_session = iterm_tab_title.tmux_session()
     if own_session and not args.no_close and not args.dry_run:
@@ -1007,7 +1104,6 @@ def main(argv: list[str] | None = None) -> int:
             "title": title,
             "board_agent": board_agent,
             "board_room": board_room,
-            "expect": expect,
             "flags": flags,
             "backend": "to-homebase" if will_handoff else ("tmux" if in_tmux else ("iterm2" if owner_iterm_id else "none")),
             "will_close_old": not args.no_close,
@@ -1075,7 +1171,7 @@ def main(argv: list[str] | None = None) -> int:
         # the same worktree would edit the same files, so the earlier one is adopted if it took the prompt, else ended.
         old_pane = os.environ["TMUX_PANE"]
         for pane, sid in earlier_handoff_panes(old_pane):
-            if claude_took_prompt(sid):
+            if session_took_prompt(tool, sid, since=time.time() - 86400):
                 print(f"self-resume: the {tool} an earlier run opened in {pane} is already running; opening no other.")
                 if not args.no_close:
                     schedule_tmux_pane_close(old_pane)
@@ -1084,18 +1180,19 @@ def main(argv: list[str] | None = None) -> int:
             _tmux_out("kill-pane", "-t", pane)
             print(f"self-resume: ended {pane}, which an earlier run opened and which never took the prompt.")
 
+    new_session_id = str(uuid.uuid4())
+    launch_prompt = tag_agy_prompt(prompt, new_session_id) if tool == "agy" else prompt
     fd, tmp_path = tempfile.mkstemp(prefix="self-resume-", suffix=".txt")
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(prompt)
+            fh.write(launch_prompt)
     except Exception:
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
         raise
 
-    new_session_id = str(uuid.uuid4()) if tool == "claude" else ""
-    if new_session_id:
+    if tool == "claude":
         flags = [*flags, "--session-id", new_session_id]
     shell_line = build_shell_command(
         tool=tool, cwd=cwd, flags=flags, prompt_file=tmp_path,
@@ -1109,6 +1206,7 @@ def main(argv: list[str] | None = None) -> int:
             os.unlink(tmp_path)
         raise
     tab_cmd = build_tab_command(shell_bin, launcher_path)
+    started_at = time.time() - 5.0
 
     if in_tmux:
         res = subprocess.run(
@@ -1125,14 +1223,10 @@ def main(argv: list[str] | None = None) -> int:
         new_pane = res.stdout.strip()
         _tmux_out("set-option", "-p", "-t", new_pane, "@self_resume_from", old_pane)
         _tmux_out("set-option", "-p", "-t", new_pane, "@self_resume_session", new_session_id)
-        read_fn = lambda: subprocess.run(
-            ["tmux", "capture-pane", "-p", "-J", "-S", "-200", "-t", new_pane],
-            capture_output=True,
-            text=True,
-        ).stdout
-        if not wait_for_start(read_fn, expect, args.timeout, new_session_id) and not claude_took_prompt(new_session_id):
+        if not wait_for_start(tool, new_session_id, args.timeout, since=started_at):
+            detail = missing_startup_detail(tool, new_session_id, since=started_at, pane=new_pane)
             _tmux_out("kill-pane", "-t", new_pane)
-            sys.exit(f"self-resume: new tmux pane ({new_pane}) never took the prompt within {args.timeout}s; ended it and kept this pane open")
+            sys.exit(f"self-resume: new {tool} tmux pane ({new_pane}) never took the prompt within {args.timeout}s ({detail}); ended it and kept this pane open")
         print(f"self-resume: new {tool} tmux window ({new_pane}) started and took the prompt.")
         if not args.no_close:
             schedule_tmux_pane_close(old_pane)
@@ -1148,9 +1242,9 @@ def main(argv: list[str] | None = None) -> int:
                 os.unlink(launcher_path)
             sys.exit(f"self-resume: failed to open new iTerm2 tab: {(res.stderr or res.stdout).strip()}")
         new_sid = res.stdout.strip()
-        read_fn = lambda: subprocess.run(["osascript", "-e", ITERM_SESSION_TEXT, new_sid], capture_output=True, text=True).stdout
-        if not wait_for_start(read_fn, expect, args.timeout, new_session_id):
-            sys.exit(f"self-resume: new iTerm2 tab ({new_sid}) never showed {expect!r} within {args.timeout}s; keeping old tab open")
+        if not wait_for_start(tool, new_session_id, args.timeout, since=started_at):
+            detail = missing_startup_detail(tool, new_session_id, since=started_at)
+            sys.exit(f"self-resume: new {tool} iTerm2 tab ({new_sid}) never took the prompt within {args.timeout}s ({detail}); keeping old tab open")
         print(f"self-resume: new {tool} tab ({new_sid}) started and took the prompt.")
         if not args.no_close:
             close_old_tab(owner_iterm_id, "self-resume")
