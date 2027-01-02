@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import claude_config
 import disk_hygiene
 import health
 import mix_ci
@@ -2905,6 +2906,21 @@ def run_watchdog(
             ),
             "details": {"cpu_pct": ops_row["cpu_pct"], "open_orders": len(open_ready),
                         "homebase_heavy_waiting": hb_queue["heavy_waiting"], "homebase_running": hb_queue["running"]},
+        })
+
+    unloaded = {
+        str(h.get("host")): claude_config.lacks(h.get("claude_config"))
+        for h in hosts if (h.get("workers") or 0) > 0
+    }
+    unloaded = {h: what for h, what in unloaded.items() if what}
+    if unloaded:
+        findings.append({
+            "code": "agent_config_missing",
+            "severity": "degraded",
+            "summary": "agents run where they do not load Ben's " + "; ".join(
+                f"{' and '.join(what)} on {h}" for h, what in sorted(unloaded.items())
+            ) + " (on Linux: `~/Projects/dotfiles/claude/install-linux`)",
+            "details": {"hosts": unloaded},
         })
 
     if missing_cloud_active:

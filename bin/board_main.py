@@ -116,6 +116,7 @@ mix_showcase = _lazy('mix_showcase')
 mix_steps = _lazy('mix_steps')
 net_resume = _lazy('net_resume')
 node_caps = _lazy('node_caps')
+claude_config = _lazy('claude_config')
 final_message = _lazy('final_message')
 ben_writing = _lazy('ben_writing')
 order_waits = _lazy('order_waits')
@@ -9281,6 +9282,7 @@ def merged_active_work(
         "ram_total_gb": local_ram_gb()[1],
         "host_load": local_hl,
         "capabilities": local_caps,
+        "claude_config": claude_config.collect(),
         "workers": len(local_w),
         "active_workers": local_active_w,
         "waiting_workers": local_waiting_w,
@@ -9354,6 +9356,7 @@ def merged_active_work(
             "ram_total_gb": hs.get("ram_total_gb"),
             "host_load": r_hl,
             "capabilities": r_caps,
+            "claude_config": hs.get("claude_config"),
             "workers": len(r_workers),
             "active_workers": r_active_w,
             "waiting_workers": r_waiting_w,
@@ -14535,6 +14538,7 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
         "ram_used_gb": local_ram_gb()[0],
         "ram_total_gb": local_ram_gb()[1],
         "capabilities": node_caps.collect_local_capabilities(),
+        "claude_config": claude_config.collect(),
     }
     if local_ops is not None:
         hs_payload["ops_worker"] = local_ops
