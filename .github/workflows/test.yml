@@ -33,5 +33,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.mod
+      - name: Test the Go queue
+        working-directory: go
+        run: go vet ./... && go test ./...
       - name: Run the queue's tests where ops and burst workers run it
         run: ./bin/simq-test

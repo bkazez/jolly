@@ -116,7 +116,7 @@ func Hostname() string {
 
 func Read() State {
 	m := State{CPUs: runtime.NumCPU(), RAMGB: math.Round(RAM()*100) / 100, MemoryPressure: MemoryPressure(),
-		OS: map[string]string{"linux": "linux", "darwin": "darwin"}[runtime.GOOS],
+		OS:         map[string]string{"linux": "linux", "darwin": "darwin"}[runtime.GOOS],
 		IsHomebase: strings.HasPrefix(strings.ToLower(Hostname()), "homebase")}
 	var st syscall.Statfs_t
 	home, _ := os.UserHomeDir()
@@ -243,6 +243,9 @@ func SameStart(a, b float64) bool { return a != 0 && b != 0 && math.Abs(a-b) <= 
 
 // Family is the pids of job root: its process group and every descendant. Empty once the number is another process.
 func Family(root int, start float64, t Table) map[int]bool {
+	if root <= 1 {
+		return map[int]bool{}
+	}
 	if p, ok := t[root]; ok && start != 0 && !SameStart(p.Start, start) {
 		return map[int]bool{}
 	}
@@ -266,6 +269,27 @@ func Family(root int, start float64, t Table) map[int]bool {
 		}
 	}
 	return found
+}
+
+// Kill is kill(2); tests swap it to see what would have been sent.
+var Kill = syscall.Kill
+
+// Signal sends sig to one process, and refuses a number that the kernel reads as many: 0 is the caller's own
+// process group, -1 every process this user owns, 1 is init. A missing pid reads as 0, so this guard is what stands
+// between a job record without one and the whole machine.
+func Signal(pid int, sig syscall.Signal) error {
+	if pid <= 1 || pid == os.Getpid() {
+		return syscall.EINVAL
+	}
+	return Kill(pid, sig)
+}
+
+// SignalGroup sends sig to process group pgid, refusing the numbers kill(-pgid) widens to everything, and its own group.
+func SignalGroup(pgid int, sig syscall.Signal) error {
+	if pgid <= 1 || pgid == syscall.Getpgrp() {
+		return syscall.EINVAL
+	}
+	return Kill(-pgid, sig)
 }
 
 // Gone: the process pid that started at start has ended; no answer does not make it so.

@@ -25,17 +25,17 @@ type Budget struct{ Cores, RAM float64 }
 
 // Job is what the scheduler needs to know. TimeoutMin 0 is a held slot (a CI runner), planned as an hour.
 type Job struct {
-	ID         int     `json:"id"`
-	At         float64 `json:"at"`
+	ID         int      `json:"id"`
+	At         float64  `json:"at"`
 	Enqueued   *float64 `json:"enqueued"` // absent: queued this instant
-	ReqCores   float64 `json:"req_cores"`
-	ReqRAM     float64 `json:"req_ram_gb"`
-	NowGB      float64 `json:"now_gb"`
-	TimeoutMin float64 `json:"timeout_min"`
-	Ran        float64 `json:"ran"`
-	Calm       bool    `json:"calm"`
-	Cwd        string  `json:"cwd"`
-	ReadsOnly  bool    `json:"reads_only"`
+	ReqCores   float64  `json:"req_cores"`
+	ReqRAM     float64  `json:"req_ram_gb"`
+	NowGB      float64  `json:"now_gb"`
+	TimeoutMin float64  `json:"timeout_min"`
+	Ran        float64  `json:"ran"`
+	Calm       bool     `json:"calm"`
+	Cwd        string   `json:"cwd"`
+	ReadsOnly  bool     `json:"reads_only"`
 }
 
 // OrderNumber is the place in line, fixed when the job is queued: two jobs never swap places by waiting.

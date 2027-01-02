@@ -318,10 +318,15 @@ class Queue:
         self.started.append(p)
         return p
 
+    @property
+    def cli(self):
+        """SIMQ_BIN runs the same cases against another build of the queue (the Go one); the files it keeps are the same."""
+        return [os.environ["SIMQ_BIN"]] if os.environ.get("SIMQ_BIN") else [sys.executable, str(self.script)]
+
     def run(self, *opts, sh=None, cmd=None, cwd=None):
         """A `simq run`, once it is in the queue, with .id set."""
         before = set(self.ids())
-        p = self.spawn([sys.executable, self.script, "run", *opts, "--", *(cmd or ("bash", "-c", sh))], cwd)
+        p = self.spawn([*self.cli, "run", *opts, "--", *(cmd or ("bash", "-c", sh))], cwd)
         until(lambda: p.poll() is not None or set(self.ids()) - before)
         p.id = max(set(self.ids()) - before, default=0)
         return p
@@ -335,7 +340,7 @@ class Queue:
         return p.returncode, out
 
     def ask(self, *args):
-        done = subprocess.run([sys.executable, str(self.script), *map(str, args)], env=self.env(), cwd=self.root,
+        done = subprocess.run([*self.cli, *map(str, args)], env=self.env(), cwd=self.root,
                               capture_output=True, text=True, timeout=WAIT_SEC)
         return done.returncode, done.stdout + done.stderr
 
@@ -576,9 +581,9 @@ def case_exits(q):
     check("a job is told its cores and that it is in the queue", "OMP_NUM_THREADS=2" in env and "SIMQ_JOB=" in env, env)
     code, out = q.end(q.run("--cores", "99", sh="exit 0"))
     check("a job bigger than the machine gets what there is, and is told", code == 0 and "this machine gives 4" in out, out)
-    inner = f"{sys.executable} {q.script} run -- echo inside"
+    inner = f"{shlex.join(q.cli)} run -- echo inside"
     check("a job that queues itself does not wait for itself", "inside" in q.end(q.run("--cores", "4", sh=inner))[1])
-    check("a bad option says what it takes", q.end(q.spawn([sys.executable, q.script, "run", "--timeout", "x", "--", "true"]))[1].strip()
+    check("a bad option says what it takes", q.end(q.spawn([*q.cli, "run", "--timeout", "x", "--", "true"]))[1].strip()
           == "simq run: --timeout is a number of minutes")
     check("with no work left, no leader is left", q.empty())
 
@@ -794,7 +799,7 @@ def case_never_calm(q):
 
 
 def case_hold(q):
-    simq = f"{sys.executable} {q.script}"
+    simq = shlex.join(q.cli)
     ci = q.spawn(["bash", "-c", f"{simq} hold $$ --label ci && touch {q.root}/held && {simq} run --cores 4 -- echo nested; "
                                 f"until [ -e {q.root}/go ]; do sleep 0.2; done"])
     check("hold returns once there is room", until((q.root / "held").exists))
@@ -856,7 +861,7 @@ def case_held_cores(_):
 def case_hold_booking(q):
     """The same through a real queue: who waits gets the cores, and what runs in the slot loses none."""
     q.machine.update(settled_sec=3)
-    simq = f"{sys.executable} {q.script}"
+    simq = shlex.join(q.cli)
     q.tool("caps", "echo jobs=$CMAKE_BUILD_PARALLEL_LEVEL")
     (q.root / "apart.py").write_text("import subprocess, sys\nsubprocess.run(sys.argv[1:], start_new_session=True)\n")
     ci = q.spawn(["bash", "-c", f"{simq} hold $$ --cores 4 --label ci; until [ -e {q.root}/work ]; do sleep 0.2; done; "
@@ -990,7 +995,7 @@ def case_out_of_memory(q):
 
 def case_battery(q):
     q.machine.update(has_battery=True, on_battery=True, battery_pct=80)
-    code, out = q.end(q.spawn([sys.executable, q.script, "run", "--", "true"]))
+    code, out = q.end(q.spawn([*q.cli, "run", "--", "true"]))
     check("on battery a simulator job is refused", code == 1 and "on battery" in out, out)
     low = q.run("--heavy", "--cores", "1", "--ram", "1", "--priority", "low", sh="exit 0")
     check("low-priority work waits for the mains", "on battery" in q.why(low))
@@ -1082,7 +1087,7 @@ def case_soak(q, seconds=15, seed=None):
         if time.monotonic() < end and len(live) < 10:
             n = len(q.started)
             leave = "sleep 300 & " if rng.random() < 0.3 else ""
-            live.append(p := q.spawn([sys.executable, q.script, "run", "--cores", rng.choice((1, 1, 2, 4)), "--priority",
+            live.append(p := q.spawn([*q.cli, "run", "--cores", rng.choice((1, 1, 2, 4)), "--priority",
                                       rng.choice(("low", "normal", "high")), "--", "bash", "-c",
                                       f"echo $$ >> {ran}/{n}; {leave}sleep {rng.uniform(0, 2):.2f}"]))
             p.n = n
