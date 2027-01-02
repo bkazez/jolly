@@ -62,7 +62,7 @@ func (j Job) Map(k string) map[string]any {
 }
 
 type Dirs struct {
-	Root, Locks, Jobs, Runs, Requests, Ended                string
+	Root, Locks, Jobs, Runs, Requests, Ended               string
 	Leader, LeaderInfo, Line, Learned, LearnedCores, Spawn string
 }
 
@@ -198,6 +198,61 @@ func (d Dirs) Claim() (int, *os.File, error) {
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return 0, nil, err
+		}
+	}
+}
+
+// LogDir is in the queue's own folder when a test gives it one.
+func (d Dirs) LogDir() string {
+	if v := os.Getenv("SIMQ_LOG_DIR"); v != "" {
+		return v
+	}
+	if os.Getenv("SIMQ_DIR") != "" {
+		return filepath.Join(d.Root, "logs")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local/state/simq/logs")
+}
+
+const (
+	LogMaxFiles  = 200
+	LogMaxAgeSec = 7 * 86400
+)
+
+// PruneLogs deletes stale and excess job logs so they never fill the disk; those of jobs in keep are untouched.
+func (d Dirs) PruneLogs(keep map[int]bool) {
+	ents, err := os.ReadDir(d.LogDir())
+	if err != nil {
+		return
+	}
+	type old struct {
+		mtime time.Time
+		path  string
+	}
+	var inactive []old
+	for _, e := range ents {
+		name, isLog := strings.CutSuffix(e.Name(), ".log")
+		if !isLog {
+			continue
+		}
+		if n, err := strconv.Atoi(name); err == nil && keep[n] {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		path := filepath.Join(d.LogDir(), e.Name())
+		if time.Since(info.ModTime()).Seconds() > LogMaxAgeSec {
+			_ = os.Remove(path)
+		} else {
+			inactive = append(inactive, old{info.ModTime(), path})
+		}
+	}
+	if len(inactive) > LogMaxFiles {
+		sort.Slice(inactive, func(a, b int) bool { return inactive[a].mtime.Before(inactive[b].mtime) })
+		for _, o := range inactive[:len(inactive)-LogMaxFiles] {
+			_ = os.Remove(o.path)
 		}
 	}
 }
