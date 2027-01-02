@@ -3,6 +3,8 @@
 package client
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -468,6 +470,18 @@ func publish(d store.Dirs, j store.Job) *os.File {
 	j["pid_start"] = machine.Started(os.Getpid())
 	j["log_path"] = qlog.Path(id)
 	j["at"] = lead.OrderNumber(j)
+	// SIMQ_FOR: the computer that placed it here, which has it on its record already
+	var sender map[string]any
+	if err := json.Unmarshal([]byte(os.Getenv("SIMQ_FOR")), &sender); err != nil || len(sender) == 0 {
+		b := make([]byte, 6)
+		_, _ = rand.Read(b)
+		sender = map[string]any{"uid": machine.Hostname() + "-" + hex.EncodeToString(b), "worker": workerName()}
+	}
+	os.Unsetenv("SIMQ_FOR")
+	for k, v := range sender {
+		j[k] = v
+	}
+	_ = d.Record(j, "queued", j.F("enqueued"), map[string]any{"label": j["label"], "cores": j["req_cores"], "ram_gb": j["req_ram_gb"]})
 	if err := store.WriteJSON(d.JobPath(id), j); err != nil {
 		die("%s: %v", types.Name, err)
 	}
@@ -795,7 +809,7 @@ func Run(d store.Dirs, args []string) {
 	}
 	cwd, _ := os.Getwd()
 	job := store.Job{"pid": os.Getpid(), "priority": o.Priority, "kind": o.Kind, "label": label, "cwd": cwd,
-		"session": sessionName(os.Getpid(), table), "worker": workerName(), "timeout_min": o.Timeout, "est_sec": round(o.Timeout*60, 1), "needs": map[string]any{},
+		"session": sessionName(os.Getpid(), table), "timeout_min": o.Timeout, "est_sec": round(o.Timeout*60, 1), "needs": map[string]any{},
 		"session_id": nil, "caller": nil}
 	if v := os.Getenv("CLAUDE_CODE_SESSION_ID"); v != "" {
 		job["session_id"] = v

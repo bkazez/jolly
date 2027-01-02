@@ -4,7 +4,9 @@
 """Checks for simq. The scheduler runs months of random queue in a simulation; everything else runs real jobs, each case in
 a queue of its own, many at once. It signals only processes it started.
 
-  simq-test [--soak SEC] [CASE...]"""
+  simq-test [--go] [--soak SEC] [CASE...]
+
+--go builds go/ and runs every case against that queue in place of bin/simq (SIMQ_BIN names a build already made)."""
 import concurrent.futures
 import contextlib
 import fcntl
@@ -1667,7 +1669,17 @@ def attempt(name, case):
     return name, time.monotonic() - began
 
 
+def build_go():
+    out = Path(tempfile.mkdtemp(prefix="simq-go-")) / "simq"
+    subprocess.run(["go", "build", "-ldflags", "-X jolly/internal/types.Name=simq", "-o", str(out), "./cmd/queue"], cwd=ROOT / "go",
+                   env={**os.environ, "CGO_ENABLED": "0"}, check=True)
+    os.environ["SIMQ_BIN"] = str(out)
+
+
 def main(args):
+    if args[:1] == ["--go"]:
+        build_go()
+        args = args[1:]
     began, chosen = time.monotonic(), dict(CASES)
     if args[:1] == ["--soak"]:
         seconds = float(args[1])
