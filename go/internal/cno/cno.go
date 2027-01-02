@@ -27,7 +27,7 @@ func isFile(p string) bool {
 }
 
 func audioRoute() string {
-	if o := strings.TrimSpace(os.Getenv("SIMQ_AUDIO_ROUTE_BIN")); o != "" && isFile(o) {
+	if o := strings.TrimSpace(types.Getenv("AUDIO_ROUTE_BIN")); o != "" && isFile(o) {
 		return o
 	}
 	if exe, err := os.Executable(); err == nil {
@@ -213,7 +213,7 @@ func RefuseOnRedMain(argv []string) int {
 		if len(toks) < 2 || !mixing[strings.ToLower(toks[1])] || contains(toks[2:], "--dry-run") {
 			continue
 		}
-		if why := redMain(); why != "" {
+		if why := RedMain(); why != "" {
 			say("not run: continuo tests are red (%s); JOLLY_ALLOW_RED_MAIN=1 overrides", why)
 			return 4
 		}
@@ -222,9 +222,11 @@ func RefuseOnRedMain(argv []string) int {
 	return -1
 }
 
-// redMain is one line saying why mixing must wait, or "" when it may go ahead. Only a red verdict from
+// RedMain is one line saying why mixing must wait, or "" when it may go ahead. Only a red verdict from
 // `bin/gate --ship origin/main` blocks: a machine without the repo, gh or a verdict yet is not told to stop. The gate is
 // origin/main's own, never the working tree's, which can be old or lack one.
+var RedMain = redMain // tests swap it
+
 func redMain() string {
 	if os.Getenv("JOLLY_ALLOW_RED_MAIN") == "1" || os.Getenv("BOARD_NO_CONTINUO") == "1" {
 		return ""
@@ -263,7 +265,7 @@ func redMain() string {
 
 func slugFor(cwd string, cmds [][]string, opsSlug string) (string, string) {
 	slug := strings.TrimSpace(opsSlug)
-	for _, k := range []string{"SIMQ_OPS_SLUG", "CONTINUO_PROJECT_SLUG"} {
+	for _, k := range append(types.Vars("OPS_SLUG"), "CONTINUO_PROJECT_SLUG") {
 		if slug == "" {
 			slug = strings.TrimSpace(os.Getenv(k))
 		}
@@ -282,14 +284,14 @@ func slugFor(cwd string, cmds [][]string, opsSlug string) (string, string) {
 }
 
 func testing() bool {
-	if os.Getenv("SIMQ_SKIP_CNO_CHECK") == "1" {
+	if types.Getenv("SKIP_CNO_CHECK") == "1" {
 		return true
 	}
-	if os.Getenv("SIMQ_FORCE_CNO_CHECK") != "" {
+	if types.Getenv("FORCE_CNO_CHECK") != "" {
 		return false
 	}
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "SIMQ_TEST_") {
+		if types.Ours(kv) && strings.Contains(strings.SplitN(kv, "=", 2)[0], "_TEST_") {
 			return true
 		}
 	}
@@ -304,7 +306,7 @@ type Plan struct {
 
 // CloudPlan is the Plan for argv, or nil.
 func CloudPlan(argv []string, kind, cwd, opsSlug string, noAutoOffload bool) *Plan {
-	if testing() || kind != "heavy" || noAutoOffload || os.Getenv("SIMQ_AUTO_OFFLOAD") == "0" {
+	if testing() || kind != "heavy" || noAutoOffload || types.Getenv("AUTO_OFFLOAD") == "0" {
 		return nil
 	}
 	cmds := Commands(argv)
@@ -440,7 +442,7 @@ func MakeCurrent(said func(string)) int {
 		say("warning: cno pre-flight check failed (%s); continuing", failed)
 		return -1
 	}
-	say("refusing to start cno on stale build (%s); run ~/Projects/arc-build/bin/install-app or set SIMQ_SKIP_CNO_CHECK=1", versions)
+	say("refusing to start cno on stale build (%s); run ~/Projects/arc-build/bin/install-app or set STILE_SKIP_CNO_CHECK=1", versions)
 	if code > 0 {
 		return code
 	}

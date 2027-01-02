@@ -11,6 +11,7 @@ import (
 
 	"jolly/internal/sims"
 	"jolly/internal/store"
+	"jolly/internal/types"
 )
 
 // profiler is session-profile's command line (agent-ops): what earlier runs of a label took, and where this one goes.
@@ -27,7 +28,7 @@ func profiler(args ...string) *exec.Cmd {
 // limits is how long a job labelled label may wait and run before either is an overrun; none without history.
 func limits(label string) (wait, run float64) {
 	wait, run = math.Inf(1), math.Inf(1)
-	cmd := profiler("simq-limits", label)
+	cmd := profiler(types.Name+"-limits", label)
 	if cmd == nil {
 		return
 	}
@@ -41,7 +42,7 @@ func limits(label string) (wait, run float64) {
 
 // record tells the profiler how the job went.
 func record(j store.Job, code int, ended float64) {
-	cmd := profiler("simq-record")
+	cmd := profiler(types.Name + "-record")
 	if cmd == nil {
 		return
 	}

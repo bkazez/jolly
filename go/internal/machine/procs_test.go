@@ -64,6 +64,7 @@ func TestProcessesAsPsHasThem(t *testing.T) {
 }
 
 func TestCPUTicksAndClock(t *testing.T) {
+	t.Setenv("STILE_TEST_MACHINE", "")
 	t.Setenv("SIMQ_TEST_MACHINE", "")
 	t1 := CPUTicks()
 	if t1 == nil || t1[1] == 0 || t1[0] > t1[1] {

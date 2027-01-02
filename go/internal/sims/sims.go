@@ -1,4 +1,4 @@
-// Package sims shuts down the simulators a job leaves running. A port of lib/simq_sims.py.
+// Package sims shuts down the simulators a job leaves running.
 package sims
 
 import (
@@ -30,7 +30,7 @@ func hostCommands() []string {
 	var out []string
 	for _, l := range strings.Split(machine.Output(psTimeout, "ps", "-axo", "command="), "\n") {
 		if l == "" || strings.Contains(l, "/CoreSimulator/Devices/") || strings.Contains(l, "launchd_sim") ||
-			strings.Contains(l, "simq") || strings.Contains(l, types.Name) || strings.Contains(l, "simctl shutdown") {
+			strings.Contains(l, types.Before) || strings.Contains(l, types.Name) || strings.Contains(l, "simctl shutdown") {
 			continue
 		}
 		out = append(out, l)

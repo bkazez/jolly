@@ -128,8 +128,8 @@ func secondTicks() float64 {
 	return 1e9
 }
 
-// CPUSeconds is (CPU seconds pid used, those of its waited-for children), ok false once it is gone.
-func CPUSeconds(pid int) (own, kids float64, ok bool) {
+// cpuSeconds is (CPU seconds pid used, those of its waited-for children), ok false once it is gone.
+func cpuSeconds(pid int) (own, kids float64, ok bool) {
 	u, ok := rusage(pid, 1)
 	if !ok {
 		return 0, 0, false

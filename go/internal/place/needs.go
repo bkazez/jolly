@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"jolly/internal/machine"
+	"jolly/internal/types"
 )
 
 // Need is what a job needs, as its record keeps it.
@@ -174,9 +175,9 @@ func head(path string) string {
 	return strings.ToValidUTF8(string(b[:n]), "�")
 }
 
-var markRe = regexp.MustCompile(`^\s*#\s*simq:\s*(?:needs\s+)?([\w,\s-]+?)\s*$`)
+var markRe = regexp.MustCompile(`^\s*#\s*(?:` + types.Name + `|` + types.Before + `):\s*(?:needs\s+)?([\w,\s-]+?)\s*$`)
 
-// marker is what a script says of itself with a line `# simq: needs NAME,...` (or `macos`, `portable`): the names, with
+// marker is what a script says of itself with a line `# stile: needs NAME,...` (or `macos`, `portable`): the names, with
 // ok false when it says nothing.
 func marker(text string) (names []string, ok bool) {
 	lines := strings.Split(text, "\n")
@@ -265,7 +266,7 @@ func executedTools(script string) map[string]string {
 }
 
 // Needs is what a job needs. The default is what the job is: a Mac tool, a Mac folder or a GPU flag name their needs; a
-// script says so (`# simq: needs au`) or the caller does (asked). A job that needs nothing named may run anywhere.
+// script says so (`# stile: needs au`) or the caller does (asked). A job that needs nothing named may run anywhere.
 func Needs(argv []string, cwd string, asked []string, calm bool, programPath string) Need {
 	text := strings.Join(argv, " ")
 	script := ""

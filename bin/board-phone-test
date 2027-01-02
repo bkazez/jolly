@@ -3,7 +3,7 @@
 # change to how the page scrolls, sizes or takes focus on a phone. It uses a throwaway board.
 # Not a simulator: on homebase Safari in one stopped answering in run after run.
 #
-#   simq run --heavy -- bin/board-phone-test [TEST]     one test, by its name in test/phone, or all of them
+#   stile run --heavy -- bin/board-phone-test [TEST]     one test, by its name in test/phone, or all of them
 set -euo pipefail
 [[ -n "${IPHONE_HELD:-}" ]] || exec iphone run "$0" "$@"
 root="$(cd "$(dirname "$0")/.." && pwd)"

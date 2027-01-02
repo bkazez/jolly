@@ -169,8 +169,8 @@ func Started(pid int) float64 {
 
 func FootprintGB(pid int, t Table) float64 { return t[pid].RSSGB }
 
-// CPUSeconds is (CPU seconds pid used, those of its waited-for children), ok false once it is gone.
-func CPUSeconds(pid int) (own, kids float64, ok bool) {
+// cpuSeconds is (CPU seconds pid used, those of its waited-for children), ok false once it is gone.
+func cpuSeconds(pid int) (own, kids float64, ok bool) {
 	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
 		return 0, 0, false

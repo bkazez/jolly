@@ -1,5 +1,4 @@
-// Package machine is what the queue knows of this computer: its size, battery, memory and processes. A port of
-// lib/simq_machine.py; the parts that differ between Linux and macOS are in procs_linux.go and procs_darwin.go.
+// Package machine is what the queue knows of this computer: its size, battery, memory and processes. The parts that differ between Linux and macOS are in procs_linux.go and procs_darwin.go.
 package machine
 
 import (
@@ -14,6 +13,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"jolly/internal/types"
 )
 
 const (
@@ -33,10 +34,10 @@ func DiskFloorGB() float64 {
 	return 20
 }
 
-// Forced is SIMQ_TEST_MACHINE (JSON): fields of Read, and waiting times, that a test sets.
+// Forced is STILE_TEST_MACHINE (JSON): fields of Read, and waiting times, that a test sets.
 func Forced() map[string]any {
 	m := map[string]any{}
-	if s := os.Getenv("SIMQ_TEST_MACHINE"); s != "" {
+	if s := types.Getenv("TEST_MACHINE"); s != "" {
 		_ = json.Unmarshal([]byte(s), &m)
 	}
 	return m

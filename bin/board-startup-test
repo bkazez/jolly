@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# simq: reads-only
+# stile: reads-only
 """Start-up cost of `board`: what every command and every agent hook pays before it does any work.
 
 It counts processor time (user + system, never the clock: the clock doubles on a full machine) and the lines Python

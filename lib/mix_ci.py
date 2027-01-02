@@ -556,14 +556,14 @@ def _discover_live_ci_slugs(
         if pid <= 1 or pid in (my_pid, my_ppid):
             continue
         prog = _process_program(line)
-        if prog == "simq" and ppid == 1 and "board-mix-ci/repos/" in line and "@ci-" in line:
+        if prog in QUEUE_PROGRAMS and ppid == 1 and "board-mix-ci/repos/" in line and "@ci-" in line:
             # Reparented to PID 1: parent `board ci` died; not a live waiter, allow reap + kill.
             orphan_simq_pids.add(pid)
             continue
-        if prog in ("cno", "simq", "git", "board") and "board-mix-ci/repos/" in line:
+        if prog in ("cno", *QUEUE_PROGRAMS, "git", "board") and "board-mix-ci/repos/" in line:
             for m in repo_re.finditer(line):
                 proc_slugs.add(m.group(1))
-                if prog == "simq":
+                if prog in QUEUE_PROGRAMS:
                     simq_slugs.add(m.group(1))
         if prog in ("audio-route", "cloud-run", "board"):
             for m in ops_run_re.finditer(line):
@@ -573,7 +573,7 @@ def _discover_live_ci_slugs(
                 proc_slugs.add(m.group(1))
 
     if include_simq:
-        simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
+        simq = shutil.which("stile") or str(Path("~/bin/stile").expanduser())
         if os.path.exists(simq):
             with contextlib.suppress(Exception):
                 r = subprocess.run([simq, "ls", "--json"], capture_output=True, text=True, timeout=10)
@@ -616,6 +616,9 @@ def _list_local_processes() -> list[tuple[int, int, str]]:
 _INTERPRETER_RE = re.compile(r"(?:python[\d.]*|node|bash|zsh|sh)", re.I)
 
 
+QUEUE_PROGRAMS = ("stile", "simq")   # simq: a job the Python queue started before the rename
+
+
 def _process_program(args: str) -> str:
     """Name of the program a `ps` args line runs, looking through an interpreter to its script."""
     tokens = args.split()
@@ -645,7 +648,7 @@ def _kill_orphan_ci_processes(
     for pid, _ppid, args in (ps_fn or _list_local_processes)():
         if pid <= 1 or pid in (my_pid, my_ppid):
             continue
-        if _process_program(args) not in ("cno", "simq"):
+        if _process_program(args) not in ("cno", *QUEUE_PROGRAMS):
             continue
         if not any(u in args for u in targets):
             continue
@@ -1899,7 +1902,7 @@ SIMQ_REQUEUES = 3
 
 def _why_failed(res: subprocess.CompletedProcess, otherwise: str) -> str:
     """The end of what a failed command said, without simq's lines about its wait in the queue."""
-    said = re.sub(r"(?m)^simq: #\d+ (?:waiting|warning)\b.*\n?", "", res.stderr or "").strip() or (res.stdout or "").strip()
+    said = re.sub(r"(?m)^(?:stile|simq): #\d+ (?:waiting|warning)\b.*\n?", "", res.stderr or "").strip() or (res.stdout or "").strip()
     return (said or otherwise)[-600:]
 
 
@@ -1907,15 +1910,15 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
              use_simq: bool = False, heavy: bool = True,
              timing_out: dict[str, float] | None = None, cwd: Path | None = None,
              ram_gb: float | None = None, stopped: Callable[[], bool] = lambda: False) -> subprocess.CompletedProcess:
-    """Run CMD, through simq when asked, reserving RAM_GB; it is not queued again once STOPPED. CWD is the checkout it works in: simq runs one job per checkout,
+    """Run CMD, through stile when asked, reserving RAM_GB; it is not queued again once STOPPED. CWD is the checkout it works in: stile runs one job per checkout,
     so jobs for different projects started from one folder would wait for each other."""
     full_cmd = list(cmd)
     eff_env = env if env is not None else os.environ
     wall_timeout: int | None = timeout
     stamp_path: Path | None = None
     using_simq = False
-    if use_simq and not eff_env.get("SIMQ_JOB") and eff_env.get("SIMQ") != "off":
-        simq = shutil.which("simq") or str(Path("~/bin/simq").expanduser())
+    if use_simq and not (eff_env.get("STILE_JOB") or eff_env.get("SIMQ_JOB")) and (eff_env.get("STILE") or eff_env.get("SIMQ")) != "off":
+        simq = shutil.which("stile") or str(Path("~/bin/stile").expanduser())
         if os.path.exists(simq):
             using_simq = True
             # Pass active run-time timeout to simq so queue wait time never kills a valid job.
@@ -1947,7 +1950,7 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int 
             res = subprocess.run(full_cmd, capture_output=True, text=True, env=eff_env, timeout=wall_timeout, cwd=cwd)
             if res.returncode >= 0 or stamp_path is None or stamp_path.stat().st_size or stopped():
                 break
-            res.stderr = f"simq was killed (signal {-res.returncode}) before this job started\n{res.stderr}"
+            res.stderr = f"stile was killed (signal {-res.returncode}) before this job started\n{res.stderr}"
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
@@ -3935,15 +3938,15 @@ _FIXER_NOTE_MARKERS = ("ci-root-cause:", "auto-dispatched from ci_run")
 
 
 def extract_concise_error(detail: str) -> str:
-    """Extract the actionable error line from cno/simq stderr instead of opaque progress noise."""
+    """Extract the actionable error line from cno/stile stderr instead of opaque progress noise."""
     raw = (detail or "").strip()
     if not raw:
         return ""
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     for ln in reversed(lines):
-        if re.match(r"simq: #\d+ stopped: ", ln):
+        if re.match(r"(?:stile|simq): #\d+ stopped: ", ln):
             return ln[:160]
-    # Prefer explicit `cno: <err>` or timeout/error lines over progress ticks (`simq: #N running`, `% left`)
+    # Prefer explicit `cno: <err>` or timeout/error lines over progress ticks (`stile: #N running`, `% left`)
     for ln in reversed(lines):
         low = ln.lower()
         if "ran past " in low or "timed out" in low:
@@ -3967,9 +3970,9 @@ def extract_concise_error(detail: str) -> str:
         low = ln.lower()
         if any(tok in low for tok in ("error:", "failed", "not found", "missing", "no mix goals")):
             return ln[:160]
-    # Fallback: last non-simq-wrapper line
+    # Fallback: last non-queue-wrapper line
     for ln in reversed(lines):
-        if not ln.lower().startswith("simq: #"):
+        if not ln.lower().startswith(("stile: #", "simq: #")):
             return ln[:160]
     return lines[-1][:160]
 
@@ -4112,11 +4115,11 @@ def classify_failure_group(
             "concise_error": concise_err,
             "assertions": fail_ids or ["cno_mix_error"],
         }
-    _simq_waiting = bool(re.search(r"simq:\s*#\d+\s+waiting\b", combined)) or "held back:" in combined
+    _simq_waiting = bool(re.search(r"(?:stile|simq):\s*#\d+\s+waiting\b", combined)) or "held back:" in combined
     _cno_err_in_detail = bool(re.search(r"(?:^|\n)\s*cno:", details)) or "traceback" in details
     if "ran past " not in combined and (
         any(tok in combined for tok in (
-            "was removed from the queue", "ran 0s, exit 75", "simq was killed",
+            "was removed from the queue", "ran 0s, exit 75", "simq was killed", "stile was killed",
             "stopped: somebody took it out of the queue",
         ))
         or (

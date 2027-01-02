@@ -24,8 +24,8 @@ type tcase struct {
 	Moved     map[string]float64 `json:"moved"`
 }
 
-// The same 600 random lines of jobs that lib/simq_sched.py answered must get the same answers here.
-func TestPlanAndMoveAgreeWithPython(t *testing.T) {
+// The 600 random lines of jobs the Python queue answered must get the same answers here.
+func TestPlanAndMoveKeepThePythonAnswers(t *testing.T) {
 	raw, err := os.ReadFile("../../testdata/plan_cases.json")
 	if err != nil {
 		t.Fatal(err)

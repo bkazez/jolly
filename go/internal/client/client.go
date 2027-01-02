@@ -1,5 +1,5 @@
 // Package client is everything a person or a script types: run, hold, ls, status, rm, priority, due, reorder, log, calm.
-// A port of bin/simq.
+// The command people type: run, hold, ls and the rest.
 package client
 
 import (
@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -52,7 +53,7 @@ var threadEnv = []string{"CNO_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "O
 var priorities = []string{"low", "normal", "high", "urgent"}
 
 func quietSec() float64 {
-	if s := os.Getenv("SIMQ_QUIET_SEC"); s != "" {
+	if s := types.Getenv("QUIET_SEC"); s != "" {
 		if v, err := strconv.ParseFloat(s, 64); err == nil {
 			return v
 		}
@@ -60,8 +61,11 @@ func quietSec() float64 {
 	return 60
 }
 
+// said is where the queue talks to the person who runs it; tests read it.
+var said io.Writer = os.Stderr
+
 func say(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, "%s: %s\n", types.Name, fmt.Sprintf(format, a...))
+	fmt.Fprintf(said, "%s: %s\n", types.Name, fmt.Sprintf(format, a...))
 }
 
 func die(format string, a ...any) {
@@ -120,7 +124,7 @@ func beatStale() float64 { return machine.ForcedFloat("beat_stale_sec", 30) }
 func leaderProgram(d store.Dirs) string {
 	exe, _ := os.Executable()
 	home, _ := os.UserHomeDir()
-	if filepath.Clean(d.Root) != filepath.Join(home, ".cache/simq") {
+	if filepath.Clean(d.Root) != filepath.Join(home, ".cache", types.Name) {
 		return exe
 	}
 	if installed, err := filepath.EvalSymlinks(filepath.Join(home, "bin", types.Name)); err == nil {
@@ -162,7 +166,7 @@ func EnsureLeader(d store.Dirs) {
 	var env []string
 	for _, kv := range os.Environ() {
 		k := strings.SplitN(kv, "=", 2)[0]
-		if k == "HOME" || k == "PATH" || k == "USER" || k == "LANG" || k == "TMPDIR" || (strings.HasPrefix(k, "SIMQ_") && k != "SIMQ_JOB") {
+		if k == "HOME" || k == "PATH" || k == "USER" || k == "LANG" || k == "TMPDIR" || (types.Ours(k) && k != types.Var("JOB") && k != "SIMQ_JOB") {
 			env = append(env, kv)
 		}
 	}
@@ -319,7 +323,7 @@ func ReadsOnly(argv []string) bool {
 		lines = lines[:100]
 	}
 	for _, l := range lines {
-		if strings.TrimSpace(l) == "# simq: reads-only" {
+		if said, ok := types.Marker(l); ok && said == "reads-only" {
 			return true
 		}
 	}
@@ -493,13 +497,14 @@ func publish(d store.Dirs, j store.Job) *os.File {
 	j["pid_start"] = machine.Started(os.Getpid())
 	j["log_path"] = qlog.Path(id)
 	j["at"] = lead.OrderNumber(j)
-	// SIMQ_FOR: the computer that placed it here, which has it on its record already
+	// STILE_FOR: the computer that placed it here, which has it on its record already
 	var sender map[string]any
-	if err := json.Unmarshal([]byte(os.Getenv("SIMQ_FOR")), &sender); err != nil || len(sender) == 0 {
+	if err := json.Unmarshal([]byte(types.Getenv("FOR")), &sender); err != nil || len(sender) == 0 {
 		b := make([]byte, 6)
 		_, _ = rand.Read(b)
 		sender = map[string]any{"uid": machine.Hostname() + "-" + hex.EncodeToString(b), "worker": workerName()}
 	}
+	os.Unsetenv(types.Var("FOR"))
 	os.Unsetenv("SIMQ_FOR")
 	for k, v := range sender {
 		j[k] = v
@@ -536,7 +541,8 @@ func waitForRoom(d store.Dirs, j store.Job, waitLimit float64, stillWanted func(
 				continue
 			}
 			why := line.Why[strconv.Itoa(id)]
-			state := fmt.Sprint(i+1, line.Running, strings.Fields(why + " ")[0])
+			first, _, _ := strings.Cut(why, " ")
+			state := fmt.Sprint(i+1, line.Running, first)
 			if state != said {
 				said = state
 				var run []string
@@ -594,7 +600,7 @@ func calmWithin(minutes float64, wanted func() bool) bool {
 // ---- running
 
 func cgroupWrap(j store.Job, argv []string) []string {
-	if os.Getenv("SIMQ_NO_CGROUP") == "1" {
+	if types.Getenv("NO_CGROUP") == "1" {
 		return argv
 	}
 	sr, err := exec.LookPath("systemd-run")
@@ -650,8 +656,13 @@ func JobEnv(j store.Job) []string {
 		env[p[0]] = p[1]
 		order = append(order, p[0])
 	}
-	env["SIMQ_JOB"] = strconv.Itoa(j.ID())
-	env["SIMQ_CEILING_GB"] = fmt.Sprintf("%.2f", lead.CeilingGB(j))
+	handed := append(types.Vars("JOB"), types.Vars("CEILING_GB")...)
+	for _, k := range types.Vars("JOB") {
+		env[k] = strconv.Itoa(j.ID())
+	}
+	for _, k := range types.Vars("CEILING_GB") {
+		env[k] = fmt.Sprintf("%.2f", lead.CeilingGB(j))
+	}
 	most := int(math.Max(1, round(given(j), 0)))
 	for _, k := range threadEnv {
 		if n, err := strconv.Atoi(strings.TrimSpace(env[k])); err == nil && n > 0 && n < most {
@@ -662,7 +673,7 @@ func JobEnv(j store.Job) []string {
 	}
 	var out []string
 	seen := map[string]bool{}
-	for _, k := range append(append(order, "SIMQ_JOB", "SIMQ_CEILING_GB"), threadEnv...) {
+	for _, k := range append(append(order, handed...), threadEnv...) {
 		if !seen[k] {
 			seen[k] = true
 			out = append(out, k+"="+env[k])
@@ -837,7 +848,7 @@ func Run(d store.Dirs, args []string) {
 		os.Exit(code)
 	}
 	table := machine.Processes()
-	if os.Getenv("SIMQ") == "off" || os.Getenv("SIMQ_JOB") != "" {
+	if types.Switch() == "off" || types.Getenv("JOB") != "" {
 		_ = syscall.Exec(path, argv, os.Environ())
 	}
 	above := map[int]bool{}
@@ -1056,7 +1067,7 @@ func asJSON(running, waiting []store.Job, line map[string]any) map[string]any {
 	out["mode"], out["reason"], out["paused"] = mode, line["reason"], mode == "low_battery"
 	out["cpu_busy_pct"], out["cpu_cap_pct"], out["utilization_pct"] = busyV, round(capPct, 1), math.RoundToEven(busy)
 	out["at_cap"], out["status"] = busy >= capPct, usageText(running, line)
-	out["simq_waiting"], out["simq_waiting_for_room"], out["oldest_wait_sec"] = len(waiting), forRoom, round(oldest, 1)
+	out["waiting"], out["waiting_for_room"], out["oldest_wait_sec"] = len(waiting), forRoom, round(oldest, 1)
 	out["budget"] = map[string]any{"cores_used": u.Cores, "cores_allocatable": bc, "ram_gb_used": round(u.RAM, 2),
 		"ram_gb_allocatable": round(br, 2), "text": usageText(running, line)}
 	return out
@@ -1385,11 +1396,11 @@ func Hold(d store.Dirs, args []string) {
 	if start == 0 {
 		die("%s hold: no process %d", types.Name, pid)
 	}
-	if os.Getenv("SIMQ_HOLDER") == "" { // the holder is this program again, in a session of its own, so the caller can leave
+	if types.Getenv("HOLDER") == "" { // the holder is this program again, in a session of its own, so the caller can leave
 		exe, _ := os.Executable()
 		r, w, _ := os.Pipe()
 		cmd := exec.Command(exe, append([]string{"hold"}, args...)...)
-		cmd.Env = append(os.Environ(), "SIMQ_HOLDER=3")
+		cmd.Env = append(os.Environ(), types.Var("HOLDER")+"=3")
 		cmd.ExtraFiles = []*os.File{w}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -1462,7 +1473,7 @@ const helpText = `One queue for the heavy work on this machine, shared by every 
       --max-ram GB        stop CMD above this
       --class NAME        heavy, mix, build or light: the default cores and memory
       --reads-only        CMD writes nothing in its checkout: it may run beside others there that say so too. A script says
-                          it for itself with a line "# simq: reads-only" among its first hundred
+                          it for itself with a line "# stile: reads-only" among its first hundred
       --calm              a recording: runs alone, once half the CPU is idle over a minute; exit 76 if it
                           never is within --calm-minutes MIN (60)
       --ops-slug SLUG     where a cno job may run instead
@@ -1491,7 +1502,7 @@ starts beside other work while the CPU is busy, whatever is booked, but a job th
 is ever paused or restarted for another. Wrap a whole sequence (build, install, launch) in one ` + "`" + `{name} run` + "`" + `: each step
 alone would wait behind other people's work. Simulators booted while a job ran are shut down when it ends.
 
-One process, the leader, decides; see go/internal/lead, and go/internal/store for the files. CMD runs with SIMQ_JOB set,
-so a script that queues itself does not wait behind itself. ` + "`" + `SIMQ=off` + "`" + ` runs CMD at once. Exit codes: CMD's own, 124 past
+One process, the leader, decides; see go/internal/lead, and go/internal/store for the files. CMD runs with STILE_JOB set,
+so a script that queues itself does not wait behind itself. ` + "`" + `STILE=off` + "`" + ` runs CMD at once. Exit codes: CMD's own, 124 past
 its timeout, 137 stopped for memory, 75 removed while waiting, 76 never calm.
 `

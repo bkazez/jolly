@@ -1,5 +1,5 @@
-// Package store is the queue's files under ~/.cache/simq and who may touch them. It reads and writes the same layout as
-// lib/simq_store.py, so a Python simq and a Go one can share one queue while the change-over is made, and undone:
+// Package store is the queue's files under ~/.cache/stile and who may touch them. It keeps the layout the Python queue
+// (simq) kept under ~/.cache/simq, so jobs that one started run on under this one:
 //
 //	leader            flock held by the one process that decides; its mtime is the time of its last pass
 //	leader.json       {pid, start}: that process
@@ -28,6 +28,8 @@ import (
 	"time"
 
 	"jolly/internal/machine"
+	"jolly/internal/qlog"
+	"jolly/internal/types"
 )
 
 // Job is a job's record. A map, so fields written by the other version are kept when this one rewrites the file.
@@ -75,13 +77,44 @@ func New(root string) Dirs {
 		LearnedCores: j("learned_cores.json"), Spawn: j("spawn"), Events: j("events.jsonl")}
 }
 
-// Default is SIMQ_DIR or ~/.cache/simq.
+// Default is STILE_DIR, or ~/.cache/stile.
 func Default() Dirs {
-	if d := os.Getenv("SIMQ_DIR"); d != "" {
+	if d := types.Getenv("DIR"); d != "" {
 		return New(d)
 	}
 	home, _ := os.UserHomeDir()
-	return New(filepath.Join(home, ".cache/simq"))
+	MoveIn(filepath.Join(home, ".local/state"))
+	return New(MoveIn(filepath.Join(home, ".cache")))
+}
+
+// MoveIn is PARENT/stile, the Python queue's PARENT/simq moved there first if it is still a folder of its own. The two
+// are swapped in one step, and PARENT/simq left as a link to PARENT/stile, so a process of the old queue that is still
+// running finds its files where it looks.
+func MoveIn(parent string) string {
+	dir, before := filepath.Join(parent, types.Name), filepath.Join(parent, types.Before)
+	if st, err := os.Lstat(dir); err == nil && st.IsDir() {
+		return dir
+	}
+	if st, err := os.Lstat(before); err != nil || !st.IsDir() {
+		return dir
+	}
+	lock, err := os.OpenFile(filepath.Join(parent, "."+types.Name+".move"), os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return dir
+	}
+	defer lock.Close()
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX) != nil {
+		return dir
+	}
+	if st, err := os.Lstat(dir); err == nil && st.IsDir() { // another one moved it while this one waited
+		return dir
+	}
+	os.Remove(dir)
+	// The link's text is relative: once the two change places, it is the old name and names the new one.
+	if os.Symlink(types.Name, dir) == nil && swap(before, dir) != nil {
+		os.Remove(dir)
+	}
+	return dir
 }
 
 func (d Dirs) Make() {
@@ -206,16 +239,7 @@ func (d Dirs) Claim() (int, *os.File, error) {
 }
 
 // LogDir is in the queue's own folder when a test gives it one.
-func (d Dirs) LogDir() string {
-	if v := os.Getenv("SIMQ_LOG_DIR"); v != "" {
-		return v
-	}
-	if os.Getenv("SIMQ_DIR") != "" {
-		return filepath.Join(d.Root, "logs")
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local/state/simq/logs")
-}
+func (d Dirs) LogDir() string { return qlog.Dir() }
 
 const (
 	LogMaxFiles  = 200

@@ -11,7 +11,7 @@ import (
 )
 
 func status(cpus, busy, used, waiting float64) Status {
-	b, _ := json.Marshal(map[string]any{"cpus": cpus, "ram_gb": 64, "memory_pressure": 1, "cpu_busy_pct": busy, "simq_waiting": waiting,
+	b, _ := json.Marshal(map[string]any{"cpus": cpus, "ram_gb": 64, "memory_pressure": 1, "cpu_busy_pct": busy, "waiting": waiting,
 		"budget": map[string]any{"cores_used": used, "cores_allocatable": cpus - 2, "ram_gb_used": 0, "ram_gb_allocatable": 48}})
 	var st Status
 	_ = json.Unmarshal(b, &st)
@@ -40,7 +40,7 @@ func repo(t *testing.T, name string, files map[string]string) string {
 
 func TestNeeds(t *testing.T) {
 	here := repo(t, "suite", map[string]string{"t.sh": "#!/bin/bash\necho hi\n", "x.sh": "#!/bin/bash\nxcodebuild test\n",
-		"m.sh": "#!/bin/bash\n# simq: macos\necho hi\n", "au.sh": "#!/bin/bash\n# simq: needs au\n",
+		"m.sh": "#!/bin/bash\n# stile: macos\necho hi\n", "au.sh": "#!/bin/bash\n# simq: needs au\n",
 		"fixture-test": "#!/usr/bin/env python3\nFIXTURE = 'xcodebuild -version; xcrun simctl boot x; /Users/ben/Music/Recordings'\n",
 		"echo-test":    "#!/bin/bash\n# xcodebuild would need a Mac\necho 'xcodebuild'\ncat <<EOF\nxcrun simctl\nEOF\nx=$(true)\n",
 		"run-test":     "#!/bin/bash\nset -e\nif true; then\n  sudo xcrun simctl list\nfi\n"})
@@ -80,11 +80,11 @@ func TestNeeds(t *testing.T) {
 		}
 	}
 	root, _ := filepath.Abs("../../..")
-	suite := filepath.Join(root, "bin/simq-test")
-	if n := Needs([]string{"python3", "bin/simq-test"}, root, nil, false, suite); len(n.Names) != 0 {
+	suite := filepath.Join(root, "bin/stile-test")
+	if n := Needs([]string{"python3", "bin/stile-test"}, root, nil, false, suite); len(n.Names) != 0 {
 		t.Errorf("the queue's suite, whose text names xcrun, needs nothing from a Mac: %+v", n)
 	}
-	if n := Needs([]string{"python3", "/Users/runner/work/bin/simq-test"}, root, nil, false, suite); !reflect.DeepEqual(n.Names, []string{"macos"}) {
+	if n := Needs([]string{"python3", "/Users/runner/work/bin/stile-test"}, root, nil, false, suite); !reflect.DeepEqual(n.Names, []string{"macos"}) {
 		t.Errorf("a command line with a Mac path stays on a Mac: it is sent as it is: %+v", n)
 	}
 	if n := Needs([]string{"true"}, repo(t, "billing", nil), nil, false, ""); n.Stay == "" {
@@ -142,7 +142,7 @@ func TestChoice(t *testing.T) {
 		{"a computer with a line of its own is not taken", j, anyNeed, map[string]Status{"ops": status(16, 10, 0, 3)}, nil, "",
 			"3 jobs already wait there for room"},
 		{"a job that only waits for its own checkout there keeps nobody out", j, anyNeed,
-			map[string]Status{"ops": func() Status { s := idle(); s["simq_waiting"], s["simq_waiting_for_room"] = 1.0, 0.0; return s }()}, nil, "ops", ""},
+			map[string]Status{"ops": func() Status { s := idle(); s["waiting"], s["waiting_for_room"] = 1.0, 0.0; return s }()}, nil, "ops", ""},
 		{"a macOS job goes to no Linux computer, and says so", j, Need{Names: []string{"macos", "xcode"}, OS: "macos", Why: "uses xcodebuild"},
 			map[string]Status{"ops": idle(), "ops-burst": idle()}, nil, "", "needs macos, xcode (uses xcodebuild)"},
 		{"a job that books more than is idle does not go", Job{Cores: 4, RAMGB: 1.5}, anyNeed, map[string]Status{"ops": status(16, 90, 0, 0)}, nil, "", ""},
@@ -266,5 +266,20 @@ func TestCloudLogin(t *testing.T) {
 	defer func() { probe = wasProbe }()
 	if st := p.Survey([]Host{ops}, 2000)["ops"]; st.f("cpus", 0) != 8 || len(asked) != 1 || asked[0].f("cpus", 0) != 16 {
 		t.Errorf("while one job asks a computer, others use its last answer and do not ask too: %v %v", st, asked)
+	}
+}
+
+func TestTimingsReadTheQueuesOwnNames(t *testing.T) {
+	t.Setenv("PLACE_AFTER", "99")
+	if PlaceAfterSec() != 10 {
+		t.Fatalf("a bare PLACE_AFTER was read: %v", PlaceAfterSec())
+	}
+	t.Setenv("SIMQ_PLACE_AFTER", "3")
+	if PlaceAfterSec() != 3 {
+		t.Fatalf("SIMQ_PLACE_AFTER: %v", PlaceAfterSec())
+	}
+	t.Setenv("STILE_PLACE_AFTER", "1")
+	if PlaceAfterSec() != 1 {
+		t.Fatalf("STILE_PLACE_AFTER: %v", PlaceAfterSec())
 	}
 }

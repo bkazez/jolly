@@ -7,7 +7,7 @@ A local-first agent swarm manager for running parallel coding agents (Claude Cod
 - **Orders**: double-entry deliverable ledger backed by SQLite FTS5, carrying your verbatim request, verification command, assigned worker, and host placement.
 - **Multi-host workers**: detached `tmux` workers in isolated git worktrees that you can spawn, inspect, chat with 1:1, migrate between machines, and kill cleanly across SSH-synced peers.
 - **Automatic context rollover**: live context-window tracking with clean handoff into a fresh session (`self-resume`) once a session crosses your threshold, plus automatic cross-host handoff (`to-homebase`) when a laptop goes on low battery or you mark a worker to move.
-- **Hardware load queue**: `simq` serializes heavy builds, tests, and simulator runs based on live CPU/memory/thermal/battery load instead of arbitrary static caps.
+- **Hardware load queue**: `stile` serializes heavy builds, tests, and simulator runs based on live CPU/memory/thermal/battery load instead of arbitrary static caps.
 - **Mobile web UI with speech to text**: single-file web UI (`board serve`) + optional always-on thin front proxy (`front/front.py`) with local `whisper.cpp` voice input, one inbox for agent questions, and direct worker terminal chat.
 
 ## Quick start
@@ -71,7 +71,7 @@ board search "keyboard focus"
 board sync
 
 # Hardware load queue & context rollover
-simq run --heavy --due "+2h" -- pytest
+stile run --heavy --due "+2h" -- pytest
 self-resume "Continue order #1..."
 close-tab --prune-retired
 ```
@@ -137,7 +137,7 @@ Every test script runs standalone with isolated temp state and zero external ser
 ./bin/board-front-test
 ./bin/backup-test
 ./bin/worker-launch-test
-./bin/simq-test
+./bin/stile-test
 ./bin/self-resume-test
 ./bin/to-homebase-test
 ./bin/close-tab-test
@@ -149,15 +149,15 @@ Run `./bin/board-test --list` to see the available groups. For example,
 running dictation tests or requiring FFmpeg. Each group uses a fresh temporary
 directory. With no arguments, `board-test` runs all groups.
 
-Groups only read the checkout, so `simq` runs several of them from it side by side:
+Groups only read the checkout, so `stile` runs several of them from it side by side:
 
 ```bash
-simq run --heavy -- bin/board-test orders &
-simq run --heavy -- bin/board-test workers &
+stile run --heavy -- bin/board-test orders &
+stile run --heavy -- bin/board-test workers &
 wait
 ```
 
-Any script may do the same once it says `# simq: reads-only` near its top.
+Any script may do the same once it says `# stile: reads-only` near its top.
 
 ## License
 

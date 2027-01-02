@@ -110,9 +110,6 @@ iterm_tab_title = _lazy('iterm_tab_title')
 health = _lazy('health')
 job_counts = _lazy('job_counts')
 mix_ci = _lazy('mix_ci')
-simq_machine = _lazy('simq_machine')
-simq_store = _lazy('simq_store')
-simq_view = _lazy('simq_view')
 mix_showcase = _lazy('mix_showcase')
 mix_steps = _lazy('mix_steps')
 net_resume = _lazy('net_resume')
@@ -3126,11 +3123,11 @@ def manage(*args: str, timeout: float = 5.0) -> dict | None:
 
 def _quick_cpu_busy_pct(over_sec: float = 0.15) -> float | None:
     """How busy the CPU is (0..100), measured over the next `over_sec` seconds; None when it cannot be read."""
-    before = simq_machine.cpu_ticks()
+    before = cpu_ticks()
     time.sleep(over_sec)
     if (override := os.environ.get("BOARD_TEST_CPU_BUSY_PCT", "").strip()):
         return float(override)
-    after = simq_machine.cpu_ticks()
+    after = cpu_ticks()
     if before is None or after is None or after[1] <= before[1]:
         return None
     return round(max(0.0, min(100.0, 100.0 * (after[0] - before[0]) / (after[1] - before[1]))), 1)
@@ -3154,7 +3151,7 @@ def _used_up(res: dict, *, load_cap: float, load_cap_forced: bool, cpu_full_pct:
     if load_cap_forced:
         return [f"load {load_1m} > {load_cap:g}"] if load_1m > load_cap else []
     reasons = []
-    if int(res.get("memory_pressure") or 1) >= simq_machine.CRITICAL:
+    if int(res.get("memory_pressure") or 1) >= MEMORY_CRITICAL:
         reasons.append("memory is used up")
     if res.get("cloud") or load_1m > load_cap:
         if res.get("cpu_busy_pct") is None:
@@ -3190,7 +3187,7 @@ def host_resources(cpu_busy_pct: float | None = None) -> dict:
         "load_1m": load_1m,
         "load_cap": load_cap,
         "cpu_busy_pct": cpu_busy_pct,
-        "memory_pressure": int(os.environ.get("BOARD_TEST_MEMORY_PRESSURE") or simq_machine.memory_pressure()),
+        "memory_pressure": int(os.environ.get("BOARD_TEST_MEMORY_PRESSURE") or memory_pressure()),
         "disk_free_gb": disk_free_gb,
         "disk_min_gb": disk_min_gb,
         "cloud": cloud,
@@ -3205,7 +3202,7 @@ def host_resources(cpu_busy_pct: float | None = None) -> dict:
 
 _LIGHTWEIGHT_CMD_RE = re.compile(
     r"^(?:"
-    r"board|simq\s+(?:ls|status)|mergeq\s+ls"
+    r"board|(?:stile|simq)\s+(?:ls|status)|mergeq\s+ls"
     r"|git\s+(?:-C\s+\S+\s+)?(?:status|log|diff|show|branch|rev-parse|add)"
     r"|cd|pwd|ls|cat|head|tail|wc|grep|rg|sed|awk|jq|cut|sort|uniq|tr|diff|echo|printf|test|true|sleep"
     r"|basename|dirname|realpath|readlink|which|df|du|stat|uptime|vm_stat|ps|hostname|date"
@@ -3414,9 +3411,9 @@ def load_notice(cwd: str) -> str:
     if not full:
         return ""
     if (manage("--of", cwd, timeout=2) or {}).get("focus"):
-        turn = f"Your project is {NAME}'s top priority, so it goes first: run heavy work one job at a time through `simq run --heavy`."
+        turn = f"Your project is {NAME}'s top priority, so it goes first: run heavy work one job at a time through `stile run --heavy`."
     else:
-        turn = f"Work {NAME} ranks higher goes first: start nothing heavy now, or queue it with `simq run --heavy --priority low`."
+        turn = f"Work {NAME} ranks higher goes first: start nothing heavy now, or queue it with `stile run --heavy --priority low`."
     return f"[LOAD] {local_host()} is full ({full}). {turn} Start no new agents. Reading and editing are fine."
 
 
@@ -3457,6 +3454,51 @@ def local_ram_gb() -> tuple[float | None, float | None]:
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return None, None
+
+
+MEMORY_CRITICAL = 3   # kern.memorystatus_vm_pressure_level is 1, 2 or 4; homebase sits at 2 for hours with 44% free
+
+
+def memory_pressure() -> int:
+    """1 normal to 4 critical, in macOS's levels; on Linux from the share of memory still available."""
+    try:
+        if sys.platform.startswith("linux"):
+            kb = {k: int(v.split()[0]) for k, _, v in (ln.partition(":") for ln in Path("/proc/meminfo").read_text().splitlines()) if v}
+            free = kb["MemAvailable"] / (kb["MemTotal"] or 1)
+            return 4 if free < 0.05 else 3 if free < 0.10 else 2 if free < 0.20 else 1
+        out = subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True, text=True, timeout=3).stdout
+        return int(out.strip() or 1)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return 1
+
+
+def cpu_ticks() -> tuple[int, int] | None:
+    """(busy, all) CPU ticks since boot, or None."""
+    try:
+        if sys.platform.startswith("linux"):
+            v = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+            return sum(v) - v[3] - v[4], sum(v)
+        import ctypes
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        ticks, count = (ctypes.c_uint * 4)(), ctypes.c_uint(4)
+        if lib.host_statistics(lib.mach_host_self(), 3, ticks, ctypes.byref(count)):
+            return None
+        return ticks[0] + ticks[1] + ticks[3], sum(ticks)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def locked_elsewhere(path: Path) -> bool | None:
+    """Whether some process holds the flock at PATH; None if there is no such file."""
+    try:
+        with open(path) as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+    except FileNotFoundError:
+        return None
 
 
 def local_disk_free_gb() -> float | None:
@@ -3709,7 +3751,7 @@ def run_self_update(*, restart_web: bool = False, defer_restart: bool = False, s
     install_sh = repo / "install.sh"
     installed = False
     if install_sh.is_file():
-        inst_p = subprocess.run(["/bin/bash", str(install_sh)], cwd=str(repo), capture_output=True, text=True, timeout=30)
+        inst_p = subprocess.run(["/bin/bash", str(install_sh)], cwd=str(repo), capture_output=True, text=True, timeout=300)
         if inst_p.returncode != 0:
             raise RuntimeError(f"install.sh failed: {(inst_p.stderr or inst_p.stdout).strip()}")
         installed = True
@@ -4299,12 +4341,12 @@ def _check_worker_eta_reminder(
     if eff_eta and eta_ts > 0 and eta_ts <= now:
         msg = (
             f"[ETA] {label} ETA ({eff_eta}) has passed. At your next convenient stopping point "
-            '(without derailing current work), refresh it with `board worker eta "+Nm"` estimating the ENTIRE remaining order through final delivery (builds, tests, renders, push/ship, board report — never just the next sub-step or current simq job).'
+            '(without derailing current work), refresh it with `board worker eta "+Nm"` estimating the ENTIRE remaining order through final delivery (builds, tests, renders, push/ship, board report — never just the next sub-step or current stile job).'
         )
     else:
         msg = (
             f"[ETA] {label} has no live ETA yet. At your next convenient stopping point "
-            '(without derailing current work), run `board worker eta "+Nm"` estimating the ENTIRE remaining order through final delivery (builds, tests, renders, push/ship, board report — never just the next sub-step or current simq job).'
+            '(without derailing current work), run `board worker eta "+Nm"` estimating the ENTIRE remaining order through final delivery (builds, tests, renders, push/ship, board report — never just the next sub-step or current stile job).'
         )
     return msg, True
 
@@ -4570,7 +4612,7 @@ def _blind_test_open(conn: sqlite3.Connection, thread_id: int, session_id: str) 
 def note_work(conn: sqlite3.Connection) -> None:
     """Put on the record of work what its own hooks do not: the queue's jobs, and the turns that ended without a hook (Esc, a
     killed agent), at the moment they ended."""
-    work_record.copy_queue(conn, Path(os.environ.get("SIMQ_DIR") or Path.home() / ".cache/simq") / "events.jsonl")
+    work_record.copy_queue(conn, _queue_dir() / "events.jsonl")
     busy_ones = work_record.busy_sessions(conn)
     live = tmux_worker_names() if busy_ones else None
     for worker, session, state in busy_ones:
@@ -7157,8 +7199,8 @@ WORKER_IDLE_PROMPT_RE = re.compile(
 )
 # Claude Code adds to its mode line while anything runs (`· 1 shell`, `· esc to interrupt`), so only the bare line is idle.
 WORKER_IDLE_HINT_RE = re.compile(r"\?\s*for shortcuts\b|^\s*⏵⏵ [\w ]+ on \(shift\+tab to cycle\)\s*$", re.I)
-WORKER_SIMQ_WAIT_ID_RE = re.compile(r"\bsimq\s+#(\d+)\b[^\n]*\b(?:waiting|queued)\b", re.I)
-WORKER_SIMQ_WAIT_SLOT_RE = re.compile(r"\b(?:waiting\s+for\s+(?:simq\s+)?slot|queued\s+behind)\b", re.I)
+WORKER_SIMQ_WAIT_ID_RE = re.compile(r"\b(?:stile|simq):?\s+#(\d+)\b[^\n]*\b(?:waiting|queued)\b", re.I)
+WORKER_SIMQ_WAIT_SLOT_RE = re.compile(r"\b(?:waiting\s+for\s+(?:(?:stile|simq)\s+)?slot|queued\s+behind)\b", re.I)
 WORKER_CLOUD_WAIT_RE = re.compile(r"\b(?:audio-route|ops-cno-worker)\b[^\n]*\b(?:queued|waiting)\b", re.I)
 WORKER_BOARD_WAIT_CMD_RE = re.compile(r"●\s*\[\d{2}:\d{2}:\d{2}\][^\n]*\bboard\s+wait\b[^\n]*\brunning\b", re.I)
 WORKER_SLEEP_WAIT_CMD_RE = re.compile(r"●\s*\[\d{2}:\d{2}:\d{2}\][^\n]*\bsleep\s+\d+[^\n]*\brunning\b", re.I)
@@ -7183,7 +7225,7 @@ def _match_worker_simq_jobs(
     order: dict | None = None,
     unique_cwd: bool = True,
 ) -> list[dict]:
-    """Return simq jobs belonging to a specific worker (or all passed jobs when no worker identity is specified)."""
+    """Return stile jobs belonging to a specific worker (or all passed jobs when no worker identity is specified)."""
     jobs = [j for j in (simq_jobs or ()) if isinstance(j, dict)]
     if not jobs:
         return []
@@ -7228,9 +7270,9 @@ def _detect_pane_waiting_reason(tail: list[str]) -> str:
     """Detect deterministic queue/dependency wait signals in recent worker pane lines."""
     for ln in reversed(tail):
         if (m := WORKER_SIMQ_WAIT_ID_RE.search(ln)):
-            return f"simq #{m.group(1)} (waiting for slot)"
+            return f"stile #{m.group(1)} (waiting for slot)"
         if WORKER_SIMQ_WAIT_SLOT_RE.search(ln):
-            return "simq (waiting for slot)"
+            return "stile (waiting for slot)"
         if WORKER_CLOUD_WAIT_RE.search(ln):
             return "cloud queue (waiting)"
         if WORKER_BOARD_WAIT_CMD_RE.search(ln):
@@ -7253,8 +7295,8 @@ def _simq_waiting_reason(waiting_jobs: list[dict]) -> str:
     j0 = ordered[0]
     jid = j0.get("id")
     if jid is not None and str(jid).strip():
-        return f"simq #{jid} ({'waiting for other work' if j0.get('idle') else 'waiting for slot'})"
-    return "simq (waiting for slot)"
+        return f"stile #{jid} ({'waiting for other work' if j0.get('idle') else 'waiting for slot'})"
+    return "stile (waiting for slot)"
 
 
 def _is_overlord_worker(name: str) -> bool:
@@ -7280,7 +7322,7 @@ def classify_worker_state(
     - 'parked': idle at input prompt with no running tool/spinner/task, auth/network prompt,
       or blocked order with no active work. Never counts against compute slots.
     - 'waiting': linked order has status='waiting', or worker is queued in simq/cloud queue
-      or blocked on a wait command (without an actively running simq job).
+      or blocked on a wait command (without an actively running stile job).
       Never the overlord: the queues it watches and prints are other workers'.
     - 'active': actively executing work.
     """
@@ -7691,7 +7733,7 @@ def find_remote_worker(conn: sqlite3.Connection, name: str, *, host: str = "") -
     return None
 
 
-# ---- Active work (live agy subagents/sessions + simq jobs)
+# ---- Active work (live agy subagents/sessions + stile jobs)
 
 RETIRED_LINE_RE = re.compile(
     r"^(?:done|finished|completed|review sent to parent|retiring|signing off|all done|task complete)\b",
@@ -8145,14 +8187,20 @@ SIMQ_PRIORITY_RANK = {"low": -1, "normal": 0, "high": 1, "urgent": 2}
 SIMQ_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+def _queue_env(key: str) -> str:
+    """STILE_KEY, or the SIMQ_KEY a job started before the rename still carries."""
+    return (os.environ.get(f"STILE_{key}") or os.environ.get(f"SIMQ_{key}") or "").strip()
+
+
+def _queue_dir() -> Path:
+    return Path(_queue_env("DIR") or Path.home() / ".cache/stile").expanduser()
+
+
 def _simq_bin() -> str | None:
     override = os.environ.get("BOARD_SIMQ_BIN", "").strip()
     if override and Path(override).is_file():
         return override
-    sibling = Path(__file__).resolve().with_name("simq")
-    if sibling.is_file():
-        return str(sibling)
-    found = shutil.which("simq") or str(Path.home() / "bin" / "simq")
+    found = shutil.which("stile") or str(Path.home() / "bin" / "stile")
     return found if Path(found).is_file() else None
 
 
@@ -8241,11 +8289,12 @@ def _run_simq_cmd(args: list[str], *, host: str = "", timeout: float = 10.0) -> 
     if not target:
         simq_bin = _simq_bin()
         if not simq_bin:
-            raise RuntimeError("simq is not installed")
+            raise RuntimeError("stile is not installed (install.sh builds it)")
         res = subprocess.run([simq_bin, *args], capture_output=True, text=True, timeout=timeout)
     else:
         ssh_bin = os.environ.get("BOARD_SIMQ_SSH_BIN", "").strip() or "ssh"
-        remote_cmd = "~/bin/simq " + " ".join(shlex.quote(a) for a in args)
+        # A host still on the Python queue has only ~/bin/simq.
+        remote_cmd = 'q=~/bin/stile; [ -x "$q" ] || q=~/bin/simq; "$q" ' + " ".join(shlex.quote(a) for a in args)
         res = subprocess.run(
             [ssh_bin, "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", "--", target, remote_cmd],
             capture_output=True, text=True, timeout=timeout,
@@ -8432,7 +8481,7 @@ def _normalize_host_load(raw: dict | None, *, fallback_load_1m: float = 0.0, fal
         "local_hour": int(src["local_hour"]) % 24 if isinstance(src.get("local_hour"), (int, float)) and not isinstance(src.get("local_hour"), bool) else None,
         "os": str(src.get("os") or "").strip().lower(),
         "role": str(src.get("role") or "").strip().lower(),
-        "simq_waiting": max(0, int(src.get("simq_waiting") or waiting_count or 0)),
+        "simq_waiting": max(0, int(src.get("waiting") or src.get("simq_waiting") or waiting_count or 0)),
         "oldest_wait_sec": round(max(0.0, float(src.get("oldest_wait_sec") or 0.0)), 1),
     }
     out["status"] = _format_host_load_status(out, waiting_count=waiting_count)
@@ -8452,7 +8501,7 @@ def validate_simq_action(action: str, data: dict) -> tuple[str, dict]:
         for raw in raw_ids:
             jid = _validate_simq_id(raw)
             if jid in seen:
-                raise ValueError(f"duplicate simq job ID: #{jid}")
+                raise ValueError(f"duplicate stile job ID: #{jid}")
             seen.add(jid)
             clean_ids.append(jid)
         clean: dict = {"ids": clean_ids}
@@ -8485,7 +8534,7 @@ def simq_action(action: str, data: dict) -> dict:
         if "not waiting" in err or "invalid job ID" in err or "duplicate job ID" in err:
             raise ValueError(err)
         if rc != 0:
-            raise RuntimeError(err or out or f"simq reorder exited {rc}")
+            raise RuntimeError(err or out or f"stile reorder exited {rc}")
         return {"ok": True, "action": "reorder", "ids": clean["ids"], "host": effective_host, "output": out}
     jid = clean["id"]
     if action == "priority":
@@ -8494,7 +8543,7 @@ def simq_action(action: str, data: dict) -> dict:
         if f"no job #{jid}" in err:
             raise KeyError(err or f"no job #{jid}")
         if rc != 0:
-            raise RuntimeError(err or out or f"simq priority exited {rc}")
+            raise RuntimeError(err or out or f"stile priority exited {rc}")
         return {"ok": True, "action": "priority", "id": jid, "priority": level, "host": effective_host, "output": out}
     if action == "due":
         cleared = bool(clean.get("clear"))
@@ -8503,7 +8552,7 @@ def simq_action(action: str, data: dict) -> dict:
         if f"no job #{jid}" in err:
             raise KeyError(err or f"no job #{jid}")
         if rc != 0:
-            raise RuntimeError(err or out or f"simq due exited {rc}")
+            raise RuntimeError(err or out or f"stile due exited {rc}")
         return {"ok": True, "action": "due", "id": jid, "due_at": "" if cleared else spec, "host": effective_host, "output": out}
     if action == "rm":
         job = next((j for j in list_simq_jobs() if j.get("id") == jid), {}) if not target else {}
@@ -8511,13 +8560,13 @@ def simq_action(action: str, data: dict) -> dict:
         if f"no job #{jid}" in err:
             raise KeyError(err or f"no job #{jid}")
         if rc != 0:
-            raise RuntimeError(err or out or f"simq rm exited {rc}")
+            raise RuntimeError(err or out or f"stile rm exited {rc}")
         if not target and not os.environ.get("BOARD_SIMQ_JSON", "").strip():
             # A running job ends a round or two of the queue's leader after this, later on a busy computer. Its lock
-            # says at once when it has; `simq ls` is slow enough there to use up the wait in one look.
-            base = Path(os.environ.get("SIMQ_DIR") or str(Path.home() / ".cache/simq")).expanduser()
+            # says at once when it has; `stile ls` is slow enough there to use up the wait in one look.
+            base = _queue_dir()
             until = time.monotonic() + 8.0
-            while (base / "jobs" / f"{jid}.json").exists() and simq_store.locked_elsewhere(base / "locks" / str(jid)) and time.monotonic() < until:
+            while (base / "jobs" / f"{jid}.json").exists() and locked_elsewhere(base / "locks" / str(jid)) and time.monotonic() < until:
                 time.sleep(0.05)
             # If the cancelled job was driving an ops cloud run, refresh ops cache promptly.
             if _ops_status_cache_path().is_file():
@@ -8530,8 +8579,8 @@ def simq_action(action: str, data: dict) -> dict:
 
 
 def _read_simq_jobs_from_disk() -> list[dict]:
-    """Read live running/waiting simq jobs directly from disk if `simq ls --json` fails or times out."""
-    base = Path(os.environ.get("SIMQ_DIR") or str(Path.home() / ".cache/simq")).expanduser()
+    """Read live running/waiting stile jobs directly from disk if `stile ls --json` fails or times out."""
+    base = _queue_dir()
     jobs_dir = base / "jobs"
     if not jobs_dir.is_dir():
         return []
@@ -8545,7 +8594,7 @@ def _read_simq_jobs_from_disk() -> list[dict]:
             continue
         if str(j.get("state") or "").lower() not in ("running", "waiting"):
             continue
-        if simq_store.locked_elsewhere(base / "locks" / p.stem) is False:
+        if locked_elsewhere(base / "locks" / p.stem) is False:
             continue   # nobody holds its lock: the job is dead
         raw.append(j)
     line = sorted((j for j in raw if j["state"] == "waiting"), key=lambda j: (float(j.get("at") or j.get("enqueued") or 0), int(j.get("id") or 0)))
@@ -8555,7 +8604,7 @@ def _read_simq_jobs_from_disk() -> list[dict]:
 
 
 def collect_simq_snapshot() -> dict:
-    """Return running/waiting simq jobs and hardware-adaptive host_load in one call."""
+    """Return running/waiting stile jobs and hardware-adaptive host_load in one call."""
     cpus = os.cpu_count() or 4
     load = local_host_load()
     load_1m = load[0] if load else 0.0
@@ -8581,7 +8630,7 @@ def collect_simq_snapshot() -> dict:
             "jobs": jobs_norm,
             "host_load": hl_out,
         }
-    simq_dir_env = os.environ.get("SIMQ_DIR", "").strip()
+    simq_dir_env = _queue_env("DIR")
     if os.environ.get("BOARD_NO_SIMQ") == "1" or (os.environ.get("BOARD_NO_OS_SCAN") == "1" and not raw_override and not simq_dir_env):
         return {
             "jobs": [],
@@ -8599,15 +8648,10 @@ def collect_simq_snapshot() -> dict:
     if not simq_bin:
         return _disk_fallback()
     try:
-        try:
-            if os.environ.get("BOARD_SIMQ_BIN"):
-                raise OSError("a simq program was named: ask that one")
-            parsed = simq_view.ls_json()  # answered here: a new process for it costs a whole Python start, at every refresh of the page
-        except Exception:
-            res = subprocess.run([simq_bin, "ls", "--json"], capture_output=True, text=True, timeout=8.0)
-            if res.returncode != 0 or not res.stdout.strip():
-                return _disk_fallback()
-            parsed = json.loads(res.stdout)
+        res = subprocess.run([simq_bin, "ls", "--json"], capture_output=True, text=True, timeout=8.0)
+        if res.returncode != 0 or not res.stdout.strip():
+            return _disk_fallback()
+        parsed = json.loads(res.stdout)
         raw_jobs = parsed.get("jobs", []) if isinstance(parsed, dict) else parsed
         jobs_norm = _normalize_simq_jobs(raw_jobs) if isinstance(raw_jobs, list) else []
         waiting = sum(1 for j in jobs_norm if j.get("state") == "waiting")
@@ -8624,7 +8668,7 @@ def collect_simq_snapshot() -> dict:
 
 
 def list_simq_jobs() -> list[dict]:
-    """Return running and waiting simq jobs cleanly without blocking."""
+    """Return running and waiting stile jobs cleanly without blocking."""
     return collect_simq_snapshot()["jobs"]
 
 
@@ -8748,13 +8792,13 @@ _OPS_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
 def _simq_log_dir() -> Path:
-    env_log = os.environ.get("SIMQ_LOG_DIR", "").strip()
+    env_log = _queue_env("LOG_DIR")
     if env_log:
         return Path(env_log).expanduser()
-    simq_dir_env = os.environ.get("SIMQ_DIR", "").strip()
+    simq_dir_env = _queue_env("DIR")
     if simq_dir_env:
         return Path(simq_dir_env).expanduser() / "logs"
-    return Path.home() / ".local/state/simq/logs"
+    return Path.home() / ".local/state/stile/logs"
 
 
 def _clean_log_text(raw: str, *, lines: int = 120) -> str:
@@ -8793,7 +8837,7 @@ def _read_tail_file(path: Path, *, lines: int = 120, max_bytes: int = 256 * 1024
 
 
 def _read_local_simq_tail(job: dict | None, jid: int, *, lines: int = 120) -> tuple[str, bool]:
-    """Return (tail_text, log_file_exists) for a local simq job."""
+    """Return (tail_text, log_file_exists) for a local stile job."""
     candidates: list[Path] = []
     if isinstance(job, dict) and job.get("log_path"):
         lp = Path(str(job["log_path"])).expanduser()
@@ -8816,7 +8860,7 @@ def _find_local_simq_job(jid: int) -> dict | None:
                     if item.get("id") == jid:
                         return item
         return None
-    base = Path(os.environ.get("SIMQ_DIR") or str(Path.home() / ".cache/simq")).expanduser()
+    base = _queue_dir()
     p = base / "jobs" / f"{jid}.json"
     if not p.is_file():
         return None
@@ -9252,7 +9296,7 @@ def collect_active_work(tmux_workers: list[dict] | None = None, *, include_live:
     cpus = os.cpu_count() or 4
     load = local_host_load()
     load_1m = load[0] if load else 0.0
-    if not include_live and not (os.environ.get("AGY_BRAIN_DIR") or os.environ.get("BOARD_ACTIVE_AGENTS_JSON") or os.environ.get("BOARD_SIMQ_JSON") or os.environ.get("SIMQ_DIR")):
+    if not include_live and not (os.environ.get("AGY_BRAIN_DIR") or os.environ.get("BOARD_ACTIVE_AGENTS_JSON") or os.environ.get("BOARD_SIMQ_JSON") or _queue_env("DIR")):
         hl = _normalize_host_load(None, fallback_load_1m=load_1m, fallback_cpus=cpus, waiting_count=0)
         return {
             "subagents": [],
@@ -9611,7 +9655,7 @@ def compute_next_eta(
     now: float | None = None,
     include_estimated: bool = False,
 ) -> dict | None:
-    """Return the earliest strictly-upcoming expected result across active simq jobs and non-parked open/running orders.
+    """Return the earliest strictly-upcoming expected result across active stile jobs and non-parked open/running orders.
 
     Prefers explicit future ETAs (`simq` est_sec/due_at, `order.eta_at`). When `include_estimated=True`
     and no explicit future ETA exists, falls back to strictly-anchored `est_eta_at` estimates.
@@ -10999,7 +11043,7 @@ def spawn_tmux_worker(
         if parts:
             parts.append(
                 "Worker board etiquette:\n"
-                "- Live ETA: as soon as you know roughly when the ENTIRE remaining order will be delivered (including builds, tests, renders, rebase/push/ship, and the final board report — never just the next sub-step or current simq job), run `board worker eta \"+25m\"` (or `\"15:40 PST\"`) and refresh whenever a step shifts it. It is your honest estimate of final delivery, not a deadline.\n"
+                "- Live ETA: as soon as you know roughly when the ENTIRE remaining order will be delivered (including builds, tests, renders, rebase/push/ship, and the final board report — never just the next sub-step or current stile job), run `board worker eta \"+25m\"` (or `\"15:40 PST\"`) and refresh whenever a step shifts it. It is your honest estimate of final delivery, not a deadline.\n"
                 f"- Sharing audio with {NAME}: default to blind, loudness-matched A/B listening tests (`board share --blind` or `cno ask`) whenever {NAME}'s ears decide a real question — never attach intermediate steps or synthetic test clips that already passed deterministically. Never tell the listener what to listen for (zero priming): for blind A/B, `-m` must name the piece and the musical dimension being improved in plain words (e.g. \"Cathedral recital: testing vocal clarity and room warmth — which sounds better?\"; a bare \"Which sounds better?\" is refused) while A/B stays shuffled and unlabelled — never say which clip is which and hold DSP jargon until after he votes; give at most an unprimed timestamp cue if needed. Name source clips in plain English with zero DSP/internal jargon (e.g. `01-cathedral-before.wav`, `02-cathedral-after.wav`) so the reveal is clear after he votes, and keep any DSP explanation out of the prompt until after he decides. {mix_ci.MIX_PREFERENCE_RULE}\n"
                 f"- Delivery: finish everything, clean-up too, then run `board order done {order_id if order_id is not None else '<ID>'}` as your last command and write your final message. {NAME} reads that message word for word: say what you changed and where (the mix goal, a project setting or the code), how it now works, and the effect you measured, with its numbers; explain only a term that is new to {NAME}, never a word {NAME} has used or an everyday mixing word."
             )
@@ -14214,7 +14258,7 @@ def who_left(conn: sqlite3.Connection, post: sqlite3.Row) -> set[str]:
 HEAVY_CNO_SUBCMDS = {"mix", "hall", "render"}
 HEAVY_EXECUTABLES = {"htdemucs", "pytest", "py.test", "ninja", "test_mix", "test_hall_match"}
 READONLY_FLAGS = {"help", "--help", "-h", "--version", "version", "brief"}
-SIMQ_BYPASS_MSG = "Heavy command must run via simq run --heavy -- <cmd> so resource budgets and CPU/RAM containment are enforced."
+SIMQ_BYPASS_MSG = "Heavy command must run via stile run --heavy -- <cmd> so resource budgets and CPU/RAM containment are enforced."
 _CMD_PREFIXES = {"sudo", "time", "nice", "nohup", "exec", "command", "builtin", "env", "stdbuf", "ionice", "caffeinate", "timeout", "xargs", "then", "do", "else", "!", "{", "(", "if", "while"}
 
 
@@ -14253,7 +14297,7 @@ def _split_shell_segments(cmd: str) -> list[list[str]]:
 
 
 def _heavy_segment(words: list[str], depth: int = 0) -> bool:
-    """Whether one simple command runs heavy work outside simq."""
+    """Whether one simple command runs heavy work outside stile."""
     i, after_prefix = 0, False
     while i < len(words):
         w = words[i]
@@ -14269,8 +14313,8 @@ def _heavy_segment(words: list[str], depth: int = 0) -> bool:
         return False
     exe = os.path.basename(words[0])
     args = words[1:]
-    if exe == "simq":
-        return False  # simq run wraps; simq ls/status/etc. are control commands
+    if exe in ("stile", "simq"):
+        return False  # stile run wraps; stile ls/status/etc. are control commands
     if exe in ("bash", "sh", "zsh") and "-c" in args and depth < 3:
         k = args.index("-c")
         if k + 1 < len(args):
@@ -14292,9 +14336,9 @@ def _heavy_segment(words: list[str], depth: int = 0) -> bool:
 
 
 def simq_bypass_reason(payload: dict, env: dict | None = None) -> str:
-    """Deterministic PreToolUse guard (#351): heavy cno/build/test commands must be wrapped in `simq run`."""
+    """Deterministic PreToolUse guard (#351): heavy cno/build/test commands must be wrapped in `stile run`."""
     env = os.environ if env is None else env
-    if str(env.get("SIMQ_JOB") or "").strip():
+    if str(env.get("STILE_JOB") or env.get("SIMQ_JOB") or "").strip():
         return ""
     ti = payload.get("tool_input") or payload.get("toolInput") or {}
     if not isinstance(ti, dict):
@@ -18183,7 +18227,7 @@ def build_parser() -> argparse.ArgumentParser:
     w_mg.add_argument("--to", required=True, choices=("homebase", "ops", "none", "clear"))
     w_mg.add_argument("--host", default="", help="target host if worker runs on another Mac")
     w_mg.add_argument("--json", action="store_true")
-    w_eta = wsub.add_parser("eta", help="set or clear a worker's live ETA for the ENTIRE remaining order through final delivery (never just the next sub-step or simq job; defaults to $BOARD_WORKER)")
+    w_eta = wsub.add_parser("eta", help="set or clear a worker's live ETA for the ENTIRE remaining order through final delivery (never just the next sub-step or stile job; defaults to $BOARD_WORKER)")
     w_eta.add_argument("args", nargs="*", metavar="[NAME] SPEC", help="SPEC inside a worker (e.g. '+12m'), or NAME SPEC")
     w_eta.add_argument("--clear", action="store_true")
     w_eta.add_argument("--json", action="store_true")
@@ -18494,7 +18538,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci_sh.add_argument("--share", default=DEFAULT_SHOWCASE_SLUG, help="continuo.fm share slug (default: before-after)")
     ci_sh.add_argument("--force", action="store_true", help="re-render and re-upload even if already current")
     ci_sh.add_argument("--dry-run", action="store_true", help="list passing/pending projects without rendering or uploading")
-    ci_sh.add_argument("--no-simq", action="store_true", help="run cno render directly without simq")
+    ci_sh.add_argument("--no-simq", action="store_true", help="run cno render directly without stile")
     ci_sh.add_argument("--json", action="store_true")
     p_ci.add_argument("--json", action="store_true")
     p_health = sub.add_parser("health", help="the health of the whole system over 24 h: each number and stage time, its change, and what holds it up")

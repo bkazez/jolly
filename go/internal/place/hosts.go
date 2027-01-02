@@ -38,16 +38,16 @@ var cloudWrap = []string{"sudo", "-H", "-u", CloudUser, "env", "HOME=" + CloudHo
 	"PATH=" + CloudHome + "/.local/bin:" + CloudHome + "/bin:/usr/local/bin:/usr/bin:/bin"}
 
 func envFloat(name string, def float64) float64 {
-	if v, err := strconv.ParseFloat(os.Getenv(name), 64); err == nil {
+	if v, err := strconv.ParseFloat(types.Getenv(name), 64); err == nil {
 		return v
 	}
 	return def
 }
 
 // PlaceAfterSec: a job that starts sooner than this never leaves.
-func PlaceAfterSec() float64 { return envFloat("SIMQ_PLACE_AFTER", 10) }
-func PlaceEverySec() float64 { return envFloat("SIMQ_PLACE_EVERY", 5) }
-func probeSec() float64      { return envFloat("SIMQ_PROBE_SEC", 15) }
+func PlaceAfterSec() float64 { return envFloat("PLACE_AFTER", 10) }
+func PlaceEverySec() float64 { return envFloat("PLACE_EVERY", 5) }
+func probeSec() float64      { return envFloat("PROBE_SEC", 15) }
 
 // Dockerfile defines what a job that needs nothing named runs in. A computer that lacks the image builds it from this.
 //
@@ -56,11 +56,11 @@ var Dockerfile string
 
 // Image is that image, named by its definition's hash.
 func Image() string {
-	if v := os.Getenv("SIMQ_IMAGE"); v != "" {
+	if v := types.Getenv("IMAGE"); v != "" {
 		return v
 	}
 	sum := sha256.Sum256([]byte(Dockerfile))
-	return "simq-portable:" + hex.EncodeToString(sum[:])[:12]
+	return types.Name + "-portable:" + hex.EncodeToString(sum[:])[:12]
 }
 
 // Host is another computer that may take work.
@@ -100,10 +100,10 @@ func (h Host) offers() map[string]bool {
 	return m
 }
 
-// Hosts is the computers this one may send work to: SIMQ_HOSTS (JSON) or the fleet, without itself.
+// Hosts is the computers this one may send work to: STILE_HOSTS (JSON) or the fleet, without itself.
 func Hosts() []Host {
 	listed := defaultHosts()
-	if v, ok := os.LookupEnv("SIMQ_HOSTS"); ok {
+	if v, ok := types.LookupEnv("HOSTS"); ok {
 		listed = nil
 		_ = json.Unmarshal([]byte(v), &listed)
 	}
@@ -471,8 +471,8 @@ func room(st Status, cores, ramGB float64, taken [2]float64) string {
 		return "out of memory"
 	}
 	// A job that waits there for its own checkout would wait on an empty machine too.
-	line := st.f("simq_waiting", 0)
-	if v, ok := st["simq_waiting_for_room"].(float64); ok {
+	line := st.f("waiting", 0)
+	if v, ok := st["waiting_for_room"].(float64); ok {
 		line = v
 	}
 	if line != 0 {

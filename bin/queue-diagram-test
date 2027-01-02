@@ -41,12 +41,12 @@ def remove_token_in_section(html: str, variant: str, section: str, token: str) -
 def main() -> int:
     html = qd.DIAGRAM.read_text(encoding="utf-8")
     order_states = qd.code_order_states()
-    simq_states, py_simq, go_simq = qd.code_simq_states()
-    computers, py_hosts, go_hosts = qd.code_computers()
+    simq_states = qd.code_simq_states()
+    computers = qd.code_computers()
 
     check("extracted order states non-empty", {"open", "waiting", "blocked", "running", "delivered", "cancelled"} <= order_states, str(sorted(order_states)))
-    check("extracted simq states match across Python and Go", py_simq == go_simq and {"waiting", "running", "placed"} <= py_simq, f"py={py_simq} go={go_simq}")
-    check("extracted computers match across Python and Go", py_hosts == go_hosts and {"homebase", "ops", "ops-burst"} <= set(computers), f"py={py_hosts} go={go_hosts}")
+    check("extracted queue job states", {"waiting", "running", "placed"} <= simq_states, str(sorted(simq_states)))
+    check("extracted computers", {"homebase", "ops", "ops-burst"} <= set(computers), str(computers))
 
     live_errors = qd.validate_diagram(html)
     check("docs/queue-diagram.html matches live queue code", not live_errors, "; ".join(live_errors))
@@ -85,11 +85,8 @@ def main() -> int:
     errs_new_simq = qd.validate_diagram(html, simq_states={*simq_states, "draining"})
     check("fails when code adds a simq state absent from diagram", any("'draining'" in e for e in errs_new_simq), str(errs_new_simq))
 
-    errs_new_host = qd.validate_diagram(html, computers=[*computers, "ops-gpu"], py_computers=[*py_hosts, "ops-gpu"], go_computers=[*go_hosts, "ops-gpu"])
+    errs_new_host = qd.validate_diagram(html, computers=[*computers, "ops-gpu"])
     check("fails when code adds a computer absent from diagram", any("'ops-gpu'" in e for e in errs_new_host), str(errs_new_host))
-
-    errs_host_drift = qd.validate_diagram(html, py_computers=[*py_hosts, "mac-studio"], go_computers=go_hosts)
-    check("fails when Python and Go host lists diverge", any("diverge" in e for e in errs_host_drift), str(errs_host_drift))
 
     errs_missing_tall = qd.validate_diagram(re.sub(r"<svg\b[^>]*jolly-diagram-tall[^>]*>.*?</svg>", "", html, flags=re.S))
     check("fails when phone SVG is missing", any("tall" in e for e in errs_missing_tall), str(errs_missing_tall))

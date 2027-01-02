@@ -1,19 +1,17 @@
 """Verify that docs/queue-diagram.html stays faithful to the queue code.
 
 Reads order states, simq job states, and fleet computers straight from Jolly's
-Python and Go implementations and checks that every one appears visibly in both
+Go implementation and checks that every one appears visibly in both
 the desktop (.jolly-diagram-wide) and phone (.jolly-diagram-tall) SVGs.
 """
 from __future__ import annotations
 
-import ast
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import order_queue
 import order_waits
-import simq_place
 import work_record
 
 REPO = Path(__file__).resolve().parent.parent
@@ -34,36 +32,6 @@ def code_order_states(repo: Path = REPO) -> set[str]:
     return states
 
 
-def _py_simq_states(paths: list[Path]) -> set[str]:
-    """Every string literal assigned to or compared against a job's `state` key in Python simq."""
-    found: set[str] = set()
-    for path in paths:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Compare):
-                left_is_state = (
-                    isinstance(node.left, ast.Subscript)
-                    and isinstance(node.left.slice, ast.Constant)
-                    and node.left.slice.value == "state"
-                ) or (
-                    isinstance(node.left, ast.Call)
-                    and isinstance(node.left.func, ast.Attribute)
-                    and node.left.func.attr == "get"
-                    and node.left.args
-                    and isinstance(node.left.args[0], ast.Constant)
-                    and node.left.args[0].value == "state"
-                )
-                if left_is_state:
-                    for comp in node.comparators:
-                        if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
-                            found.add(comp.value)
-            elif isinstance(node, ast.Call):
-                for kw in node.keywords:
-                    if kw.arg == "state" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                        found.add(kw.value.value)
-    return found
-
-
 def _go_simq_states(paths: list[Path]) -> set[str]:
     """Every job `state` string literal in the Go queue implementation."""
     found: set[str] = set()
@@ -76,29 +44,23 @@ def _go_simq_states(paths: list[Path]) -> set[str]:
     return found
 
 
-def code_simq_states(repo: Path = REPO) -> tuple[set[str], set[str], set[str]]:
-    """Return (union, python_states, go_states) for simq job states, including idle/ended lifecycle states."""
-    py = _py_simq_states([repo / "bin" / "simq", repo / "lib" / "simq_lead.py"])
-    go = _go_simq_states([repo / "go" / "internal" / "lead" / "lead.go", repo / "go" / "internal" / "client" / "client.go"])
-    # Also include `idle` (job giving back cores while waiting) and `ended` (job finished & room freed)
-    # when those transitions exist in simq_lead.py.
-    lead_text = (repo / "lib" / "simq_lead.py").read_text(encoding="utf-8")
-    extra: set[str] = set()
-    if 'job["idle"] = True' in lead_text:
-        extra.add("idle")
-    if '"ended"' in lead_text:
-        extra.add("ended")
-    return (py | go | extra), py, go
+def code_simq_states(repo: Path = REPO) -> set[str]:
+    """Every state of a queue job, the lifecycle states `idle` (a job giving back cores while it waits) and `ended` included."""
+    lead = repo / "go" / "internal" / "lead" / "lead.go"
+    found = _go_simq_states([lead, repo / "go" / "internal" / "client" / "client.go"])
+    text = lead.read_text(encoding="utf-8")
+    if 'j["idle"] = true' in text:
+        found.add("idle")
+    if '"ended"' in text:
+        found.add("ended")
+    return found
 
 
-def code_computers(repo: Path = REPO) -> tuple[list[str], list[str], list[str]]:
-    """Return (union_ordered, python_hosts, go_hosts) from simq_place.DEFAULT_HOSTS and go/internal/place/hosts.go."""
-    py = [str(h["name"]) for h in simq_place.DEFAULT_HOSTS]
+def code_computers(repo: Path = REPO) -> list[str]:
+    """The queue's default computers, from go/internal/place/hosts.go."""
     hosts_go = (repo / "go" / "internal" / "place" / "hosts.go").read_text(encoding="utf-8")
     m = _GO_HOST_BLOCK_RE.search(hosts_go)
-    go = _GO_HOST_NAME_RE.findall(m.group(1)) if m else []
-    union = list(dict.fromkeys([*py, *go]))
-    return union, py, go
+    return _GO_HOST_NAME_RE.findall(m.group(1)) if m else []
 
 
 def _has_token(text: str, token: str) -> bool:
@@ -139,10 +101,6 @@ def validate_diagram(
     order_states: set[str] | None = None,
     simq_states: set[str] | None = None,
     computers: list[str] | None = None,
-    py_simq_states: set[str] | None = None,
-    go_simq_states: set[str] | None = None,
-    py_computers: list[str] | None = None,
-    go_computers: list[str] | None = None,
     repo: Path = REPO,
 ) -> list[str]:
     """Validate diagram markup, accessibility, code sync, and coverage of every state and computer."""
@@ -150,21 +108,10 @@ def validate_diagram(
 
     if order_states is None:
         order_states = code_order_states(repo)
-    if simq_states is None or py_simq_states is None or go_simq_states is None:
-        u_simq, py_s, go_s = code_simq_states(repo)
-        simq_states = u_simq if simq_states is None else simq_states
-        py_simq_states = py_s if py_simq_states is None else py_simq_states
-        go_simq_states = go_s if go_simq_states is None else go_simq_states
-    if computers is None or py_computers is None or go_computers is None:
-        u_hosts, py_h, go_h = code_computers(repo)
-        computers = u_hosts if computers is None else computers
-        py_computers = py_h if py_computers is None else py_computers
-        go_computers = go_h if go_computers is None else go_computers
-
-    if py_simq_states != go_simq_states:
-        failures.append(f"Python and Go simq states diverge: py={sorted(py_simq_states)} go={sorted(go_simq_states)}")
-    if py_computers != go_computers:
-        failures.append(f"Python and Go default hosts diverge: py={py_computers} go={go_computers}")
+    if simq_states is None:
+        simq_states = code_simq_states(repo)
+    if computers is None:
+        computers = code_computers(repo)
 
     if "—" in html_text or " -- " in html_text:
         failures.append("diagram contains banned em-dash or spaced double-hyphen (breaks impulsearc site check)")

@@ -1,5 +1,5 @@
 // Package sched decides which waiting jobs start now. Pure: no clock, files or processes, so tests can run years of
-// queue in seconds. It is a line-for-line port of lib/simq_sched.py; replay_test.go holds both to the same answers.
+// queue in seconds. testdata/plan_cases.json holds it to the answers the Python queue gave.
 package sched
 
 import (

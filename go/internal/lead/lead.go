@@ -1,6 +1,5 @@
 // Package lead is the leader: the one process that starts, limits and clears jobs. It owns no job, so killing it at any
 // moment loses nothing: every queue process checks once a second that there is one, and the next reads the same files.
-// A port of lib/simq_lead.py.
 package lead
 
 import (

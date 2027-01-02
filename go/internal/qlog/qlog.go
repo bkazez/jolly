@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"jolly/internal/types"
 )
 
 const (
@@ -18,7 +20,7 @@ const (
 )
 
 func maxBytes() int64 {
-	if s := os.Getenv("SIMQ_LOG_MAX_BYTES"); s != "" {
+	if s := types.Getenv("LOG_MAX_BYTES"); s != "" {
 		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 8192 {
 			return n
 		}
@@ -28,14 +30,14 @@ func maxBytes() int64 {
 }
 
 func Dir() string {
-	if d := os.Getenv("SIMQ_LOG_DIR"); d != "" {
+	if d := types.Getenv("LOG_DIR"); d != "" {
 		return d
 	}
-	if d := os.Getenv("SIMQ_DIR"); d != "" {
+	if d := types.Getenv("DIR"); d != "" {
 		return filepath.Join(d, "logs")
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local/state/simq/logs")
+	return filepath.Join(home, ".local/state", types.Name, "logs")
 }
 
 func Path(id int) string { return filepath.Join(Dir(), strconv.Itoa(id)+".log") }
@@ -99,11 +101,11 @@ func (w *Writer) Write(p []byte) (int, error) {
 	if w.f == nil {
 		return len(p), nil
 	}
-	if w.size+int64(len(p)) > w.max {
-		w.roll()
-	}
 	n, err := w.f.Write(p)
 	w.size += int64(n)
+	if w.size > w.max { // after the write: one read of a pipe can be larger than the whole bound
+		w.roll()
+	}
 	if err != nil {
 		return len(p), nil // a full disk must not stop the job
 	}

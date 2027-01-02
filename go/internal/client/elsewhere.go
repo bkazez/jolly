@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"jolly/internal/types"
 	"os"
 	"os/exec"
 	"sync"
@@ -56,7 +57,7 @@ func strs(v any) []string {
 // the most idle cores that can take it, if there is one; a job that cannot leave says why in `ls`. Once the job has run
 // elsewhere it returns its end.
 func elsewhereFor(d store.Dirs, j store.Job, argv []string, need place.Need, cloud *cno.Plan) func() *placed {
-	if os.Getenv("SIMQ_NO_PLACE") == "1" || os.Getenv("SIMQ_PLACE") == "off" || j.B("held") {
+	if types.Getenv("NO_PLACE") == "1" || types.Getenv("PLACE") == "off" || j.B("held") {
 		return func() *placed { return nil }
 	}
 	next, cloudAt := 0.0, 0.0

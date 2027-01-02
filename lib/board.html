@@ -5975,7 +5975,7 @@ function simqLine(jobs) {
   const running = jobs.filter((j) => j.state === 'running').length;
   const queued = jobs.length - running;
   const counts = [running ? `${running} running` : '', queued ? `${queued} queued` : ''].filter(Boolean).join(' · ');
-  return `simq ${counts}: ${jobs.map((j) => j.label || j.project || `#${j.id}`).join(', ')}`;
+  return `stile ${counts}: ${jobs.map((j) => j.label || j.project || `#${j.id}`).join(', ')}`;
 }
 
 // The server names the open question an order waits for, and the words that say so open it.
@@ -7123,7 +7123,7 @@ function jobAgentLink(name, host) {
 }
 const jobPriority = (attr, now, levels, labelOf) => `<select class="job-prio" ${attr} aria-label="Priority">${levels.map((l) => `<option value="${l}"${l === now ? ' selected' : ''}>${esc(labelOf(l))}</option>`).join('')}</select>`;
 
-// The queue's reason to hold a job back (lib/simq_sched.py), in words for somebody who never saw the queue.
+// The queue's reason to hold a job back (go/internal/sched), in words for somebody who never saw the queue.
 const QUEUE_WHY = [
   [/^(CPU has|cores) /, () => 'The processor is busy with other jobs'],
   [/^memory /, () => 'Other jobs use the memory'],

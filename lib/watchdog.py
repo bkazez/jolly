@@ -100,7 +100,7 @@ DEFAULT_OVERLORD_BOOTSTRAP_PROMPT = (
     "2. Arm background `board wait --as overlord --orders --ben --workers --hosts --interval 5 --timeout 3600`.\n"
     "3. Coordinate active orders and respect homebase worker capacity.\n"
     "4. **Queue priority & leverage**: Any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, performance speedups, CI/scheduler/tooling improvements) MUST be created or tagged with `--priority multiplier` (`--improves-others`) so it queues behind the multipliers already there and ahead of `normal` and `low`. Start orders in queue order, whatever kind of work they are.\n"
-    "5. **Hourly worker/agent introspection**: During every hourly investigation and whenever anything looks slow, stalled, or messed up, introspect active workers and agents directly — inspect their tmux panes (`board worker tail <name>`), linked order specs (`board sql`), and running commands/processes (`simq ls`, `ps`) before reporting or deciding next steps."
+    "5. **Hourly worker/agent introspection**: During every hourly investigation and whenever anything looks slow, stalled, or messed up, introspect active workers and agents directly — inspect their tmux panes (`board worker tail <name>`), linked order specs (`board sql`), and running commands/processes (`stile ls`, `ps`) before reporting or deciding next steps."
 )
 
 # The check runs every hour, so only what somebody is answering right now may wait for the next one.
@@ -2770,7 +2770,7 @@ def run_watchdog(
     )
 
     # Only Mix CI projects are work for the cloud worker. simq offers a waiting cno job to it after ten seconds in line
-    # (simq_cno.cloud_plan, placed like any other job, order #577), so a job in line may leave its machine.
+    # (go/internal/cno, placed like any other job, order #577), so a job in line may leave its machine.
     ops_idle_flagged = False
     ops_causes: list[str] = []
     if ops_reach and ops_running == 0 and not ops_active_proc and (ops_cpu is None or int(ops_cpu) < DEFAULT_OPS_IDLE_CPU_PCT):

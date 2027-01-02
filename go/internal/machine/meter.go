@@ -13,6 +13,9 @@ type seen struct {
 	own, kids float64
 }
 
+// CPUSeconds is (CPU seconds pid used, those of its waited-for children), ok false once it is gone; tests swap it.
+var CPUSeconds = cpuSeconds
+
 func NewCpuMeter() *CpuMeter { return &CpuMeter{seen: map[int]seen{}, counted: map[int]float64{}} }
 
 func (m *CpuMeter) Read(pids map[int]bool, t Table) float64 {

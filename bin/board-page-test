@@ -1,5 +1,5 @@
 #!/bin/bash
-# simq: reads-only
+# stile: reads-only
 # The board's page in a real browser: questions beside their files, takes that trade places mid-note, and the @ben room, and the microphone.
 set -euo pipefail
 ONLY=("$@")
@@ -20,9 +20,11 @@ want() { [ "${#ONLY[@]}" -eq 0 ] && return 0; local x; for x in "${ONLY[@]}"; do
 export BOARD_HTML_REFRESH=now
 root="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")"; work="$(mktemp -d)"; server=
 trap 'rc=$?; [ -z "$server" ] || { kill -9 "$server"; wait "$server" || true; } 2>/dev/null; [ -z "${simq_pids:-}" ] || kill -9 $simq_pids 2>/dev/null || true; [ -z "${TMUX_TMPDIR:-}" ] || tmux kill-server 2>/dev/null || true; rm -rf "$work" 2>/dev/null || true; exit "$rc"' EXIT
-mkdir -p "$work/tmux" "$work/agy/brain" "$work/simq/jobs" "$work/usage-cache"
-export BOARD_DB="$work/board.db" BOARD_SHARE_DIR="$work/shared" BOARD_CI_CACHE_DIR="$work/ci-cache" BOARD_USAGE_CACHE_DIR="$work/usage-cache" BOARD_HOST="homebase" BOARD_TEST_HOMEBASE=1 BOARD_WAKE=off BOARD_NO_OS_SCAN=1 BOARD_NO_OPEN=1 TRANSCRIBE_CMD="$work/hear" TMUX_TMPDIR="$work/tmux" AGY_BRAIN_DIR="$work/agy/brain" SIMQ_DIR="$work/simq" SIMQ_TEST_MACHINE='{"cpus": 10, "ram_gb": 64, "memory_pressure": 1, "disk_free_gb": 100, "load_1m": 9.4, "cpu_busy_pct": 52, "is_homebase": true, "os": "darwin"}'
+mkdir -p "$work/tmux" "$work/agy/brain" "$work/stile/jobs" "$work/usage-cache"
+export BOARD_DB="$work/board.db" BOARD_SHARE_DIR="$work/shared" BOARD_CI_CACHE_DIR="$work/ci-cache" BOARD_USAGE_CACHE_DIR="$work/usage-cache" BOARD_HOST="homebase" BOARD_TEST_HOMEBASE=1 BOARD_WAKE=off BOARD_NO_OS_SCAN=1 BOARD_NO_OPEN=1 TRANSCRIBE_CMD="$work/hear" TMUX_TMPDIR="$work/tmux" AGY_BRAIN_DIR="$work/agy/brain" STILE_DIR="$work/stile" STILE_TEST_MACHINE='{"cpus": 10, "ram_gb": 64, "memory_pressure": 1, "disk_free_gb": 100, "load_1m": 9.4, "cpu_busy_pct": 52, "is_homebase": true, "os": "darwin"}'
 unset TMUX TMUX_PANE BOARD_WORKER BOARD_CAPTURE_CHAT
+# The board finds the queue by name: a build of this tree's stile, first on PATH.
+PATH="$(dirname "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from queue_job import stile_bin; print(stile_bin())' "$root/test")"):$PATH"; export PATH
 # Hears a word for each second it can decode, so a recording cut short or unreadable shows.
 printf '%s\n' '#!/bin/bash' 'n=$(ffmpeg -nostdin -v error -i "$1" -f s16le -ar 8000 -ac 1 - | wc -c)' 'for _ in $(seq $((n / 16000))); do echo la; done' >"$work/hear"; chmod +x "$work/hear"
 mkdir "$work/set"; cd "$work/set"
@@ -208,7 +210,7 @@ c = sqlite3.connect(os.environ["BOARD_DB"])
 c.execute("DELETE FROM host_state")
 c.commit(); c.close()
 PY
-simq_pids=$(python3 - <<'PY' | python3 "$root/test/queue_job.py" "$work/simq"
+simq_pids=$(python3 - <<'PY' | python3 "$root/test/queue_job.py" "$work/stile"
 import json, time
 now = time.time()
 print(json.dumps([
@@ -225,7 +227,7 @@ mkdir -p "$work/healthwt"
 for ahead in "$ord_id" 90; do "$root/bin/board" order wait "$ahead" "for the hall" >/dev/null; done
 health_oid=$("$root/bin/board" order add "Show the health demo" --deliverable "Health check" --room team --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 BOARD_WORKER_CMD="sh -c 'echo READY; sleep 600'" "$root/bin/board" worker spawn healthy --dir "$work/healthwt" --order "$health_oid" >/dev/null
-health_pids=$(python3 - "$work/healthwt" "$health_oid" <<'PY' | python3 "$root/test/queue_job.py" "$work/simq"
+health_pids=$(python3 - "$work/healthwt" "$health_oid" <<'PY' | python3 "$root/test/queue_job.py" "$work/stile"
 import json, sys, time
 now = time.time()
 oid = sys.argv[2]

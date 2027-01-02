@@ -175,7 +175,7 @@ def _live_claude_session_texts(
 
 def _live_simq_job_texts(simq_jobs_dir: Path | None = None) -> list[str]:
     jobs_dir = (
-        Path(os.environ.get("SIMQ_DIR") or Path.home() / ".cache/simq").expanduser() / "jobs"
+        Path(os.environ.get("STILE_DIR") or os.environ.get("SIMQ_DIR") or Path.home() / ".cache/stile").expanduser() / "jobs"
         if simq_jobs_dir is None
         else Path(simq_jobs_dir)
     )

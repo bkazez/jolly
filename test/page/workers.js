@@ -232,7 +232,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       const saved = { orders: DATA.orders, workers: DATA.workers, work: DATA.active_work, worker: state.worker, busy: simqUi.busy }, at = new Date().toISOString();
       simqUi.busy = true;
       try {
-        const agent = (name, more) => ({ name, session: `w-${name}`, host: 'homebase', cwd: `/tmp/${name}`, created_at: at, state: 'waiting', waiting: true, waiting_reason: 'simq #801 (waiting for slot)', last_line: 'simq: #801 waits for cores', order: null, ...more });
+        const agent = (name, more) => ({ name, session: `w-${name}`, host: 'homebase', cwd: `/tmp/${name}`, created_at: at, state: 'waiting', waiting: true, waiting_reason: 'stile #801 (waiting for slot)', last_line: 'stile: #801 waits for cores', order: null, ...more });
         DATA.workers = [agent('idle463'), agent('busy463')];
         DATA.orders = [{ id: 963, title: 'Runs', status: 'running', note: 'Waits for the other fix', worker: 'w-busy463', host: 'homebase', deliverable: 'x', created_at: at, updated_at: at, started_at: at }];
         const job = (id, st, worker) => ({ id, state: st, label: `Suite ${id}`, worker, host: 'homebase', enqueued_at: at, started_at: at });
@@ -254,7 +254,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     });
     assert(quiet.closed.every((h) => !/simq #?\d|waits for|waiting for slot|Suite 80/i.test(h)) && quiet.states.join() === 'waiting,waiting', JSON.stringify(quiet));
     assert(quiet.order.Note === 'Waits for the other fix' && quiet.order.Now === 'Suite 802' && quiet.order.Next === 'Suite 803' && quiet.order.Agent === 'w-busy463', JSON.stringify(quiet.order));
-    assert(quiet.agent.includes('waiting · simq #801 (waiting for slot)') && quiet.agent.includes('simq 1 queued: Suite 801'), quiet.agent);
+    assert(quiet.agent.includes('waiting · stile #801 (waiting for slot)') && quiet.agent.includes('stile 1 queued: Suite 801'), quiet.agent);
     execFileSync(boardBin, ['order', 'cancel', String(q4)]);
     execFileSync(boardBin, ['order', 'cancel', String(q3)]);
     try {

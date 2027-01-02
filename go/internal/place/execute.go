@@ -157,17 +157,17 @@ func g(x float64) string { return fmt.Sprintf("%g", x) }
 // command is the shell line that runs the job there: in its copy, under that computer's queue, with nothing of this
 // environment.
 func command(h Host, j Sent, argv []string, rel, dest string) string {
-	q := types.Name
+	q, ceiling := types.Name, "${"+types.Var("CEILING_GB")+"}"
 	label := j.Label
 	if len(label) > 120 {
 		label = label[:120]
 	}
 	opts := []string{"--label", fmt.Sprintf("%s (from %s #%d)", label, machine.Hostname(), j.ID), "--timeout", g(j.Timeout),
 		"--priority", j.Priority, "--cores", g(j.Cores), "--ram", g(j.RAMGB)}
-	env := "SIMQ_NO_PLACE=1"
+	env := types.Var("NO_PLACE") + "=1"
 	if j.UID != "" { // so that its time in the line there, and its run, are on the same record
 		sender, _ := json.Marshal(map[string]any{"uid": j.UID, "worker": j.Worker, "guest": true})
-		env += " SIMQ_FOR=" + shell.Quote(string(sender))
+		env += " " + types.Var("FOR") + "=" + shell.Quote(string(sender))
 	}
 	if j.Kind == "heavy" {
 		opts = append(opts, "--heavy")
@@ -201,13 +201,13 @@ func command(h Host, j Sent, argv []string, rel, dest string) string {
 		network = "none"
 	}
 	boxed := shell.Join(append([]string{"docker", "run", "--rm", "--network", network, "--cpus", g(j.Cores),
-		"--memory", "${SIMQ_CEILING_GB}g", "--user", "$(id -u):$(id -g)",
+		"--memory", ceiling + "g", "--user", "$(id -u):$(id -g)",
 		"-e", "HOME=/tmp", // the image knows no such user: its home would be /, closed to it
 		"-v", dest + ":/work", "-w", in, image, "sh", "-c", has + `; exec "$@"`, "sh"}, argv...))
-	for _, there := range []string{"$(id -u):$(id -g)", "${SIMQ_CEILING_GB}g"} { // worked out on that computer
+	for _, there := range []string{"$(id -u):$(id -g)", ceiling + "g"} { // worked out on that computer
 		boxed = strings.ReplaceAll(boxed, "'"+there+"'", there)
 	}
-	boxed += `; c=$?; [ $c -ne 137 ] || echo "` + q + `: killed in the image; its memory limit there is $SIMQ_CEILING_GB GB ` +
+	boxed += `; c=$?; [ $c -ne 137 ] || echo "` + q + `: killed in the image; its memory limit there is ` + ceiling + ` GB ` +
 		`(--max-ram sets it)" >&2; exit $c`
 	boxed = fmt.Sprintf("%s %s run %s -- sh -c %s", env, q, shell.Join(opts), shell.Quote(boxed))
 	qi := shell.Quote(image)
@@ -263,7 +263,7 @@ func (p Place) Execute(h Host, j Sent, argv []string, spawn Spawn, say func(stri
 	case code == Missing:
 		return 0, Unfit{argv[0] + " is not installed there"}
 	case code != 0 && !j.Stated: // it may have missed a tool nobody named: only a failure here is the job's own
-		return 0, Unfit{fmt.Sprintf("exit %d there, and it does not say what it needs; `# simq: portable` in the script makes that final", code)}
+		return 0, Unfit{fmt.Sprintf("exit %d there, and it does not say what it needs; `# %s: portable` in the script makes that final", code, types.Name)}
 	}
 	if !j.ReadsOnly {
 		if rc, why := p.pull(h, top, dest); rc != 0 { // it ran: running it again here would be worse than leaving its files there

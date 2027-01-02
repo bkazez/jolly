@@ -9,6 +9,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.mod
       - name: Install dependencies
         run: brew install tmux ffmpeg rsync
       - name: Run test suites
@@ -22,7 +26,7 @@ jobs:
           ./bin/trust-test
           ./bin/worker-rollover-test
           ./bin/worker-launch-test
-          ./bin/simq-test
+          ./bin/stile-test
           ./bin/queue-diagram-test
           ./bin/continuo-gate-test
           ./bin/mix-showcase-test
@@ -30,7 +34,7 @@ jobs:
           ./bin/board-test
           ./bin/board-front-test
 
-  simq-linux:
+  stile-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,5 +47,5 @@ jobs:
         run: go vet ./... && go test ./...
       - name: Run the queue's tests where ops and burst workers run it
         run: |
-          ./bin/simq-test
+          ./bin/stile-test
           ./bin/queue-diagram-test

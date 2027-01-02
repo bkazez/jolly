@@ -4,7 +4,7 @@
   order  triggers on `orders`, so in the same transaction as the change and for every statement, now and later
   agent  the hooks of a worker's session: 'working' when it starts a turn or a tool, 'background' when its turn ends and a
          command it started goes on, 'idle' when its turn ends and nothing does
-  job    the queue's own record, events.jsonl (simq_store.record), copied line by line: 'queued', 'started', 'ended', and
+  job    the queue's own record, events.jsonl (go/internal/store, Record), copied line by line: 'queued', 'started', 'ended', and
          'done' where a computer ran it for another
 An event belongs to the computer that wrote it (`origin`) and has the next number there (`seq`), so a sync sends just the
 numbers the other side lacks, and no event can arrive twice or leave a gap.

@@ -1,6 +1,6 @@
 ---
 name: jolly
-description: Local-first SQLite FTS5 message board (`board`), double-entry Order ledger (`board order`), detached tmux worker runner (`board worker`), hardware load queue (`simq`), and automatic context rollover (`self-resume`). Load when coordinating parallel coding agents across hosts, managing Orders, spawning or messaging tmux workers, or handing off bloated sessions.
+description: Local-first SQLite FTS5 message board (`board`), double-entry Order ledger (`board order`), detached tmux worker runner (`board worker`), hardware load queue (`stile`), and automatic context rollover (`self-resume`). Load when coordinating parallel coding agents across hosts, managing Orders, spawning or messaging tmux workers, or handing off bloated sessions.
 ---
 
 # Jolly — Agent Swarm Manager
@@ -44,7 +44,7 @@ board worker migrate <name> --to <homebase|ops|none>
 board worker kill <name> [--host <peer>]      # stops w-<name> and reopens any running order
 ```
 
-- **Hourly introspection**: During hourly investigations and whenever anything is slow, stalled, or messed up, introspect active workers and agents directly — inspect their tmux panes (`board worker tail <name>`), linked order specs, and running commands (`simq ls`, `ps`).
+- **Hourly introspection**: During hourly investigations and whenever anything is slow, stalled, or messed up, introspect active workers and agents directly — inspect their tmux panes (`board worker tail <name>`), linked order specs, and running commands (`stile ls`, `ps`).
 
 ## 3. Rooms, search, and sync
 
@@ -68,10 +68,10 @@ board sql "SELECT ..."                         # read-only SQL (no query prints 
 ## 4. Hardware queue & context rollover
 
 ```bash
-simq run --heavy [--priority low|normal|high|urgent] [--due "+2h"] -- <cmd>
-simq run --needs linux -- <cmd>                # or `# simq: linux` in the script (`# simq: portable`: runs anywhere): a failure on another computer is then final; unstated, it runs here again first
-simq reorder <id...>                           # reorder waiting jobs in place
-simq ls [--json]
+stile run --heavy [--priority low|normal|high|urgent] [--due "+2h"] -- <cmd>
+stile run --needs linux -- <cmd>               # or `# stile: linux` in the script (`# stile: portable`: runs anywhere): a failure on another computer is then final; unstated, it runs here again first
+stile reorder <id...>                          # reorder waiting jobs in place
+stile ls [--json]
 self-resume "<handoff prompt>"                 # clean rollover into fresh session + close old tab
 to-homebase --detach "<handoff note>"          # transfer live session to remote tmux host
 close-tab --prune-retired                      # close stray finished terminal tabs

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# simq: reads-only
+# stile: reads-only
 """Checks for `board`: rooms, online presence, @mentions & inbox, threading, FTS5 search,
 filters, status, read-only SQL, concurrent writes, static HTML export, share + ARCM mix gate,
 cross-machine SSH sync, Ben Source-of-Truth + verbatim/bloat guards + load gate,
@@ -51,20 +51,22 @@ if __name__ == "__main__":
     newer_python.ensure()
 from mix_steps_fixture import CLIP, steps_json, write_project
 from page_tools import NODE, VISUAL_TEST_TOOLS, has_chrome, node_env, report_skips, skip
-from queue_job import end_with_me, queue_job
+from queue_job import end_with_me, queue_job, stile_bin
 import mix_steps
 
 end_with_me()
+STILE = stile_bin()
+os.environ["PATH"] = str(Path(STILE).parent) + os.pathsep + os.environ["PATH"]   # the board finds the queue by name
 
 
-def simq_machine(**fields):
+def stile_machine(**fields):
     """The machine a test's simq sees: a quiet homebase, but for FIELDS."""
     return json.dumps({"cpus": 10, "ram_gb": 64, "memory_pressure": 1, "disk_free_gb": 100, "load_1m": 1.0, "cpu_busy_pct": 10,
                        "is_homebase": True, "os": "darwin", **fields})
 
 
 # These fixtures model a Mac host (battery, AC, user presence); the Linux cloud rules have their own checks (#293).
-os.environ.setdefault("SIMQ_TEST_MACHINE", simq_machine())
+os.environ.setdefault("STILE_TEST_MACHINE", stile_machine())
 os.environ.setdefault("BOARD_TEST_PLATFORM", "darwin")
 os.environ.setdefault("JOLLY_NO_CONFIG", "1")
 os.environ.setdefault("BOARD_WATCHDOG_NO_SPAWN", "1")
@@ -1563,9 +1565,9 @@ def test_simq(tmp):
             port2 = free2.getsockname()[1]
         simq_srv_env = {
             **ord_env,
-            "SIMQ_DIR": str(simq_dir),
+            "STILE_DIR": str(simq_dir),
             "BOARD_SIMQ_SSH_BIN": str(mock_ssh),
-            "SIMQ_TEST_MACHINE": simq_machine(cpu_busy_pct=52, load_1m=9.4),
+            "STILE_TEST_MACHINE": stile_machine(cpu_busy_pct=52, load_1m=9.4),
         }
         heard = Path(tmp) / "heard.txt"
         subprocess.run(["tmux", "new-session", "-d", "-s", "w-hears", f"cat > {shlex.quote(str(heard))}"], env=ord_env, check=True)
@@ -1898,18 +1900,18 @@ def test_worker_pause_351(tmp):
         subprocess.run(["tmux", "kill-server"], env=ord_env, capture_output=True)
 
     # PreToolUse simq-bypass guard (#351): positive + negative controls through the real hook
-    hk_env = {k: v for k, v in ord_env.items() if k != "SIMQ_JOB"}
+    hk_env = {k: v for k, v in ord_env.items() if k not in ("SIMQ_JOB", "STILE_JOB")}
     hook = lambda cmd, env=hk_env: run(env, "hook", "--event", "PreToolUse", stdin=json.dumps(
         {"session_id": "guard-sid", "cwd": "/tmp/guard", "tool_name": "Bash", "tool_input": {"command": cmd}})).stdout
-    denied = lambda cmd, env=hk_env: '"permissionDecision": "deny"' in hook(cmd, env) and "simq run --heavy" in hook(cmd, env)
+    denied = lambda cmd, env=hk_env: '"permissionDecision": "deny"' in hook(cmd, env) and "stile run --heavy" in hook(cmd, env)
     check("hook denies bare heavy commands outside simq (cno mix/hall/render, bin/build, cmake --build, ninja, pytest, htdemucs, test_mix, test_hall_match)",
           all(denied(c) for c in ("cno mix a.yaml", "cno hall match x y", "cno render z", "./bin/build", "cd b && cmake --build .", "ninja -C out",
                                    "pytest -q", "python3 -m pytest t", "htdemucs in.wav", "./test_mix", "./test_hall_match", "FOO=1 nice -n 5 cno mix a",
                                    "bash -c 'cno mix a'", "echo hi\ncno mix a")))
     check("hook allows simq-wrapped heavy commands and read-only commands",
-          not any(denied(c) for c in ("simq run --heavy -- cno mix a.yaml", "cd r && simq run --heavy -- bin/build", "cno brief", "cno version", "cno help mix",
-                                       "cno hall --help", "git commit -m 'cno mix'", "board post 'ran pytest'", "simq ls", "grep -r pytest .", "cat bin/build")))
-    check("hook lets heavy commands through when already inside a simq job (SIMQ_JOB set)", not denied("cno mix a.yaml", {**hk_env, "SIMQ_JOB": "7"}))
+          not any(denied(c) for c in ("stile run --heavy -- cno mix a.yaml", "cd r && simq run --heavy -- bin/build", "cno brief", "cno version", "cno help mix",
+                                       "cno hall --help", "git commit -m 'cno mix'", "board post 'ran pytest'", "stile ls", "simq ls", "grep -r pytest .", "cat bin/build")))
+    check("hook lets heavy commands through when already inside a stile job (STILE_JOB set)", not denied("cno mix a.yaml", {**hk_env, "STILE_JOB": "7"}))
 
 
 def test_multihost(tmp):
@@ -1937,13 +1939,13 @@ def test_multihost(tmp):
         mh_laptop = {"cpus": 16, "is_homebase": False, "has_battery": True, "battery_pct": 100, "hid_idle_sec": 20, "load_1m": 5.6}
         mh_lap_env = {
             **mh_base, "BOARD_DB": str(mh_lap_db), "BOARD_HOST": "peer-laptop", "BOARD_NO_SYNC": "1",
-            "TMUX_TMPDIR": str(mh_lap_tmux), "SIMQ_DIR": str(mh_lap_simq), "BOARD_ACTIVE_AGENTS_JSON": lap_sub_fixture,
-            "SIMQ_TEST_MACHINE": simq_machine(**mh_laptop),
+            "TMUX_TMPDIR": str(mh_lap_tmux), "STILE_DIR": str(mh_lap_simq), "BOARD_ACTIVE_AGENTS_JSON": lap_sub_fixture,
+            "STILE_TEST_MACHINE": stile_machine(**mh_laptop),
         }
         mh_hb_env = {
             **mh_base, "BOARD_DB": str(mh_hb_db), "BOARD_HOST": "homebase", "BOARD_NO_SYNC": "1",
-            "TMUX_TMPDIR": str(mh_hb_tmux), "SIMQ_DIR": str(mh_hb_simq),
-            "SIMQ_TEST_MACHINE": simq_machine(cpu_busy_pct=40, load_1m=7.2),
+            "TMUX_TMPDIR": str(mh_hb_tmux), "STILE_DIR": str(mh_hb_simq),
+            "STILE_TEST_MACHINE": stile_machine(cpu_busy_pct=40, load_1m=7.2),
         }
         try:
             # Both hosts independently create Order #1 (verifying collision-free uid sync)
@@ -2044,7 +2046,7 @@ def test_multihost(tmp):
                         break
                     time.sleep(0.1)
                 # Second sync delivers updated tail, urgent priority and low-battery pause state back to homebase
-                mh_lap_batt_env = {**mh_lap_env, "SIMQ_TEST_MACHINE": simq_machine(**mh_laptop | {"battery_pct": 7, "not_charging": True})}
+                mh_lap_batt_env = {**mh_lap_env, "STILE_TEST_MACHINE": stile_machine(**mh_laptop | {"battery_pct": 7, "not_charging": True})}
                 # The laptop's leader started before the battery ran down, and keeps the machine this test gave it.
                 leader_info = mh_lap_simq / "leader.json"
                 with contextlib.suppress(OSError, ValueError):
@@ -3539,7 +3541,7 @@ def test_overflow(atmp):
     lap_tdir.mkdir()
     base_clean = {
         k: v for k, v in os.environ.items()
-        if not k.startswith(("ANTIGRAVITY_", "AGY_", "SIMQ_TEST_"))
+        if not k.startswith(("ANTIGRAVITY_", "AGY_", "SIMQ_TEST_", "STILE_TEST_"))
         and k not in ("CLAUDE_CODE_SESSION_ID", "LC_CLAUDE_SESSION_ID", "BOARD_TOOL", "BOARD_START", "BOARD_WORKER", "BOARD_CAPTURE_CHAT", "BOARD_PEER", "BOARD_SYNC_PEERS", "BOARD_KEEPER_SYNC_PEERS", "TMUX", "TMUX_PANE", "BOARD_NO_TMUX")
     }
     base_clean["JOLLY_NO_CONFIG"] = "1"
@@ -8215,7 +8217,7 @@ def test_watchdog(_wd_tmp_s):
     _fb_env = dict(_wd_env)
     _fb_env.pop("BOARD_NO_SIMQ", None)
     _fb_env.pop("BOARD_SIMQ_JSON", None)
-    _fb_env["SIMQ_DIR"] = str(_sq_dir)
+    _fb_env["STILE_DIR"] = str(_sq_dir)
     _fb_env["BOARD_SIMQ_BIN"] = str(_fake_simq)
     _fb_out = subprocess.run(
         [sys.executable, "-c",
@@ -11878,7 +11880,7 @@ def test_ops_first(tmp):
 
     # 3. select_spawn_host fills ops FIRST for Linux-eligible work, keeps macOS work on homebase, falls back when ops busy
     dbp = Path(tmp) / "ops-route.db"
-    old_env = {k: os.environ.get(k) for k in ("BOARD_DB", "BOARD_HOST", "BOARD_NO_SYNC", "BOARD_NO_OS_SCAN", "BOARD_NO_TMUX", "BOARD_TEST_DISK_FREE_GB", "SIMQ_TEST_MACHINE", "BOARD_SYNC_PEERS", "BOARD_KEEPER_SYNC_PEERS")}
+    old_env = {k: os.environ.get(k) for k in ("BOARD_DB", "BOARD_HOST", "BOARD_NO_SYNC", "BOARD_NO_OS_SCAN", "BOARD_NO_TMUX", "BOARD_TEST_DISK_FREE_GB", "STILE_TEST_MACHINE", "BOARD_SYNC_PEERS", "BOARD_KEEPER_SYNC_PEERS")}
     try:
         os.environ["BOARD_DB"] = str(dbp)
         os.environ["BOARD_HOST"] = "homebase"
@@ -11886,7 +11888,7 @@ def test_ops_first(tmp):
         os.environ["BOARD_NO_OS_SCAN"] = "1"
         os.environ["BOARD_NO_TMUX"] = "1"
         os.environ["BOARD_TEST_DISK_FREE_GB"] = "80.0"
-        os.environ["SIMQ_TEST_MACHINE"] = simq_machine(cpu_busy_pct=40)
+        os.environ["STILE_TEST_MACHINE"] = stile_machine(cpu_busy_pct=40)
         conn = bmod.connect()
         try:
             now_iso = bmod.now_utc()
@@ -13678,7 +13680,7 @@ def test_waiting_status_359(tmp):
     cls_blocked_ctrl = bmod.classify_worker_state(["Waiting on upstream build"], order={"status": "blocked"})
     cls_exited_ctrl = bmod.classify_worker_state(plain_active_pane, exited=True)
     check("classify_worker_state classifies simq/order/pane waits as 'waiting' and transitions cleanly back to 'active' without regressing parked/blocked/exited (#359)",
-          cls_sq_wait == ("waiting", "simq #5185 (waiting for slot)")
+          cls_sq_wait == ("waiting", "stile #5185 (waiting for slot)")
           and cls_sq_run == ("active", "")
           and cls_ord_wait == ("waiting", "waiting on #251")
           and cls_pane_bw == ("waiting", "board wait")
@@ -13696,7 +13698,7 @@ def test_waiting_status_359(tmp):
     env = board_env(tmp)
     simq_dir = Path(tmp) / "simq"
     (simq_dir / "jobs").mkdir(parents=True, exist_ok=True)
-    env["SIMQ_DIR"] = str(simq_dir)
+    env["STILE_DIR"] = str(simq_dir)
     tmux_dir = Path(tmp) / "tmux"
     tmux_dir.mkdir(parents=True, exist_ok=True)
     env["TMUX_TMPDIR"] = str(tmux_dir)
@@ -13748,7 +13750,7 @@ def test_waiting_status_359(tmp):
     # Now pass o_run's worker as live waiting -> o_run is also excluded from stalled!
     wd_m2, _ = wd.analyze_orders(
         conn, now_dt=now_dt, stall_hours=2.0,
-        workers=[{"name": "alpha", "session": "w-alpha", "state": "waiting", "waiting": True, "waiting_reason": "simq #5185 (waiting for slot)"}],
+        workers=[{"name": "alpha", "session": "w-alpha", "state": "waiting", "waiting": True, "waiting_reason": "stile #5185 (waiting for slot)"}],
     )
     stalled_ids_2 = {s["id"] for s in wd_m2["stalled"]}
     check("watchdog excludes DB 'waiting' orders and waiting-worker running orders from orders_stalled while flagging genuinely stalled orders (#359)",
@@ -13814,12 +13816,12 @@ def test_waiting_status_359(tmp):
 
         check("live tmux worker + simq waiting auto-classifies worker & linked running order as waiting and returns both to active/running once simq starts (#359)",
               w_rec_wait is not None and w_rec_wait["state"] == "waiting" and w_rec_wait["waiting"] is True
-              and w_rec_wait["waiting_reason"] == "simq #5185 (waiting for slot)"
-              and "[waiting: simq #5185 (waiting for slot)]" in w_ls_txt
+              and w_rec_wait["waiting_reason"] == "stile #5185 (waiting for slot)"
+              and "[waiting: stile #5185 (waiting for slot)]" in w_ls_txt
               and len(w_ls_only_wait) == 1 and len(w_ls_only_act) == 0
               and o_rec_wait is not None and o_rec_wait["effective_status"] == "waiting"
-              and o_rec_wait["waiting"] is True and o_rec_wait["waiting_reason"] == "simq #5185 (waiting for slot)"
-              and f"#{o_emma['id']} [waiting: simq #5185 (waiting for slot) @w-emma-wait]" in o_ls_txt
+              and o_rec_wait["waiting"] is True and o_rec_wait["waiting_reason"] == "stile #5185 (waiting for slot)"
+              and f"#{o_emma['id']} [waiting: stile #5185 (waiting for slot) @w-emma-wait]" in o_ls_txt
               and st_wait["waiting_workers"] == 1 and st_wait["active_workers"] == 0
               and w_rec_run is not None and w_rec_run["state"] == "active" and w_rec_run["waiting"] is False and w_rec_run["waiting_reason"] == ""
               and o_rec_run is not None and o_rec_run["effective_status"] == "running" and o_rec_run["waiting"] is False and o_rec_run["waiting_reason"] == ""
@@ -14586,22 +14588,21 @@ def test_bare_cmd_output_362(tmp):
     import urllib.error as _uerr
     import urllib.request as _ureq
 
-    simq_bin = BOARD.parent / "simq"
     sq_dir = Path(tmp) / "simq-362"
     sq_env = {
-        **{k: v for k, v in os.environ.items() if k != "SIMQ_JOB"},
-        "SIMQ_DIR": str(sq_dir),
-        "SIMQ_NO_CGROUP": "1",
+        **{k: v for k, v in os.environ.items() if k not in ("SIMQ_JOB", "STILE_JOB")},
+        "STILE_DIR": str(sq_dir),
+        "STILE_NO_CGROUP": "1",
     }
 
     # 1. Real bare command through `simq run`: stdout/stderr stay separated for caller AND both tee into per-job log
     cmd = [
-        sys.executable, str(simq_bin), "run", "--heavy", "--",
+        STILE, "run", "--heavy", "--",
         sys.executable, "-c",
         "print('hello-stdout'); import sys; print('hello-stderr', file=sys.stderr)",
     ]
     res = subprocess.run(cmd, env=sq_env, capture_output=True, text=True, timeout=30)
-    m_id = re.search(r"simq:\s*#(\d+)\s+on\s+", res.stderr)
+    m_id = re.search(r"stile:\s*#(\d+)\s+on\s+", res.stderr)
     jid = int(m_id.group(1)) if m_id else 0
     log_file = sq_dir / "logs" / f"{jid}.log"
     check("simq #362: caller receives hello-stdout on stdout cleanly and hello-stderr on stderr",
@@ -14612,19 +14613,19 @@ def test_bare_cmd_output_362(tmp):
           log_file.is_file() and "hello-stdout" in log_file.read_text() and "hello-stderr" in log_file.read_text(),
           str(log_file))
 
-    r_log = subprocess.run([sys.executable, str(simq_bin), "log", str(jid)], env=sq_env, capture_output=True, text=True, timeout=15)
+    r_log = subprocess.run([STILE, "log", str(jid)], env=sq_env, capture_output=True, text=True, timeout=15)
     check("simq #362: `simq log <id>` prints both stdout and stderr lines",
           r_log.returncode == 0 and "hello-stdout" in r_log.stdout and "hello-stderr" in r_log.stdout,
           {"rc": r_log.returncode, "out": r_log.stdout, "err": r_log.stderr})
 
-    r_tail1 = subprocess.run([sys.executable, str(simq_bin), "log", str(jid), "--tail", "1"], env=sq_env, capture_output=True, text=True, timeout=15)
+    r_tail1 = subprocess.run([STILE, "log", str(jid), "--tail", "1"], env=sq_env, capture_output=True, text=True, timeout=15)
     check("simq #362: `simq log <id> --tail 1` limits output to 1 line",
           r_tail1.returncode == 0 and len(r_tail1.stdout.strip().splitlines()) == 1,
           r_tail1.stdout)
 
     # JSON stdout purity control
     r_json = subprocess.run(
-        [sys.executable, str(simq_bin), "run", "--heavy", "--", sys.executable, "-c",
+        [STILE, "run", "--heavy", "--", sys.executable, "-c",
          "import json; print(json.dumps({'ok': True, 'val': 362}))"],
         env=sq_env, capture_output=True, text=True, timeout=30,
     )
@@ -14634,12 +14635,12 @@ def test_bare_cmd_output_362(tmp):
 
     # Rolling size bound control: huge output stays bounded and retains the final lines
     r_big = subprocess.run(
-        [sys.executable, str(simq_bin), "run", "--heavy", "--", sys.executable, "-c",
+        [STILE, "run", "--heavy", "--", sys.executable, "-c",
          "for i in range(600): print(f'line-{i:04d}-' + 'x'*40)"],
-        env={**sq_env, "SIMQ_LOG_MAX_BYTES": "8192"},
+        env={**sq_env, "STILE_LOG_MAX_BYTES": "8192"},
         capture_output=True, text=True, timeout=30,
     )
-    m_big = re.search(r"simq:\s*#(\d+)\s+on\s+", r_big.stderr)
+    m_big = re.search(r"stile:\s*#(\d+)\s+on\s+", r_big.stderr)
     big_log = sq_dir / "logs" / f"{m_big.group(1)}.log" if m_big else Path("/nonexistent")
     check("simq #362: rolling log stays bounded to SIMQ_LOG_MAX_BYTES while preserving tail",
           r_big.returncode == 0 and big_log.is_file() and big_log.stat().st_size <= 8192
@@ -14669,14 +14670,14 @@ def test_bare_cmd_output_362(tmp):
         "log_path": str(sq_dir / "logs" / "888.log"),
     }
     queue_job(sq_dir, waiting_job)
-    r_wait_log = subprocess.run([sys.executable, str(simq_bin), "log", "888"], env=sq_env, capture_output=True, text=True, timeout=15)
-    r_miss_log = subprocess.run([sys.executable, str(simq_bin), "log", "999999"], env=sq_env, capture_output=True, text=True, timeout=15)
+    r_wait_log = subprocess.run([STILE, "log", "888"], env=sq_env, capture_output=True, text=True, timeout=15)
+    r_miss_log = subprocess.run([STILE, "log", "999999"], env=sq_env, capture_output=True, text=True, timeout=15)
     check("simq #362: `simq log` handles waiting and missing jobs cleanly without crashing",
           r_wait_log.returncode == 0 and "queued" in r_wait_log.stdout.lower()
           and r_miss_log.returncode == 0 and "no log" in r_miss_log.stdout.lower(),
           {"wait": r_wait_log.stdout, "miss": r_miss_log.stdout})
 
-    ls_res = subprocess.run([sys.executable, str(simq_bin), "ls", "--json"], env=sq_env, capture_output=True, text=True, timeout=15)
+    ls_res = subprocess.run([STILE, "ls", "--json"], env=sq_env, capture_output=True, text=True, timeout=15)
     ls_data = json.loads(ls_res.stdout) if ls_res.returncode == 0 and ls_res.stdout.strip() else {}
     ls_by_id = {j["id"]: j for j in ls_data.get("jobs", [])}
     check("simq #362: `simq ls --json` includes log_path on job records",
@@ -14685,7 +14686,7 @@ def test_bare_cmd_output_362(tmp):
     # 2. Board HTTP API: /api/job-log + /api/simq/log (local simq, waiting, legacy, missing, remote host_state, ops cloud-run)
     env = board_env(tmp)
     env["BOARD_NO_SYNC"] = "1"
-    env["SIMQ_DIR"] = str(sq_dir)
+    env["STILE_DIR"] = str(sq_dir)
     mock_cr = Path(tmp) / "mock-cloud-run"
     mock_cr.write_text("#!/bin/sh\necho 'ops-line-1'\necho 'ops-line-2: rendering master'\n")
     mock_cr.chmod(0o755)
@@ -15312,8 +15313,8 @@ def test_zero_sec_dead_jobs_363(tmp):
         (sq_tmp / f"jobs/{n}.json").write_text(json.dumps({"id": n, "pid": os.getpid(), "state": "running", "label": "job", "cwd": tmp,
                                                            "started": time.time() - 60, "enqueued": time.time() - 70}))
         (sq_tmp / f"locks/{n}").touch()
-    old_simq_dir = os.environ.get("SIMQ_DIR")
-    os.environ["SIMQ_DIR"] = str(sq_tmp)
+    old_simq_dir = os.environ.get("STILE_DIR")
+    os.environ["STILE_DIR"] = str(sq_tmp)
     try:
         with open(sq_tmp / "locks/9002") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
@@ -15322,9 +15323,9 @@ def test_zero_sec_dead_jobs_363(tmp):
         check("board #363: and its file is left to the queue", (sq_tmp / "jobs/9001.json").exists())
     finally:
         if old_simq_dir is None:
-            os.environ.pop("SIMQ_DIR", None)
+            os.environ.pop("STILE_DIR", None)
         else:
-            os.environ["SIMQ_DIR"] = old_simq_dir
+            os.environ["STILE_DIR"] = old_simq_dir
 
     # 3. Mix CI pause guard (pause / resume / --until-new-cno + CLI + run_ci_tick)
     env_ci = board_env(tmp)
@@ -16429,7 +16430,7 @@ def test_order_priority_dnd_361(tmp: str):
     ):
         queue_job(simq_dir, j)
 
-    srv_env = {**env, "SIMQ_DIR": str(simq_dir), "SIMQ_SKIP_CNO_CHECK": "1"}
+    srv_env = {**env, "STILE_DIR": str(simq_dir), "STILE_SKIP_CNO_CHECK": "1"}
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -17263,7 +17264,7 @@ def test_agents_write_538(tmp):
     for host in ("ops", "homebase"):
         d = Path(tmp) / host
         (d / "tmux").mkdir(parents=True)
-        hosts[host] = {**base, "BOARD_DB": str(d / "board.db"), "BOARD_HOST": host, "BOARD_NO_SYNC": "1", "TMUX_TMPDIR": str(d / "tmux"), "SIMQ_DIR": str(d / "simq"),
+        hosts[host] = {**base, "BOARD_DB": str(d / "board.db"), "BOARD_HOST": host, "BOARD_NO_SYNC": "1", "TMUX_TMPDIR": str(d / "tmux"), "STILE_DIR": str(d / "simq"),
                        "BOARD_ACTIVE_AGENTS_JSON": "[]", "BOARD_WORKER_CMD": "sh -c 'echo READY; while IFS= read -r line; do echo GOT:$line; done'"}
     ops, hb = hosts["ops"], hosts["homebase"]
 
@@ -17339,7 +17340,7 @@ def test_ben_writing_536(tmp):
     db = Path(tmp) / "writing.db"
     env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE", "BOARD_WORKER", "BOARD_NO_TMUX")}
     env.update(BOARD_DB=str(db), BOARD_HOST="testbox", BOARD_NO_SYNC="1", TMUX_TMPDIR=str(tmux_dir), TERM="xterm-256color",
-               SIMQ_DIR=str(Path(tmp) / "simq"), BOARD_ACTIVE_AGENTS_JSON="[]")
+               STILE_DIR=str(Path(tmp) / "simq"), BOARD_ACTIVE_AGENTS_JSON="[]")
     saved = dict(os.environ)
     os.environ.clear()
     os.environ.update(env)

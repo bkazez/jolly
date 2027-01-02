@@ -1,6 +1,6 @@
 """Deterministic deadline parsing, urgency classification, and priority ranking.
 
-Shared by `simq`, `board`, `dispatch`, and `brain` so every queue and task picker
+Shared by `stile`, `board`, `dispatch`, and `brain` so every queue and task picker
 agrees on when a deadline is due, how much slack remains, and why deadline-bound
 work outranks open-ended background work.
 """
