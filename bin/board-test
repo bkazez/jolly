@@ -3548,8 +3548,9 @@ def test_overflow(atmp):
             scr = atmp_p / f"{nm}.txt"
             scr.write_text(text + "\n")
             subprocess.run(["tmux", "new-session", "-d", "-s", f"w-{nm}", "sh", "-c", f"cat {scr}; exec cat >/dev/null"], env=hb_env, check=True)
-        # Redraws itself whenever its window changes size, as an agent does.
-        (atmp_p / "notice.sh").write_text(f"trap 'printf \"\\033[2J\\033[H\"; cat {atmp_p / 'pushed-agy.txt'}' WINCH\ncat <<'N'\n{notice}\nN\nwhile :; do sleep 0.1; done\n")
+        # Redraws itself whenever its window changes size, as an agent does. It always has a child running: a shell caught
+        # between two short sleeps reads as a bare shell whose agent exited.
+        (atmp_p / "notice.sh").write_text(f"trap 'printf \"\\033[2J\\033[H\"; cat {atmp_p / 'pushed-agy.txt'}' WINCH\ncat <<'N'\n{notice}\nN\nsleep 600 &\nwhile :; do wait; done\n")
         subprocess.run(["tmux", "new-session", "-d", "-s", "w-pushed-notice", "sh", str(atmp_p / "notice.sh")], env=hb_env, check=True)
         held = str(json.loads(run(hb_env, "order", "add", "Finish the Waits on Ben", "--deliverable", "x", "--json").stdout)["id"])
         run(hb_env, "order", "assign", held, "w-pushed-order")
@@ -7143,6 +7144,9 @@ def test_liveness(_tmp):
         try:
             # (a) Bare interactive shell with no child agent must be refused by send_to_tmux_worker
             subprocess.run(["tmux", "new-session", "-d", "-s", _shell_sess, "/bin/sh"], check=True, capture_output=True)
+            _socket = subprocess.run(["tmux", "display-message", "-p", "-t", _shell_sess, "#{socket_path}"], capture_output=True, text=True).stdout.strip()
+            check("the liveness sessions run on the test's own tmux socket, never the live server",
+                  bool(_socket) and _socket.startswith(os.environ["TMUX_TMPDIR"].rstrip("/") + "/") and _socket.startswith(_tmp.rstrip("/") + "/"), _socket)
             time.sleep(0.2)
             _shell_err = ""
             try:
@@ -7196,6 +7200,9 @@ def test_liveness(_tmp):
         finally:
             for _s in (_live_sess, _shell_sess, _stuck_sess):
                 subprocess.run(["tmux", "kill-session", "-t", _s], capture_output=True)
+        _left = [_s for _s in (_live_sess, _shell_sess, _stuck_sess)
+                 if subprocess.run(["tmux", "has-session", "-t", _s], capture_output=True).returncode == 0]
+        check("the liveness sessions are gone from the test's tmux server afterwards", not _left, _left)
 
 
 # 29. ops-cno-worker version-lag subsystem eligibility, file_count=0 guard, code auto-reload, and deterministic `board watchdog` (#6546)
@@ -17143,23 +17150,28 @@ def main():
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="btest-") as tmp:
             usage_iso = Path(tmp) / "usage-cache"
             usage_iso.mkdir(exist_ok=True)
-            prev_usage_dir = os.environ.get("BOARD_USAGE_CACHE_DIR")
-            prev_continuo_dir = os.environ.get("BOARD_CI_CONTINUO_DIR")
-            # A check that loads the board in this process, or forgets BOARD_DB, gets this empty board and never the real one.
-            os.environ["BOARD_DB"] = str(Path(tmp) / "unnamed-board" / "board.db")
-            os.environ["BOARD_USAGE_CACHE_DIR"] = str(usage_iso)
-            os.environ["BOARD_CI_CONTINUO_DIR"] = str(Path(tmp) / "no-continuo")
+            tmux_iso = Path(tmp) / "group-tmux"
+            tmux_iso.mkdir()
+            # A check that loads the board in this process, or forgets BOARD_DB or TMUX_TMPDIR, gets this empty board and
+            # this tmux server of its own, never the real ones: a worker session on the live server is a live worker.
+            isolated = {
+                "BOARD_DB": str(Path(tmp) / "unnamed-board" / "board.db"),
+                "BOARD_USAGE_CACHE_DIR": str(usage_iso),
+                "BOARD_CI_CONTINUO_DIR": str(Path(tmp) / "no-continuo"),
+                "TMUX_TMPDIR": str(tmux_iso),
+                "TMUX": None,
+                "TMUX_PANE": None,
+            }
+            before = {k: os.environ.get(k) for k in isolated}
+            for k, v in isolated.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
             try:
                 GROUPS[name](tmp)
             finally:
-                if prev_usage_dir is None:
-                    os.environ.pop("BOARD_USAGE_CACHE_DIR", None)
-                else:
-                    os.environ["BOARD_USAGE_CACHE_DIR"] = prev_usage_dir
-                if prev_continuo_dir is None:
-                    os.environ.pop("BOARD_CI_CONTINUO_DIR", None)
-                else:
-                    os.environ["BOARD_CI_CONTINUO_DIR"] = prev_continuo_dir
+                if shutil.which("tmux"):
+                    subprocess.run(["tmux", "kill-server"], capture_output=True, env={**os.environ, "TMUX_TMPDIR": str(tmux_iso)})
+                for k, v in before.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
     report_skips("board-test")
     return 1 if failures else 0
 
