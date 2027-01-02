@@ -3,7 +3,8 @@
 `work_events` is append-only (the database refuses an UPDATE or DELETE). Three things write to it:
   order  triggers on `orders`, so in the same transaction as the change and for every statement, now and later
   agent  the hooks of a worker's session: 'working' when it starts a turn or a tool, 'idle' when its turn ends
-  job    the queue: 'queued', 'started', 'ended'
+  job    the queue's own record, events.jsonl (simq_store.record), copied line by line: 'queued', 'started', 'ended', and
+         'done' where a computer ran it for another
 An event belongs to the computer that wrote it (`origin`) and has the next number there (`seq`), so a sync sends just the
 numbers the other side lacks, and no event can arrive twice or leave a gap.
 
@@ -15,6 +16,7 @@ import contextlib
 import json
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Iterable, Iterator, NamedTuple
 
 HOLD, READY, RUN, LINE, IDLE = KINDS = ("hold", "ready", "run", "line", "idle")
@@ -66,6 +68,13 @@ CREATE TABLE IF NOT EXISTS work_events (
 CREATE INDEX IF NOT EXISTS idx_work_events_subject ON work_events(what, subject, at);
 CREATE INDEX IF NOT EXISTS idx_work_events_worker ON work_events(worker, what, at);
 
+-- How many bytes of the queue's record on this computer are copied.
+CREATE TABLE IF NOT EXISTS work_queue (
+    id     INTEGER PRIMARY KEY CHECK (id = 1),
+    copied INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO work_queue (id) VALUES (1);
+
 -- What each computer we sync with already has, as it last told us: {{origin: seq}}.
 CREATE TABLE IF NOT EXISTS work_peers (
     peer TEXT PRIMARY KEY,
@@ -81,7 +90,7 @@ END;
 {_trigger("work_order_added", "AFTER INSERT ON orders", "''")}
 {_trigger("work_order_changed", "AFTER UPDATE OF status, worker, after_ids ON orders WHEN old.status != new.status OR old.worker != new.worker OR old.after_ids != new.after_ids", "old.status")}
 """
-TABLES = {"work_writer", "work_events", "work_peers"}
+TABLES = {"work_writer", "work_events", "work_peers", "work_queue"}
 
 
 def write_as(conn: sqlite3.Connection, host: str) -> None:
@@ -137,6 +146,26 @@ def agent(conn: sqlite3.Connection, worker: str, session: str, new: str, cause: 
     with conn:
         _add(conn, "agent", session, last[0] if last else "", new, worker, cause=cause, at=max(at, last[1]) if at and last else at)
     return True
+
+
+def copy_queue(conn: sqlite3.Connection, path: Path) -> int:
+    """Copy the lines the queue added to PATH since the last time; how many."""
+    added = 0
+    with contextlib.suppress(FileNotFoundError), open(path, "rb") as f, conn:
+        conn.execute("UPDATE work_queue SET copied = copied")   # the write lock, before reading: two processes copy no line twice
+        copied = conn.execute("SELECT copied FROM work_queue").fetchone()[0]
+        f.seek(copied if copied <= f.seek(0, 2) else 0)   # shorter than that: somebody deleted it, and it began again
+        start = f.tell()
+        for line in f.read().splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                break
+            start += len(line)
+            with contextlib.suppress(ValueError, KeyError):   # a line the full disk cut off
+                e = json.loads(line)
+                _add(conn, "job", e.pop("job"), "", e.pop("event"), e.pop("worker", ""), cause=e.pop("why", ""), at=e.pop("at"), detail=json.dumps(e))
+                added += 1
+        conn.execute("UPDATE work_queue SET copied = ?", (start,))
+    return added
 
 
 def working_sessions(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
@@ -312,7 +341,7 @@ def lives(events: Iterable[tuple]) -> dict[str, Life]:
         elif what == "job" and w:
             if new == "ended":
                 w.jobs.pop(subject, None)
-            else:
+            elif new != "done":   # its files are still on their way back
                 w.jobs[subject] = new
         for t in touched:
             for o in t.orders:

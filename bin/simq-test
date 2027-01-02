@@ -366,6 +366,11 @@ class Queue:
         text = until(lambda: path.exists() and path.read_text().strip())
         return int(text) if text else 0
 
+    def told(self, p=None):
+        """Its record: what it says of P, or of everything."""
+        lines = [json.loads(l) for l in self.log("events.jsonl").splitlines()]
+        return [l for l in lines if p is None or l["id"] == p.id]
+
     def leader(self):
         info = self.read("leader.json")
         return info["pid"] if info and running(info["pid"]) else 0
@@ -581,6 +586,33 @@ def case_exits(q):
     check("a bad option says what it takes", q.end(q.spawn([sys.executable, q.script, "run", "--timeout", "x", "--", "true"]))[1].strip()
           == "simq run: --timeout is a number of minutes")
     check("with no work left, no leader is left", q.empty())
+
+
+def case_record(q):
+    q.extra = {"BOARD_WORKER": "w-t"}
+    first = q.run("--label", "first", "--cores", "4", sh=f"until [ -e {q.root}/go ]; do sleep 0.1; done; exit 3")
+    second = q.run("--cores", "4", sh="exit 0")
+    removed = q.run("--cores", "4", sh="exit 0")
+    q.is_running(first)
+    until(lambda: "cores" in q.why(removed))
+    q.ask("rm", removed.id)
+    q.end(removed)
+    (q.root / "go").touch()
+    q.end(first), q.end(second)
+    killed = q.run(sh="sleep 300")
+    q.is_running(killed)
+    killed.kill()
+    q.empty()
+    said = {n: q.told(p) for n, p in (("first", first), ("second", second), ("removed", removed), ("killed", killed))}
+    check("a job's record is queued, started and ended, each once", all([e["event"] for e in said[n]] == ["queued", "started", "ended"]
+          for n in ("first", "second", "killed")), said)
+    check("one removed in line never started", [(e["event"], e.get("why")) for e in said["removed"]] == [("queued", None), ("ended", "removed")], said)
+    check("its end has the exit code and what it used", said["first"][2]["exit"] == 3 and said["first"][2]["cpu_sec"] >= 0 and said["first"][2]["why"] == "", said)
+    check("its start says what it waited for", "cores" in said["second"][1]["why"], said)
+    check("one whose simq was killed says so", (said["killed"][2]["exit"], said["killed"][2]["why"]) == (None, "orphan"), said)
+    check("its moments are in order, and each names its worker", all([e["at"] for e in s] == sorted(e["at"] for e in s) and {e["worker"] for e in s} == {"w-t"}
+          for s in said.values()), said)
+    check("no two jobs share a name", len({e["job"] for e in q.told()}) == 4, said)
 
 
 def case_timeout(q):
@@ -1338,6 +1370,11 @@ def case_placed(q):
         (q.root / "go").touch()
         q.end(blocker)
         check("the queue here is empty again", q.empty(), str(q.ids()))
+        mine, theirs = q.told(p), far.far.told()
+        check("its record tells of both lines, and ends once", [(e["event"], e["host"] == "far-ops") for e in mine] ==
+              [("queued", False), ("queued", True), ("ended", False)] and mine[-1]["exit"] == 3, mine)
+        check("the other computer adds its part to the same job", [e["event"] for e in theirs] == ["queued", "started", "done"]
+              and {e["job"] for e in theirs} == {mine[0]["job"]}, theirs)
     finally:
         far.close()
 

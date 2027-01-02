@@ -4567,8 +4567,10 @@ def _blind_test_open(conn: sqlite3.Connection, thread_id: int, session_id: str) 
     return False
 
 
-def note_ended_turns(conn: sqlite3.Connection) -> None:
-    """Put the turns that ended without a hook (Esc, a killed agent) on the record of work, at the moment they ended."""
+def note_work(conn: sqlite3.Connection) -> None:
+    """Put on the record of work what its own hooks do not: the queue's jobs, and the turns that ended without a hook (Esc, a
+    killed agent), at the moment they ended."""
+    work_record.copy_queue(conn, Path(os.environ.get("SIMQ_DIR") or Path.home() / ".cache/simq") / "events.jsonl")
     working = work_record.working_sessions(conn)
     live = tmux_worker_names() if working else None
     for worker, session, _ in working:
@@ -15538,7 +15540,7 @@ def cmd_sync_exchange(args) -> int:
         with contextlib.suppress(Exception):
             wake_held_turn()
         with contextlib.suppress(Exception):
-            note_ended_turns(conn)
+            note_work(conn)
         with contextlib.suppress(Exception):
             post_final_messages(conn)
         sys.stdout.write(export_jsonl(conn, since=stats.get("req_since"), work_have=stats["work_have"]) + json.dumps({"kind": "missing", "slugs": stats.get("missing_slugs") or []}) + "\n")
@@ -17701,7 +17703,7 @@ def cmd_serve(args) -> int:
                     with contextlib.suppress(Exception):
                         wake_held_turn()
                     with contextlib.suppress(Exception), contextlib.closing(connect()) as c:
-                        note_ended_turns(c)
+                        note_work(c)
                         post_final_messages(c)
 
             threading.Thread(target=_bg_wake_held, daemon=True).start()

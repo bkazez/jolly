@@ -9,6 +9,8 @@
   runs/ID.json      {pgid, start}: the process group the job's command runs in, written by its simq
   requests/*.json   what people ask of a job: {id, set: {...}} or {id, rm: true}. The leader applies and deletes them
   ended/ID.json     {started, ended, pgid, code}: kept until the simulators of its time are down
+  events.jsonl      a line for each moment a job was queued, started or ended, only ever added to (see `record`); the board copies
+                    them into its record of work
   learned.json      the most memory each of the last runs of a kind of command used, GB
   learned_cores.json  the cores each of them used, its mean over the run"""
 import contextlib
@@ -28,6 +30,7 @@ DIR = Path(os.environ.get("SIMQ_DIR") or HOME / ".cache/simq").expanduser()
 LOCKS, JOBS, RUNS, REQUESTS, ENDED = (DIR / n for n in ("locks", "jobs", "runs", "requests", "ended"))
 LEADER, LEADER_INFO, LINE = DIR / "leader", DIR / "leader.json", DIR / "line.json"
 LEARNED, LEARNED_CORES = DIR / "learned.json", DIR / "learned_cores.json"
+EVENTS = DIR / "events.jsonl"
 SCRIPT = Path(__file__).resolve().parent.parent / "bin/simq"
 BEAT_STALE_SEC = machine.forced().get("beat_stale_sec", 30.0)
 BEAT_FRESH_SEC = 3.0
@@ -52,6 +55,23 @@ def write_json(path, value):
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(value))
     tmp.replace(path)
+
+
+def record(job, event, at=None, **more):
+    """Adds EVENT of JOB to events.jsonl: 'queued' (again, when it goes back in line or to another computer's), 'started', and
+    once 'ended'. A computer that ran it for another says 'done', as its files still have to go back."""
+    if "uid" not in job:   # queued by a simq from before the record
+        return
+    if event == "ended" and job.get("guest"):
+        event = "done"
+    at = time.time() if at is None else at
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at)) + f".{int(at % 1 * 1000):03d}Z"
+    line = {"at": stamp, "job": job["uid"], "event": event, "id": job["id"], "host": machine.HOST, "worker": job.get("worker") or "", **more}
+    f = os.open(EVENTS, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.write(f, (json.dumps(line) + "\n").encode())   # one write: lines of two processes never mix
+    finally:
+        os.close(f)
 
 
 def try_lock(f, how):
