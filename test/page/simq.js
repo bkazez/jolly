@@ -111,7 +111,7 @@ const assert = require('assert');
       return ids.join(',') === '101,102,103';
     }, { timeout: 3000 });
 
-    // A drag handle never indents its row: every title, and an opened Order's details, start at one edge, and the handle still takes a finger
+    // A drag handle never indents its row: every title starts at one edge, and the handle still takes a finger
     for (const [width, height] of [[1280, 800], [390, 844]]) {
       await page.setViewport({ width, height });
       const edge = await page.evaluate(() => {
@@ -120,12 +120,10 @@ const assert = require('assert');
         simqUi.busy = true;
         try {
           DATA.orders = [['running', 951], ['open', 952], ['open', 953]].map(([status, id]) => ({ id, title: `Edge ${id}`, status, deliverable: 'An edge', host: 'homebase', created_at: at, updated_at: at }));
-          for (const id of ['951', '952']) simqUi.expandedOrders.add(id);
           renderWorkers();
           const all = (sel) => [...document.querySelectorAll(`#active-tasks ${sel}`)];
           return {
             titles: all('.simq-summary-title').map(left),
-            details: all('.order-detail:not([hidden])').map((e) => left(e) + parseFloat(getComputedStyle(e).paddingLeft)),
             handles: all('[data-drag-handle]').map((g) => {
               g.scrollIntoView({ block: 'center' });
               const b = g.getBoundingClientRect(), x = b.left + b.width / 2, y = b.top + b.height / 2;
@@ -135,11 +133,10 @@ const assert = require('assert');
             }),
           };
         } finally {
-          for (const id of ['951', '952']) simqUi.expandedOrders.delete(id);
           DATA.orders = saved; simqUi.busy = busy; renderWorkers();
         }
       });
-      assert(edge.titles.length === 6 && edge.details.length === 2 && new Set([...edge.titles, ...edge.details]).size === 1
+      assert(edge.titles.length === 6 && new Set(edge.titles).size === 1
         && edge.handles.map((h) => h.kind).sort().join() === 'order,order,simq,simq' && edge.handles.every((h) => h.wide >= 26 && h.tall >= 42),
         `${width}px: every queue row starts at one left edge, handle or not: ${JSON.stringify(edge)}`);
     }
@@ -161,33 +158,34 @@ const assert = require('assert');
     // Reset sort back to natural server order for subsequent reorder tests
     await page.evaluate(() => { simqUi.taskSortCol = ''; renderWorkers(); });
 
-    // Tapping a job opens its own screen with the full command and its controls on one line; Jobs goes back to the list (#367)
+    // Tapping a job opens its page; Jobs goes back to the list (#367)
     const openJobRow = async (id) => {
       await page.click(`#active-tasks [data-open-job="simq"][data-job-id="${id}"]`);
-      await page.waitForFunction((want) => state.job && String(state.job.id) === want && !document.getElementById('worker-meta').closest('[hidden]'), { timeout: 3000 }, id);
+      await page.waitForFunction((want) => state.job && String(state.job.id) === want && !document.getElementById('job-view').closest('[hidden]'), { timeout: 3000 }, id);
     };
     const backToJobs = async () => {
       await page.click('#worker-back');
       await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden, { timeout: 3000 });
     };
     await openJobRow('103');
-    const job103 = await page.evaluate(() => {
-      const meta = document.getElementById('worker-meta');
-      const ctrls = [...meta.querySelectorAll('.simq-bar > select, .simq-bar > button')].map((el) => {
-        const b = el.getBoundingClientRect();
-        return { tag: el.tagName, mid: Math.round(b.top + b.height / 2), h: Math.round(b.height) };
-      });
-      const spread = (k) => Math.max(...ctrls.map((c) => c[k])) - Math.min(...ctrls.map((c) => c[k]));
+    // The page says what the job is, how it stands and what may be done, in two sizes of type, and shows nothing twice
+    const readJob = () => page.evaluate(() => {
+      const view = document.getElementById('job-view'), shown = (e) => e.getClientRects().length > 0;
+      const texts = [...view.querySelectorAll('h1, .job-state span, dt, dd, dd *, button, .job-says')].filter((e) => shown(e) && e.textContent.trim());
       return {
-        hasSelect: !!meta.querySelector('select[data-simq-priority="103"]'),
-        hasBumpSvg: !!meta.querySelector('[data-simq-bump="103"] svg'),
-        cmdText: meta.querySelector('.job-meta-cmd')?.textContent.trim() || '',
-        ctrls, midSpread: spread('mid'), hSpread: spread('h'),
+        num: document.getElementById('job-num').textContent, title: document.getElementById('job-title').textContent,
+        says: document.getElementById('job-state').textContent.trim(),
+        rows: Object.fromEntries([...view.querySelectorAll('.job-rows > div')].map((r) => [r.querySelector('dt').textContent, r.querySelector('dd').innerText.trim()])),
+        buttons: [...view.querySelectorAll('.job-foot button')].filter(shown).map((b) => b.textContent.trim()),
+        foot: document.getElementById('job-foot').innerText.trim(),
+        small: [...view.querySelectorAll('button, select, a')].filter(shown).map((e) => e.getBoundingClientRect()).filter((b) => b.height < 44 || b.right > innerWidth).length,
+        sizes: new Set(texts.map((e) => getComputedStyle(e).fontSize)).size,
+        wide: document.documentElement.scrollWidth > innerWidth,
       };
     });
-    assert(job103.hasSelect && job103.hasBumpSvg && job103.cmdText.includes('Run iPhone UI test')
-      && job103.ctrls.length === 4 && job103.midSpread <= 1 && job103.hSpread <= 1,
-      `job #103's screen should show its command and aligned controls: ${JSON.stringify(job103)}`);
+    const job103 = await readJob();
+    assert(job103.num === '#103' && job103.title.includes('Run iPhone UI test') && /^Waiting/.test(job103.says) && job103.rows.Priority !== undefined
+      && job103.buttons.join() === 'Delete' && job103.sizes === 2 && !job103.wide, `a waiting job's page: ${JSON.stringify(job103)}`);
     await backToJobs();
 
     // Jobs and CI stand side by side in one row (#6872); on a computer the next result is a line at the top of the Jobs page, not in the bar (#571)
@@ -396,82 +394,25 @@ const assert = require('assert');
 
     // Open #103, change priority via native select (low -> high) and verify it reorders ahead of #102
     await openJobRow('103');
-    await page.waitForSelector('#worker-meta select[data-simq-priority="103"]', { timeout: 3000 });
+    await page.waitForSelector('#job-view select[data-simq-priority="103"]', { timeout: 3000 });
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
-      page.select('#worker-meta select[data-simq-priority="103"]', 'high'),
+      page.select('#job-view select[data-simq-priority="103"]', 'high'),
     ]);
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
-      const sel = document.querySelector('#worker-meta select[data-simq-priority="103"]');
+      const sel = document.querySelector('#job-view select[data-simq-priority="103"]');
       return ids.join(',') === '101,103,102' && sel && sel.value === 'high';
     }, { timeout: 3000 });
 
-    // Quick bump #103 (high -> urgent); bump button becomes disabled
-    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
-    await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
-      page.click('#worker-meta [data-simq-bump="103"]'),
-    ]);
-    await page.waitForFunction(() => {
-      const sel = document.querySelector('#worker-meta select[data-simq-priority="103"]');
-      const bump = document.querySelector('#worker-meta [data-simq-bump="103"]');
-      return sel && sel.value === 'urgent' && bump && bump.disabled;
-    }, { timeout: 3000 });
-
-    // Open #102 and set due deadline (+90m)
-    await backToJobs();
-    await openJobRow('102');
-    await page.waitForSelector('#worker-meta [data-simq-due-edit="102"]', { timeout: 3000 });
-    await page.click('#worker-meta [data-simq-due-edit="102"]');
-    await page.waitForSelector('#worker-meta form[data-simq-due-form="102"] .simq-due-input', { timeout: 3000 });
-    await page.type('#worker-meta form[data-simq-due-form="102"] .simq-due-input', '+90m');
-    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
-    await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 200),
-      page.click('#worker-meta form[data-simq-due-form="102"] button[type="submit"]'),
-    ]);
-    await page.waitForFunction(() => {
-      const pill = document.querySelector('#worker-meta [data-simq-due-edit="102"].simq-due-pill');
-      return pill && /due in/i.test(pill.textContent);
-    }, { timeout: 3000 });
-
-    // Clear due deadline on #102
-    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
-    await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 200),
-      page.click('#worker-meta [data-simq-due-clear="102"]'),
-    ]);
-    await page.waitForFunction(() => {
-      return !document.querySelector('#worker-meta [data-simq-due-edit="102"].simq-due-pill')
-        && !!document.querySelector('#worker-meta [data-simq-due-edit="102"]');
-    }, { timeout: 3000 });
-
-    // Invalid deadline surfaces inline error and cancel closes form
-    await page.click('#worker-meta [data-simq-due-edit="102"]');
-    await page.waitForSelector('#worker-meta form[data-simq-due-form="102"] .simq-due-input', { timeout: 3000 });
-    await page.type('#worker-meta form[data-simq-due-form="102"] .simq-due-input', 'not-a-real-time');
-    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
-    await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith('/api/simq/due') && r.status() === 400),
-      page.click('#worker-meta form[data-simq-due-form="102"] button[type="submit"]'),
-    ]);
-    await page.waitForFunction(() => !!document.querySelector('#worker-meta .simq-err')?.textContent.trim(), { timeout: 3000 });
-    await page.click('#worker-meta [data-simq-due-cancel]');
-    await page.waitForFunction(() => !document.querySelector('#worker-meta .simq-due-form'), { timeout: 3000 });
-
-    // Cancel waiting job #103
-    await backToJobs();
-    await openJobRow('103');
+    // Deleting a waiting job takes one tap, and the list without it comes back by itself (#524)
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
-      page.click('#worker-meta [data-simq-rm="103"]'),
+      page.click('#job-view [data-job-delete]'),
     ]);
-    await page.waitForFunction(() => !document.querySelector('#worker-meta .simq-bar'), { timeout: 3000 });
-    await backToJobs();
-    await page.waitForFunction(() => !document.querySelector('#active-tasks [data-simq="103"]'), { timeout: 3000 });
+    await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden && !document.querySelector('#active-tasks [data-simq="103"]'), { timeout: 3000 });
 
     // Phone viewport: zero horizontal overflow, exact 44px collapsed row height, clean single-row nav with >=44px touch targets (including gear)
     await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
@@ -489,27 +430,28 @@ const assert = require('assert');
     assert(phoneCollapsed.rowH >= 44 && phoneCollapsed.rowH <= Math.max(44, phoneCollapsed.titleH + 24) && phoneCollapsed.summaryH === phoneCollapsed.rowH && !phoneCollapsed.titleClipped,
       `phone collapsed row must be a >=44px touch target with wrapped, unclipped title: ${JSON.stringify(phoneCollapsed)}`);
     await openJobRow('102');
-    await page.waitForSelector('#worker-meta select[data-simq-priority="102"]', { timeout: 3000 });
-    const phoneJob = await page.evaluate(() => ({
-      docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
-      ctrls: [...document.querySelectorAll('#worker-meta .simq-bar button, #worker-meta .simq-bar select')].map((el) => {
-        const b = el.getBoundingClientRect();
-        return { text: el.textContent.trim().slice(0, 20), h: Math.round(b.height), right: Math.round(b.right) };
-      }),
-    }));
-    assert(!phoneJob.docOverflow && phoneJob.ctrls.length === 4 && phoneJob.ctrls.every((c) => c.h >= 44 && c.right <= 390),
-      `a job's controls on a phone must fit and be >=44px tall: ${JSON.stringify(phoneJob)}`);
+    const phoneJob = await readJob();
+    assert(phoneJob.num === '#102' && !phoneJob.wide && !phoneJob.small, `every control of a job on a phone fits and is 44px tall: ${JSON.stringify(phoneJob)}`);
     await backToJobs();
 
-    // Open running job #101 and stop it: last, for the queue starts #102 once the machine has room
+    // A running job asks once, for its work is lost: Keep stands where Delete stood and deletes nothing. Last, for the queue starts #102 once the machine has room (#524)
     await openJobRow('101');
-    await page.waitForSelector('#worker-meta [data-simq-rm="101"]', { timeout: 3000 });
     await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
+    const at = (sel) => page.$eval(sel, (e) => { const b = e.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; });
+    const first = await at('#job-view [data-job-delete]');
+    await page.click('#job-view [data-job-delete]');
+    const sure = await readJob();
+    assert(sure.buttons.join() === 'Keep,Delete' && /^Delete this job\? It is running/.test(sure.foot) && !sure.small, `a running job asks: ${JSON.stringify(sure)}`);
+    assert(await page.evaluate(({ x, y }) => !document.elementFromPoint(x, y)?.closest('[data-job-delete]'), first), 'a second tap in the same place deletes nothing');
+    await page.click('#job-view [data-job-keep]');
+    const kept = await readJob();
+    assert(kept.buttons.join() === 'Delete' && /^Running/.test(kept.says), `Keep keeps the job: ${JSON.stringify(kept)}`);
+    await page.click('#job-view [data-job-delete]');
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
-      page.click('#worker-meta [data-simq-rm="101"]'),
+      page.click('#job-view [data-job-delete]'),
     ]);
-    await backToJobs();
+    await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden, { timeout: 3000 });
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
       return ids.join(',') === '102';

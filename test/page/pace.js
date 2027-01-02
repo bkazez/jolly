@@ -22,23 +22,22 @@ const measure = () => {
     clipped: [...el.querySelectorAll('b, span')].filter(wide).map((e) => e.textContent),
     sizes: [...new Set([...el.querySelectorAll('b, span')].map((e) => getComputedStyle(e).fontSize))],
     overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1 || view.scrollWidth > view.clientWidth + 1,
-    times: [...document.querySelectorAll('#active-tasks .order-times span')].map((e) => e.textContent),
     ids: [...document.querySelectorAll('#active-tasks [data-simq]')].map((e) => e.dataset.simq),
-    orderSimq: [...document.querySelectorAll('#active-tasks .order-detail-simq')].map((e) => e.textContent.trim()),
-    closedSimq: [...document.querySelectorAll('#active-tasks [data-order] [data-order-toggle]')].some((e) => /simq \d/.test(e.outerHTML)),
-    orderSimqClipped: [...document.querySelectorAll('#active-tasks .order-detail-simq')].some((e) => e.scrollWidth > e.clientWidth + 1),
+    closedSimq: [...document.querySelectorAll('#active-tasks [data-order] [data-open-job]')].some((e) => /simq \d/.test(e.outerHTML)),
   };
 };
 
-// The order's queue line stands in what a tap opens
-async function openOrder(page) {
-  await page.waitForFunction(() => {
-    const row = [...document.querySelectorAll('#active-tasks [data-order]')].find((r) => r.textContent.includes('Show the health demo'));
-    if (!row) return false;
-    if (!simqUi.expandedOrders.has(row.dataset.order)) { simqUi.expandedOrders.add(row.dataset.order); renderWorkers(); }
-    return !!document.querySelector('#active-tasks .order-detail-simq');
-  }, { timeout: 8000 });
-}
+// The page of the demo order: its rows, whether anything is cut, and the same after MORE minutes
+const readOrder = (page, times, more = 0) => page.evaluate((given, minutes) => {
+  const order = DATA.orders.find((o) => o.title === 'Show the health demo');
+  if (given) order.times = given;
+  openJob('order', order.id);
+  if (minutes) tickActiveTimes(Date.now() + minutes * 60000);
+  const out = { says: $('job-state').textContent.trim(), rows: Object.fromEntries([...document.querySelectorAll('#job-view .job-rows > div')].map((r) => [r.querySelector('dt').textContent, [...r.querySelectorAll('dd .act-link')].map((a) => a.textContent).join(' | ') || r.querySelector('dd').textContent])),
+    clipped: [...document.querySelectorAll('#job-view .job-rows *')].some((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== 'inline') };
+  openActive();
+  return out;
+}, times, more);
 
 (async () => {
   const browser = await launch();
@@ -51,13 +50,14 @@ async function openOrder(page) {
       await page.goto(process.argv[2], { waitUntil: 'load' });
       await page.click('#active-tab');
       await page.waitForSelector('#pace:not([hidden]) b', { timeout: 8000 });
-      await openOrder(page);
+      await page.waitForFunction(() => DATA.orders.some((o) => o.title === 'Show the health demo'), { timeout: 8000 });
       const served = await page.evaluate(measure);
       assert(served.first && served.rows === 1 && served.text.length === 4 && /^Time per job, median \/ p95$/.test(served.head[0]) && /^since \d+ \w+, \d+ jobs?$/.test(served.head[1]), `${at}: the times in one row, before anything else: ${JSON.stringify(served)}`);
       assert(/^\d+[smhd] \/ \d+[smhd] First pickup$/.test(served.text[1]), `${at}: the board's own times: ${JSON.stringify(served)}`);
-      assert(served.times.length === 1 && /^First pickup \d+[sm]$/.test(served.times[0]), `${at}: an open job tells its own times: ${JSON.stringify(served.times)}`);
+      const job = await readOrder(page);
+      assert(/^Waiting for an agent for \d+[sm]$/.test(job.says), `${at}: an open job tells its own time: ${JSON.stringify(job)}`);
       assert(!served.ids.includes('104') && !served.ids.includes('105') && served.ids.includes('106'), `${at}: simq jobs of an order are no rows of their own: ${served.ids}`);
-      assert(served.orderSimq.length === 1 && !served.closedSimq && /simq 2 queued/.test(served.orderSimq[0]) && !served.orderSimqClipped, `${at}: the order carries its simq status: ${JSON.stringify(served)}`);
+      assert(!served.closedSimq && job.rows.Next?.split(' | ').length === 2 && !job.clipped, `${at}: the order names its queue jobs: ${JSON.stringify(job)}`);
 
       const wide = await page.evaluate((pace, look) => { DATA.pace = pace; renderPace(); return eval(`(${look})()`); }, WIDE, measure.toString());
       assert.deepStrictEqual(wide.text, WIDE.times.map((t) => `${t.text} ${t.label}`), at);
@@ -65,16 +65,9 @@ async function openOrder(page) {
       assert(wide.height <= 70 && wide.gap <= 36 && wide.sizes.join() === '14px', `${at}: one text size, and the list starts right under it: ${JSON.stringify(wide)}`);
 
       // Times that are over stand still; the one that goes on counts up with the clock
-      const ticks = await page.evaluate(() => {
-        const order = DATA.orders.find((o) => o.title === 'Show the health demo'), now = Date.now();
-        order.times = [{ label: 'On hold', ms: 31 * 60000 }, { label: 'Running', since: new Date(now - 52 * 60000).toISOString() }];
-        renderWorkers();
-        const text = () => [...document.querySelectorAll('#active-tasks .order-times span')].map((e) => e.textContent).join(', ');
-        const before = text();
-        tickActiveTimes(now + 2 * 60000);
-        return [before, text()];
-      });
-      assert.deepStrictEqual(ticks, ['On hold 31m, Running 52m', 'On hold 31m, Running 54m'], at);
+      const times = [{ label: 'On hold', ms: 31 * 60000 }, { label: 'Running', since: new Date(Date.now() - 52 * 60000 - 5000).toISOString() }];
+      const ticks = [await readOrder(page, times), await readOrder(page, times, 2)].map((j) => [j.says, j.rows['So far']]);
+      assert.deepStrictEqual(ticks, [['Running for 52m', 'On hold 31m'], ['Running for 54m', 'On hold 31m']], at);
     }
 
     // The count on the tab is the rows of the page

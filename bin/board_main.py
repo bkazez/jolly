@@ -3766,8 +3766,8 @@ def dispatch_self_update(conn: sqlite3.Connection, *, host: str = "", restart_we
     return run_self_update(restart_web=rw, sync_jobs=sj)
 
 
-# A kill the other computer refused leaves its agent alive, and the lists must go on showing it.
-NOT_REFUSED_SQL = "NOT (kind = 'worker_kill' AND done_at IS NOT NULL AND result_json LIKE '%\"ok\": false%')"
+# A kill or a delete the other computer refused leaves its agent or job alive, and the lists must go on showing it.
+NOT_REFUSED_SQL = "NOT (kind IN ('worker_kill', 'simq_rm') AND done_at IS NOT NULL AND result_json LIKE '%\"ok\": false%')"
 
 
 def enqueue_remote_action(conn: sqlite3.Connection, target_host: str, kind: str, payload: dict) -> dict:
@@ -5193,6 +5193,33 @@ def tell_cancelled_wait(conn: sqlite3.Connection, order_id: int) -> None:
     if rows:
         _tell_overlord(conn, f"#{order_id} is cancelled, and " + ", ".join(f"#{r['id']} ({r['title']})" for r in rows)
                        + " still waits for it. Start it with `board order wait ID --after none`, name other orders, or cancel it.")
+
+
+def cancel_order(conn: sqlite3.Connection, order_id: int, note: str = "", *, by_ben: bool = False) -> dict:
+    """BY_BEN: he deleted it on the board page, so the agent that works on it has to hear it."""
+    oid = int(order_id)
+    row = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
+    if not row:
+        raise KeyError(f"order #{oid} not found")
+    if by_ben and row["status"] in ("delivered", "cancelled"):
+        raise ValueError(f"#{oid} is already {'finished' if row['status'] == 'delivered' else 'cancelled'}")
+    old_worker = (row["worker"] or "").strip()
+    with conn:
+        conn.execute("UPDATE orders SET status = 'cancelled', worker = '', after_ids = '', migrate_to = '', note = ?, updated_at = ? WHERE id = ?", (note, now_utc(), oid))
+    attention.close_for_order(conn, row)
+    tell_cancelled_wait(conn, oid)
+    if old_worker:
+        with contextlib.suppress(ValueError, OSError):
+            write_worker_eta_marker(old_worker, "")
+        if by_ben:
+            tell_worker(conn, old_worker, str(row["host"] or ""), f"{NAME} deleted order #{oid} ({row['title']}) on the board. Stop its work, take its jobs off the queue, and push nothing more for it.")
+        _close_tabs_for_worker(conn, old_worker)
+    with contextlib.suppress(Exception):
+        mix_ci.release_fixer_slot(conn, host=local_host(), order_id=oid)
+    updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
+    refresh_html_snapshot(conn)
+    trigger_bg_sync()
+    return row_to_dict(updated)
 
 
 def _norm_order_priority(raw: str | None, *, strict: bool = True) -> str:
@@ -6785,22 +6812,8 @@ def cmd_order(args) -> int:
             return 0
 
         if action == "cancel":
-            note = " ".join(args.reason).strip()
-            old_worker = (row["worker"] or "").strip()
-            with conn:
-                conn.execute("UPDATE orders SET status = 'cancelled', worker = '', after_ids = '', migrate_to = '', note = ?, updated_at = ? WHERE id = ?", (note, now_utc(), oid))
-            attention.close_for_order(conn, row)
-            tell_cancelled_wait(conn, oid)
-            if old_worker:
-                with contextlib.suppress(ValueError, OSError):
-                    write_worker_eta_marker(old_worker, "")
-                _close_tabs_for_worker(conn, old_worker)
-            with contextlib.suppress(Exception):
-                mix_ci.release_fixer_slot(conn, host=local_host(), order_id=oid)
-            updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
-            refresh_html_snapshot(conn)
-            trigger_bg_sync()
-            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> cancelled")
+            updated_d = cancel_order(conn, oid, " ".join(args.reason).strip())
+            print(json.dumps(updated_d) if args.json else f"order #{oid} -> cancelled")
             return 0
 
         if action == "done":
@@ -8486,6 +8499,7 @@ def simq_action(action: str, data: dict) -> dict:
             raise RuntimeError(err or out or f"simq due exited {rc}")
         return {"ok": True, "action": "due", "id": jid, "due_at": "" if cleared else spec, "host": effective_host, "output": out}
     if action == "rm":
+        job = next((j for j in list_simq_jobs() if j.get("id") == jid), {}) if not target else {}
         rc, out, err = _run_simq_cmd(["rm", str(jid)], host=target)
         if f"no job #{jid}" in err:
             raise KeyError(err or f"no job #{jid}")
@@ -8501,6 +8515,9 @@ def simq_action(action: str, data: dict) -> dict:
             # If the cancelled job was driving an ops cloud run, refresh ops cache promptly.
             if _ops_status_cache_path().is_file():
                 _trigger_ops_probe_async(force=True)
+        if job.get("worker"):
+            with contextlib.closing(connect()) as c:
+                tell_worker(c, job["worker"], "", f"{NAME} deleted job #{jid} ({job['label']}) on the board. Do not start it again.")
         return {"ok": True, "action": "rm", "id": jid, "host": effective_host, "output": out}
     raise ValueError(f"unknown simq action: {action}")
 
@@ -8682,6 +8699,7 @@ def _normalize_simq_jobs(raw_jobs: list[dict], *, now: float | None = None) -> l
             "enqueued_at": enqueued_at,
             "log_path": str(j.get("log_path") or ""),
             "host": str(j.get("host") or host),
+            "why": str(j.get("why") or "") if st == "waiting" else "",
         }
         sort_key = (0, 0, jid) if st == "running" else (1, so_val or float("inf"), jid)
         out.append((sort_key, item))
@@ -9256,6 +9274,15 @@ def collect_active_work(tmux_workers: list[dict] | None = None, *, include_live:
     }
 
 
+def _jobs_deleted_elsewhere(conn: sqlite3.Connection) -> set[tuple[str, int]]:
+    """(host, id) of jobs deleted here that the other computer's last report may still list."""
+    out: set[tuple[str, int]] = set()
+    for r in conn.execute(f"SELECT target_host, payload_json FROM remote_actions WHERE kind = 'simq_rm' AND {NOT_REFUSED_SQL}"):
+        with contextlib.suppress(ValueError, TypeError, KeyError):
+            out.add((str(r["target_host"]).strip().lower(), int(json.loads(r["payload_json"])["id"])))
+    return out
+
+
 def merged_active_work(
     conn: sqlite3.Connection,
     *,
@@ -9280,6 +9307,7 @@ def merged_active_work(
             seen_subs.add(key)
             subs.append(item)
 
+    deleted_jobs = _jobs_deleted_elsewhere(conn)
     raw_simq: list[dict] = [{**j, "host": j.get("host") or me} for j in aw["simq"] if isinstance(j, dict)]
     local_load = local_host_load()
     local_waiting = sum(1 for j in aw["simq"] if isinstance(j, dict) and j.get("state") == "waiting")
@@ -9327,7 +9355,7 @@ def merged_active_work(
     for hs in remote_states:
         rhost = hs["host"]
         r_workers = [w for w in (hs.get("workers") or []) if isinstance(w, dict)]
-        r_simq = [j for j in (hs.get("simq") or []) if isinstance(j, dict)]
+        r_simq = [j for j in (hs.get("simq") or []) if isinstance(j, dict) and (rhost.lower(), j.get("id")) not in deleted_jobs]
         r_parked_w = 0
         r_waiting_w = 0
         for w in r_workers:
@@ -9818,6 +9846,17 @@ def message_worker(conn: sqlite3.Connection, name: str, text: str, *, sender: st
             project="", host=local_host(), session_id="", touch=False,
         )
     return send_to_tmux_worker(name, text), None
+
+
+def tell_worker(conn: sqlite3.Connection, name: str, host: str, text: str) -> None:
+    """The board's own word to w-<name>, on whichever computer it runs. An agent that has gone needs none."""
+    short = _worker_short_name(name)
+    if not host or _is_local_host(host):
+        with contextlib.suppress(KeyError, ValueError, RuntimeError):
+            message_worker(conn, short, text, sender="board")
+        return
+    enqueue_remote_action(conn, host, "worker_send", {"name": short, "text": text, "from": "board"})
+    trigger_bg_sync()
 
 
 def _other_board_env() -> dict[str, str]:
@@ -16892,13 +16931,13 @@ def cmd_serve(args) -> int:
                 except (ValueError, TypeError) as exc:
                     self.send_bytes(400, "application/json", json.dumps({"error": str(exc)}).encode())
                 return
-            if (m := re.fullmatch(r"/api/orders/([0-9]+)/priority", path_only)):
+            if (m := re.fullmatch(r"/api/orders/([0-9]+)/(priority|cancel)", path_only)):
                 try:
                     data = self.read_json()
                     raw_prio = data.get("priority") if "priority" in data else (data.get("tier") if "tier" in data else data.get("level", ""))
                     oid = int(m.group(1))
                     with contextlib.closing(connect()) as c:
-                        updated = set_order_priority(c, oid, str(raw_prio or ""), by_ben=True)
+                        updated = cancel_order(c, oid, "deleted on the board page", by_ben=True) if m.group(2) == "cancel" else set_order_priority(c, oid, str(raw_prio or ""), by_ben=True)
                         local_w = list_tmux_workers(c)
                         workers_m = merged_workers(c, local_workers=local_w)
                         payload = {

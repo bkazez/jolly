@@ -17,17 +17,24 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     const page = await browser.newPage();
     page.on('pageerror', (e) => { throw e; });
     const press = async (selector) => { await page.waitForSelector(selector, { visible: true, timeout: 5000 }); await page.click(selector); };
-    // Open a worker from the Active view the way a person does: an attached worker lives inside its Order (expand it, then
+    // Open a worker from the Active view the way a person does: an attached worker is named on its Order's page (open it, then
     // click the worker link); a loose worker is its own row under "Agents with no task".
-    const openWorker = async (name) => {
-      const loose = `#active-workers .worker-btn[data-worker="${name}"]`;
-      const orderId = await page.evaluate((n) => (DATA.orders.find((o) => o && o.worker === `w-${n}` && o.status === 'running') || {}).id || 0, name);
-      if (!orderId) return press(loose);
-      const link = `#active-tasks [data-order="${orderId}"] .act-link[data-worker="${name}"]`;
-      await page.waitForSelector(`#active-tasks [data-order="${orderId}"] [data-order-toggle]`, { timeout: 5000 });
-      if (!(await page.$(link))) await page.click(`#active-tasks [data-order="${orderId}"] [data-order-toggle]`);
-      await press(link);
+    const openOrder = async (id) => {
+      await press(`#active-tasks [data-open-job="order"][data-job-id="${id}"]`);
+      await page.waitForFunction((oid) => state.job?.id === String(oid) && !document.getElementById('job-view').hidden && document.getElementById('job-num').textContent === `#${oid}`, { timeout: 5000 }, id);
     };
+    const backToJobs = async () => {
+      await page.click('#worker-back');
+      await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden, { timeout: 5000 });
+    };
+    const openWorker = async (name) => {
+      const orderId = await page.evaluate((n) => (DATA.orders.find((o) => o && o.worker === `w-${n}` && o.status === 'running') || {}).id || 0, name);
+      if (!orderId) return press(`#active-workers .worker-btn[data-worker="${name}"]`);
+      await openOrder(orderId);
+      await press(`#job-view .act-link[data-worker="${name}"]`);
+    };
+    // The rows of an opened job, by their labels
+    const jobRows = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#job-view .job-rows > div')].map((r) => [r.querySelector('dt').textContent, r.querySelector('dd').innerText.trim()])));
     await page.setViewport({ width: 1280, height: 800 });
     await page.goto(process.argv[2], { waitUntil: 'load' });
     await page.waitForFunction(() => Number(document.getElementById('active-count').textContent) >= 2, { timeout: 5000 });
@@ -59,31 +66,23 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     assert(dash.ordersIds.join(',') === '88,1,90' || (dash.ordersIds.slice(0, 2).sort().join(',') === '1,88' && dash.ordersIds[2] === '90'),
       `running Orders (own workers) come before queued ones in #active-tasks: ${JSON.stringify(dash.ordersIds)}`);
     assert(dash.workerBtnsInTasks === 0, `attached workers must not render as standalone rows: ${JSON.stringify(dash)}`);
-    // Attached workers are reached through their Order: expand it to see the worker, its age and (for a synced worker) its host
-    for (const id of ['1', '88']) await page.click(`#active-tasks [data-order="${id}"] [data-order-toggle]`);
-    const attached = await page.evaluate(() => ({
-      demo: document.querySelector('#active-tasks [data-order="1"] .order-workers')?.parentElement.innerText.replace(/\s+/g, ' ').trim() || '',
-      lap: document.querySelector('#active-tasks [data-order="88"] .order-worker')?.innerText.replace(/\s+/g, ' ').trim() || '',
-      demoLink: document.querySelectorAll('#active-tasks [data-order="1"] .act-link[data-worker="demo"]').length,
-      lapLink: document.querySelectorAll('#active-tasks [data-order="88"] .act-link[data-worker="lap-demo"]').length,
-      lapHost: document.querySelector('#active-tasks [data-order="88"] .act-link[data-worker="lap-demo"]')?.dataset.host || '',
-    }));
-    assert(attached.demo.includes('w-demo') && attached.lap.includes('w-lap-demo') && /laptop/i.test(attached.lap) && attached.demoLink === 1 && attached.lapLink === 1 && attached.lapHost === 'peer-laptop', JSON.stringify(attached));
-    for (const id of ['1', '88']) await page.click(`#active-tasks [data-order="${id}"] [data-order-toggle]`);
+    // Attached workers are reached through their Order's page, which names the worker and its host
+    for (const [id, name, host, where] of [[1, 'demo', 'homebase', /homebase/i], [88, 'lap-demo', 'peer-laptop', /laptop/i]]) {
+      await openOrder(id);
+      const rows = await jobRows();
+      const links = await page.$$eval('#job-view .act-link[data-worker]', (els) => els.map((e) => [e.dataset.worker, e.dataset.host]));
+      assert(rows.Agent === `w-${name}` && where.test(rows['Runs on']), JSON.stringify(rows));
+      assert.deepStrictEqual(links, [[name, host]]);
+      await backToJobs();
+    }
     assert(dash.subagents.includes('Chamber Mix Engineer') && dash.subagents.includes('Laptop Subagent') && dash.text.includes('Mixing Chamber T4 at 25% room.'), JSON.stringify(dash));
     assert(!dash.text.includes('Old Retired Agent') && !dash.text.includes('retired at 6:18'), JSON.stringify(dash));
     // Deduplication & delivered-zombie exclusion in Active (the stale peer-laptop copy of `demo` must not show up anywhere)
-    await page.click('#active-tasks [data-order="1"] [data-order-toggle]');
     const dedupCheck = await page.evaluate(() => ({
-      demoRows: document.querySelectorAll('[data-worker="demo"]').length,
-      demoHost: document.querySelector('#active-tasks .act-link[data-worker="demo"]')?.dataset.host || '',
       hasFinished: !!document.querySelector('[data-worker="lap-finished"]'),
       text: document.getElementById('active-view').innerText,
     }));
-    await page.click('#active-tasks [data-order="1"] [data-order-toggle]');
-    assert(dedupCheck.demoRows === 1 && dedupCheck.demoHost === 'homebase'
-      && !dedupCheck.hasFinished && !dedupCheck.text.includes('w-lap-finished') && !dedupCheck.text.includes('STALE_DUP_LAPTOP'),
-      JSON.stringify(dedupCheck));
+    assert(!dedupCheck.hasFinished && !dedupCheck.text.includes('w-lap-finished') && !dedupCheck.text.includes('STALE_DUP_LAPTOP'), JSON.stringify(dedupCheck));
     // Consolidated unique count: 1 loose worker + 2 unowned subagents + 3 orders (2 running with their own workers + 1 queued) = 6 (attached workers are NOT double-counted)
     assert(Number(dash.badge) === 6, `expected consolidated active badge === 6, got ${dash.badge}`);
 
@@ -162,7 +161,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     const boardBin = path.resolve(__dirname, '../../bin/board');
     const q1 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Build the queued alpha', '--deliverable', 'Alpha', '--room', 'team', '--note', 'Scheduled: surplus budget only', '--json'], { encoding: 'utf8' })).id;
     const q2 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Build the queued beta', '--deliverable', 'Beta', '--room', 'team', '--json'], { encoding: 'utf8' })).id;
-    // A closed row says only its state; what it waits for, its note and its queue line stand whole in what a tap opens (#463)
+    // A closed row says only its state; what it waits for, its note and its queue line stand on the page a tap opens (#463)
     const q3 = JSON.parse(execFileSync(boardBin, ['order', 'add', 'Build a queued task with quite a long title that has to give way', '--deliverable', 'Gamma', '--room', 'team', '--note', 'then the vendored part', '--after', `${q1},${q2}`, '--json'], { encoding: 'utf8' })).id;
     const ask = await page.evaluate(async () => (await (await fetch('/api/posts', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ board: 'team', author: 'cy', to: 'ben', tags: 'needs-reply', body: '@ben May the short task begin?' }) })).json()).id);
@@ -170,8 +169,8 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     for (const vp of [{ width: 375, height: 812, hasTouch: true, isMobile: true }, { width: 1280, height: 800, hasTouch: false, isMobile: false }]) {
       await page.setViewport(vp);
       await page.evaluate(() => refreshActive({ force: true }));
-      for (const [id, state, reason] of [[q3, 'waiting', `waits for #${q1}, #${q2}: then the vendored part`], [q4, 'needs reply', 'waits for Ben']]) {
-        const toggle = `#active-tasks [data-order="${id}"] [data-order-toggle]`;
+      for (const [id, state] of [[q3, 'waiting'], [q4, 'needs reply']]) {
+        const toggle = `#active-tasks [data-order="${id}"] [data-open-job]`;
         await page.waitForSelector(toggle, { visible: true, timeout: 5000 });
         const closed = await page.evaluate((oid) => {
           const row = document.querySelector(`#active-tasks [data-order="${oid}"]`);
@@ -182,7 +181,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
           const r = words.getBoundingClientRect();
           const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
           return { text: row.innerText, html: row.outerHTML, state: st.innerText.trim(), st: box(words), title: box(title), row: box(row),
-            link: hit?.closest('a')?.getAttribute('href') || '', linkH: st.getBoundingClientRect().height, titleH: row.querySelector('[data-order-toggle]').getBoundingClientRect().height, clipped: st.scrollWidth > st.clientWidth, onToggle: !!hit?.closest('[data-order-toggle]'), wide: document.documentElement.scrollWidth > innerWidth };
+            link: hit?.closest('a')?.getAttribute('href') || '', linkH: st.getBoundingClientRect().height, titleH: row.querySelector('[data-open-job]').getBoundingClientRect().height, clipped: st.scrollWidth > st.clientWidth, onToggle: !!hit?.closest('[data-open-job]'), wide: document.documentElement.scrollWidth > innerWidth };
         }, id);
         assert(closed.state === state && !/waits for|vendored|simq \d/.test(closed.html) && !closed.wide
           && closed.st.t >= closed.row.t && closed.st.b <= closed.row.b, JSON.stringify(closed));
@@ -191,12 +190,14 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         if (asks && vp.width === 375) assert(closed.linkH >= 44 && closed.titleH >= 44, `the title and the question are 44px each: ${JSON.stringify(closed)}`);
         if (vp.width === 375) assert(closed.onToggle === !asks && closed.st.t >= closed.title.b - 1 && Math.abs(closed.st.l - closed.title.l) <= 1, `the state stands under the title, in its button: ${JSON.stringify(closed)}`);
         if (process.env.SHOT_DIR) { const el = await page.$(`#active-tasks [data-order="${id}"]`); await el.screenshot({ path: `${process.env.SHOT_DIR}/closed-${id}-${vp.width}.png` }); }
-        await page.click(toggle);
-        await page.waitForSelector(`#order-detail-${id}:not([hidden])`, { timeout: 3000 });
-        const notes = await page.$$eval(`#order-detail-${id} .order-detail-note`, (els) => els.map((e) => e.textContent));
-        assert.deepStrictEqual(notes.map((n) => n.replace(/ \(#\d+\)$/, '')), [reason]);
-        if (process.env.SHOT_DIR) { const el = await page.$(`#active-tasks [data-order="${id}"]`); await el.screenshot({ path: `${process.env.SHOT_DIR}/open-${id}-${vp.width}.png` }); }
-        await page.click(toggle);
+        await openOrder(id);
+        const rows = await jobRows();
+        const open = await page.evaluate(() => ({ says: $('job-state').textContent.trim(), ask: document.querySelector('#job-view .job-ask a')?.textContent || '', answers: document.querySelector('#job-view .order-reply-form')?.dataset.orderPost,
+          waits: [...document.querySelectorAll('#job-view .job-rows [data-order-link]')].map((a) => Number(a.dataset.orderLink)) }));
+        if (asks) assert(open.says === 'Waiting for your answer' && open.ask === 'May the short task begin?' && open.answers === String(ask) && !rows.Question, `the question stands on top and the field answers it: ${JSON.stringify({ rows, open })}`);
+        else assert(/^Waiting/.test(open.says) && rows['Waits for'] && open.waits.join() === [q1, q2].join() && !open.ask, `it names what it waits for: ${JSON.stringify({ rows, open })}`);
+        if (process.env.SHOT_DIR) await page.screenshot({ path: `${process.env.SHOT_DIR}/open-${id}-${vp.width}.png` });
+        await backToJobs();
       }
       // One tap on the words opens the post that asks, and Back returns to the list (#517)
       await page.click(`#active-tasks [data-order="${q4}"] a.needs-ben`);
@@ -240,20 +241,19 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
         const row = document.querySelector('#active-workers [data-worker="idle463"]');
         const closed = [row.outerHTML, document.querySelector('#active-tasks [data-order="963"]').outerHTML];
         const states = [row.querySelector('.simq-col-elapsed').textContent, document.querySelector('#active-tasks [data-order="963"] .simq-col-elapsed').textContent];
-        simqUi.expandedOrders.add('963');
-        renderWorkers();
-        const order = [...document.querySelectorAll('#order-detail-963 :is(.order-detail-note, .order-detail-simq)')].map((e) => e.textContent);
+        openJob('order', '963');
+        const order = Object.fromEntries([...document.querySelectorAll('#job-view .job-rows > div')].map((r) => [r.querySelector('dt').textContent, [...r.querySelectorAll('dd .act-link')].map((a) => a.textContent).join() || r.querySelector('dd').textContent]));
+        openActive();
         state.worker = 'idle463';
         renderWorkerMeta();
         return { closed, states, order, agent: document.getElementById('worker-meta').textContent };
       } finally {
-        simqUi.expandedOrders.delete('963');
         DATA.orders = saved.orders; DATA.workers = saved.workers; DATA.active_work = saved.work; state.worker = saved.worker; simqUi.busy = saved.busy;
         renderWorkers();
       }
     });
     assert(quiet.closed.every((h) => !/simq #?\d|waits for|waiting for slot|Suite 80/i.test(h)) && quiet.states.join() === 'waiting,waiting', JSON.stringify(quiet));
-    assert.deepStrictEqual(quiet.order, ['simq #801 (waiting for slot)', 'Waits for the other fix', 'simq 1 running · 1 queued: Suite 802, Suite 803']);
+    assert(quiet.order.Note === 'Waits for the other fix' && quiet.order.Now === 'Suite 802' && quiet.order.Next === 'Suite 803' && quiet.order.Agent === 'w-busy463', JSON.stringify(quiet.order));
     assert(quiet.agent.includes('waiting · simq #801 (waiting for slot)') && quiet.agent.includes('simq 1 queued: Suite 801'), quiet.agent);
     execFileSync(boardBin, ['order', 'cancel', String(q4)]);
     execFileSync(boardBin, ['order', 'cancel', String(q3)]);
@@ -290,11 +290,11 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       ]);
       const afterUp = await page.evaluate((bid) => ({
         order: [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')].map((r) => Number(r.dataset.order)),
-        expanded: document.querySelector(`#active-tasks [data-order="${bid}"] [data-order-toggle]`)?.getAttribute('aria-expanded'),
+        opened: Boolean(state.job),
         rowH: Math.round(document.querySelector(`#active-tasks [data-order="${bid}"]`)?.getBoundingClientRect().height || 999),
       }), bottomId);
       assert.deepStrictEqual(afterUp.order, expectedAfterUp);
-      assert(afterUp.expanded === 'false' && afterUp.rowH === 44, JSON.stringify(afterUp));
+      assert(!afterUp.opened && afterUp.rowH === 44, JSON.stringify(afterUp));
 
       // Real desktop mouse drag-and-drop via .simq-grip: drag bottomId above firstId -> persists via POST /api/orders/reorder (#7430)
       const firstId = afterUp.order[0];
@@ -339,11 +339,10 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       ]);
       const afterTitleDrag = await page.evaluate((bid) => {
         const rows = [...document.querySelectorAll('#active-tasks .order-row[data-status="open"]')];
-        const expanded = document.querySelector(`#active-tasks [data-order="${bid}"] [data-order-toggle]`)?.getAttribute('aria-expanded');
-        return { lastId: Number(rows[rows.length - 1]?.dataset.order), expanded };
+        return { lastId: Number(rows[rows.length - 1]?.dataset.order), opened: Boolean(state.job) };
       }, bottomId);
-      assert(afterTitleDrag.lastId === bottomId && afterTitleDrag.expanded === 'false',
-        `dragging row title must move row without toggling expand: ${JSON.stringify(afterTitleDrag)}`);
+      assert(afterTitleDrag.lastId === bottomId && !afterTitleDrag.opened,
+        `dragging row title must move row without opening it: ${JSON.stringify(afterTitleDrag)}`);
 
       // Mobile 375x812 touch-target, zero-added-height, AND touch PointerEvent drag via .simq-grip back to top (#7430)
       await page.setViewport({ width: 375, height: 812, isMobile: true, hasTouch: true });
@@ -457,10 +456,9 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
             },
           },
         };
-        simqUi.expandedOrders.add('1');
-        renderWorkers();
-        const attachedJob = document.querySelector('#active-tasks [data-order="1"] .order-workers')?.parentElement.innerText.replace(/\s+/g, ' ') || '';
-        simqUi.expandedOrders.delete('1');
+        openJob('order', '1');
+        const attachedJob = document.getElementById('job-body').innerText.replace(/\s+/g, ' ');
+        openActive();
         renderWorkers();
         const stateA = {
           attachedJob,
@@ -537,7 +535,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       && opsAndConsolidation.stateA.ownedSubBadge === '+1 agent'
       && opsAndConsolidation.stateA.queueIds.join(',') === '702'
       && opsAndConsolidation.stateA.subTitles.join(',') === 'Standalone Agent'
-      && opsAndConsolidation.stateA.attachedJob.includes('w-demo') && /simq 1 queued: .*attached/.test(opsAndConsolidation.stateA.attachedJob)
+      && opsAndConsolidation.stateA.attachedJob.includes('w-demo') && /Next .*attached/.test(opsAndConsolidation.stateA.attachedJob)
       && [...opsAndConsolidation.stateA.openOrderIds].sort().join(',') === '1,88,901'
       && opsAndConsolidation.stateA.opsJobInTasks && !opsAndConsolidation.stateA.opsJobInHosts
       && opsAndConsolidation.stateA.hostsText.includes('ops-cno-worker')
@@ -985,7 +983,7 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
       workerHidden: document.getElementById('worker-view').hidden,
       ciHidden: document.getElementById('ci-view').hidden,
     }));
-    // Currently on #team; navigate: #team -> #active -> #w-demo -> #ci -> Back x3 -> Forward x3
+    // Currently on #team; navigate: #team -> #active -> its Order -> #w-demo -> #ci -> Back x4 -> Forward x4
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/workers') && r.status() === 200),
       page.click('#active-tab'),
@@ -1000,6 +998,9 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     await page.goBack();
     await page.waitForFunction(() => location.hash === '#w-demo' && !document.getElementById('worker-view').hidden, { timeout: 3000 });
     const hBack1 = await snapView();
+    const onOrder = () => page.waitForFunction(() => decodeURIComponent(location.hash) === '#active/1' && !document.getElementById('job-view').hidden, { timeout: 3000 });
+    await page.goBack();
+    await onOrder();
     await page.goBack();
     await page.waitForFunction(() => location.hash === '#active' && !document.getElementById('active-view').hidden, { timeout: 3000 });
     const hBack2 = await snapView();
@@ -1010,6 +1011,8 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     await page.goForward();
     await page.waitForFunction(() => location.hash === '#active' && !document.getElementById('active-view').hidden, { timeout: 3000 });
     const hFwd1 = await snapView();
+    await page.goForward();
+    await onOrder();
     await page.goForward();
     await page.waitForFunction(() => location.hash === '#w-demo' && !document.getElementById('worker-view').hidden, { timeout: 3000 });
     const hFwd2 = await snapView();
@@ -1064,24 +1067,24 @@ const boardBin = path.resolve(__dirname, '../../bin/board');
     const moved = await page.evaluate(() => {
       const snap = () => ({
         other: !!document.querySelector('#active-workers .worker-btn[data-worker="loose"]'),
-        rows: document.querySelectorAll('[data-worker="loose"]:not([data-worker-delete])').length,
+        rows: document.querySelectorAll('#active-view [data-worker="loose"]:not([data-worker-delete])').length,
         inOrder: !!document.querySelector('#active-tasks [data-order="777"]'),
         otherHeader: document.querySelector('#active-workers .simq-col-head')?.innerText.replace(/\s+/g, ' ').trim() || '',
         badge: Number(document.getElementById('active-count').textContent),
       });
       const before = snap();
       DATA.orders.push({ id: 777, title: 'Attach the loose worker', status: 'running', worker: 'w-loose', started_at: new Date().toISOString(), host: 'homebase', room: 'team' });
-      simqUi.expandedOrders.add('777');
       renderWorkers();
       const attached = snap();
-      attached.link = document.querySelectorAll('#active-tasks [data-order="777"] .act-link[data-worker="loose"]').length;
-      simqUi.expandedOrders.delete('777');
+      openJob('order', '777');
+      attached.link = document.querySelectorAll('#job-view .act-link[data-worker="loose"]').length;
+      openActive();
       DATA.orders = DATA.orders.filter((o) => o.id !== 777);
       renderWorkers();
       return { before, attached, after: snap() };
     });
     assert(moved.before.other && moved.before.rows === 1 && !moved.before.inOrder
-      && !moved.attached.other && moved.attached.inOrder && moved.attached.link === 1 && moved.attached.rows === 1
+      && !moved.attached.other && moved.attached.inOrder && moved.attached.link === 1 && moved.attached.rows === 0
       && moved.attached.badge === moved.before.badge
       && moved.after.other && moved.after.rows === 1 && !moved.after.inOrder && moved.after.badge === moved.before.badge,
       `worker must move between Agents with no task and its Order without duplicating: ${JSON.stringify(moved)}`);

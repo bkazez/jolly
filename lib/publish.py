@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "front"))
 from front import ci_sentinel_cache_rel, is_web_playable_mp4, web_preview_rel, web_video_path
 
 CHUNK = 8 << 20  # Cloudflare takes no request over 100 MB
-MAY = re.compile(r"POST /api/(posts|boards|status|settings|read|transcribe|self-update|push/(register|unregister)|attention(/events|/[A-Za-z0-9._-]+/(resolve|dismiss))?|workers/spawn|workers/[A-Za-z0-9._-]+/(send|migrate|kill)|orders/(reorder|[0-9]+/(migrate|priority))|tabs/(close|prune)|simq/(priority|due|rm|slots|cap|reorder)|ci/(seed|promote|deliver|fix|sweep|run|tick|pause|resume|sentinels/approve))$|GET /files/|GET /api/(attention(/[A-Za-z0-9._-]+/audio/[0-9]+)?|read|orders|workers|active|usage|simq|simq/log|job-log|workers/[A-Za-z0-9._-]+/tail|ci(/runs/[A-Za-z0-9._-]+|/audio/[A-Za-z0-9._-]+|/sentinels/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/audio)?)(\?.*)?$")
+MAY = re.compile(r"POST /api/(posts|boards|status|settings|read|transcribe|self-update|push/(register|unregister)|attention(/events|/[A-Za-z0-9._-]+/(resolve|dismiss))?|workers/spawn|workers/[A-Za-z0-9._-]+/(send|migrate|kill)|orders/(reorder|[0-9]+/(migrate|priority|cancel))|tabs/(close|prune)|simq/(priority|due|rm|slots|cap|reorder)|ci/(seed|promote|deliver|fix|sweep|run|tick|pause|resume|sentinels/approve))$|GET /files/|GET /api/(attention(/[A-Za-z0-9._-]+/audio/[0-9]+)?|read|orders|workers|active|usage|simq|simq/log|job-log|workers/[A-Za-z0-9._-]+/tail|ci(/runs/[A-Za-z0-9._-]+|/audio/[A-Za-z0-9._-]+|/sentinels/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/audio)?)(\?.*)?$")
 FULL_SECONDS = float(os.environ.get("BOARD_FULL_SECONDS", 20))  # who is online takes a scan of every program running here
 
 
