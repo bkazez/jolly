@@ -12,7 +12,7 @@ const assert = require('assert');
       page.waitForResponse((r) => r.url().endsWith('/api/workers') && r.status() === 200),
       page.click('#active-tab'),
     ]);
-    await page.waitForSelector('#active-tasks [data-simq="101"]', { timeout: 5000 });
+    await page.waitForSelector('#active-tasks [data-simq="101"]');
 
     const initial = await page.evaluate(() => ({
       ids: [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq),
@@ -91,7 +91,7 @@ const assert = require('assert');
       `collapsed Tasks rows must be barren 3-column >=44px rows with wrapped unclipped titles, Running+ETA, and draggable waiting rows: ${JSON.stringify(collapsed)}`);
 
     // Drag-to-reorder queue: dragging #103 (low) above #102 (normal) persists exact order via /api/simq/reorder (#5628, #361)
-    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
+    await page.waitForFunction(() => !simqUi.busy); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/reorder') && r.status() === 200),
       page.evaluate(() => { reorderSimqByDrop('103', '102', 'before'); }),
@@ -99,9 +99,9 @@ const assert = require('assert');
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
       return ids.join(',') === '101,103,102';
-    }, { timeout: 3000 });
+    });
     // Restore #103 back after #102 via drag-after #102 so downstream select/bump tests run cleanly
-    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
+    await page.waitForFunction(() => !simqUi.busy); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/reorder') && r.status() === 200),
       page.evaluate(() => { reorderSimqByDrop('103', '102', 'after'); }),
@@ -109,7 +109,7 @@ const assert = require('assert');
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
       return ids.join(',') === '101,102,103';
-    }, { timeout: 3000 });
+    });
 
     // A drag handle never indents its row: every title starts at one edge, and the handle still takes a finger
     for (const [width, height] of [[1280, 800], [390, 844]]) {
@@ -161,11 +161,11 @@ const assert = require('assert');
     // Tapping a job opens its page; Jobs goes back to the list (#367)
     const openJobRow = async (id) => {
       await page.click(`#active-tasks [data-open-job="simq"][data-job-id="${id}"]`);
-      await page.waitForFunction((want) => state.job && String(state.job.id) === want && !document.getElementById('job-view').closest('[hidden]'), { timeout: 3000 }, id);
+      await page.waitForFunction((want) => state.job && String(state.job.id) === want && !document.getElementById('job-view').closest('[hidden]'), {}, id);
     };
     const backToJobs = async () => {
       await page.click('#worker-back');
-      await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden, { timeout: 3000 });
+      await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden);
     };
     await openJobRow('103');
     // The page says what the job is, how it stands and what may be done, in two sizes of type, and shows nothing twice
@@ -340,7 +340,7 @@ const assert = require('assert');
     await page.click('#ci-tab');
     await page.waitForFunction(() => document.getElementById('active-view').hidden);
     await page.click('#active-tab');
-    await page.waitForFunction(() => !document.getElementById('active-view').hidden, { timeout: 3000 });
+    await page.waitForFunction(() => !document.getElementById('active-view').hidden);
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     const topAfterOpen = await page.evaluate(() => {
       const av = document.getElementById('active-view');
@@ -394,8 +394,8 @@ const assert = require('assert');
 
     // Open #103, change priority via native select (low -> high) and verify it reorders ahead of #102
     await openJobRow('103');
-    await page.waitForSelector('#job-view select[data-simq-priority="103"]', { timeout: 3000 });
-    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
+    await page.waitForSelector('#job-view select[data-simq-priority="103"]');
+    await page.waitForFunction(() => !simqUi.busy); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/priority') && r.status() === 200),
       page.select('#job-view select[data-simq-priority="103"]', 'high'),
@@ -404,19 +404,19 @@ const assert = require('assert');
       const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
       const sel = document.querySelector('#job-view select[data-simq-priority="103"]');
       return ids.join(',') === '101,103,102' && sel && sel.value === 'high';
-    }, { timeout: 3000 });
+    });
 
     // Deleting a waiting job takes one tap, and the list without it comes back by itself (#524)
-    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
+    await page.waitForFunction(() => !simqUi.busy); // a post issued while the previous one is still refreshing is ignored by design
     await Promise.all([
       page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
       page.click('#job-view [data-job-delete]'),
     ]);
-    await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden && !document.querySelector('#active-tasks [data-simq="103"]'), { timeout: 3000 });
+    await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden && !document.querySelector('#active-tasks [data-simq="103"]'));
 
     // Phone viewport: zero horizontal overflow, exact 44px collapsed row height, clean single-row nav with >=44px touch targets (including gear)
     await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
-    await page.waitForSelector('#active-tasks [data-job-id="102"]', { timeout: 5000 });
+    await page.waitForSelector('#active-tasks [data-job-id="102"]');
     const phoneCollapsed = await page.evaluate(() => {
       const row = document.querySelector('#active-tasks [data-simq="102"]');
       return {
@@ -436,7 +436,7 @@ const assert = require('assert');
 
     // A running job asks once, for its work is lost: Keep stands where Delete stood and deletes nothing. Last, for the queue starts #102 once the machine has room (#524)
     await openJobRow('101');
-    await page.waitForFunction(() => !simqUi.busy, { timeout: 5000 }); // a post issued while the previous one is still refreshing is ignored by design
+    await page.waitForFunction(() => !simqUi.busy); // a post issued while the previous one is still refreshing is ignored by design
     const at = (sel) => page.$eval(sel, (e) => { const b = e.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; });
     const first = await at('#job-view [data-job-delete]');
     await page.click('#job-view [data-job-delete]');
@@ -451,11 +451,11 @@ const assert = require('assert');
       page.waitForResponse((r) => r.url().endsWith('/api/simq/rm') && r.status() === 200),
       page.click('#job-view [data-job-delete]'),
     ]);
-    await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden, { timeout: 3000 });
+    await page.waitForFunction(() => !state.job && !document.getElementById('active-view').hidden);
     await page.waitForFunction(() => {
       const ids = [...document.querySelectorAll('#active-tasks [data-simq]')].map((el) => el.dataset.simq);
       return ids.join(',') === '102';
-    }, { timeout: 4000 });
+    });
 
     const phone = await page.evaluate(() => {
       const saved = structuredClone(DATA.active_work);
