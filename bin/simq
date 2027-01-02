@@ -234,6 +234,21 @@ def publish(job):
     return lock
 
 
+class make_cno_current(threading.Thread):
+    """Brings homebase's cno up to origin/main while JOB stands in line, held back until it is; `refused` is the exit code
+    to stop with if it cannot be."""
+
+    def __init__(self, job):
+        super().__init__(daemon=True)
+        self.job, self.refused = job, None
+        self.start()
+
+    def run(self):
+        self.refused = simq_cno.make_cno_current(lambda why: store.ask([{"id": self.job["id"], "set": {"readying": why}}]))
+        if self.refused is None:
+            store.ask([{"id": self.job["id"], "set": {"readying": None}}])
+
+
 class Placed(Exception):
     """The job ran on another computer; its exit code."""
 
@@ -603,9 +618,6 @@ def run(args):
     if opts["kind"] == "sim" and machine.read()["on_battery"]:
         sys.exit("simq: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\n"
                  "Push your branch and run it on homebase: ssh homebase '~/bin/simq run -- bash -c \"cd DIR && CMD\"'")
-    handled = simq_cno.preflight_cno(argv)
-    if handled is not None:
-        sys.exit(handled)
     label = opts["label"] or " ".join(argv)[:160]
     need = place.needs(argv, os.getcwd(), asked=opts["needs"], calm=bool(opts["calm"]),
                        program_path=shutil.which(program(argv) or "") or program(argv))
@@ -624,13 +636,22 @@ def run(args):
            **({"calm": True, "calm_minutes": opts["calm"]} if opts["calm"] else {}),
            **({"due_at": opts["due"]} if opts["due"] else {}), **({"max_ram_gb": opts["max_ram"]} if opts["max_ram"] else {})}
     job["needs"] = need
+    readying = simq_cno.needs_current_cno(argv, os.getcwd())
+    if readying:
+        job["readying"] = "checking homebase's cno against origin/main"
     cloud = simq_cno.cloud_plan(argv, kind=opts["kind"], cwd=os.getcwd(), ops_slug=opts["ops_slug"], no_auto_offload=opts["no_auto_offload"])
     lock = publish(job)
+    ready = make_cno_current(job) if readying else None
     try:
-        granted = wait_for_room(job, wait_limit, elsewhere=elsewhere_for(job, argv, need, cloud))
+        granted = wait_for_room(job, wait_limit, still_wanted=lambda: not (ready and ready.refused),
+                                elsewhere=elsewhere_for(job, argv, need, cloud))
     except Placed as done:
         say(f"#{job['id']} ran on {done.args[1]}, not on {machine.HOST}")
         finish(job, done.args[0], lock)
+    if ready and granted:
+        ready.join()   # a leader from before readying could start the job first
+    if ready and ready.refused:
+        finish(job, ready.refused, lock)
     if not granted:
         say(f"#{job['id']} was removed from the queue")
         finish(job, REMOVED, lock)

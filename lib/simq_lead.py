@@ -372,6 +372,7 @@ class Leader:
         running = [j for j in running if store.job_path(j["id"]).exists()]
         rules = machine.policy(self.machine)
         barred = {j["id"]: rules["reason"] for j in waiting if RANK.index(j["priority"]) < RANK.index(rules["floor"])}
+        barred.update({j["id"]: j["readying"] for j in waiting if j.get("readying")})   # what its simq gets ready first, such as cno
         start, why = sched.plan(waiting, running, rules["budget"], time.time(), barred, rules["stop"],
                                 self.idle_cores(running))
         if not unread:

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -849,9 +850,6 @@ func Run(d store.Dirs, args []string) {
 	if o.Kind == "sim" && machine.Read().OnBattery {
 		die("%s: not run. This Mac is on battery, and a simulator empties it faster than everything else together.\nPush your branch and run it on homebase: ssh homebase '~/bin/%s run -- bash -c \"cd DIR && CMD\"'", types.Name, types.Name)
 	}
-	if code := cno.Preflight(argv); code >= 0 {
-		os.Exit(code)
-	}
 	label := o.Label
 	if label == "" {
 		label = trunc(strings.Join(argv, " "), 160)
@@ -892,12 +890,40 @@ func Run(d store.Dirs, args []string) {
 	if o.MaxRAM != 0 {
 		job["max_ram_gb"] = o.MaxRAM
 	}
+	readying := cno.NeedsCurrentCno(argv, cwd)
+	if readying {
+		job["readying"] = "checking homebase's cno against origin/main"
+	}
 	cloud := cno.CloudPlan(argv, o.Kind, cwd, o.OpsSlug, o.NoAutoOffload)
 	lock := publish(d, job)
-	granted, done := waitForRoom(d, job, waitLimit, func() bool { return true }, elsewhereFor(d, job, argv, need, cloud))
+	var refused atomic.Int64
+	refused.Store(-1)
+	ready := make(chan struct{})
+	if readying {
+		go func() { // homebase's cno is brought up to origin/main while the job stands in line, held back until it is
+			defer close(ready)
+			set := func(why any) {
+				d.Ask([]map[string]any{{"id": job.ID(), "set": map[string]any{"readying": why}}}, 5, func() { EnsureLeader(d) })
+			}
+			code := cno.MakeCurrent(func(why string) { set(why) })
+			refused.Store(int64(code))
+			if code < 0 {
+				set(nil)
+			}
+		}()
+	} else {
+		close(ready)
+	}
+	granted, done := waitForRoom(d, job, waitLimit, func() bool { return refused.Load() < 0 }, elsewhereFor(d, job, argv, need, cloud))
 	if done != nil {
 		say("#%d ran on %s, not on %s", job.ID(), done.host, machine.Hostname())
 		finish(d, job, done.code, lock)
+	}
+	if granted != nil {
+		<-ready // a leader from before readying could start the job first
+	}
+	if code := refused.Load(); code >= 0 {
+		finish(d, job, int(code), lock)
 	}
 	if granted == nil {
 		say("#%d was removed from the queue", job.ID())

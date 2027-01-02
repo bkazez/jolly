@@ -680,6 +680,9 @@ func (l *Leader) onePass() bool {
 		if rank(j.S("priority")) < rank(rules.Floor) {
 			barred[j.ID()] = rules.Reason
 		}
+		if why := j.S("readying"); why != "" { // what its queue client gets ready first, such as cno
+			barred[j.ID()] = why
+		}
 	}
 	wj, rj := toSched(waiting), toSched(running)
 	start, why := sched.Plan(wj, rj, sched.Budget{Cores: rules.Cores, RAM: rules.RAM}, float64(time.Now().UnixNano())/1e9, barred, rules.Stop, l.idleCores(running))

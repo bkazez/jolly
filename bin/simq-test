@@ -1717,6 +1717,46 @@ elif a[0] == "run":
     q.end(blocker)
 
 
+def case_cno_install(q):
+    """A job that runs homebase's cno stands in line while that cno is installed, and says so; one that brings its own never waits for it."""
+    fake = q.root / "audio-route"
+    fake.write_text("""import os, sys, time
+a = sys.argv[1:]
+open(%r, "a").write(" ".join(a) + "\\n")
+if a[0] == "ensure-cno" and "--check-only" in a:
+    print('{"homebase": {"short_sha": "aaaaaaa"}, "origin": {"short_sha": "bbbbbbb"}}'); sys.exit(3)
+if a[0] == "ensure-cno":
+    while not os.path.exists(%r):
+        time.sleep(0.1)
+    sys.exit(int(open(%r).read() or 0))
+""" % (str(q.root / "audio-route.log"), str(q.root / "installed"), str(q.root / "installed")))
+    q.tool("cno", "echo installed cno")
+    q.extra = {"SIMQ_AUDIO_ROUTE_BIN": str(fake), "SIMQ_FORCE_CNO_CHECK": "1", "SIMQ_HOSTS": "[]", "SIMQ_AUTO_OFFLOAD": "0"}
+    (q.root / "worktree/bin").mkdir(parents=True)
+    own = repo(q.root / "worktree", {"bin/cno": "#!/bin/bash\necho own cno\n"})
+    (own / "bin/cno").chmod(0o755)
+    code, out = q.end(q.run("--cores", "1", cwd=own, cmd=["./bin/cno", "render", "song.cno"]))
+    check("a job that brings its own cno runs at once, asking nothing of homebase's", code == 0 and "own cno" in out
+          and not (q.root / "audio-route.log").exists(), f"{code} {out[-300:]}")
+    first = q.run("--cores", "1", cmd=["cno", "render", "a.cno"])
+    second = q.run("--cores", "1", cmd=["cno", "render", "b.cno"])
+    check("a job that needs homebase's cno joins the line at once, held back by the install",
+          all("waiting for homebase's cno to be installed (installed aaaaaaa, origin/main bbbbbbb)" in q.why(p) for p in (first, second)),
+          f"{q.why(first)!r} {q.why(second)!r}")
+    code, listed = q.ask("ls")
+    check("simq ls says why", listed.count("waiting for homebase's cno to be installed") == 2, listed)
+    check("and neither has started", first.poll() is None and second.poll() is None and q.job(first)["state"] == "waiting")
+    (q.root / "installed").write_text("0")
+    ends = [q.end(first), q.end(second)]
+    check("once it is installed both run", all(c == 0 and "installed cno" in o for c, o in ends), f"{ends}")
+    (q.root / "installed").unlink()
+    refused = q.run("--cores", "1", cmd=["cno", "render", "c.cno"])
+    (q.root / "installed").write_text("3")
+    code, out = q.end(refused)
+    check("one whose install fails leaves the line with its code, and cno never ran",
+          code == 3 and "refusing to start cno on stale build" in out and "installed cno" not in out, f"{code} {out[-300:]}")
+
+
 CASES = {n[5:]: f for n, f in list(globals().items()) if n.startswith("case_")}
 CASES.update({f"simulator {how}": simulator_case(how) for how in SIMULATOR_ENDS})
 
