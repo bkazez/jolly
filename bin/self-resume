@@ -22,10 +22,12 @@ import ctypes.util
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -50,6 +52,7 @@ import watchdog  # noqa: E402
 
 RESUME_MARKER = "<!-- resume-prompt -->"
 DEFAULT_TIMEOUT = 60
+STDIN_READY_TIMEOUT = 0.5
 RECENT_CHILD_MAX_SEC = 3600
 LOW_BATTERY_PCT = 20
 OPS_HANDOFF_NOTE = (
@@ -1019,6 +1022,36 @@ def close_old_tab(session_id: str, reason: str) -> None:
     print("self-resume: closing old iTerm2 tab in 3s without confirmation.")
 
 
+def read_stdin_prompt(stream=None, timeout: float = STDIN_READY_TIMEOUT) -> tuple[str, str]:
+    """Read a prompt from stdin without hanging on an idle open socket or pipe."""
+    stream = sys.stdin if stream is None else stream
+    if stream.isatty():
+        return "", ""
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return stream.read(), ""
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        return "", ""
+    if stat.S_ISREG(mode):
+        return stream.read(), ""
+    try:
+        ready, _, _ = select.select([fd], [], [], max(0.0, timeout))
+    except (OSError, ValueError):
+        return "", ""
+    if not ready:
+        if stat.S_ISSOCK(mode):
+            kind = "an open socket"
+        elif stat.S_ISFIFO(mode):
+            kind = "an idle pipe"
+        else:
+            kind = "non-tty stdin"
+        return "", f"stdin is {kind} with no data"
+    return stream.read(), ""
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Open a fresh agent tab with a resume prompt and close the old tab.")
     ap.add_argument("prompt", nargs="*", help="Resume prompt text (or use --prompt-file / stdin)")
@@ -1036,16 +1069,18 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     raw_prompt = ""
+    stdin_reason = ""
     if args.prompt_file:
         raw_prompt = Path(args.prompt_file).read_text(encoding="utf-8")
     elif args.prompt:
         raw_prompt = " ".join(args.prompt)
-    elif not sys.stdin.isatty():
-        raw_prompt = sys.stdin.read()
+    else:
+        raw_prompt, stdin_reason = read_stdin_prompt()
 
     prompt = ensure_resume_marker(raw_prompt)
     if not prompt:
-        sys.exit("self-resume: provide a resume prompt via argument, --prompt-file, or stdin")
+        prefix = f"{stdin_reason}; " if stdin_reason else ""
+        sys.exit(f"self-resume: {prefix}provide a resume prompt via argument, --prompt-file, or piped stdin")
 
     tool = detect_tool(args.tool)
     cwd = os.path.abspath(os.path.expanduser(args.cwd or os.getcwd()))

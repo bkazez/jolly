@@ -9,10 +9,12 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
-import time
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -989,5 +991,102 @@ if shutil.which("tmux"):
                   rc == "0" and "ended" in out and old not in after and len(after) == 1, (rc, out, after))
         finally:
             atm("kill-server")
+
+# 12. Stdin handling: fail fast on open non-EOF socket or idle pipe, preserve real piped and redirected file stdin.
+stdin_env = {
+    **{k: v for k, v in os.environ.items() if k not in ("BOARD_WORKER", "BOARD_AGENT")},
+    "BOARD_HOST": "homebase",
+}
+stdin_cmd = [sys.executable, str(BIN), "--dry-run", "--force", "--local", "--tool", "claude"]
+
+# 12a. Open Unix domain socket with no data (as in Claude Code Bash tool calls) -> fails fast, never hangs
+s_child, s_peer = socket.socketpair()
+try:
+    t0 = time.monotonic()
+    try:
+        r_sock = subprocess.run(stdin_cmd, stdin=s_child, env=stdin_env, capture_output=True, text=True, timeout=3.0)
+        sock_timed_out = False
+    except subprocess.TimeoutExpired:
+        r_sock = None
+        sock_timed_out = True
+    sock_elapsed = time.monotonic() - t0
+finally:
+    s_child.close()
+    s_peer.close()
+check("self-resume fails fast on open non-EOF stdin socket instead of hanging",
+      not sock_timed_out and r_sock is not None and r_sock.returncode != 0
+      and "open socket" in r_sock.stderr and "--prompt-file" in r_sock.stderr and sock_elapsed < 3.0,
+      {"timed_out": sock_timed_out, "elapsed": round(sock_elapsed, 3),
+       "rc": None if r_sock is None else r_sock.returncode,
+       "err": "" if r_sock is None else r_sock.stderr})
+
+# 12b. Open idle pipe with no writer EOF -> fails fast, never hangs
+r_fd, w_fd = os.pipe()
+try:
+    t0 = time.monotonic()
+    try:
+        r_idle = subprocess.run(stdin_cmd, stdin=r_fd, env=stdin_env, capture_output=True, text=True, timeout=3.0)
+        idle_timed_out = False
+    except subprocess.TimeoutExpired:
+        r_idle = None
+        idle_timed_out = True
+    idle_elapsed = time.monotonic() - t0
+finally:
+    os.close(r_fd)
+    os.close(w_fd)
+check("self-resume fails fast on idle open stdin pipe instead of hanging",
+      not idle_timed_out and r_idle is not None and r_idle.returncode != 0
+      and "idle pipe" in r_idle.stderr and "--prompt-file" in r_idle.stderr and idle_elapsed < 3.0,
+      {"timed_out": idle_timed_out, "elapsed": round(idle_elapsed, 3),
+       "rc": None if r_idle is None else r_idle.returncode,
+       "err": "" if r_idle is None else r_idle.stderr})
+
+# 12c. Controls (opposite direction): real piped stdin, delayed piped stdin, redirected file stdin, and /dev/null
+piped_text = "Resume order 607 from piped stdin\n"
+r_pipe = subprocess.run(stdin_cmd, input=piped_text, env=stdin_env, capture_output=True, text=True, timeout=5.0)
+check("CONTROL: self-resume still accepts real piped stdin end to end",
+      r_pipe.returncode == 0
+      and json.loads(r_pipe.stdout).get("prompt_chars") == len(sr.ensure_resume_marker(piped_text)),
+      {"rc": r_pipe.returncode, "out": r_pipe.stdout, "err": r_pipe.stderr})
+
+dr_fd, dw_fd = os.pipe()
+delayed_text = "Resume order 607 from delayed pipe\n"
+
+
+def _write_delayed(fd: int, payload: bytes) -> None:
+    try:
+        time.sleep(0.05)
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+
+
+t_writer = threading.Thread(target=_write_delayed, args=(dw_fd, delayed_text.encode("utf-8")), daemon=True)
+t_writer.start()
+try:
+    r_delay = subprocess.run(stdin_cmd, stdin=dr_fd, env=stdin_env, capture_output=True, text=True, timeout=5.0)
+finally:
+    os.close(dr_fd)
+    t_writer.join(timeout=2.0)
+check("CONTROL: self-resume accepts piped stdin that arrives shortly after startup",
+      r_delay.returncode == 0
+      and json.loads(r_delay.stdout).get("prompt_chars") == len(sr.ensure_resume_marker(delayed_text)),
+      {"rc": r_delay.returncode, "out": r_delay.stdout, "err": r_delay.stderr})
+
+with tempfile.TemporaryDirectory(prefix="sr-stdin-") as ftmp:
+    pfile = Path(ftmp) / "resume.md"
+    file_text = "Resume order 607 from redirected file\n"
+    pfile.write_text(file_text, encoding="utf-8")
+    with pfile.open("r", encoding="utf-8") as fh:
+        r_file = subprocess.run(stdin_cmd, stdin=fh, env=stdin_env, capture_output=True, text=True, timeout=5.0)
+check("CONTROL: self-resume still accepts redirected file stdin end to end",
+      r_file.returncode == 0
+      and json.loads(r_file.stdout).get("prompt_chars") == len(sr.ensure_resume_marker(file_text)),
+      {"rc": r_file.returncode, "out": r_file.stdout, "err": r_file.stderr})
+
+r_null = subprocess.run(stdin_cmd, stdin=subprocess.DEVNULL, env=stdin_env, capture_output=True, text=True, timeout=5.0)
+check("CONTROL: self-resume exits non-zero cleanly on empty /dev/null stdin",
+      r_null.returncode != 0 and "--prompt-file" in r_null.stderr,
+      {"rc": r_null.returncode, "err": r_null.stderr})
 
 sys.exit(1 if failures else 0)
