@@ -36,6 +36,7 @@ type Job struct {
 	Calm       bool     `json:"calm"`
 	Cwd        string   `json:"cwd"`
 	ReadsOnly  bool     `json:"reads_only"`
+	Idle       bool     `json:"idle"` // running, but only waiting: it books no cores and only the memory it holds
 }
 
 // OrderNumber is the place in line, fixed when the job is queued: two jobs never swap places by waiting.
@@ -152,6 +153,10 @@ func Ends(j Job, now float64) float64 {
 func Used(jobs []Job) Budget {
 	var b Budget
 	for _, j := range jobs {
+		if j.Idle {
+			b.RAM += j.NowGB
+			continue
+		}
 		b.Cores += j.ReqCores
 		b.RAM += math.Max(j.ReqRAM, j.NowGB)
 	}

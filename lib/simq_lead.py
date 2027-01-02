@@ -30,6 +30,8 @@ KEEP_RUNS = 50
 SETTLED_SEC = machine.forced().get("settled_sec", 180.0)   # a job that has run this long books what it uses
 TAUGHT_SEC = machine.forced().get("taught_sec", 10.0)      # a run shorter than this says nothing about its kind
 LEAST_CORES = 0.5
+IDLE_SEC = machine.forced().get("idle_sec", 20.0)   # a job that used no CPU this long only waits
+IDLE_CORES = 0.05                                   # what one that only waits still uses: its polling
 BUSY_SEC = 30.0            # how long a stretch the busy CPU is measured over
 YOUNG_SEC = 60.0           # a job younger than this may be about to use what it booked
 RUNAWAY_SHARE = 0.75       # of the processes one user may have
@@ -65,6 +67,14 @@ def signal_all(pids, sig):
     for pid in pids:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, sig)
+
+
+def idle(used, ran):
+    """JOB's processes used next to no CPU over the last IDLE_SEC: it waits for a lock, a shared build or another job, and
+    books only the memory it holds until it goes on. The known cores of its kind would keep others behind one that waits."""
+    window = min(IDLE_SEC, SETTLED_SEC)
+    at, cpu = next(((at, cpu) for at, cpu in reversed(used) if at <= ran - window), (None, None))
+    return at is not None and (used[-1][1] - cpu) / (ran - at) < IDLE_CORES
 
 
 class Leader:
@@ -154,6 +164,12 @@ class Leader:
             used.popleft()
         (since, before), (_, total) = used[0], used[-1]
         job["cpu_sec"] = round(total, 1)
+        if idle(used, ran):
+            job["idle"] = True
+            if len(used) > 1:
+                job["idle_sec"] = round((job.get("idle_sec") or 0.0) + ran - used[-2][0], 1)
+        else:
+            job.pop("idle", None)
         if ran - since >= SETTLED_SEC:
             uses = max(total / ran, (total - before) / (ran - since), job.get("known_cores") or 0.0, LEAST_CORES)
             job["req_cores"] = round(min(job.setdefault("cores", job["req_cores"]), uses), 2)
@@ -161,7 +177,7 @@ class Leader:
     def coming(self, job, sec):
         """The cores JOB has booked and the CPU reading over the last SEC seconds does not show yet: it has only started."""
         ran = float(job.get("ran") or 0.0)
-        if ran >= YOUNG_SEC:
+        if ran >= YOUNG_SEC or job.get("idle"):
             return 0.0
         used = self.used.get(job["id"], [(0.0, 0.0)])
         before = next((cpu for at, cpu in reversed(used) if at <= ran - sec), 0.0)

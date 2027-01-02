@@ -8016,6 +8016,15 @@ def test_watchdog(_wd_tmp_s):
             and "protected" in _prot_res["error"],
             json.dumps({"s_blk": _s_cpp_blk, "p_ops": _p_cpp_ops, "prot": _prot_res}),
         )
+        _one_waits = [dict(w, state="waiting", waiting=True) if i == 0 else w for i, w in enumerate(_three_cpp)]
+        _p_cpp_wait, _s_cpp_wait = _wd29.plan_remediation_spawns(
+            _dup_f, conn=_ac, now_dt=_t0, active_work={"hosts": _hb_only, "workers": _one_waits}, cpp_cap=3,
+        )
+        check(
+            "a C++ worker that only waits holds no slot: a 4th continuo worker starts on homebase beside it",
+            len(_p_cpp_wait) == 1 and _p_cpp_wait[0]["resolved_host"] == "homebase",
+            json.dumps({"p": _p_cpp_wait, "s": _s_cpp_wait}),
+        )
 
         # 9) Healthy ok run with act=True spawns ZERO fix workers
         _ac.execute("DELETE FROM ci_runs")
@@ -13278,6 +13287,21 @@ def test_mix_feedback_route(tmp):
             conn.commit()
             r4 = bmod.route_mix_feedback(conn, p4, auto_spawn=True, workers_fn=lambda c: [], spawn_fn=lambda a, b: spawned.append((a, b)))
         check("auto_spawn respects host cap: over cap -> queued only, no spawn", r4 and r4["action"] == "queued-order" and not spawned)
+        with tempfile.TemporaryDirectory() as _cpp:
+            (Path(_cpp) / "CMakeLists.txt").write_text("")
+            _at_cap = [{"session": f"w-c{i}", "cwd": _cpp, "state": "active", "waiting": False} for i in range(3)]
+            with patch.dict(os.environ, {"BOARD_CPP_CAP_HOSTS": bmod.local_host()}), patch.object(bmod, "_repo_identity", lambda d: d):
+                with patch.object(bmod, "list_tmux_workers", lambda *a, **k: _at_cap):
+                    _full = None
+                    try:
+                        bmod.enforce_cpp_worker_cap("w-new", _cpp)
+                    except RuntimeError as e:
+                        _full = str(e)
+                _at_cap[0].update(state="waiting", waiting=True)
+                with patch.object(bmod, "list_tmux_workers", lambda *a, **k: _at_cap):
+                    _room = bmod.enforce_cpp_worker_cap("w-new", _cpp)
+        check("the C++ cap refuses a 4th working worker, and lets one start beside a worker that only waits (#582)",
+              _full is not None and "3/3" in _full and _room is None, repr(_full))
         p5 = mk("Hugo: more width")
         conn.execute("UPDATE orders SET status='delivered' WHERE note LIKE '%mix-feedback:hugo%'")
         conn.commit()
@@ -13336,6 +13360,10 @@ def test_waiting_status_359(tmp):
     cls_sq_wait = bmod.classify_worker_state(plain_active_pane, order={"id": 150, "status": "running"}, simq_jobs=simq_wait, worker_session="w-emma", worker_host="homebase")
     cls_sq_run = bmod.classify_worker_state(active_pane, order={"id": 150, "status": "running"}, simq_jobs=simq_run, worker_session="w-emma", worker_host="homebase")
     cls_ord_wait = bmod.classify_worker_state(plain_active_pane, order={"id": 292, "status": "waiting", "note": "waiting on #251"})
+    cls_sq_idle = bmod.classify_worker_state(active_pane, order={"id": 150, "status": "running"}, worker_session="w-emma", worker_host="homebase",
+                                             simq_jobs=[{**j, "idle": True} for j in simq_run])
+    check("a worker whose running queue job only waits for a lock or another job waits too (#582)",
+          cls_sq_idle[0] == "waiting" and "waiting for other work" in cls_sq_idle[1] and cls_sq_run == ("active", ""), repr(cls_sq_idle))
     cls_pane_bw = bmod.classify_worker_state(["● [06:00:00] board wait --orders running", "? for shortcuts · 1 task(s)"])
     cls_pane_cloud = bmod.classify_worker_state(["audio-route: job #99 queued on ops-cno-worker", "● [06:00:00] audio-route mix running"])
     overlord_waits = [

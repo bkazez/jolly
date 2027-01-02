@@ -7185,7 +7185,7 @@ def _simq_waiting_reason(waiting_jobs: list[dict]) -> str:
     j0 = ordered[0]
     jid = j0.get("id")
     if jid is not None and str(jid).strip():
-        return f"simq #{jid} (waiting for slot)"
+        return f"simq #{jid} ({'waiting for other work' if j0.get('idle') else 'waiting for slot'})"
     return "simq (waiting for slot)"
 
 
@@ -7236,8 +7236,10 @@ def classify_worker_state(
         order=order,
         unique_cwd=unique_cwd,
     )
-    simq_running = [j for j in matched_simq if str(j.get("state") or "").lower() == "running"]
-    simq_waiting = [] if never_waits else [j for j in matched_simq if str(j.get("state") or "").lower() == "waiting"]
+    # A running job that only waits for a lock or another job is a wait, not work.
+    simq_running = [j for j in matched_simq if str(j.get("state") or "").lower() == "running" and not j.get("idle")]
+    simq_waiting = [] if never_waits else [j for j in matched_simq if str(j.get("state") or "").lower() == "waiting"
+                                             or j.get("idle") and str(j.get("state") or "").lower() == "running"]
 
     if simq_running and not ord_blocked:
         return "active", ""
@@ -10242,23 +10244,11 @@ def _is_cpp_repo(repo_root: str) -> bool:
     return (r / "bin" / "build").is_file() and any(r.glob("src/**/*.cpp"))
 
 
-def _live_worker_cwds() -> dict[str, str]:
-    """Map live local `w-*` tmux session -> pane cwd (empty string when unknown)."""
-    out: dict[str, str] = {}
-    for sess in sorted(tmux_worker_names() or set()):
-        cwd = ""
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            res = _tmux("display-message", "-p", "-t", sess, "#{pane_current_path}", timeout=2.0)
-            if res.returncode == 0:
-                cwd = res.stdout.strip()
-        out[sess] = cwd
-    return out
-
-
 def enforce_cpp_worker_cap(sess: str, work_dir: str, *, allow_overcap: str | None = None) -> dict | None:
     """Deterministic homebase cap on concurrent workers per heavy C++ repo (#343).
 
-    All sibling worktrees share one repo key via git common-dir. Default cap 3 (BOARD_MAX_CPP_WORKERS);
+    All sibling worktrees share one repo key via git common-dir. Only working workers count (watchdog.holds_cpp_slot).
+    Default cap 3 (BOARD_MAX_CPP_WORKERS);
     BOARD_CPP_CAP_HOSTS (default "homebase") lists hosts where it applies. Returns info when overridden.
     """
     if allow_overcap is not None and not str(allow_overcap).strip():
@@ -10275,7 +10265,9 @@ def enforce_cpp_worker_cap(sess: str, work_dir: str, *, allow_overcap: str | Non
     key = _repo_identity(work_dir)
     if not key or not _is_cpp_repo(key):
         return None
-    active = [(s, c) for s, c in _live_worker_cwds().items() if s != sess and c and _repo_identity(c) == key]
+    with contextlib.closing(connect(readonly=True)) as conn:
+        working = [w for w in list_tmux_workers(conn) if watchdog.holds_cpp_slot(w)]
+    active = [(w["session"], w["cwd"]) for w in working if w["session"] != sess and w["cwd"] and _repo_identity(w["cwd"]) == key]
     if len(active) < cap:
         return None
     reason = (allow_overcap or "").strip()
@@ -10283,8 +10275,9 @@ def enforce_cpp_worker_cap(sess: str, work_dir: str, *, allow_overcap: str | Non
         return {"overcap": True, "reason": reason, "active": [s for s, _ in active], "cap": cap}
     listing = "\n".join(f"  - {s} ({c})" for s, c in active)
     raise RuntimeError(
-        f"homebase C++ worker cap reached for {Path(key).name}: {len(active)}/{cap} live workers already target it:\n{listing}\n"
-        f"Route this worker to ops (`--host auto` or `--host ops`), wait for a slot (park/finish an idle waiter above), "
+        f"homebase C++ worker cap reached for {Path(key).name}: {len(active)}/{cap} workers are working in it "
+        f"(one that waits for a queue job, an order or Ben holds no slot):\n{listing}\n"
+        f"Route this worker to ops (`--host auto` or `--host ops`), wait for one of them to finish or wait, "
         f"or override explicitly with --allow-overcap \"REASON\" (cap tunable via BOARD_MAX_CPP_WORKERS)."
     )
 

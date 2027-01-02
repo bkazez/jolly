@@ -705,16 +705,23 @@ func execute(d store.Dirs, j store.Job, argv []string, runLimit float64) int {
 	cmd.Env = JobEnv(j)
 	cmd.ExtraFiles = []*os.File{pr}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	so, _ := cmd.StdoutPipe()
-	se, _ := cmd.StderrPipe()
-	if err := cmd.Start(); err != nil {
+	// Pipes of its own: Wait closes those of StdoutPipe as the command exits, and what a short job wrote was lost.
+	so, sow, _ := os.Pipe()
+	se, sew, _ := os.Pipe()
+	cmd.Stdout, cmd.Stderr = sow, sew
+	err := cmd.Start()
+	sow.Close()
+	sew.Close()
+	if err != nil {
+		so.Close()
+		se.Close()
 		say("%s: %v", argv[0], err)
 		return 127
 	}
 	pr.Close()
 	done := make(chan struct{}, 2)
-	go func() { qlog.Tee(so, &syncOut{os.Stdout}, lg); done <- struct{}{} }()
-	go func() { qlog.Tee(se, &syncOut{os.Stderr}, lg); done <- struct{}{} }()
+	go func() { qlog.Tee(so, &syncOut{os.Stdout}, lg); so.Close(); done <- struct{}{} }()
+	go func() { qlog.Tee(se, &syncOut{os.Stderr}, lg); se.Close(); done <- struct{}{} }()
 	_ = store.WriteJSON(filepath.Join(d.Runs, strconv.Itoa(j.ID())+".json"), map[string]any{"pgid": cmd.Process.Pid, "start": machine.Started(cmd.Process.Pid)})
 	if stopMarkOf(d, j) == nil {
 		_, _ = pw.Write([]byte("1\n"))
@@ -726,7 +733,6 @@ func execute(d store.Dirs, j store.Job, argv []string, runLimit float64) int {
 	warned := false
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	var err error
 loop:
 	for {
 		select {
@@ -790,12 +796,19 @@ func finish(d store.Dirs, j store.Job, code int, lock *os.File) {
 	} else if _, err := os.Stat(d.JobPath(j.ID())); err == nil {
 		_ = store.WriteJSON(filepath.Join(d.Runs, strconv.Itoa(j.ID())+".json"), map[string]any{"ended": ended, "code": code})
 	}
+	if v := d.ReadJob(j.ID()).F("idle_sec"); v != 0 {
+		j["idle_sec"] = v
+	}
 	lock.Close()
 	started := j.F("started")
 	if started == 0 {
 		started = ended
 	}
-	say("#%d on %s done: waited %ds, ran %ds, exit %d", j.ID(), machine.Hostname(), int(started-j.F("enqueued")), int(ended-started), code)
+	idle := ""
+	if j.F("idle_sec") >= 1 {
+		idle = fmt.Sprintf(" (%ds of it waiting for other work)", int(j.F("idle_sec")))
+	}
+	say("#%d on %s done: waited %ds, ran %ds%s, exit %d", j.ID(), machine.Hostname(), int(started-j.F("enqueued")), int(ended-started), idle, code)
 	record(j, code, ended)
 	Reap(d)
 	os.Exit(code)
@@ -1058,7 +1071,11 @@ func Ls(d store.Dirs, args []string) {
 		fmt.Printf("%s%s  [placed on %v for %s: %v]  in %s\n", describe(j), needsTag(j), p["host"], span(now()-since), p["why"], j.S("cwd"))
 	}
 	for _, j := range running {
-		fmt.Printf("%s  [running %s, %.2g cores, %g GB]  in %s\n", describe(j), span(now()-j.F("started")), j.F("req_cores"), j.F("req_ram_gb"), j.S("cwd"))
+		books := fmt.Sprintf("%.2g cores, %g GB", j.F("req_cores"), j.F("req_ram_gb"))
+		if j.B("idle") {
+			books = fmt.Sprintf("waiting for other work, %.1f GB", j.F("now_gb"))
+		}
+		fmt.Printf("%s  [running %s, %s]  in %s\n", describe(j), span(now()-j.F("started")), books, j.S("cwd"))
 	}
 	why, _ := line["why"].(map[string]any)
 	for _, j := range waiting {

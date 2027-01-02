@@ -1427,6 +1427,12 @@ def _is_worker_live(w: dict[str, Any]) -> bool:
     return bool(str(w.get("session") or w.get("name") or "").strip())
 
 
+def holds_cpp_slot(w: dict[str, Any]) -> bool:
+    """A worker counts toward the C++ cap only while it works: one that waits for a queue job, another order or Ben
+    holds none of the machine, and would keep a worker that could work from starting."""
+    return _is_worker_live(w) and not w.get("waiting") and str(w.get("state") or "").strip().lower() != "waiting"
+
+
 def _worker_norm_names(w: dict[str, Any]) -> set[str]:
     out: set[str] = set()
     for k in ("session", "name"):
@@ -1473,7 +1479,7 @@ def _count_host_cpp_workers(
     want = host_name.strip().lower()
     count = 0
     for w in workers:
-        if not _is_worker_live(w):
+        if not holds_cpp_slot(w):
             continue
         wh = str(w.get("host") or local_host).strip().lower()
         if wh != want:

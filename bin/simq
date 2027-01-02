@@ -512,9 +512,12 @@ def finish(job, code, lock):
             store.write_json(store.ENDED / f"{job['id']}.json", {"id": job["id"], "started": job["started"], "ended": ended, "code": code})
         elif store.job_path(job["id"]).exists():
             store.write_json(store.RUNS / f"{job['id']}.json", {"ended": ended, "code": code})
+    if idle := (store.read_json(store.job_path(job["id"])) or {}).get("idle_sec"):
+        job["idle_sec"] = idle
     lock.close()
     started = job.get("started", ended)
-    say(f"#{job['id']} on {machine.HOST} done: waited {int(started - job['enqueued'])}s, ran {int(ended - started)}s, exit {code}")
+    idle = f" ({int(job['idle_sec'])}s of it waiting for other work)" if job.get("idle_sec", 0) >= 1 else ""
+    say(f"#{job['id']} on {machine.HOST} done: waited {int(started - job['enqueued'])}s, ran {int(ended - started)}s{idle}, exit {code}")
     try:
         profiler().record_simq(job, code, ended)
     except Exception:
@@ -687,7 +690,8 @@ def ls(args):
         names = (j.get("needs") or {}).get("names")
         print(f"{describe(j)}{' {needs ' + ', '.join(names) + '}' if names else ''}  [placed on {p.get('host')} for {span(time.time() - p.get('since', time.time()))}: {p.get('why', '')}]  in {j.get('cwd')}")
     for j in running:
-        print(f"{describe(j)}  [running {span(time.time() - j['started'])}, {j['req_cores']:.2g} cores, {j['req_ram_gb']:g} GB]  in {j.get('cwd')}")
+        books = f"waiting for other work, {j.get('now_gb') or 0:.1f} GB" if j.get("idle") else f"{j['req_cores']:.2g} cores, {j['req_ram_gb']:g} GB"
+        print(f"{describe(j)}  [running {span(time.time() - j['started'])}, {books}]  in {j.get('cwd')}")
     for j in waiting:
         why = line["why"].get(str(j["id"]))
         where = j.get("placement") or (j.get("needs") or {}).get("stay") or ""

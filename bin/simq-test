@@ -43,7 +43,8 @@ HOUR = 3600.0
 AT_ONCE = 6
 WAIT_SEC = 45   # how long a case waits for something that should take a second or two, on a loaded machine
 MACHINE = {"cpus": 6, "ram_gb": 16, "memory_pressure": 1, "disk_free_gb": 100, "cpu_busy_pct": 10,
-           "kill_after_sec": 2, "unlaunched_sec": 20, "empty_sec": 5, "beat_stale_sec": 4}
+           "kill_after_sec": 2, "unlaunched_sec": 20, "empty_sec": 5, "beat_stale_sec": 4,
+           "idle_sec": 3600}   # the jobs cases hold room with only sleep: they must not be seen to wait
 failures, printing = [], threading.Lock()
 
 
@@ -462,7 +463,8 @@ def case_coming(_):
     check("a job that has just started has all of it coming", coming([]) == 4)
     check("one busy for ten of the thirty seconds has two thirds of it coming", coming([4]) == 2.67)
     check("one busy for all thirty has none", coming([4] * 3) == 0)
-    check("one still quiet has all of it, within its first minute", coming([0] * 5) == 4 and coming([0] * 6) == 0)
+    check("one quiet for less than the wait it is allowed has all of it", coming([0]) == 4)
+    check("one quiet longer only waits, and has none coming", coming([0] * 3) == 0 and lead_after([0] * 3)[1].get("idle"))
     lead = simq_lead.Leader()
     lead.machine = {**MACHINE, "cpus": 10}
     lead.stretch.extend([(0.0, (0, 0)), (30.0, (400, 1000))])
@@ -507,6 +509,32 @@ def case_idle_booking(q):
     q.empty()
     learned = q.read("learned_cores.json").get("burner", [0])
     check("a run teaches the cores of its kind", 0.9 * least < learned[-1] < 1.3, f"{learned}, at least {least:.2f}")
+
+
+def case_waits_for_others(q):
+    """A job that only waits for a lock gives back its cores and memory until it goes on; one that works keeps them."""
+    q.machine.update(idle_sec=2)
+    lock, holder = q.root / "build.lock", q.root / "hold.py"
+    holder.write_text("import fcntl, os, sys\nf = open(sys.argv[1], 'a')\nfcntl.flock(f, fcntl.LOCK_EX)\n"
+                      "while not os.path.exists(sys.argv[2]): os.read(os.open('/dev/zero', 0), 0) or __import__('time').sleep(0.2)\n")
+    gate = q.spawn([sys.executable, holder, lock, q.root / "free"])
+    busy = q.run("--cores", "4", "--ram", "10", sh=f"until [ -e {q.root}/go ]; do :; done")
+    q.is_running(busy)
+    after = q.run("--cores", "4", "--ram", "8", sh="exit 0")
+    check("beside a job that works, one that needs its room waits", bool(why := q.why(after)), why)
+    (q.root / "go").touch()
+    check("and runs once it ends", [q.end(p)[0] for p in (busy, after)] == [0, 0])
+    waiter = q.run("--cores", "4", "--ram", "10", cmd=[sys.executable, holder, lock, q.root / "free"])
+    q.is_running(waiter)
+    check("a job that waits for a lock is seen to wait", until(lambda: q.job(waiter).get("idle")), str(q.job(waiter)))
+    after = q.run("--cores", "4", "--ram", "8", sh="exit 0")
+    check("and a job that needs its cores and memory runs meanwhile", q.end(after)[0] == 0 and waiter.poll() is None,
+          q.read("line.json").get("why"))
+    check("it is listed as waiting", "waiting for other work" in q.ask("ls")[1], q.ask("ls")[1])
+    (q.root / "free").touch()
+    q.end(gate)
+    code, out = q.end(waiter)
+    check("once it goes on, its waiting is told apart from its work", code == 0 and "s of it waiting for other work" in out, out)
 
 
 def case_crowded(q):

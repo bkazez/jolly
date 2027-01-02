@@ -31,6 +31,7 @@ const (
 	KeepLocks    = 200
 	KeepRuns     = 50
 	LeastCores   = 0.5
+	IdleCores    = 0.05 // what a job that only waits still uses: its polling
 	BusySec      = 30.0
 	YoungSec     = 60.0
 	RunawayShare = 0.75
@@ -52,6 +53,7 @@ func unlaunched() float64 { return machine.ForcedFloat("unlaunched_sec", 120) }
 func emptySec() float64   { return machine.ForcedFloat("empty_sec", 60) }
 func settled() float64    { return machine.ForcedFloat("settled_sec", 180) }
 func taught() float64     { return machine.ForcedFloat("taught_sec", 10) }
+func idleAfter() float64  { return machine.ForcedFloat("idle_sec", 20) }
 
 func note(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format("2006-01-02 15:04:05 MST"), fmt.Sprintf(format, a...))
@@ -97,7 +99,7 @@ func CeilingGB(j store.Job) float64 {
 // Job converts to the scheduler's view of it.
 func ToSched(j store.Job) sched.Job {
 	s := sched.Job{ID: j.ID(), At: j.F("at"), ReqCores: j.F("req_cores"), ReqRAM: j.F("req_ram_gb"), NowGB: j.F("now_gb"),
-		TimeoutMin: j.F("timeout_min"), Ran: j.F("ran"), Calm: j.B("calm"), Cwd: j.S("cwd"), ReadsOnly: j.B("reads_only")}
+		TimeoutMin: j.F("timeout_min"), Ran: j.F("ran"), Calm: j.B("calm"), Cwd: j.S("cwd"), ReadsOnly: j.B("reads_only"), Idle: j.B("idle")}
 	if j.Has("enqueued") {
 		e := j.F("enqueued")
 		s.Enqueued = &e
@@ -264,6 +266,14 @@ func (l *Leader) book(j store.Job, ran float64, pids map[int]bool, t machine.Tab
 	l.used[id] = u
 	since, before, total := u[0].ran, u[0].cpu, u[len(u)-1].cpu
 	j["cpu_sec"] = math.Round(total*10) / 10
+	if idle(u, ran) {
+		j["idle"] = true
+		if len(u) > 1 {
+			j["idle_sec"] = math.Round((j.F("idle_sec")+ran-u[len(u)-2].ran)*10) / 10
+		}
+	} else {
+		delete(j, "idle")
+	}
 	if ran-since >= settled() {
 		uses := math.Max(math.Max(total/ran, (total-before)/(ran-since)), math.Max(j.F("known_cores"), LeastCores))
 		if !j.Has("cores") {
@@ -273,10 +283,23 @@ func (l *Leader) book(j store.Job, ran float64, pids map[int]bool, t machine.Tab
 	}
 }
 
+// idle: the job's processes used next to no CPU over the last idleAfter seconds. It waits for a lock, a shared build
+// or another job, and books only the memory it holds until it goes on: the known cores of its kind would keep others
+// waiting behind a job that waits itself.
+func idle(u []sample, ran float64) bool {
+	w := math.Min(idleAfter(), settled())
+	for i := len(u) - 1; i >= 0; i-- {
+		if u[i].ran <= ran-w {
+			return (u[len(u)-1].cpu-u[i].cpu)/(ran-u[i].ran) < IdleCores
+		}
+	}
+	return false
+}
+
 // coming: the cores a job has booked and the CPU reading over the last sec seconds does not show yet.
 func (l *Leader) coming(j store.Job, sec float64) float64 {
 	ran := j.F("ran")
-	if ran >= YoungSec {
+	if ran >= YoungSec || j.B("idle") {
 		return 0
 	}
 	u := l.used[j.ID()]
