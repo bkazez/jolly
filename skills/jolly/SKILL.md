@@ -16,8 +16,9 @@ board order add "<title>" --deliverable "<what ships>" [--from-post <id>] [--pri
 board order wait <id> --after <id,id> ["<why>"]  # starts by itself when all are delivered; `--after ben` waits for a word from Ben; `--after none` drops the wait, as when he has said yes
 board order ls [--all] [--json]               # live-reconciles dead tmux workers -> flips running back to open
 board order rename <id> "<title>"              # correct the title of an open order
-board order priority <id> <urgent|multiplier|normal|low>  # update priority tier & auto-reposition in queue
-board order reorder <id...>                   # set explicit queue order for queued orders
+board order priority <id> <urgent|multiplier|normal|low>  # change the tier
+board order reorder <id...> --from-post <id> --words "<his sentence>"  # only when Ben asks for it in those words
+board order replay [--days 7]                 # the queue rule against the one before it, on the recorded orders
 board order assign <id> <worker> [--worktree <path>]
 board order block <id> "<why>"
 board order migrate <id> <homebase|ops|none>  # auto-handoff on next self-resume rollover
@@ -26,7 +27,7 @@ board order cancel <id> ["<why>"]
 ```
 
 - **Priority & leverage**: Tag any order that improves the sound or efficiency of other items (automixer defects, never a listener's preference for one recording, speedups, CI/scheduler/tooling improvements) with `--priority multiplier` (`--improves-others`) so it queues ahead of `normal` and `low`.
-- **One queue**: a new order goes behind its whole tier, and no agent starts on an order while one ahead of it could start and has none. An order that cannot start now says so: `board order wait <id> "<why>"`. Only `urgent` or `--live-fault "<what is broken>"` (on `add`, `assign`, `spawn`) lets one pass.
+- **One queue**: in a tier the order that has been free to start longest is next; time on hold does not count, and a `normal` one that has been free for 12 h goes before newer `multiplier` ones. Only Ben moves an order by hand. No agent starts on an order while one ahead of it could start and has none. An order that cannot start now says so: `board order wait <id> "<why>"`. Only `urgent` or `--live-fault "<what is broken>"` (on `add`, `assign`, `spawn`) lets one pass.
 
 ## 2. Detached `tmux` workers (`board worker`)
 

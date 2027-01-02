@@ -1905,7 +1905,7 @@ def test_multihost(tmp):
             hb_o1 = json.loads(run(mh_hb_env, "order", "add", "Finish the Homebase Chamber order", "--deliverable", "Takes 1-11", "--room", "continuo", "--json").stdout)
             lap_o1 = json.loads(run(mh_lap_env, "order", "add", "Finish the Laptop Order One", "--deliverable", "Sync check", "--room", "agent-ops", "--json").stdout)
             lap_o2 = json.loads(run(mh_lap_env, "order", "add", "Finish the Laptop Running Order", "--deliverable", "Live worker task", "--room", "agent-ops", "--json").stdout)
-            run(mh_lap_env, "order", "reorder", str(lap_o2["id"]), str(lap_o1["id"]))
+            ben_moves(mh_lap_env, str(lap_o2["id"]), str(lap_o1["id"]))
             run({**mh_lap_env, "BOARD_WORKER_CMD": "sh -c 'echo LAPTOP_READY; while IFS= read -r line; do echo ECHO:$line; done'"}, "worker", "spawn", "lap-worker", "--dir", tmp, "--order", str(lap_o2["id"]))
             for _ in waiting():
                 if "LAPTOP_READY" in run(mh_lap_env, "worker", "tail", "lap-worker").stdout:
@@ -2688,7 +2688,7 @@ def test_eta(etmp):
 
     # order assign sets started_at, and subsequent order eta / worker eta updates never clobber started_at
     o_st = json.loads(run(eenv, "order", "add", "Finish the Anchor start order", "--deliverable", "started_at check", "--json").stdout)
-    run(eenv, "order", "reorder", str(o_st["id"]), str(o_eta["id"]))
+    ben_moves(eenv, str(o_st["id"]), str(o_eta["id"]))
     o_asgn = json.loads(run(eenv, "order", "assign", str(o_st["id"]), "anchor-w", "--json").stdout)
     time.sleep(1.1)
     o_eta2 = json.loads(run(eenv, "order", "eta", str(o_st["id"]), "+30m", "--json").stdout)
@@ -4035,8 +4035,8 @@ def test_overflow(atmp):
             c_leg = sqlite3.connect(leg_db)
             leg_cols = {r[1] for r in c_leg.execute("PRAGMA table_info(orders)")}
             c_leg.close()
-            check("idempotent schema migration adds worker_tool, worker_session_id, and sort_order to legacy orders table",
-                  {"worker_tool", "worker_session_id", "sort_order"}.issubset(leg_cols), sorted(leg_cols))
+            check("idempotent schema migration adds worker_tool, worker_session_id, and ben_moved to legacy orders table",
+                  {"worker_tool", "worker_session_id", "ben_moved"}.issubset(leg_cols), sorted(leg_cols))
 
             # 7b) Exact CLI builder check (agy --resume <cid> -i "$PROMPT" and claude --resume <sid> "$PROMPT")
             _prev_gf = os.environ.get("JOLLY_GUARDED_REPOS_FILE")
@@ -4145,7 +4145,7 @@ def test_overflow(atmp):
                 )
             c_rs.close()
             o_full_r2 = json.loads(run(rs_env, "order", "add", "Finish the Silenzio r2", "--deliverable", "remix", "--json").stdout)["id"]
-            run(rs_env, "order", "reorder", str(o_full_r2))   # its turn: the two Dover orders are open again since their worker ended
+            ben_moves(rs_env, str(o_full_r2))   # its turn: the two Dover orders are open again since their worker ended
             sp_fb = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; printf \"%s\\n\" \"$PROMPT\"; sleep 60'"},
                 "worker", "spawn", "silenzio-r2", "--order", str(o_full_r2), "--resume-order", str(o_full), "--prompt", "Fix predelay", "--json",
@@ -4160,7 +4160,7 @@ def test_overflow(atmp):
 
             o_nosid = json.loads(run(rs_env, "order", "add", "Finish the Legacy no sid", "--deliverable", "old", "--json").stdout)["id"]
             o_nosid_r2 = json.loads(run(rs_env, "order", "add", "Finish the Legacy r2", "--deliverable", "fix", "--json").stdout)["id"]
-            run(rs_env, "order", "reorder", str(o_nosid_r2))
+            ben_moves(rs_env, str(o_nosid_r2))
             sp_nosid = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; sleep 60'"},
                 "worker", "spawn", "legacy-r2", "--dir", str(rs_repo), "--order", str(o_nosid_r2), "--resume-order", str(o_nosid), "--prompt", "Try again", "--json",
@@ -4186,7 +4186,7 @@ def test_overflow(atmp):
 
             def _resume_follow_up(name: str, prior: int, cmd: str) -> tuple[dict, str]:
                 oid = json.loads(run(rs_env, "order", "add", f"Finish the {name} follow-up", "--deliverable", "remix", "--json").stdout)["id"]
-                run(rs_env, "order", "reorder", str(oid))
+                ben_moves(rs_env, str(oid))
                 info = json.loads(run({**rs_env, "BOARD_WORKER_CMD": cmd}, "worker", "spawn", name, "--order", str(oid),
                                       "--resume-order", str(prior), "--prompt", "Go on", "--json").stdout)
                 tail = ""
@@ -4234,7 +4234,7 @@ def test_overflow(atmp):
             #     different-repo orders on a shared mega-thread do not falsely cross-resume.
             p_followup = json.loads(run(rs_env, "reply", str(dpost_1["id"]), "--from", "ben", "Make the dunes linger more", "--json").stdout)
             o_auto = json.loads(run(rs_env, "order", "add", "Finish the Dover Beach auto-resume", "--from-post", str(p_followup["id"]), "--deliverable", "r4", "--json").stdout)["id"]
-            run(rs_env, "order", "reorder", str(o_auto))
+            ben_moves(rs_env, str(o_auto))
             # (1) Plain spawn WITHOUT --resume-order MUST auto-resume o_warm!
             sp_auto = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; sleep 60'"},
@@ -4250,7 +4250,7 @@ def test_overflow(atmp):
 
             # (2) Attempting cold spawn via --no-resume or empty --fresh "" MUST be refused!
             o_refuse = json.loads(run(rs_env, "order", "add", "Finish the Dover Beach refuse-cold", "--from-post", str(p_followup["id"]), "--deliverable", "r5", "--json").stdout)["id"]
-            run(rs_env, "order", "reorder", str(o_refuse))
+            ben_moves(rs_env, str(o_refuse))
             r_nores = run(rs_env, "worker", "spawn", "dover-nores", "--dir", str(rs_repo), "--order", str(o_refuse), "--no-resume", expect_ok=False)
             r_empty_fresh = run(rs_env, "worker", "spawn", "dover-empty", "--dir", str(rs_repo), "--order", str(o_refuse), "--fresh", "   ", expect_ok=False)
 
@@ -4274,7 +4274,7 @@ def test_overflow(atmp):
             subprocess.run(["git", "init", "-q", str(rs_other_repo)], check=True)
             subprocess.run(["git", "-C", str(rs_other_repo), "remote", "add", "origin", "https://github.com/demo/agent-ops.git"], check=True)
             o_cross = json.loads(run(rs_env, "order", "add", "Finish the Other repo order", "--from-post", str(p_followup["id"]), "--deliverable", "ops", "--json").stdout)["id"]
-            run(rs_env, "order", "reorder", str(o_cross))
+            ben_moves(rs_env, str(o_cross))
             sp_cross = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo RESUME=${BOARD_RESUME_SESSION_ID:-NONE}; sleep 60'"},
                 "worker", "spawn", "cross-repo", "--dir", str(rs_other_repo), "--order", str(o_cross), "--prompt", "Ops task", "--json",
@@ -4410,7 +4410,7 @@ def test_overflow(atmp):
 
             # Worker session_id propagation in list_tmux_workers & merged_workers
             sp_sid_ord = json.loads(run(rs_env, "order", "add", "Finish the Session propagation test", "--deliverable", "ok", "--json").stdout)["id"]
-            run(rs_env, "order", "reorder", str(sp_sid_ord))
+            ben_moves(rs_env, str(sp_sid_ord))
             sp_sid_w = json.loads(run(
                 {**rs_env, "BOARD_WORKER_CMD": "sh -c 'echo READY; sleep 60'"},
                 "worker", "spawn", "sid-prop", "--dir", str(rs_repo), "--order", str(sp_sid_ord), "--fresh", "unit test", "--json",
@@ -7964,10 +7964,10 @@ def test_watchdog(_wd_tmp_s):
         # 7) Daytime laptop guard + meta-order skip + homebase C++ worker cap (bidirectional)
         _ac.execute("DELETE FROM orders")
         _ac.execute(
-            """INSERT INTO orders (id, uid, title, ben_words, deliverable, status, worker, host, room, sort_order, created_at, updated_at)
-               VALUES (57, 'hb-o57', 'Continuo background ticket sweeper', 'sweep', 'meta sweep', 'open', '', 'homebase', 'continuo', 1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'),
-                      (202, 'hb-o202', 'Nessie archive', 'archive', 'archive', 'open', '', 'homebase', 'agent-ops', 2, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'),
-                      (310, 'hb-o310', 'Upstream cno latency fix', 'fix latency', 'cno latency fix', 'open', '', 'homebase', 'continuo', 5, '2026-12-28T18:00:00Z', '2026-12-28T18:00:00Z')"""
+            """INSERT INTO orders (id, uid, title, ben_words, deliverable, status, worker, host, room, created_at, updated_at)
+               VALUES (57, 'hb-o57', 'Continuo background ticket sweeper', 'sweep', 'meta sweep', 'open', '', 'homebase', 'continuo', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'),
+                      (202, 'hb-o202', 'Nessie archive', 'archive', 'archive', 'open', '', 'homebase', 'agent-ops', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'),
+                      (310, 'hb-o310', 'Upstream cno latency fix', 'fix latency', 'cno latency fix', 'open', '', 'homebase', 'continuo', '2026-12-28T18:00:00Z', '2026-12-28T18:00:00Z')"""
         )
         _ac.commit()
         _stalled_f = [{"code": "orders_stalled", "severity": "degraded", "summary": "stalled", "details": {"stalled": [{"id": 57, "status": "open", "idle_hours": 24.0}, {"id": 310, "status": "open", "idle_hours": 5.5}]}}]
@@ -8518,7 +8518,7 @@ def test_watchdog(_wd_tmp_s):
         {"ext_ok": _ext_ok, "bad_rejected": _bad_rejected},
     )
 
-# 30. Order queue reordering (SQLite sort_order, CLI `board order reorder`, POST /api/orders/reorder, sync LWW, and removal of 'Move to homebase on handoff' UI) (#6518)
+# 30. Order queue reordering (Ben's moves, CLI `board order reorder`, POST /api/orders/reorder, sync LWW, and removal of 'Move to homebase on handoff' UI) (#6518)
 def test_queue(qtmp):
     tmp = qtmp
     repo_root = BOARD.parent.parent
@@ -8551,35 +8551,35 @@ def test_queue(qtmp):
     qdone = json.loads(run(q_env, "order", "add", "Finish the Done order", "--deliverable", "D", "--room", "agent-ops", "--json").stdout)["id"]
     run(q_env, "order", "done", str(qdone))
 
-    # Before anybody ranks them, orders stand in the order they came
+    # By the rule the one that has been free longest is first
     ls_def = [o["id"] for o in json.loads(run(q_env, "order", "ls", "--json").stdout)]
     check("open orders stand oldest first", ls_def == [qa, qb, qc], ls_def)
 
-    # CLI reorder persists sort_order and changes `board order ls` immediately
-    reo_cli = json.loads(run(q_env, "order", "reorder", str(qa), str(qc), str(qb), "--json").stdout)
+    # Ben's move by the CLI changes `board order ls` immediately
+    reo_cli = json.loads(ben_moves(q_env, str(qa), str(qc), str(qb), "--json").stdout)
     ls_after_cli = [o["id"] for o in json.loads(run(q_env, "order", "ls", "--json").stdout)]
-    check("board order reorder persists exact priority in SQLite and `board order ls`",
+    check("`board order ls` shows the order Ben moved where he put it",
           reo_cli["ok"] is True and reo_cli["order_ids"] == [qa, qc, qb] and ls_after_cli == [qa, qc, qb],
           {"reo": reo_cli, "ls": ls_after_cli})
 
-    # Adding a brand-new order does NOT jump ahead of Ben's explicitly ranked queue, and --note / `order note` persist
+    # A new order does not change Ben's move, and --note / `order note` persist
     qd_obj = json.loads(run(q_env, "order", "add", "Finish the Fourth newly added", "--deliverable", "E", "--room", "agent-ops", "--note", "Scheduled: surplus budget only", "--json").stdout)
     qd = qd_obj["id"]
     ls_with_new = [o["id"] for o in json.loads(run(q_env, "order", "ls", "--json").stdout)]
     qa_noted = json.loads(run(q_env, "order", "note", str(qa), "Waiting on #167", "--json").stdout)
-    check("new open order queues after explicitly prioritized orders and preserves inline scheduling note",
+    check("a new order goes behind the older ones, the one Ben moved stays where he put it, and a note is kept",
           ls_with_new == [qa, qc, qb, qd] and qd_obj["note"] == "Scheduled: surplus budget only" and qa_noted["note"] == "Waiting on #167",
           {"ls": ls_with_new, "qd_note": qd_obj["note"], "qa_note": qa_noted["note"]})
 
-    # Sync export -> import propagates sort_order across hosts even within the same second
+    # Sync export -> import carries Ben's moves across hosts even within the same second
     exp1 = run(q_env, "export").stdout
     run(q_peer_env, "import", stdin=exp1)
     peer_ls1 = [o["id"] for o in json.loads(run(q_peer_env, "order", "ls", "--json").stdout)]
-    run(q_env, "order", "reorder", str(qd), str(qb), str(qa), str(qc))
+    ben_moves(q_env, str(qd), str(qb), str(qa), str(qc))
     exp2 = run(q_env, "export").stdout
     run(q_peer_env, "import", stdin=exp2)
     peer_ls2 = [o["id"] for o in json.loads(run(q_peer_env, "order", "ls", "--json").stdout)]
-    check("cross-host export/import sync propagates updated sort_order cleanly",
+    check("cross-host export/import sync carries Ben's moves",
           peer_ls1 == [qa, qc, qb, qd] and peer_ls2 == [qd, qb, qa, qc],
           {"peer1": peer_ls1, "peer2": peer_ls2})
 
@@ -13456,11 +13456,11 @@ def test_waiting_status_359(tmp):
     conn.execute("UPDATE orders SET status='running', worker='w-alpha' WHERE id=?", (o_run["id"],))
     conn.commit()
     ordered_statuses = [o["status"] for o in bmod.list_orders(conn, reconcile=False)]
-    check("board order wait sets status=waiting + note, appears in board order ls, and sorts running -> waiting -> open -> blocked (#359)",
+    check("board order wait sets status=waiting + note, appears in board order ls, and stands behind the running and the free one (#359)",
           wt_out["status"] == "waiting" and wt_out["note"] == "waiting on #251 hall"
           and any(o["id"] == o_wt["id"] and o["status"] == "waiting" and o["effective_status"] == "waiting" and o["waiting_reason"] == "waiting on #251 hall" for o in ls_json)
           and f"#{o_wt['id']} [waiting: waiting on #251 hall]" in ls_txt
-          and ordered_statuses == ["running", "waiting", "open", "blocked"],
+          and ordered_statuses[:2] == ["running", "open"] and set(ordered_statuses[2:]) == {"waiting", "blocked"},
           json.dumps({"wt_out": wt_out, "ordered_statuses": ordered_statuses, "ls_txt": ls_txt}))
 
     # `board wait` emits clean running->waiting and waiting->running transitions
@@ -13502,7 +13502,7 @@ def test_waiting_status_359(tmp):
     wdir = Path(tmp) / "emma-work"
     wdir.mkdir(parents=True, exist_ok=True)
     o_emma = json.loads(run(env, "order", "add", "Finish the Emma recital fixes", "--deliverable", "Clean recital", "--json").stdout)
-    run(env, "order", "reorder", str(o_emma["id"]))
+    ben_moves(env, str(o_emma["id"]))
     spawn_env = {**env, "BOARD_WORKER_CMD": "sh -c 'echo READY; sleep 120'"}
     try:
         run(spawn_env, "worker", "spawn", "emma-wait", "--dir", str(wdir), "--order", str(o_emma["id"]))
@@ -15580,6 +15580,13 @@ def test_agent_prompt_not_ben(tmp: str):
     check("only a recorded prompt of Ben's can be taken off his name", again.returncode != 0, again.stdout + again.stderr)
 
 
+def ben_moves(env: dict, *args: str):
+    """`board order reorder` in Ben's own words: an agent cannot move an order without them."""
+    said = "Please do these first."
+    post = json.loads(run(env, "post", "-b", "agent-ops", "--from", "ben", said, "--json").stdout)
+    return run(env, "order", "reorder", *args, "--from-post", str(post["id"]), "--words", said)
+
+
 def ben_ranks_urgent(env: dict) -> list[str]:
     """Order options for a task that Ben himself put ahead of the rest."""
     said = "This is high priority."
@@ -15638,7 +15645,7 @@ def test_urgent_needs_ben(tmp: str):
 
 
 def test_queue_turn(tmp: str):
-    """Order #515: one queue for every kind of work. A new order goes to the back of its tier, and no agent starts ahead of its turn."""
+    """Orders #515 and #589: one queue for every kind of work, in which no agent starts ahead of its turn."""
     from unittest.mock import patch
     import watchdog as wd
     bmod = load_board_module()
@@ -15662,16 +15669,16 @@ def test_queue_turn(tmp: str):
             if o["status"] == "open":
                 run(env, "order", "wait", str(o["id"]), "not now")
 
-    # A low order that was moved up stands before older normal ones, as #379 did before #264 and #280.
+    # Ben moved a low order before older normal ones.
     asked = json.loads(run(env, "post", "-b", "team", "--from", "ann", "--needs-reply", "--json", "@ben Which option: A or B?").stdout)["id"]
     low, old1, old2 = add("low one", "--priority", "low"), add("first old one"), add("second old one", "--after", f"ben:{asked}")
-    run(env, "order", "reorder", str(low), str(old1), str(old2))
+    ben_moves(env, str(low), str(old1), str(old2))
     new = add("new one")
-    check("a new order goes behind every open and waiting order of its tier, past a low one that stands earlier", queue() == [low, old1, old2, new], queue())
+    check("a new order goes behind those of its tier that have been free longer, and before one on hold", queue() == [low, old1, new, old2], queue())
     row = json.loads(run(env, "sql", "--json", f"SELECT created_at, updated_at FROM orders WHERE id = {new}").stdout)[0]
     check("a new order is not stamped ahead of the clock, or its start on another computer would look older than it", row["created_at"] == row["updated_at"], row)
     low2, mult, new2 = add("second low one", "--priority", "low"), add("one that helps the others", "--improves-others"), add("newest one")
-    check("each tier fills from its back, and nothing that stood there changes place", queue() == [mult, low, old1, old2, new, new2, low2], queue())
+    check("the tiers stand one behind the other, and what Ben moved stays where he put it", queue() == [mult, low, old1, new, new2, old2, low2], queue())
 
     said = refused("order", "assign", str(new), "zed")
     check("an agent cannot take an order while one ahead of it could start, and is told which", f"order #{mult} " in said and "is ahead" in said, said)
@@ -15693,7 +15700,7 @@ def test_queue_turn(tmp: str):
     check("the agent of an order that already ran may resume", not refused("order", "assign", str(new), "two") and bool(spawn(new2)))
 
     urgent = json.loads(run(env, "order", "add", "Finish the one Ben ranked", "--deliverable", "x", *ben_ranks_urgent(env), "--json").stdout)["id"]
-    run(env, "order", "reorder", str(ahead), str(urgent))
+    ben_moves(env, str(ahead), str(urgent))
     check("Ben's own words ranking an order first let it through", not refused("order", "assign", str(urgent), "three"))
     empty = refused("order", "assign", str(new2), "four", "--live-fault", " ")
     check("a live fault needs its reason", "what is broken" in empty, empty)
@@ -15736,9 +15743,250 @@ def test_queue_turn(tmp: str):
                 three = go(3)
                 check("it starts when its turn comes", three["action"] == "spawn" and sent == [one["order_id"]], [three, sent])
             made = bmod._ci_create_order(conn, title="Fix red Mix CI", deliverable="green")
-            check("an order that Mix CI makes goes to the back too", queue()[-2:] == [made["id"], low2], queue())
+            line = queue()
+            check("an order that Mix CI makes waits its turn like any other", line.index(one["order_id"]) < line.index(made["id"]) and line[-1] == low2, [line, one["order_id"], made["id"], low2])
         finally:
             conn.close()
+
+
+def queue_board(tmp: str, name: str = "rule.db"):
+    """(board module, its environment, a connection to an empty board, put). PUT adds an order as the queue sees it: free in the
+    stretches FREE, in hours before now, and since the last of them when that has no end. Nothing but these events is recorded."""
+    from datetime import datetime, timezone
+    import work_record as W
+    bmod, env = load_board_module(), {**board_env(tmp), "BOARD_DB": str(Path(tmp) / name)}
+    with unittest.mock.patch.dict(os.environ, env):
+        conn = bmod.connect()
+    now = int(time.time() * 1000)
+    stamp = lambda hours: datetime.fromtimestamp(now / 1000 - hours * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def put(oid, priority, *free, submitted=None, status="open"):
+        submitted = free[0][0] if submitted is None else submitted
+        changes = [(submitted, "waiting")] if not free or free[0][0] < submitted else []
+        for stretch in free:
+            changes += [(stretch[0], "open"), *([(stretch[1], "waiting")] if len(stretch) > 1 else [])]
+        uid, old = f"u{oid}", ""
+        with conn, W.copying(conn):
+            conn.execute("INSERT INTO orders (id, uid, title, deliverable, status, priority, host, created_at, updated_at) VALUES (?, ?, ?, 'x', ?, ?, 'homebase', ?, ?)",
+                         (oid, uid, f"Finish part {oid}", changes[-1][1] if status == "open" else status, priority, stamp(submitted), stamp(submitted)))
+            for hours, new in changes:
+                conn.execute("INSERT INTO work_events (origin, seq, at, what, subject, old, new) VALUES ('made', (SELECT COUNT(*) + 1 FROM work_events WHERE origin = 'made'), ?, 'order', ?, ?, ?)",
+                             (stamp(hours), uid, old, new))
+                old = new
+        return oid
+    return bmod, env, conn, put, now
+
+
+def test_queue_rule_589(tmp: str):
+    """Order #589: in a tier the order that has been free to start longest is next, and everything that asks for the queue gets the same one."""
+    from datetime import datetime, timezone
+    import order_queue as Q
+    import watchdog as wd
+    import work_record as W
+    bmod, env, conn, put, now = queue_board(tmp)
+    ids = lambda at=None: [o["id"] for o in Q.queued(conn, at or now)]
+
+    put(1, "normal", (10, 9), (1,))   # free for 2 of its 10 hours
+    put(2, "normal", (5,))
+    check("in a tier the one that has been free longest is first, and time on hold does not count", ids() == [2, 1], ids())
+    put(3, "multiplier", (3,))
+    put(4, "low", (200,))
+    put(5, "urgent", (0.1,))
+    put(6, "low", (1,))
+    check("urgent is first and low last, however old", ids() == [5, 3, 2, 1, 4, 6], ids())
+    at = lambda hours: now + int(hours * 3600 * 1000)
+    check("a normal order that has been free for 12 h goes before the multipliers that came free after it, and not earlier",
+          ids(at(6.9)) == [5, 3, 2, 1, 4, 6] and ids(at(7)) == [5, 2, 3, 1, 4, 6], [ids(at(6.9)), ids(at(7))])
+    put(7, "multiplier", (6,))
+    check("one that came free before it stays ahead", ids(at(7)) == [5, 7, 2, 3, 1, 4, 6], ids(at(7)))
+
+    with conn, W.copying(conn):
+        for oid, status, worker in ((8, "open", ""), (9, "waiting", ""), (10, "open", "ann")):
+            conn.execute("INSERT INTO orders (id, uid, title, status, worker, created_at, updated_at) VALUES (?, ?, 'Finish it', ?, ?, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')", (oid, f"u{oid}", status, worker))
+    since = lambda: W.free_since(conn, conn.execute("SELECT * FROM orders WHERE id IN (8, 9, 10)").fetchall(), now)
+    bare = since()
+    old = W.ms_of("2026-12-20T00:00:00Z")
+    check("an order without events counts as having always been what its row says", bare == {"u8": old, "u9": now, "u10": now}, bare)
+    with conn:
+        for i, (uid, new) in enumerate((("u8", "open"), ("u9", "waiting")), 1):
+            conn.execute("INSERT INTO work_events (origin, seq, at, what, subject, old, new) VALUES ('first', ?, '2026-12-28T00:00:00Z', 'order', ?, ?, ?)", (i, uid, W.SNAPSHOT, new))
+        conn.execute("INSERT INTO work_events (origin, seq, at, what, subject, old, new) VALUES ('first', 3, '2026-12-29T00:00:00Z', 'order', 'u9', 'waiting', 'open')")
+        conn.execute("INSERT INTO work_events (origin, seq, at, what, subject, old, new) VALUES ('second', 1, '2026-12-30T00:00:00Z', 'order', 'u8', ?, 'waiting')", (W.SNAPSHOT,))
+    seen = since()
+    check("one from before the record counts as having been what the record first found, and a later look of another computer changes nothing",
+          seen["u8"] == old and seen["u9"] == W.ms_of("2026-12-29T00:00:00Z"), seen)
+
+    # Everybody asks the same function.
+    with conn:
+        conn.execute("DELETE FROM orders WHERE id > 7")
+        Q.move(conn, [5, 3, 4, 7, 2, 1, 6], lambda prev: prev, moved=4)
+    want = ids()
+    with unittest.mock.patch.dict(os.environ, env):
+        listed = [o["id"] for o in json.loads(run(env, "order", "ls", "--json").stdout)]
+        picked = [o["id"] for o in wd._select_eligible_open_orders(conn, workers=[])]
+        said = [o["id"] for o in wd.analyze_orders(conn, now_dt=datetime.now(timezone.utc))[0]["open_unassigned_ready"]]
+        passes = []
+        for oid in want:
+            with contextlib.suppress(ValueError):
+                Q.refuse_jump(conn, oid)
+                passes.append(oid)
+    check("`order ls`, the hourly check, its report and the refusal to start give one queue", listed == picked == want and said == [i for i in want if i in said] and len(said) >= 6, [want, listed, picked, said])
+    check("only the first order may start, and the one Ben ranked urgent", passes == [want[0]] == [5], passes)
+    with conn:
+        conn.execute("UPDATE orders SET status = 'running' WHERE id = 5")
+    Q.refuse_jump(conn, want[1])
+    check("then the next one", True)
+    conn.close()
+
+
+def test_ben_moves_589(tmp: str):
+    """Order #589: what Ben moved stays where he put it, only he can move, and the board's own old places do not count as his."""
+    import random
+    import order_queue as Q
+    bmod, env, conn, put, now = queue_board(tmp)
+    ids = lambda: [o["id"] for o in Q.queued(conn)]
+    for oid, hours in ((1, 9), (2, 8), (3, 7), (4, 6)):
+        put(oid, "normal", (hours,))
+    with unittest.mock.patch.dict(os.environ, env):
+        bmod.reorder_orders(conn, order_ids=[4, 1, 2, 3], moved_id=4)
+        kept = {r["id"]: json.loads(r["ben_moved"] or "{}") for r in conn.execute("SELECT id, ben_moved FROM orders")}
+        check("a move is kept on the order he moved, and on no other", ids() == [4, 1, 2, 3] and [i for i in kept if kept[i]] == [4], kept)
+        put(5, "normal", (20,))
+        check("the others go on by the rule, and an older order does not push his away from those it passed", ids() == [5, 4, 1, 2, 3], ids())
+        bmod.reorder_orders(conn, order_id=5, direction="down")
+        check("one tap down moves it one place", ids() == [4, 5, 1, 2, 3], ids())
+        with conn:
+            conn.execute("UPDATE orders SET status = 'delivered' WHERE id IN (1, 2)")
+        check("it stays ahead of the rest of those it passed", ids() == [4, 5, 3], ids())
+        bmod.set_order_priority(conn, 4, "low", by_ben=True)
+        check("his own change of the tier takes the place of his move, and does not take along the one he had put behind it", ids() == [5, 3, 4], ids())
+        with conn:
+            conn.execute("UPDATE orders SET priority = 'normal', ben_moved = ''")
+
+    no = run(env, "order", "reorder", "4", "3", expect_ok=False)
+    his = str(json.loads(run(env, "post", "-b", "agent-ops", "--from", "ben", "Please do these first.", "--json").stdout)["id"])
+    agents = str(json.loads(run(env, "post", "-b", "agent-ops", "--from", "ann", "Please do these first.", "--json").stdout)["id"])
+    wrong = [run(env, "order", "reorder", "4", "3", "--from-post", p, "--words", w, expect_ok=False) for p, w in ((his, "Do 4 first."), (agents, "Please do these first."), (his, ""))]
+    check("an agent cannot move an order without Ben's words, and is told what to do instead",
+          no.returncode != 0 and "--from-post" in no.stderr and "order wait" in no.stderr and all(w.returncode for w in wrong) and ids() == [5, 3, 4], [no.stderr, [w.stderr for w in wrong], ids()])
+    run(env, "order", "reorder", "4", "3", "--from-post", his, "--words", "Please do these first.")
+    check("with them it can", ids()[:2] == [4, 3], ids())
+
+    peer = {**env, "BOARD_DB": str(Path(tmp) / "peer.db"), "BOARD_HOST": "peer-laptop"}
+    run(peer, "import", stdin=run(env, "export").stdout)
+    there = [o["title"] for o in json.loads(run(peer, "order", "ls", "--json").stdout)]
+    check("a move travels to the other computer", there == [f"Finish part {i}" for i in ids()], there)
+    old_board = "\n".join(json.dumps({k: v for k, v in json.loads(line).items() if k != "ben_moved"} | {"updated_at": "2099-01-01T00:00:00Z"}) if '"ben_moved"' in line else line
+                          for line in run(peer, "export").stdout.splitlines())
+    run(env, "import", stdin=old_board)
+    check("a computer that does not know of moves cannot take one away", ids()[:2] == [4, 3], ids())
+    with conn:
+        conn.execute("UPDATE orders SET ben_moved = ''")
+        conn.execute("ALTER TABLE orders ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE orders SET sort_order = 100 - id")
+    check("the places an older board gave are not his moves", ids() == [5, 3, 4], ids())
+
+    wrong = []
+    for seed in range(40):
+        rnd = random.Random(seed)
+        with conn:
+            conn.execute("DELETE FROM orders")
+        for oid in range(seed * 10 + 100, seed * 10 + 109):
+            put(oid, rnd.choice(list(Q.PRIORITY_RANK)), rnd.choice([(rnd.uniform(0, 30),), (9, 8)]))
+        for step in range(8):
+            line = ids()
+            took = rnd.choice(line)
+            want = [i for i in line if i != took]
+            want.insert(rnd.randrange(len(line)), took)
+            with conn:
+                Q.move(conn, want, lambda prev: prev, moved=rnd.choice([took, None]))
+                if ids() != want:
+                    wrong.append([seed, step, line, want, ids()])
+                if rnd.random() < .3:
+                    conn.execute("UPDATE orders SET status = 'delivered' WHERE id = ?", (rnd.choice(want),))
+    check("320 random moves are all shown as he dropped them", not wrong, wrong[:3])
+    conn.close()
+
+
+def test_queue_replay_589(tmp: str):
+    """Order #589: `board order replay` shows what the rule gains, and refuses when it cannot give the real times back."""
+    from datetime import datetime, timezone
+    import queue_replay as R
+    import work_record as W
+    H = 3600 * 1000
+    U, M, N, L = range(4)
+
+    def done(oid, tier, submitted, *busy, held=(), passes=False):
+        return R.Job(oid, tier, passes, submitted * H, busy[-1][1] * H, True, tuple((a * H, b * H) for a, b in held), tuple((a * H, b * H) for a, b in busy))
+
+    never = lambda oid, tier, submitted, held=(): R.Job(oid, tier, False, submitted * H, None, False, tuple((a * H, b * H) for a, b in held), ())
+
+    def starts(jobs, rule, now=100, length=1):
+        start, end = R.replay(jobs, rule, now * H, {j.id: length * H for j in jobs}, {j.id: 1.0 for j in jobs})
+        return {i: t / H for i, t in start.items()}, {i: t / H for i, t in end.items()}
+
+    # One agent. #2 was on hold while #3 ran, and #1 went on hold in the middle of its work.
+    real = [done(1, N, 0, (0, 2), (5, 6)), done(2, N, 1, (6, 8), held=((1, 4),)), done(3, N, 2, (2, 5))]
+    refused = ""
+    R.control(real, 100 * H)
+    try:
+        R.control([real[0], real[1], real[2]._replace(busy=((2 * H, 5 * H),), ended=4 * H, held=((2 * H, 3 * H),))], 100 * H)
+    except ValueError as exc:
+        refused = str(exc)
+    check("picking in the real order gives the real times back, and a record that does not is refused", "control fails" in refused and "#3" in refused, refused)
+
+    hold = [done(1, N, 0, (0, 1), (9, 10)), done(2, N, 0, (1, 3)), done(3, N, 0, (3, 4))]
+    got = starts(hold, R.Now())[0]
+    check("an order on hold does not keep its agent from another", got == {1: 0, 2: 1, 3: 3}, got)
+    got = starts([done(1, L, 0, (4, 6)), never(2, N, 1)], R.Now(), length=2)
+    check("an order that never started can start and finish under another rule, and the one it passed then waits", got[0] == {2: 4} and got[1][2] == 6, got)
+
+    # #1 was the first of its tier and went on hold for most of its time; #2 came later and was free all the time.
+    jobs = [never(1, N, 0, held=((2, 9),)), never(2, N, 3), never(3, M, 4)]
+
+    def line(rule, t, some=jobs):
+        for j in some:
+            rule.add(j)
+        left, out = list(some), []
+        while left:
+            out.append(rule.pick(left, t * H))
+            rule.gone(out[-1])
+            left.remove(out[-1])
+        return [j.id for j in out]
+
+    got = [line(R.Before(), 10), line(R.Now(), 10), line(R.Now(), 16)]
+    check("before, a place was kept through a hold; now free time counts, and after 12 h of it a normal order goes before a newer multiplier",
+          got == [[3, 1, 2], [3, 2, 1], [2, 3, 1]], got)
+    broken = [*jobs, never(4, L, 9)._replace(passes=True)]
+    check("under both, one that repairs something live goes first", line(R.Before(), 10, broken)[0] == line(R.Now(), 10, broken)[0] == 4)
+
+    bmod, env, conn, put, now = queue_board(tmp)
+    conn.close()
+    nothing = run(env, "order", "replay", expect_ok=False)
+    check("with nothing to replay the command says so", nothing.returncode != 0 and "nothing to replay" in nothing.stderr, nothing.stderr)
+    conn = sqlite3.connect(env["BOARD_DB"])
+    conn.row_factory = sqlite3.Row
+    stamp = lambda hours: datetime.fromtimestamp(now / 1000 - hours * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    seq = 0
+    with conn, W.copying(conn):
+        # (id, tier, submitted, started, delivered), in hours before now; the last one nobody started
+        for oid, tier, sub, start, over in ((1, "normal", 9, 8, 6), (2, "normal", 8, 6, 3), (3, "multiplier", 7, 3, 1), (4, "normal", 2, None, None)):
+            conn.execute("INSERT INTO orders (id, uid, title, status, priority, created_at, updated_at) VALUES (?, ?, 'Finish it', ?, ?, ?, ?)",
+                         (oid, f"u{oid}", "delivered" if over else "open", tier, stamp(sub), stamp(over or sub)))
+            events = [(sub, "order", f"u{oid}", "", "open", "")]
+            if over:
+                events += [(start, "order", f"u{oid}", "open", "running", f"w{oid}"), (start, "agent", f"s{oid}", "", "working", f"w{oid}"),
+                           (over, "order", f"u{oid}", "running", "delivered", f"w{oid}")]
+            for hours, *event in events:
+                seq += 1
+                conn.execute("INSERT INTO work_events (origin, seq, at, what, subject, old, new, worker) VALUES ('made', ?, ?, ?, ?, ?, ?, ?)", (seq, stamp(hours), *event))
+    conn.close()
+    got = json.loads(run(env, "order", "replay", "--draws", "4", "--json").stdout)
+    check("the command reads the record: 3, 5 and 6 h, and 2 h so far", got["orders"] == {"all": 4, "multiplier": 1, "normal": 3} and got["real"]["multiplier"]["p95"] == 6 and got["real"]["normal"]["median"] == 3, got)
+    v = got["recorded"]["multiplier"]["p95"]
+    check("both rules start the multiplier before the older normal order when an agent is free after it came", v["before"] == v["now"] and v["now"] <= 6, got)
+    said = run(env, "order", "replay", "--draws", "4").stdout
+    check("and its table says that the numbers are replayed", "Replayed, not measured" in said and "multiplier" in said and "p95" in said, said)
 
 
 def test_order_priority_dnd_361(tmp: str):
@@ -15760,7 +16008,7 @@ def test_order_priority_dnd_361(tmp: str):
     check("order add auto-enqueues urgent > multiplier (improves-others/enabler) > normal > low",
           listed_ids == [u1["id"], m1["id"], m2["id"], m3["id"], n1["id"], n2["id"], l1["id"]]
           and [o["priority"] for o in listed] == ["urgent", "multiplier", "multiplier", "multiplier", "normal", "normal", "low"],
-          json.dumps([(o["id"], o["priority"], o["sort_order"]) for o in listed]))
+          json.dumps([(o["id"], o["priority"]) for o in listed]))
 
     # CLI output shows [urgent], [multiplier], [low] badges cleanly and omits badge for normal
     ls_txt = run(env, "order", "ls").stdout
@@ -15790,11 +16038,11 @@ def test_order_priority_dnd_361(tmp: str):
           after_dem.index(m1["id"]) > after_dem.index(n1["id"]) and after_dem[0] == u1["id"],
           str(after_dem))
 
-    # 3. Manual reorder overrides priority tiers AND allows reordering blocked + open orders together
+    # 3. Ben's hand goes over the tiers, for blocked and open orders alike
     run(env, "order", "block", str(l1["id"]), "Waiting on upstream")
-    run(env, "order", "reorder", str(l1["id"]), str(n1["id"]), str(u1["id"]))
+    ben_moves(env, str(l1["id"]), str(n1["id"]), str(u1["id"]))
     after_manual = [o["id"] for o in json.loads(run(env, "order", "ls", "--json").stdout)]
-    check("manual board order reorder persists blocked and normal orders ahead of urgent when explicitly reordered",
+    check("Ben can move blocked and normal orders ahead of urgent ones",
           after_manual[:3] == [l1["id"], n1["id"], u1["id"]],
           str(after_manual))
 
@@ -15823,7 +16071,7 @@ def test_order_priority_dnd_361(tmp: str):
     om, _ = wd_mod.analyze_orders(wconn, now_dt=datetime(2026, 1, 2, tzinfo=timezone.utc))
     wconn.close()
     ready_ids = [r["id"] for r in om["open_unassigned_ready"]]
-    check("watchdog analyze_orders respects queue sort_order/priority and includes priority field",
+    check("watchdog analyze_orders gives the queue in its order and includes priority field",
           ready_ids[:2] == [n1["id"], u1["id"]]
           and any(r["id"] == m2["id"] and r.get("priority") == "multiplier" for r in om["open_unassigned_ready"]),
           json.dumps(om["open_unassigned_ready"]))
@@ -16047,14 +16295,12 @@ const assert = require('assert');
             title: 'Long multi-line queued order title for verifying grip and move button top alignment',
             status: 'open',
             priority: 'urgent',
-            sort_order: 1,
             host: 'homebase',
           },
           {
             id: 953,
             title: 'Second queued order so drag and move controls appear cleanly',
             status: 'open',
-            sort_order: 2,
             host: 'homebase',
           },
         ];
@@ -17255,6 +17501,9 @@ GROUPS = {
     "order_priority_dnd_361": test_order_priority_dnd_361,
     "urgent_needs_ben": test_urgent_needs_ben,
     "queue_turn": test_queue_turn,
+    "queue_rule_589": test_queue_rule_589,
+    "ben_moves_589": test_ben_moves_589,
+    "queue_replay_589": test_queue_replay_589,
     "one_result_per_task": test_one_result_per_task,
     "action_titles_576": test_action_titles_576,
     "session_held": test_session_held,

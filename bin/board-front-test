@@ -440,7 +440,7 @@ with tempfile.TemporaryDirectory() as tmp:
         # Task reordering + read-state sync through front (must never 403 'not from there' or snap back on /api/state) (#8492)
         oa_id = json.loads(board("order", "add", "Finish the Front reorder alpha", "--room", "team", "--json"))["id"]
         ob_id = json.loads(board("order", "add", "Finish the Front reorder beta", "--room", "team", "--json"))["id"]
-        r_ro, b_ro = ask(there, "POST", "/api/orders/reorder", {"ids": [ob_id, oa_id]}, me)
+        r_ro, b_ro = ask(there, "POST", "/api/orders/reorder", {"ids": [ob_id, oa_id], "moved_id": ob_id}, me)
         ro_d = json.loads(b_ro) if b_ro else {}
         r_ro_st, b_ro_st = ask(there, "GET", "/api/state", headers=me)
         ro_st_open = [o["id"] for o in (json.loads(b_ro_st).get("orders") or []) if o.get("status") == "open"] if r_ro_st.status == 200 else []

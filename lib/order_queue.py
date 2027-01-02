@@ -1,19 +1,27 @@
-"""The one queue of orders, for every kind of work: where a new order goes, and whose turn it is.
+"""The one queue of orders, for every kind of work: whose turn it is.
 
-Everything that starts an agent on an order asks `refuse_jump` first, and everything that adds an
-order calls `place_last`. An order is ahead of its turn only when Ben's own words ranked it first
-(priority `urgent`, which the board gives for nothing else), or when it repairs something live that
-is broken (`orders.live_fault` says what).
+`queued` is the only code that decides the order of the queue. Starting an agent, the hourly check, `board order ls` and
+the Jobs page all ask it, so they cannot disagree. Nothing stores a place: it follows from the tier and from how long an
+order has been free to start (`turn`), and Ben's own moves are laid over that (`move`).
+
+An order is ahead of its turn only when Ben's own words ranked it first (priority `urgent`, which the board gives for
+nothing else), or when it repairs something live that is broken (`orders.live_fault` says what).
 """
 from __future__ import annotations
 
+import bisect
 import json
 import sqlite3
+import time
 from typing import Any, Callable
+
+import work_record
 
 PRIORITY_RANK = {"urgent": 0, "multiplier": 1, "normal": 2, "low": 3}
 QUEUED = ("open", "waiting", "blocked")
-_STATUS_RANK = {"waiting": 0, "open": 1, "blocked": 2}
+# A normal order that has been free to start this long takes its turn among the multipliers, so new ones cannot pass it for ever.
+# 12 h is the middle of 8 to 14 h, where a replay of 27 Dec to 1 Jan gave the same gain; `board order replay` tests it on later weeks.
+AGED_MS = 12 * 3600 * 1000
 # An open order whose note says so cannot start either.
 _HELD_NOTES = ("blocked", "[blocked]", "waiting on ben", "paused")
 
@@ -22,35 +30,98 @@ def rank(order: Any) -> int:
     return PRIORITY_RANK.get(str(order["priority"] or "normal").strip().lower(), PRIORITY_RANK["normal"])
 
 
-def key(order: Any) -> tuple:
-    """Sorts orders into the queue. One without a place (`sort_order` 0, from before every order got one) comes after all that have one."""
-    place, oid = int(order["sort_order"] or 0), int(order["id"])
-    return (place <= 0, place, _STATUS_RANK.get(str(order["status"] or ""), 3), rank(order), oid if place > 0 else -oid)
+def turn(tier: int, free_since: int, now: int, order_id: int) -> tuple[int, int, int]:
+    """Sorts orders by the rule: by tier, and in a tier the one that has been free to start longest first."""
+    if tier == PRIORITY_RANK["normal"] and now - free_since >= AGED_MS:
+        tier = PRIORITY_RANK["multiplier"]
+    return tier, free_since, order_id
 
 
-def queued(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    return sorted(conn.execute(f"SELECT * FROM orders WHERE status IN ({','.join('?' * len(QUEUED))})", QUEUED).fetchall(), key=key)
+def queued(conn: sqlite3.Connection, now: int | None = None) -> list[sqlite3.Row]:
+    """Every order that is not running and not over, the next one first. NOW is in Unix milliseconds."""
+    now = int(time.time() * 1000) if now is None else now
+    rows = conn.execute(f"SELECT * FROM orders WHERE status IN ({','.join('?' * len(QUEUED))})", QUEUED).fetchall()
+    since = work_record.free_since(conn, rows, now)
+    by_rule = {r["uid"]: turn(rank(r), since[r["uid"]], now, int(r["id"])) for r in rows}
+    tier = {r["uid"]: rank(r) for r in rows}
+    moves = {}
+    for r in rows:
+        if (m := _moved(r)) and (passed := {u for u, t in m["passed"].items() if tier.get(u) == t}):
+            moves[r["uid"]] = {**m, "passed": passed}
+    line = sorted((r for r in rows if r["uid"] not in moves), key=lambda r: by_rule[r["uid"]])
+    for r in sorted((r for r in rows if r["uid"] in moves), key=lambda r: moves[r["uid"]]["at"]):
+        passed = [i for i, o in enumerate(line) if o["uid"] in moves[r["uid"]]["passed"]]
+        if passed:
+            at = passed[0] if moves[r["uid"]]["up"] else passed[-1] + 1
+        else:   # all it passed were moved after it
+            at = next((i for i, o in enumerate(line) if o["uid"] not in moves and by_rule[o["uid"]] > by_rule[r["uid"]]), len(line))
+        line.insert(at, r)
+    return line
 
 
-def place_last(conn: sqlite3.Connection, order_id: int, stamp: Callable[[str], str]) -> None:
-    """Put ORDER_ID behind every queued order of its tier or a higher one; the others keep their order.
+def places(conn: sqlite3.Connection) -> dict[int, int]:
+    """{order id: its place in the queue, from 0}."""
+    return {int(r["id"]): i for i, r in enumerate(queued(conn))}
 
-    Behind the LAST of them, wherever it stands: a `low` order that somebody moved up must not open a
-    gap in the middle of the queue for new `normal` ones. STAMP turns the `updated_at` of one pushed back into the next one.
+
+# ---- Ben's own moves
+# `orders.ben_moved` is written by `move` alone, and only for the order he moved: '' on every other. It holds the orders his
+# move took it past, with the tier of each. While one of them is queued in that tier it stays just ahead of the first of them
+# (moved up) or just behind the last (moved down); after that it goes by the rule again. The column `sort_order` of older databases held the board's own
+# numbers and an agent's or Ben's alike, with nothing to tell them apart, so it is not read.
+
+def _moved(order: Any) -> dict:
+    return json.loads(order["ben_moved"] or "{}")
+
+
+def _stay(line: list[int], wanted: list[int]) -> set[int]:
+    """The most ids of LINE that stand in the order WANTED gives them already: a longest increasing run. The rest were moved."""
+    at = {oid: i for i, oid in enumerate(wanted)}
+    ends: list[int] = []
+    runs: list[list[int]] = []
+    for oid in line:
+        i = bisect.bisect_left(ends, at[oid])
+        run = [*(runs[i - 1] if i else []), oid]
+        ends[i:i + 1], runs[i:i + 1] = [at[oid]], [run]
+    return set(runs[-1]) if runs else set()
+
+
+def move(conn: sqlite3.Connection, wanted: list[int], stamp: Callable[[str], str], moved: int | None = None) -> None:
+    """Ben wants the queue to be WANTED, which holds the id of every queued order; MOVED is the one he took, if it was one.
+
+    STAMP turns the `updated_at` of an order into the next one.
     """
-    rows = queued(conn)
-    mine = next(r for r in rows if int(r["id"]) == int(order_id))
-    others = [r for r in rows if r is not mine]
-    at = max((i for i, r in enumerate(others, 1) if rank(r) <= rank(mine)), default=0)
-    place = 0
-    for r in [*others[:at], mine, *others[at:]]:
-        # Only the order that moves and those it pushes back are written, so few rows travel to the other computers.
-        place = place + 1 if r is mine else max(place + 1, int(r["sort_order"] or 0))
-        if int(r["sort_order"] or 0) != place:
-            # The caller stamped ORDER_ID in this transaction. A second stamp lies a second ahead of the clock, and the start
-            # of its agent on another computer within that second was then taken for old news.
-            when = mine["updated_at"] if r is mine else stamp(str(r["updated_at"] or ""))
-            conn.execute("UPDATE orders SET sort_order = ?, updated_at = ? WHERE id = ?", (place, when, r["id"]))
+    now = int(time.time() * 1000)
+    rows = queued(conn, now)
+    uid = {int(r["id"]): r["uid"] for r in rows}
+    tier = {int(r["id"]): rank(r) for r in rows}
+    updated = {int(r["id"]): str(r["updated_at"] or "") for r in rows}
+    last = max((m["at"] for r in rows if (m := _moved(r))), default=0)
+    line = [int(r["id"]) for r in rows]
+    if moved is not None:   # his page may be older than the queue: the others stay as they are now
+        after = next((i for i in wanted[wanted.index(moved) + 1:]), None)
+        others = [i for i in line if i != moved]
+        others.insert(others.index(after) if after is not None else len(others), moved)
+        wanted = others
+    # One round moves what he moved. Another is needed only when that took the ground from under an earlier move of his.
+    for _ in range(len(line)):
+        line = [int(r["id"]) for r in queued(conn, now)]
+        if line == wanted:
+            return
+        stay = {i for i in line if i != moved} if moved is not None else _stay(line, wanted)
+        moved = None
+        for oid in reversed([i for i in wanted if i not in stay]):
+            old, rest = line.index(oid), [i for i in line if i != oid]
+            nxt = wanted.index(oid) + 1
+            new = rest.index(wanted[nxt]) if nxt < len(wanted) else len(rest)
+            if new == old:
+                continue
+            last = max(last + 1, time.time_ns() // 1000)
+            passed = rest[new:old] if new < old else rest[old:new]
+            updated[oid] = stamp(updated[oid])
+            conn.execute("UPDATE orders SET ben_moved = ?, updated_at = ? WHERE id = ?",
+                         (json.dumps({"at": last, "up": new < old, "passed": {uid[i]: tier[i] for i in passed}}), updated[oid], oid))
+            line = [*rest[:new], oid, *rest[new:]]
 
 
 def can_start(order: Any) -> bool:

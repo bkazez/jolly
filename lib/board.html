@@ -6007,7 +6007,8 @@ async function setOrderPriority(orderId, priority) {
   }
 }
 
-async function submitOrderReorder(nextIds, { retried = false } = {}) {
+// The board keeps only the order Ben moved where he put it; the others go on by the rule.
+async function submitOrderReorder(nextIds, movedId, { retried = false } = {}) {
   if (!LIVE || !Array.isArray(nextIds) || nextIds.length < 2) return null;
   const cleanIds = nextIds.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0);
   if (cleanIds.length < 2) return null;
@@ -6019,7 +6020,6 @@ async function submitOrderReorder(nextIds, { retried = false } = {}) {
   const rankMap = new Map(cleanIds.map((id, i) => [id, i + 1]));
   const queuedBucket = prevOrders
     .filter((o) => o && QUEUED_ORDER_STATUSES.has(o.status))
-    .map((o) => (rankMap.has(Number(o.id)) ? { ...o, sort_order: rankMap.get(Number(o.id)) } : o))
     .sort((a, b) => (rankMap.get(Number(a.id)) ?? 1e9) - (rankMap.get(Number(b.id)) ?? 1e9));
   let queuedCursor = 0;
   DATA.orders = prevOrders.map((o) => (o && QUEUED_ORDER_STATUSES.has(o.status) ? queuedBucket[queuedCursor++] : o));
@@ -6028,7 +6028,7 @@ async function submitOrderReorder(nextIds, { retried = false } = {}) {
     const r = await fetch('/api/orders/reorder', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: cleanIds }),
+      body: JSON.stringify({ ids: cleanIds, moved_id: movedId }),
     });
     const d = await r.json().catch(() => null);
     if (!r.ok || !d) {
@@ -6045,9 +6045,9 @@ async function submitOrderReorder(nextIds, { retried = false } = {}) {
           for (const o of wd.orders) {
             if (o && QUEUED_ORDER_STATUSES.has(o.status) && !filtered.includes(Number(o.id))) filtered.push(Number(o.id));
           }
-          if (filtered.length >= 2) {
+          if (filtered.length >= 2 && filtered.includes(movedId)) {
             simqUi.busy = false;
-            return submitOrderReorder(filtered, { retried: true });
+            return submitOrderReorder(filtered, movedId, { retried: true });
           }
         }
       }
@@ -6086,7 +6086,7 @@ function moveOrderByStep(orderId, dir) {
   const next = [...ids];
   const [item] = next.splice(idx, 1);
   next.splice(target, 0, item);
-  return submitOrderReorder(next);
+  return submitOrderReorder(next, item);
 }
 
 function reorderOrderByDrop(dragId, targetId, position = 'before') {
@@ -6100,7 +6100,7 @@ function reorderOrderByDrop(dragId, targetId, position = 'before') {
   const toIdx = next.indexOf(tId) + (position === 'after' ? 1 : 0);
   next.splice(toIdx, 0, dId);
   if (next.every((id, i) => id === ids[i])) return null;
-  return submitOrderReorder(next);
+  return submitOrderReorder(next, dId);
 }
 
 function fmtCountdown(sec) {

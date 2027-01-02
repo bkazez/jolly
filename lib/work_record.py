@@ -380,6 +380,31 @@ def read(conn: sqlite3.Connection, since: str = "") -> dict[str, Life]:
     return {u: found[u] for u in wanted if u in found}
 
 
+def free_since(conn: sqlite3.Connection, orders: Iterable[sqlite3.Row], now: int) -> dict[str, int]:
+    """Since when each of ORDERS, by uid, has been free to start: open, without an agent and waiting for nothing. In Unix
+    milliseconds, and moved on by every stretch in which it was not, so time on hold does not count.
+
+    What an order was before the record is not known: it counts as having been, ever since it was submitted, what the record
+    found it as. So does one from another computer whose events are not here yet, with what its row says."""
+    orders = list(orders)
+    told: dict[str, list[tuple]] = {}
+    for uid, *event in conn.execute(
+            f"""SELECT subject, at, old, new, worker, after_ids FROM work_events WHERE what = 'order' AND subject IN ({','.join('?' * len(orders))})
+                ORDER BY at, origin, seq""", [o["uid"] for o in orders]):
+        told.setdefault(uid, []).append(event)
+    out = {}
+    for o in orders:
+        free, start, had = False, 0, 0
+        for i, (at, old, new, worker, after) in enumerate(told.get(o["uid"]) or [(o["created_at"], SNAPSHOT, o["status"], o["worker"], o["after_ids"])]):
+            if old == SNAPSHOT and i:   # another computer's first look at an order that is known here
+                continue
+            then = ms_of(o["created_at"] if old == SNAPSHOT else at)
+            had += then - start if free else 0
+            free, start = new == "open" and not worker and not after, then
+        out[o["uid"]] = (start if free else now) - had
+    return out
+
+
 def began(conn: sqlite3.Connection) -> str | None:
     """When the record starts: an order submitted before that has no times."""
     return conn.execute("SELECT MIN(at) FROM work_events WHERE what = 'order'").fetchone()[0]
