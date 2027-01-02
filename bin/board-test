@@ -7146,7 +7146,7 @@ def test_liveness(_tmp):
             subprocess.run(["tmux", "new-session", "-d", "-s", _shell_sess, "/bin/sh"], check=True, capture_output=True)
             _socket = subprocess.run(["tmux", "display-message", "-p", "-t", _shell_sess, "#{socket_path}"], capture_output=True, text=True).stdout.strip()
             check("the liveness sessions run on the test's own tmux socket, never the live server",
-                  bool(_socket) and _socket.startswith(os.environ["TMUX_TMPDIR"].rstrip("/") + "/") and _socket.startswith(_tmp.rstrip("/") + "/"), _socket)
+                  bool(_socket) and all(os.path.realpath(_socket).startswith(os.path.realpath(d) + "/") for d in (os.environ["TMUX_TMPDIR"], _tmp)), _socket)
             time.sleep(0.2)
             _shell_err = ""
             try:
