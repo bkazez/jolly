@@ -561,7 +561,8 @@ const assert = require('assert');
     });
     assert(!phone.viewOverflow && !phone.secOverflow && !phone.docOverflow && !phone.barOverflow, `phone horizontal overflow: ${JSON.stringify(phone)}`);
     assert(phone.etaHiddenOnPhone && phone.tabsSingleRow && phone.tabH >= 44 && phone.tabW >= 44 && phone.gearW >= 44 && phone.gearH >= 44, `phone single-row topbar failed: ${JSON.stringify(phone)}`);
-    assert(phone.summaryH >= 44 && phone.summaryH <= 90 && phone.ctrls.length >= 1 && phone.ctrls.every((c) => c.h >= 44), `phone fixed 44px row or touch targets < 44px: ${JSON.stringify(phone)}`);
+    // The 20-character-wide filename wraps to 3 lines in a Mac's mono font and 4 in Linux's wider one (DejaVu Sans Mono): 104px.
+    assert(phone.summaryH >= 44 && phone.summaryH <= 110 && phone.ctrls.length >= 1 && phone.ctrls.every((c) => c.h >= 44), `phone fixed 44px row or touch targets < 44px: ${JSON.stringify(phone)}`);
 
     console.log('ok   Active queue panel has >=44px collapsed rows (long titles wrap, never clip), a screen per job with its controls, plain-English hardware status, zero overflow (desktop+phone), and >=44px phone touch targets');
   } finally { await browser.close(); }

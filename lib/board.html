@@ -1772,7 +1772,7 @@ button.media-ctx-pill:hover { color: var(--fg); }
 .ci-notice { padding: 0 6px; color: var(--dim); line-height: 1.4; overflow-wrap: anywhere; flex: none; }
 .ci-notice.bad { color: var(--bad); }
 .ci-list { list-style: none; margin: 0; padding: 0; min-width: 0; }
-.ci-list > .simq-col-head { grid-template-columns: minmax(0, 1fr) auto 64px; line-height: var(--queue-line-height); }
+.ci-list > .simq-col-head { grid-template-columns: minmax(0, 1fr) auto 72px; line-height: var(--queue-line-height); }
 .ci-list > * + .simq-col-head { margin-top: 36px; }
 .ci-when { text-align: right; color: var(--dim); font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
 .ci-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-bottom: 1px solid var(--line); line-height: var(--queue-line-height); min-width: 0; }
@@ -1781,7 +1781,7 @@ button.media-ctx-pill:hover { color: var(--fg); }
 .ci-row > * { grid-column: 1 / -1; min-width: 0; }
 .ci-summary {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 64px;
+  grid-template-columns: minmax(0, 1fr) 72px;
   gap: 10px;
   align-items: start;
   width: 100%;
@@ -1814,7 +1814,7 @@ button.media-ctx-pill:hover { color: var(--fg); }
 .ci-sentinel-right { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
 .ci-sentinel-right button { margin-block: -5px; }
 .ci-sentinel-right .ci-when { min-width: 64px; }
-.ci-sentinel-approve { min-width: 100px; }
+.ci-sentinel-approve { min-width: 116px; }
 .ci-sentinel-approve.is-approved { color: var(--ok); }
 /* A mix plays in its own row (#420): everything playing needs keeps its place from the start, so a press moves nothing. */
 .ci-sentinel-row.mix { border-top: 0; padding: 0; }
@@ -2057,7 +2057,7 @@ button.act-row:hover { background: var(--hover); }
 }
 .simq-col-head {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 78px 86px;
+  grid-template-columns: minmax(0, 1fr) 92px 86px;
   align-items: center;
   gap: 10px;
   padding: 2px 6px 6px;
@@ -2114,7 +2114,7 @@ button.act-row:hover { background: var(--hover); }
   font: inherit;
   text-align: left;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 78px 86px;
+  grid-template-columns: minmax(0, 1fr) 92px 86px;
   align-items: center;
   gap: 10px;
   cursor: pointer;
@@ -2134,7 +2134,7 @@ button.act-row:hover { background: var(--hover); }
   padding: 0 6px;
   border-radius: 9px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 78px 86px;
+  grid-template-columns: minmax(0, 1fr) 92px 86px;
   align-items: center;
   gap: 10px;
   overflow: hidden;
@@ -2256,7 +2256,7 @@ button.act-row:hover { background: var(--hover); }
   font: inherit;
   text-align: left;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 78px 86px;
+  grid-template-columns: minmax(0, 1fr) 92px 86px;
   align-items: start;
   gap: 10px;
   cursor: pointer;
@@ -7472,7 +7472,7 @@ async function refreshJobLog(scrollToEnd = false) {
     return;
   }
   const d = await r.json().catch(() => null);
-  if (!d) return;
+  if (!d || !state.job || `${state.job.kind}:${state.job.id}:${state.job.host || ''}` !== reqKey) return;   // he went back while the reply was being read
   if (d.host && !state.job.host) state.job.host = d.host;
   if (d.state && d.state !== state.job.lastState) {
     state.job.lastState = d.state;
