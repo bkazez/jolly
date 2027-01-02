@@ -23,6 +23,7 @@ jobs:
           ./bin/worker-rollover-test
           ./bin/worker-launch-test
           ./bin/simq-test
+          ./bin/queue-diagram-test
           ./bin/continuo-gate-test
           ./bin/mix-showcase-test
           ./bin/ci-embed-test
@@ -41,4 +42,6 @@ jobs:
         working-directory: go
         run: go vet ./... && go test ./...
       - name: Run the queue's tests where ops and burst workers run it
-        run: ./bin/simq-test
+        run: |
+          ./bin/simq-test
+          ./bin/queue-diagram-test

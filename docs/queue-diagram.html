@@ -1,0 +1,211 @@
+      <svg class="jolly-diagram jolly-diagram-wide" viewBox="0 0 960 384" role="img" aria-label="Jolly queue architecture: orders enter the order queue or waiting list, an agent runs heavy work through simq admission by cores and learned memory across homebase, ops, and ops-burst, and delivery frees downstream waiting orders">
+        <!-- Band 1: Order Queue -> Agent -> Delivery -->
+        <path class="wire" d="M201 52 H269"/>
+        <path class="flow" d="M201 52 H269"/>
+
+        <path class="wire" d="M505 59 H777"/>
+        <path class="flow flow-fast" d="M505 59 H777"/>
+
+        <!-- Order Queue <-> Waiting List (after #id / freed -> open) -->
+        <path class="wire" d="M74 104 V176"/>
+        <path class="flow" d="M74 104 V176"/>
+
+        <path class="wire" d="M126 176 V104"/>
+        <path class="flow flow-loop" d="M126 176 V104"/>
+
+        <!-- Waiting List -> Agent (has worker -> resumes running) -->
+        <path class="wire" d="M201 206 C235 206, 235 82, 269 82"/>
+        <path class="flow flow-loop" d="M201 206 C235 206, 235 82, 269 82"/>
+
+        <!-- Agent <-> simq Admission -->
+        <path class="wire" d="M365 104 V176"/>
+        <path class="flow" d="M365 104 V176"/>
+
+        <path class="wire" d="M409 176 V104"/>
+        <path class="flow flow-fast" d="M409 176 V104"/>
+
+        <!-- simq Admission -> Fleet (homebase, ops, ops-burst) -->
+        <path class="wire" d="M505 225 C529 225, 529 199, 553 199"/>
+        <path class="flow flow-fast" d="M505 225 C529 225, 529 199, 553 199"/>
+
+        <path class="wire" d="M505 253 H553"/>
+        <path class="flow flow-fast" d="M505 253 H553"/>
+
+        <path class="wire" d="M505 281 C529 281, 529 307, 553 307"/>
+        <path class="flow flow-fast" d="M505 281 C529 281, 529 307, 553 307"/>
+
+        <!-- Delivery -> Waiting List freeing loop -->
+        <path class="wire" d="M868 104 V356 C868 364, 864 368, 856 368 H113 C105 368, 101 364, 101 356 V330"/>
+        <path class="flow flow-loop" d="M868 104 V356 C868 364, 864 368, 856 368 H113 C105 368, 101 364, 101 356 V330"/>
+
+        <!-- Edge labels (aligned on shared baselines) -->
+        <text class="node-sub" x="235" y="42" text-anchor="middle">pickup</text>
+        <text class="node-sub" x="641" y="49" text-anchor="middle">done · verify gate</text>
+        <text class="node-sub" x="64" y="144" text-anchor="end">after #id</text>
+        <text class="node-sub" x="136" y="144">freed</text>
+        <text class="node-sub" x="355" y="144" text-anchor="end">simq run</text>
+        <text class="node-sub" x="419" y="144">exit · files</text>
+
+        <g data-section="orders">
+          <!-- Band 1, Col 1: Order Queue -->
+          <rect class="node-box" x="1" y="14" width="200" height="90" rx="10"/>
+          <text class="node-title" x="18" y="45">Order Queue</text>
+          <text class="node-sub" x="18" y="67">open · urgent → low</text>
+          <text class="node-sub" x="18" y="86">oldest first</text>
+
+          <!-- Band 1, Col 2: Agent -->
+          <rect class="node-box" x="269" y="14" width="236" height="90" rx="10"/>
+          <text class="node-title" x="287" y="45">Agent · tmux</text>
+          <text class="node-sub" x="287" y="67">running · git worktree</text>
+          <text class="node-sub" x="287" y="86">picks front open · resumes</text>
+
+          <!-- Band 1, Col 4: Delivery -->
+          <rect class="node-box" x="777" y="14" width="182" height="90" rx="10"/>
+          <text class="node-title" x="794" y="45">Delivery</text>
+          <text class="node-sub" x="794" y="67">delivered · verify</text>
+          <text class="node-sub" x="794" y="86">cancelled stays held</text>
+
+          <!-- Band 2, Col 1: Waiting List -->
+          <rect class="node-box" x="1" y="176" width="200" height="154" rx="10"/>
+          <text class="node-title" x="18" y="210">Waiting List</text>
+          <text class="node-sub" x="18" y="234">waiting · blocked</text>
+          <text class="node-sub" x="18" y="254">after #id · ben:post</text>
+          <text class="node-sub" x="18" y="284">no worker → open</text>
+          <text class="node-sub" x="18" y="304">has worker → resumes</text>
+        </g>
+
+        <g data-section="simq">
+          <!-- Band 2, Col 2: simq Admission (core) -->
+          <rect class="node-box node-core" x="269" y="176" width="236" height="154" rx="10"/>
+          <text class="node-title" x="287" y="210">simq Admission</text>
+          <text class="node-sub" x="287" y="234">waiting · running · placed</text>
+          <text class="node-sub" x="287" y="254">cores · learned RAM</text>
+          <text class="node-sub" x="287" y="284">reservation · short lane</text>
+          <text class="node-sub" x="287" y="304">idle returns cores · ended</text>
+        </g>
+
+        <g data-section="fleet">
+          <!-- Band 2, Col 3: homebase, ops, ops-burst -->
+          <rect class="node-box" x="553" y="176" width="186" height="46" rx="10"/>
+          <text class="node-title" x="569" y="196">homebase</text>
+          <text class="node-sub" x="569" y="212">macOS · Xcode · Metal</text>
+
+          <rect class="node-box" x="553" y="230" width="186" height="46" rx="10"/>
+          <text class="node-title" x="569" y="250">ops</text>
+          <text class="node-sub" x="569" y="266">Linux · cloud · Docker</text>
+
+          <rect class="node-box" x="553" y="284" width="186" height="46" rx="10"/>
+          <text class="node-title" x="569" y="304">ops-burst</text>
+          <text class="node-sub" x="569" y="320">Linux · on-demand VM</text>
+        </g>
+
+        <!-- Loop caption -->
+        <text class="node-sub" x="485" y="356" text-anchor="middle">delivery or Ben’s answer frees waits in one SQLite transaction</text>
+      </svg>
+
+      <svg class="jolly-diagram jolly-diagram-tall" viewBox="0 0 340 822" role="img" aria-label="Jolly queue architecture: orders enter the order queue or waiting list, an agent runs heavy work through simq admission by cores and learned memory across homebase, ops, and ops-burst, and delivery frees downstream waiting orders">
+        <!-- Left Order Spine: Order Queue -> Agent -> Delivery -->
+        <path class="wire" d="M14 78 V272"/>
+        <path class="flow" d="M14 78 V272"/>
+
+        <path class="wire" d="M14 352 V700"/>
+        <path class="flow flow-fast" d="M14 352 V700"/>
+
+        <!-- Order Queue <-> Waiting List (after #id / freed -> open) -->
+        <path class="wire" d="M126 78 V120"/>
+        <path class="flow" d="M126 78 V120"/>
+
+        <path class="wire" d="M174 120 V78"/>
+        <path class="flow flow-loop" d="M174 120 V78"/>
+
+        <!-- Waiting List -> Agent (has worker -> resumes) -->
+        <path class="wire" d="M150 232 V272"/>
+        <path class="flow flow-loop" d="M150 232 V272"/>
+
+        <!-- Agent <-> simq Admission -->
+        <path class="wire" d="M126 352 V400"/>
+        <path class="flow" d="M126 352 V400"/>
+
+        <path class="wire" d="M174 400 V352"/>
+        <path class="flow flow-fast" d="M174 400 V352"/>
+
+        <!-- simq Admission -> Fleet bus -->
+        <path class="wire" d="M48 520 V544 C48 550, 52 552, 60 552"/>
+        <path class="flow flow-fast" d="M48 520 V544 C48 550, 52 552, 60 552"/>
+
+        <path class="wire" d="M48 544 V594 C48 600, 52 602, 60 602"/>
+        <path class="flow flow-fast" d="M48 544 V594 C48 600, 52 602, 60 602"/>
+
+        <path class="wire" d="M48 594 V644 C48 650, 52 652, 60 652"/>
+        <path class="flow flow-fast" d="M48 594 V644 C48 650, 52 652, 60 652"/>
+
+        <!-- Delivery -> Waiting List freeing loop -->
+        <path class="wire" d="M293 742 H322 C329 742, 332 738, 332 730 V188 C332 180, 329 176, 322 176 H293"/>
+        <path class="flow flow-loop" d="M293 742 H322 C329 742, 332 738, 332 730 V188 C332 180, 329 176, 322 176 H293"/>
+
+        <!-- Edge labels -->
+        <text class="node-sub" x="116" y="103" text-anchor="end">after #id</text>
+        <text class="node-sub" x="184" y="103">freed</text>
+        <text class="node-sub" x="160" y="256">resumes</text>
+        <text class="node-sub" x="116" y="380" text-anchor="end">simq run</text>
+        <text class="node-sub" x="184" y="380">exit · files</text>
+        <text class="node-sub" x="24" y="690">done</text>
+
+        <g data-section="orders">
+          <!-- Node 1: Order Queue -->
+          <rect class="node-box" x="1" y="2" width="292" height="76" rx="10"/>
+          <text class="node-title" x="18" y="29">Order Queue</text>
+          <text class="node-sub" x="18" y="49">open · urgent → low</text>
+          <text class="node-sub" x="18" y="66">oldest first</text>
+
+          <!-- Node 2: Waiting List (indented clear of left Order Spine) -->
+          <rect class="node-box" x="34" y="120" width="259" height="112" rx="10"/>
+          <text class="node-title" x="50" y="146">Waiting List</text>
+          <text class="node-sub" x="50" y="166">waiting · blocked</text>
+          <text class="node-sub" x="50" y="183">after #id · ben:post</text>
+          <text class="node-sub" x="50" y="201">no worker → open</text>
+          <text class="node-sub" x="50" y="218">has worker → resumes</text>
+
+          <!-- Node 3: Agent -->
+          <rect class="node-box" x="1" y="272" width="292" height="80" rx="10"/>
+          <text class="node-title" x="18" y="299">Agent · tmux</text>
+          <text class="node-sub" x="18" y="320">running · git worktree</text>
+          <text class="node-sub" x="18" y="337">picks front open · resumes</text>
+
+          <!-- Node 6: Delivery -->
+          <rect class="node-box" x="1" y="700" width="292" height="82" rx="10"/>
+          <text class="node-title" x="18" y="728">Delivery</text>
+          <text class="node-sub" x="18" y="749">delivered · verify · reply</text>
+          <text class="node-sub" x="18" y="766">cancelled stays held</text>
+        </g>
+
+        <g data-section="simq">
+          <!-- Node 4: simq Admission (indented clear of left Order Spine) -->
+          <rect class="node-box node-core" x="34" y="400" width="259" height="120" rx="10"/>
+          <text class="node-title" x="50" y="426">simq Admission</text>
+          <text class="node-sub" x="50" y="447">waiting · running · placed</text>
+          <text class="node-sub" x="50" y="465">cores · learned RAM</text>
+          <text class="node-sub" x="50" y="483">reservation · short lane</text>
+          <text class="node-sub" x="50" y="501">idle returns cores · ended</text>
+        </g>
+
+        <g data-section="fleet">
+          <!-- Node 5a: homebase -->
+          <rect class="node-box" x="60" y="530" width="233" height="44" rx="10"/>
+          <text class="node-title" x="76" y="549">homebase</text>
+          <text class="node-sub" x="76" y="564">macOS · Xcode · Metal</text>
+
+          <!-- Node 5b: ops -->
+          <rect class="node-box" x="60" y="580" width="233" height="44" rx="10"/>
+          <text class="node-title" x="76" y="599">ops</text>
+          <text class="node-sub" x="76" y="614">Linux · cloud · Docker</text>
+
+          <!-- Node 5c: ops-burst -->
+          <rect class="node-box" x="60" y="630" width="233" height="44" rx="10"/>
+          <text class="node-title" x="76" y="649">ops-burst</text>
+          <text class="node-sub" x="76" y="664">Linux · on-demand VM</text>
+        </g>
+
+        <!-- Loop caption -->
+        <text class="node-sub" x="147" y="810" text-anchor="middle">delivery or Ben’s answer frees waits</text>
+      </svg>

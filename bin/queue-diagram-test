@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Test that docs/queue-diagram.html covers every state and computer in the queue code,
+and prove the validator fails in both directions when any state or computer is missing."""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "lib"))
+
+import queue_diagram as qd
+
+failures: list[str] = []
+passed = 0
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    global passed
+    if ok:
+        passed += 1
+        print(f"ok   {name}")
+    else:
+        failures.append(f"{name}: {detail}" if detail else name)
+        print(f"FAIL {name}" + (f" ({detail})" if detail else ""))
+
+
+def remove_token_in_section(html: str, variant: str, section: str, token: str) -> str:
+    """Strip TOKEN only inside the named section of the named SVG variant."""
+    svg_pat = re.compile(rf"(<svg\b[^>]*jolly-diagram-{variant}[^>]*>.*?</svg>)", re.S)
+    sec_pat = re.compile(rf'(<g\b[^>]*data-section="{section}"[^>]*>.*?</g>)', re.S)
+    tok_pat = re.compile(rf"(?<![a-z0-9_-]){re.escape(token)}(?![a-z0-9_-])", re.I)
+    return svg_pat.sub(
+        lambda m: sec_pat.sub(lambda s: tok_pat.sub("REMOVED", s.group(1)), m.group(1), count=1),
+        html,
+        count=1,
+    )
+
+
+def main() -> int:
+    html = qd.DIAGRAM.read_text(encoding="utf-8")
+    order_states = qd.code_order_states()
+    simq_states, py_simq, go_simq = qd.code_simq_states()
+    computers, py_hosts, go_hosts = qd.code_computers()
+
+    check("extracted order states non-empty", {"open", "waiting", "blocked", "running", "delivered", "cancelled"} <= order_states, str(sorted(order_states)))
+    check("extracted simq states match across Python and Go", py_simq == go_simq and {"waiting", "running", "placed"} <= py_simq, f"py={py_simq} go={go_simq}")
+    check("extracted computers match across Python and Go", py_hosts == go_hosts and {"homebase", "ops", "ops-burst"} <= set(computers), f"py={py_hosts} go={go_hosts}")
+
+    live_errors = qd.validate_diagram(html)
+    check("docs/queue-diagram.html matches live queue code", not live_errors, "; ".join(live_errors))
+
+    # Negative controls: dropping any single order state, simq state, or computer from its own section in either SVG must fail.
+    for variant in ("wide", "tall"):
+        for st in sorted(order_states):
+            mutated = remove_token_in_section(html, variant, "orders", st)
+            errs = qd.validate_diagram(mutated)
+            check(
+                f"fails when {variant} orders section omits {st!r}",
+                any(variant in e and "orders" in e and repr(st) in e for e in errs),
+                f"got {errs}",
+            )
+        for st in sorted(simq_states):
+            mutated = remove_token_in_section(html, variant, "simq", st)
+            errs = qd.validate_diagram(mutated)
+            check(
+                f"fails when {variant} simq section omits {st!r}",
+                any(variant in e and "simq" in e and repr(st) in e for e in errs),
+                f"got {errs}",
+            )
+        for host in computers:
+            mutated = remove_token_in_section(html, variant, "fleet", host)
+            errs = qd.validate_diagram(mutated)
+            check(
+                f"fails when {variant} fleet section omits {host!r}",
+                any(variant in e and "fleet" in e and repr(host) in e for e in errs),
+                f"got {errs}",
+            )
+
+    # Negative controls: adding a new state or new computer in code must fail until diagram adds it.
+    errs_new_order = qd.validate_diagram(html, order_states={*order_states, "paused"})
+    check("fails when code adds an order state absent from diagram", any("'paused'" in e for e in errs_new_order), str(errs_new_order))
+
+    errs_new_simq = qd.validate_diagram(html, simq_states={*simq_states, "draining"})
+    check("fails when code adds a simq state absent from diagram", any("'draining'" in e for e in errs_new_simq), str(errs_new_simq))
+
+    errs_new_host = qd.validate_diagram(html, computers=[*computers, "ops-gpu"], py_computers=[*py_hosts, "ops-gpu"], go_computers=[*go_hosts, "ops-gpu"])
+    check("fails when code adds a computer absent from diagram", any("'ops-gpu'" in e for e in errs_new_host), str(errs_new_host))
+
+    errs_host_drift = qd.validate_diagram(html, py_computers=[*py_hosts, "mac-studio"], go_computers=go_hosts)
+    check("fails when Python and Go host lists diverge", any("diverge" in e for e in errs_host_drift), str(errs_host_drift))
+
+    errs_missing_tall = qd.validate_diagram(re.sub(r"<svg\b[^>]*jolly-diagram-tall[^>]*>.*?</svg>", "", html, flags=re.S))
+    check("fails when phone SVG is missing", any("tall" in e for e in errs_missing_tall), str(errs_missing_tall))
+
+    print(f"\n{passed} ok, {len(failures)} failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
