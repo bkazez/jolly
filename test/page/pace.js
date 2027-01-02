@@ -54,7 +54,7 @@ async function openOrder(page) {
       await openOrder(page);
       const served = await page.evaluate(measure);
       assert(served.first && served.rows === 1 && served.text.length === 4 && /^Time per job, median \/ p95$/.test(served.head[0]) && /^since \d+ \w+, \d+ jobs?$/.test(served.head[1]), `${at}: the times in one row, before anything else: ${JSON.stringify(served)}`);
-      assert(served.text[2] === '— Running' && /^\d+[smhd] \/ \d+[smhd] First pickup$/.test(served.text[1]), `${at}: a dash where no job is delivered yet: ${JSON.stringify(served)}`);
+      assert(/^\d+[smhd] \/ \d+[smhd] First pickup$/.test(served.text[1]), `${at}: the board's own times: ${JSON.stringify(served)}`);
       assert(served.times.length === 1 && /^First pickup \d+[sm]$/.test(served.times[0]), `${at}: an open job tells its own times: ${JSON.stringify(served.times)}`);
       assert(!served.ids.includes('104') && !served.ids.includes('105') && served.ids.includes('106'), `${at}: simq jobs of an order are no rows of their own: ${served.ids}`);
       assert(served.orderSimq.length === 1 && !served.closedSimq && /simq 2 queued/.test(served.orderSimq[0]) && !served.orderSimqClipped, `${at}: the order carries its simq status: ${JSON.stringify(served)}`);

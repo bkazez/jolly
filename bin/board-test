@@ -12818,6 +12818,9 @@ def test_health_580(tmp):
     told = {n["key"]: n for n in json.loads(run(env, "health", "--json").stdout)["numbers"]}
     check("board health reads the orders", (told["growth"]["text"], told["growth"]["order"]) == ("+2", first), told)
     check("board health says it in a line for each number", "PAST LIMIT Growth +2" in (out := run(env, "health").stdout) and len(out.splitlines()) == 10 and "On hold: median " in out, out)
+    with contextlib.closing(sqlite3.connect(env["BOARD_DB"])) as c:
+        texts = [t["text"] for t in mod.health.for_page(c, [], time.time())["times"]]
+    check("the page shows a dash for a time no job has yet", texts[2:] == ["\u2014", "\u2014"] and " / " in texts[0], texts)
     wd = json.loads(run(env, "watchdog", "--json", "--no-record", "--no-alert", "--exit-zero").stdout)
     check("the hourly check carries the same numbers", [n["text"] for n in wd["metrics"]["health"]] == [n["text"] for n in told.values()], wd["metrics"]["health"])
     body = mod.watchdog.format_alert_body("ok", [], [], {}, {"delivered_24h": 0, "stalled_count": 0}, None, None, health_numbers=list(told.values()))
