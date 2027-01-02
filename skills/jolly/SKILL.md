@@ -58,6 +58,7 @@ board search "<query>" [-b <room>]             # FTS5 BM25 search
 board resolve <id> ["closing note"]
 board sync [host]                              # bidirectional SSH sync + remote action execution
 board self-update [--host <peer|all>] [--restart-web]
+board health [--json]                          # the whole system in four numbers; start every regular check with it
 board sql "SELECT ..."                         # read-only SQL (no query prints schema)
 ```
 
