@@ -43,7 +43,15 @@ exports.launch = async ({ args = [], ...options } = {}) => {
   });
   // Gone when Chrome's process is: removing it while Chrome still writes leaves a few files.
   if (found.userDataDir) browser.process()?.once('exit', () => { try { fs.rmSync(found.userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) { /* swept at the next launch */ } });
+  // Full headless Chrome (the snap Chromium on ops) can wait forever to capture a tab that is not in front while other
+  // tabs paint: one capture at a time, of the tab brought to front.
+  let capturing = Promise.resolve();
+  const frontShot = (page) => {
+    const screenshot = page.screenshot.bind(page);
+    page.screenshot = (...a) => { const shot = capturing.then(() => page.bringToFront()).then(() => screenshot(...a)); capturing = shot.catch(() => {}); return shot; };
+    return page;
+  };
   const newPage = browser.newPage.bind(browser);
-  browser.newPage = async (...a) => pressWhatIsThere(await newPage(...a));
+  browser.newPage = async (...a) => frontShot(pressWhatIsThere(await newPage(...a)));
   return browser;
 };
