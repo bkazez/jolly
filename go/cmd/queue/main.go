@@ -46,7 +46,7 @@ func main() {
 	case "lead":
 		lead.Main(d, rest)
 	case "-h", "--help", "help":
-		fmt.Println("see bin/simq --help")
+		fmt.Print(client.Usage())
 	default:
 		fmt.Fprintf(os.Stderr, "%s: no command %s\n", types.Name, cmd)
 		os.Exit(2)

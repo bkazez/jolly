@@ -222,7 +222,7 @@ func Parse(argv []string, verb string) (Opts, []string) {
 		}
 		switch flag {
 		case "-h", "--help":
-			fmt.Println(usage)
+			fmt.Print(Usage())
 			os.Exit(0)
 		case "--label":
 			o.Label = val("text")
@@ -1395,4 +1395,53 @@ func Calm(args []string) {
 	}
 }
 
-const usage = "run, hold, ls, status, log, priority, due, reorder, rm, calm: see bin/simq --help for each"
+// Usage is the whole command's help, with the name it was built under.
+func Usage() string { return strings.ReplaceAll(helpText, "{name}", types.Name) }
+
+const helpText = `One queue for the heavy work on this machine, shared by every session on it.
+
+  {name} run [OPTIONS] -- CMD ARGS...   wait for room, run CMD, free the room
+      --label TEXT        what people see
+      --timeout MIN       stop CMD after this long (30)
+      --priority LEVEL    low, normal, high or urgent: a head start in line of -6 h, 0, 6 h or 7 days
+      --due SPEC          a deadline ("22:00 CET", "+90m", ISO-8601) the place in line allows for
+      --heavy             CPU work (a build, tests, a mix): runs under ` + "`" + `nice` + "`" + `, is allowed on battery
+      --cores N --ram GB  what CMD gets for its whole run (heavy 4 and 4, else 1 and 1.5; memory is learned). Its thread
+                          counts follow N. In the queue it books the cores its kind is known to use (never seen: N,
+                          or 2 where N is the default), and after three minutes those it uses itself
+      --max-ram GB        stop CMD above this
+      --class NAME        heavy, mix, build or light: the default cores and memory
+      --reads-only        CMD writes nothing in its checkout: it may run beside others there that say so too. A script says
+                          it for itself with a line "# simq: reads-only" among its first hundred
+      --calm              a recording: runs alone, once half the CPU is idle over a minute; exit 76 if it
+                          never is within --calm-minutes MIN (60)
+      --ops-slug SLUG     where a cno job may run instead
+      --no-auto-offload   CMD runs on this computer, whichever has room
+  {name} hold PID [OPTIONS]             wait for room and keep it until process PID exits (a CI job's runner), with the
+                                      --label, --priority, --heavy, --class, --cores and --ram of ` + "`" + `run` + "`" + `; a ` + "`" + `{name} run` + "`" + `
+                                      under PID runs inside it at once, its thread counts within the room held.
+                                      After three minutes it books the cores PID and all under it use
+  {name} ls [--json]                    what runs, what waits and why
+  {name} status [--json]                how much of the machine is in use
+  {name} log ID [--tail N | --all]      a job's output
+  {name} priority ID... LEVEL           change the head start
+  {name} due ID... SPEC|--clear         set or clear the deadline
+  {name} reorder ID...                  put these waiting jobs first, in this order
+  {name} reorder --moved ID ID...       put job ID right after the one before it in this list
+  {name} rm ID...                       take a job out of line, or stop it
+  {name} reap                           shut down simulators nobody is using
+  {name} calm [MIN]                     wait until half the CPU is idle over a minute; exit 76 if it never is
+
+  {name} run -- bin/test
+  ssh homebase '~/bin/{name} run --heavy -- bash -c "cd ~/Projects/app && bin/test"'
+
+A job's place in line is the time it was queued less its head start, and never changes by waiting, so every job's turn
+comes. The first job without room gets a reservation; later ones run meanwhile only where they cannot delay it. Nothing
+starts beside other work while the CPU is busy, whatever is booked, but a job that has waited ten minutes does. No job
+is ever paused or restarted for another. Wrap a whole sequence (build, install, launch) in one ` + "`" + `{name} run` + "`" + `: each step
+alone would wait behind other people's work. Simulators booted while a job ran are shut down when it ends.
+
+One process, the leader, decides; see go/internal/lead, and go/internal/store for the files. CMD runs with SIMQ_JOB set,
+so a script that queues itself does not wait behind itself. ` + "`" + `SIMQ=off` + "`" + ` runs CMD at once. Exit codes: CMD's own, 124 past
+its timeout, 137 stopped for memory, 75 removed while waiting, 76 never calm.
+`
