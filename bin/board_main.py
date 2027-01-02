@@ -34,6 +34,7 @@
   board export / import         JSONL export/import for cross-machine sync
   board hook                    SessionStart/UserPromptSubmit/PreInvocation/PreToolUse hook
   board status                  board overview and active rooms
+  board health [--json]         the health of the whole system in four numbers, each with its limit and what to act on past it
   board watchdog [--act] [--json]  deterministic hourly fleet & perf check; --act wakes @overlord hourly with per-host CPU/RAM/queue table
   board sql [QUERY]             read-only SQL query, or schema + column hints when omitted
 
@@ -105,6 +106,7 @@ continuo_review = _lazy('continuo_review')
 deadlines = _lazy('deadlines')
 disk_hygiene = _lazy('disk_hygiene')
 iterm_tab_title = _lazy('iterm_tab_title')
+health = _lazy('health')
 job_counts = _lazy('job_counts')
 mix_ci = _lazy('mix_ci')
 simq_machine = _lazy('simq_machine')
@@ -127,7 +129,8 @@ worker_launch = _lazy("worker_launch")
 _build_worker_run_line = lambda *a, **k: worker_launch.build_command(*a, **k)
 _combine_prompt = lambda *a, **k: worker_launch.combine_prompt(*a, **k)
 validate_tool = lambda *a, **k: worker_launch.validate_tool(*a, **k)
-from order_title import joins_two_results
+from order_title import title_error
+import process_group
 publish = _lazy('publish')
 from rsync_bin import rsync_bin
 
@@ -2417,7 +2420,7 @@ def route_mix_feedback(
     nm = str(proj["name"] or slug)
     created = _ci_create_order(
         conn,
-        title=f"Mix feedback ({nm})",
+        title=f"Apply the mix feedback on {nm}",
         deliverable=f"Apply {NAME}'s mix feedback (post #{pid}) to {nm} ({slug}), resuming the prior mix session, and verify with `board ci run --project {slug} --json`. {mix_ci.MIX_PREFERENCE_RULE}",
         verify_cmd=f"board ci run --project {slug} --json",
         room="continuo-mix",
@@ -5483,6 +5486,13 @@ def _maybe_reexec_ci(conn: sqlite3.Connection) -> bool:
     return True
 
 
+def cmd_health(args) -> int:
+    with contextlib.closing(connect(readonly=True)) as conn:
+        numbers = health.of_orders(conn, time.time())
+    print(json.dumps(numbers) if args.json else "\n".join(health.lines(numbers)))
+    return 0
+
+
 def cmd_watchdog(args) -> int:
     conn = connect()
     try:
@@ -5603,7 +5613,6 @@ def cmd_watchdog(args) -> int:
         aw["held_sessions"] = list_held_sessions() + [
             {**h, "host": hs["host"]} for hs in load_remote_host_states(conn) for h in hs.get("held_sessions") or []
         ]
-        maybe_record_active_metrics(conn, aw["counts"])
         me = local_host()
         for _h in aw.get("hosts") or []:
             _hl = _h.get("host_load")
@@ -5670,6 +5679,8 @@ def cmd_watchdog(args) -> int:
                 f"{ci_str} | orders 24h={ord_m['delivered_24h']} stalled={ord_m['stalled_count']} | "
                 f"{ops_str} | {dk_str} | findings={len(res['findings'])}"
             )
+            for line in health.lines(m["health"]):
+                print(f"  {line}")
             for f in res["findings"]:
                 print(f"  [{f['severity'].upper()}] {f['code']}: {f['summary']}")
             for a in res["actions"]:
@@ -6344,7 +6355,7 @@ _CI_ORDER_DUP_RE = re.compile(
     r"|\bpromote\b[^.\n]{0,40}\bstage\s+[bc]\b"
     r"|\brun\b[^.\n]{0,40}\bthrough\s+mix\s+ci\b"
     r"|\bfull[- ]?(?:album|concert|recital|record)\b[^.\n]{0,60}\b(?:mix|deliver(?:y|ed)?|stage\s+c|continuo\.fm)\b"
-    r"|\b(?:mix|re-?mix)\s+(?:the\s+)?(?:whole|full|rest\s+of(?:\s+the)?)\s+(?:album|concert|recital|cd|program|record)\b"
+    r"|\b(?:mix|re-?mix|deliver)\s+(?:the\s+)?(?:whole|full|rest\s+of(?:\s+the)?)\s+(?:[^.\n]{1,60}?\s)?(?:album|concert|recital|cd|program|record)\b"
     r"|\b(?:deliver(?:y|ed|ing)?|upload(?:ed|ing)?)\b[^.\n]{0,60}\bcontinuo\.fm\b"
     r")",
     re.I,
@@ -6459,9 +6470,8 @@ def cmd_order(args) -> int:
     conn = connect()
     try:
         if action == "add":
-            if joint := joins_two_results(args.title):
-                sys.exit(f"board order add: this title joins two results at \"{joint}\". Split it: one `board order add` for each result, "
-                         "both with the same --from-post. If it is one result, name only that result")
+            if problem := title_error(args.title):
+                sys.exit(f"board order add: {problem}")
             ben_words = post_text = ""
             requested_room = norm_board(args.room) if args.room else ""
             post_channel = ""
@@ -6690,6 +6700,19 @@ def cmd_order(args) -> int:
             refresh_html_snapshot(conn)
             trigger_bg_sync()
             print(json.dumps(row_to_dict(updated)) if args.json else (f"order #{oid} -> words: {text}" if text else f"order #{oid} -> words cleared"))
+            return 0
+
+        if action == "rename":
+            title = args.title.strip()
+            if problem := title_error(title):
+                sys.exit(f"board order rename: {problem}")
+            ts = _next_order_updated_at(str(row["updated_at"] or ""), now_utc())
+            with conn:
+                conn.execute("UPDATE orders SET title = ?, updated_at = ? WHERE id = ?", (title, ts, oid))
+            updated = conn.execute("SELECT * FROM orders WHERE id = ?", (oid,)).fetchone()
+            refresh_html_snapshot(conn)
+            trigger_bg_sync()
+            print(json.dumps(row_to_dict(updated)) if args.json else f"order #{oid} -> {title}")
             return 0
 
         if action == "note":
@@ -9352,7 +9375,7 @@ def merged_active_work(
     merged = {"local_host": me, "subagents": subs, "simq": simq_merged, "ops_worker": ops_worker}
     return {
         **merged,
-        "counts": {"ts": int(time.time()), **job_counts.job_counts(workers_for_eta, orders_for_eta, merged)},
+        "counts": {"total": job_counts.job_count(workers_for_eta, orders_for_eta, merged)},
         "host_load": local_hl,
         "load_cap": local_hl["load_cap"],
         "load_1m": local_hl["load_1m"],
@@ -11331,6 +11354,8 @@ def run_worker(
     """Deliver work to `w-<name>`, reusing a warm cache-optimal session or rolling over to a fresh one."""
     short = _worker_short_name(name)
     sess = f"w-{short}"
+    if order_id is None and order_title.strip() and (problem := title_error(order_title)):
+        raise ValueError(f"--order-title: {problem}")
     if order_id is not None or order_title.strip():
         refuse_overlord_task(sess, order_id)
         order_waits.refuse_start(conn, order_id)
@@ -12469,7 +12494,7 @@ def create_mix_ci_feedback_post(
             else:
                 created_order = _ci_create_order(
                     conn,
-                    title=f"Mix CI feedback ({title_label})",
+                    title=f"Apply the Mix CI feedback on {title_label}",
                     ben_words=body_clean,
                     deliverable=(
                         f"Address {NAME}'s Mix CI listening feedback on {title_label} ({project_slug}), "
@@ -15158,6 +15183,11 @@ def _peer_ssh_cmd(peer: str, remote_cmd: str) -> list[str]:
     return ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", peer, remote_cmd]
 
 
+def _run_on_peer(peer: str, remote_cmd: str, *, timeout: float, input: str | None = None, text: bool = False) -> subprocess.CompletedProcess:
+    """Runs REMOTE_CMD on PEER. gcloud puts an ssh and a tunnel under itself, which outlive it when it alone is killed."""
+    return process_group.run(_peer_ssh_cmd(peer, remote_cmd), timeout=timeout, input=input, text=text)
+
+
 def peer_reachable(peer: str) -> bool:
     if peer == "homebase":
         hb = Path.home() / "bin" / "homebase-up"
@@ -15302,13 +15332,12 @@ def _pull_cloud_peer_shares(
         f"found=\"\"; for s in {quoted}; do [ -e \"$s\" ] && found=\"$found $s\"; done; "
         f"[ -n \"$found\" ] && tar -cf - $found'"
     )
-    ssh_cmd = _peer_ssh_cmd(peer, remote_tar)
     pulled: list[str] = []
     with _try_rsync_lock() as got_lock:
         if not got_lock:
             return []
         with contextlib.suppress(subprocess.SubprocessError, OSError, ValueError):
-            res = subprocess.run(ssh_cmd, capture_output=True, timeout=max(timeout, 90.0))
+            res = _run_on_peer(peer, remote_tar, timeout=max(timeout, 90.0))
             if res.returncode == 0 and res.stdout:
                 pulled = _extract_tar_bytes_safely(res.stdout, root)
                 if pulled:
@@ -15376,9 +15405,8 @@ def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = No
                                 for slug, _, mtime_ns in pre:
                                     _PRE_RSYNCED_SLUGS[(peer, slug)] = mtime_ns
         remote_cmd = "/srv/ops-home/bin/board _sync-exchange" if cloud_peer else "~/bin/board _sync-exchange"
-        ssh_cmd = _peer_ssh_cmd(peer, remote_cmd)
         eff_timeout = max(timeout, 25.0) if cloud_peer else timeout
-        res = subprocess.run(ssh_cmd, input=payload, capture_output=True, text=True, timeout=eff_timeout)
+        res = _run_on_peer(peer, remote_cmd, timeout=eff_timeout, input=payload, text=True)
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or f"ssh to {peer} exited {res.returncode}")
         stats = import_jsonl(conn, res.stdout)
@@ -15780,106 +15808,6 @@ def _find_ci_sentinel_audio_for_publisher(slug: str, mix_key: str, track: str = 
         return wav
 
 
-# ---- Active metrics (sampled queue/running/blocked history for the Active graph)
-
-ACTIVE_METRICS_MIN_GAP_SEC = 60
-ACTIVE_METRICS_KEEP_SEC = 7 * 86400
-ACTIVE_METRICS_WINDOW_SEC = 24 * 3600
-
-
-def record_active_metrics(conn: sqlite3.Connection, counts: dict[str, int], *, now: float | None = None) -> bool:
-    """Insert one sample unless the last is under 60s old; prune rows older than 7 days. Returns True if inserted."""
-    ts = int(time.time() if now is None else now)
-    last = conn.execute("SELECT MAX(ts) FROM active_metrics").fetchone()[0]
-    if last is not None and 0 <= ts - int(last) < ACTIVE_METRICS_MIN_GAP_SEC:
-        return False
-    vals = [max(0, int(counts.get(k) or 0)) for k in job_counts.LANES]
-    with conn:
-        conn.execute(
-            f"INSERT OR REPLACE INTO active_metrics(ts, {', '.join(job_counts.LANES)}) VALUES (?{', ?' * len(vals)})",
-            (ts, *vals),
-        )
-        conn.execute("DELETE FROM active_metrics WHERE ts < ?", (ts - ACTIVE_METRICS_KEEP_SEC,))
-    return True
-
-
-def maybe_record_active_metrics(conn: sqlite3.Connection, counts: dict[str, int]) -> bool:
-    """Throttled sampler usable from a read-only connection: opens its own writer only when a sample is due."""
-    if os.environ.get("BOARD_NO_ACTIVE_METRICS") == "1":
-        return False
-    try:
-        last = conn.execute("SELECT MAX(ts) FROM active_metrics").fetchone()[0]
-        if last is not None and 0 <= time.time() - int(last) < ACTIVE_METRICS_MIN_GAP_SEC:
-            return False
-        with contextlib.closing(connect()) as wc:
-            return record_active_metrics(wc, counts)
-    except (sqlite3.Error, OSError):
-        return False
-
-
-def _backfill_active_metrics(conn: sqlite3.Connection, start: float, end: float, step: int = 900) -> list[list[int | None]]:
-    """Reconstruct running/queued history from order timestamps (what waited is not recoverable: None)."""
-    spans: list[tuple[float, float, float]] = []
-    for r in conn.execute(
-        "SELECT created_at, started_at, delivered_at, status FROM orders WHERE status IN ('open','running','waiting','blocked','delivered')"
-    ):
-        created = _parse_iso_ts(r["created_at"])
-        started = _parse_iso_ts(r["started_at"])
-        done = _parse_iso_ts(r["delivered_at"]) if r["status"] == "delivered" else 0.0
-        if not created or (done and done < start):
-            continue
-        spans.append((created, started, done))
-    rows: list[list[int | None]] = []
-    t = int(start // step * step) + step
-    while t <= end:
-        run = que = 0
-        for created, started, done in spans:
-            if created > t or (done and done <= t):
-                continue
-            if started and started <= t:
-                run += 1
-            else:
-                que += 1
-        rows.append([t, run, None, que, 0])
-        t += step
-    return rows
-
-
-def active_metrics_series(conn: sqlite3.Connection, *, now: float | None = None) -> list[list[int | None]]:
-    """Last 24h as [ts, running, waiting, queued, blocked] rows; None where a sample from before #537 lacks a count.
-
-    Older data is bucketed (10m beyond 6h, 2m from 1h to 6h, native in the last hour: ~320 points). Wherever sampling
-    has not yet covered the 24h window, the earlier part is reconstructed from orders (running/queued only) and joined
-    to the first real sample, so the chart is never empty or lopsided right after deploy."""
-    end = time.time() if now is None else float(now)
-    start = end - ACTIVE_METRICS_WINDOW_SEC
-    try:
-        raw = [list(r) for r in conn.execute(
-            f"SELECT ts, {', '.join(job_counts.LANES)} FROM active_metrics WHERE ts >= ? ORDER BY ts", (int(start),))]
-    except sqlite3.Error:
-        raw = []
-    out: list[list[int | None]] = []
-    buckets: dict[tuple[int, int], list[int | None]] = {}
-    for row in raw:
-        age = end - row[0]
-        size = 600 if age > 6 * 3600 else (120 if age > 3600 else 0)
-        if not size:
-            out.append(row)
-            continue
-        key = (size, int(row[0] // size))
-        cur = buckets.get(key)
-        buckets[key] = list(row) if cur is None else [row[0]] + [max((v for v in pair if v is not None), default=None) for pair in zip(cur[1:], row[1:])]
-    out = sorted(out + list(buckets.values()), key=lambda r: r[0])
-    first = out[0][0] if out else end
-    if first > start + 900:
-        try:
-            fill = _backfill_active_metrics(conn, start, end)
-        except sqlite3.Error:
-            fill = []
-        out = [r for r in fill if r[0] < first - 450] + out
-    return out
-
-
 def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, after: int = 0, since: str = "") -> dict:
     which, args = ("(arrived > ? OR updated_at >= ?) AND ',' || LOWER(tags) || ',' NOT LIKE '%,chat,%'", (after, since)) if since else ("status != 'archived' AND ',' || LOWER(tags) || ',' NOT LIKE '%,chat,%'", ())
     boards = [row_to_dict(r) for r in conn.execute("SELECT * FROM boards WHERE archived = 0 ORDER BY name")]
@@ -15911,8 +15839,6 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
     workers = merged_workers(conn, local_workers=local_w)
     active_work = merged_active_work(conn, local_workers=local_w, workers=workers, include_live=include_os_scan)
     orders_enriched = enrich_orders_with_est_eta(conn, list_orders(conn, reconcile=False), workers=workers)
-    if include_os_scan:
-        maybe_record_active_metrics(conn, active_work["counts"])
     return {
         "user": USER, "display_name": NAME,
         "generated_at": now_utc(),
@@ -15932,7 +15858,7 @@ def build_web_state(conn: sqlite3.Connection, *, include_os_scan: bool = True, a
         "active_work": active_work,
         "orders": orders_enriched,
         "hosts": active_work["hosts"],
-        "active_metrics": active_metrics_series(conn),
+        "health": health.of_orders(conn, time.time()),
         "usage": subscription_usage.collect_usage(),
         "ci": _build_ci_state(conn, workers=workers, orders=orders_enriched, active_work=active_work, include_live=include_os_scan),
         "limits": {k: {"value": limit(conn, k), "original": o, "min": lo, "max": hi} for k, (o, lo, hi) in LIMITS.items()},
@@ -16626,7 +16552,7 @@ def cmd_serve(args) -> int:
                         "usage": subscription_usage.collect_usage(),
                     }
                     if path_only == "/api/active":
-                        payload["active_metrics"] = active_metrics_series(c)
+                        payload["health"] = health.of_orders(c, time.time())
                     self.send_bytes(200, "application/json", json.dumps(payload).encode())
                 return
             if path_only == "/api/usage":
@@ -17990,10 +17916,10 @@ def build_parser() -> argparse.ArgumentParser:
         p_st.add_argument("id", type=int)
         p_st.add_argument("--json", action="store_true")
 
-    p_ord = sub.add_parser("order", aliases=["orders"], help="deliverable ledger (add|ls|assign|wait|block|note|words|done|cancel|migrate|priority|eta|reorder)")
+    p_ord = sub.add_parser("order", aliases=["orders"], help="deliverable ledger (add|ls|rename|assign|wait|block|note|words|done|cancel|migrate|priority|eta|reorder)")
     osub = p_ord.add_subparsers(dest="order_action", required=True)
     o_add = osub.add_parser("add", help=f"record an order for {NAME}")
-    o_add.add_argument("title")
+    o_add.add_argument("title", help="what gets done, starting with its verb: \"Ensure every deploy can log into its server\"")
     o_add.add_argument("--deliverable", default="", help=f"what {NAME} gets when delivered")
     o_add.add_argument("--from-post", type=lambda x: int(str(x).lstrip("#")), default=None, help="the post this order comes from (keeps the link to its thread)")
     o_add.add_argument("--words", default="", help=f"the exact part of that post in which {NAME} asks for this result; leave out when the post asks for something else")
@@ -18030,6 +17956,10 @@ def build_parser() -> argparse.ArgumentParser:
     o_words.add_argument("--from-post", type=lambda x: int(str(x).lstrip("#")), default=None, help="the post they are in, when it is not the order's own")
     o_words.add_argument("--clear", action="store_true")
     o_words.add_argument("--json", action="store_true")
+    o_ren = osub.add_parser("rename", help="give an order a better title; its number, links and words stay")
+    o_ren.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
+    o_ren.add_argument("title")
+    o_ren.add_argument("--json", action="store_true")
     o_note = osub.add_parser("note", help="set or clear an order's inline scheduling/waiting note")
     o_note.add_argument("id", type=lambda x: int(str(x).lstrip("#")))
     o_note.add_argument("text", nargs="*")
@@ -18443,6 +18373,8 @@ def build_parser() -> argparse.ArgumentParser:
     ci_sh.add_argument("--no-simq", action="store_true", help="run cno render directly without simq")
     ci_sh.add_argument("--json", action="store_true")
     p_ci.add_argument("--json", action="store_true")
+    p_health = sub.add_parser("health", help="the health of the whole system in four numbers, as at the top of the Jobs page")
+    p_health.add_argument("--json", action="store_true")
     p_wd = sub.add_parser("watchdog", help="deterministic hourly fleet & performance watchdog (zero LLM tokens when healthy)")
     p_wd.add_argument("--overlord", action="store_true", help="fast deterministic overlord liveness & unanswered @ben SLA check only")
     p_wd.add_argument("--ben-grace-min", dest="ben_grace_min", type=float, default=DEFAULT_BEN_UNANSWERED_MIN, help="minutes before an unanswered @ben post trips the watchdog (default 5)")
@@ -18591,7 +18523,7 @@ def main(argv: list[str] | None = None) -> int:
         "forward": cmd_forward, "fwd": cmd_forward, "search": cmd_search, "find": cmd_search, "q": cmd_search,
         "order": cmd_order, "orders": cmd_order, "worker": cmd_worker, "workers": cmd_worker,
         "ci": cmd_ci,
-        "watchdog": cmd_watchdog,
+        "health": cmd_health, "watchdog": cmd_watchdog,
         "web": cmd_web, "html": cmd_web, "open": cmd_web, "serve": cmd_serve, "scripts": cmd_scripts,
         "broadcast": cmd_broadcast, "hook": cmd_hook, "setting": cmd_setting, "tidy": cmd_tidy, "tidy-tabs": cmd_tidy_tabs, "close-tab": cmd_close_tab, "send-tab": cmd_send_tab,
         "tidy-tmux": cmd_tidy_tmux, "tidy-disk": cmd_tidy_disk, "tidy-rooms": cmd_tidy_rooms,

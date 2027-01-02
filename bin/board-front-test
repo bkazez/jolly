@@ -135,10 +135,7 @@ with tempfile.TemporaryDirectory() as tmp:
         state = lambda q="": json.loads(ask(there, "GET", "/api/state" + q, headers=me)[1])
         version = lambda: json.loads(ask(there, "GET", "/api/version", headers=me)[1])["v"]
         old = state()
-        am = old.get("active_metrics") or []
-        check("the front passes the Active graph history (24h, 5-column rows, ascending, under 360 points)",
-              len(am) >= 6 and all(len(r) == 5 for r in am) and [r[0] for r in am] == sorted(r[0] for r in am) and len(am) <= 360 and am[-1][0] >= time.time() - 86400,
-              len(am))
+        check("the front passes the four health numbers", [n["label"] for n in old.get("health") or []] == ["To clear", "Growth", "p95", "Need you"], old.get("health"))
         board("post", "-b", "team", "--from", "ann", "news from homebase")
         t = time.time()
         new = until(lambda: [p for p in state(f"?after={max(p['arrived'] for p in old['posts'])}&since={old['generated_at']}")["posts"] if p["body"] == "news from homebase"])
@@ -441,8 +438,8 @@ with tempfile.TemporaryDirectory() as tmp:
               {"mw": mw, "mt": mt, "ms": ms, "mq": mq, "wm_on": wm_on, "om_off": om_off, "bad": r_om_bad.status, "tc": tc, "tp": tp, "tc_bad": r_tc_bad.status, "wk": wk, "wk_miss": r_wk_miss.status, "ws": ws, "ws_bad": r_ws_bad.status, "su": su, "su_bad": r_su_bad.status})
 
         # Task reordering + read-state sync through front (must never 403 'not from there' or snap back on /api/state) (#8492)
-        oa_id = json.loads(board("order", "add", "Front reorder alpha", "--room", "team", "--json"))["id"]
-        ob_id = json.loads(board("order", "add", "Front reorder beta", "--room", "team", "--json"))["id"]
+        oa_id = json.loads(board("order", "add", "Finish the Front reorder alpha", "--room", "team", "--json"))["id"]
+        ob_id = json.loads(board("order", "add", "Finish the Front reorder beta", "--room", "team", "--json"))["id"]
         r_ro, b_ro = ask(there, "POST", "/api/orders/reorder", {"ids": [ob_id, oa_id]}, me)
         ro_d = json.loads(b_ro) if b_ro else {}
         r_ro_st, b_ro_st = ask(there, "GET", "/api/state", headers=me)

@@ -165,13 +165,7 @@ CREATE TABLE IF NOT EXISTS ben_writing (
     PRIMARY KEY (worker, page)
 );
 
-CREATE TABLE IF NOT EXISTS active_metrics (
-    ts            INTEGER PRIMARY KEY,
-    running       INTEGER NOT NULL,
-    queued        INTEGER NOT NULL,
-    blocked       INTEGER NOT NULL,
-    waiting       INTEGER
-);
+DROP TABLE IF EXISTS active_metrics;
 
 CREATE TABLE IF NOT EXISTS host_state (
     host         TEXT PRIMARY KEY,
@@ -307,9 +301,6 @@ def migrate_schema(conn: sqlite3.Connection, local_host: Callable[[], str]) -> N
                 "UPDATE orders SET uid = ?, host = COALESCE(NULLIF(host, ''), ?) WHERE id = ?",
                 (f"{h}-{r[0]}", h, r[0]),
             )
-    mcols = {r[1] for r in conn.execute("PRAGMA table_info(active_metrics)")}
-    if "waiting" not in mcols:
-        conn.execute("ALTER TABLE active_metrics ADD COLUMN waiting INTEGER")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_uid ON posts(uid)")
     missing = conn.execute("SELECT id, host, created_at FROM posts WHERE uid IS NULL OR uid = ''").fetchall()
     for r in missing:
@@ -346,7 +337,7 @@ def connect(
     readonly: bool = False,
 ) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "missing_workers", "worker_last_ran", "ben_writing", "active_metrics", "host_state", "remote_actions", "external_replies", "mix_feedback_routes", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "missing_workers", "worker_last_ran", "ben_writing", "host_state", "remote_actions", "external_replies", "mix_feedback_routes", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"}
     if readonly:
         if not path.exists():
             connect(path, local_host=local_host, has_mention=has_mention).close()
@@ -355,8 +346,7 @@ def connect(
         pcols = {r[1] for r in conn.execute("PRAGMA table_info(posts)")} if "posts" in tables else set()
         bcols = {r[1] for r in conn.execute("PRAGMA table_info(boards)")} if "boards" in tables else set()
         ocols = {r[1] for r in conn.execute("PRAGMA table_info(orders)")} if "orders" in tables else set()
-        mcols = {r[1] for r in conn.execute("PRAGMA table_info(active_metrics)")}
-        if not needed.issubset(tables) or not {"uid", "arrived"} <= pcols or "moved_to" not in bcols or "waiting" not in mcols or not {"note", "after_ids", "uid", "host", "migrate_to", "priority", "eta_at", "started_at", "delivery_post_id"} <= ocols:
+        if not needed.issubset(tables) or not {"uid", "arrived"} <= pcols or "moved_to" not in bcols or not {"note", "after_ids", "uid", "host", "migrate_to", "priority", "eta_at", "started_at", "delivery_post_id"} <= ocols:
             conn.close()
             connect(path, local_host=local_host, has_mention=has_mention).close()
             conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)

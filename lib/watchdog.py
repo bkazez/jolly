@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import disk_hygiene
+import health
 import mix_ci
 import mix_steps
 import net_resume
@@ -2756,6 +2757,7 @@ def run_watchdog(
         workers=aw.get("workers") if isinstance(aw.get("workers"), list) else None,
     )
     findings.extend(order_findings)
+    health_numbers = health.of_orders(conn, now.timestamp())
 
     told = {(r[0], r[1]) for r in conn.execute("SELECT album, order_id FROM watchdog_told_pairs")}
     pairs = [p for p in mix_ci.same_recording_pairs(conn) if (p["album"], p["order_id"]) not in told]
@@ -3243,7 +3245,7 @@ def run_watchdog(
         title = f"Hourly fleet {status}" + (f": {codes}" if codes else " - all clear")
         body = format_alert_body(
             status, findings, actions, ci_metrics, order_metrics, hb_disk_gb, ops_cpu,
-            fleet_rows=fleet_rows, worker_introspection=worker_introspection,
+            fleet_rows=fleet_rows, worker_introspection=worker_introspection, health_numbers=health_numbers,
         )
         alert_post_id = post_alert_fn(title, body)
         if alert_post_id is not None:
@@ -3255,6 +3257,7 @@ def run_watchdog(
     all_metrics = {
         "ci": ci_metrics,
         "orders": order_metrics,
+        "health": health_numbers,
         "ops": {
             "reachable": ops_reach,
             "cpu_pct": ops_cpu,
@@ -3434,8 +3437,10 @@ def format_alert_body(
     ops_cpu: Any,
     fleet_rows: list[dict[str, Any]] | None = None,
     worker_introspection: dict[str, Any] | None = None,
+    health_numbers: list[dict[str, Any]] | None = None,
 ) -> str:
     lines = [f"@overlord Hourly fleet watchdog: **{status}** ({len(findings)} finding(s))"]
+    lines += [f"- {line}" for line in health.lines(health_numbers or [])]
     if fleet_rows:
         lines.append("```\n" + format_fleet_table(fleet_rows) + "\n```")
     for f in findings:

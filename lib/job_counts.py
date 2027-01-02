@@ -1,14 +1,10 @@
-"""The count of the Jobs page: one for each row, in the lane of the gem that row wears, so the lanes add up to the total.
+"""The count of the Jobs page that its tab shows: one for each row.
 
-The tab, the graph's numbers and its stored samples all read this one count. `partitionActiveWork` in board.html lays
-the same rows out; board-test job_counts_537 runs both over the same work.
+`partitionActiveWork` in board.html lays the same rows out; board-test job_counts_537 runs both over the same work.
 """
 from __future__ import annotations
 
 import re
-from collections import Counter
-
-LANES = ("running", "waiting", "queued", "blocked")
 
 
 def _low(v) -> str:
@@ -67,38 +63,18 @@ def _order_owns_job(o: dict, j: dict, local: str) -> bool:
     return bool(re.search(rf"(?:#|\border[-_ ]?){o['id']}(?!\w)", label)) or (len(title) >= 12 and title in label)
 
 
-def _worker_lane(w: dict) -> str:
-    if w.get("parked") or w.get("state") == "parked":
-        return "queued"
-    return "waiting" if w.get("waiting") or w.get("state") == "waiting" else "running"
-
-
-def _order_lane(o: dict) -> str:
-    """`o` comes from enrich_orders_with_est_eta. A parked worker's order has a gray gem, as one not started."""
-    status = o.get("effective_status") or o.get("status")
-    if status in ("blocked", "waiting"):
-        return status
-    return "running" if status == "running" and not o.get("worker_parked") else "queued"
-
-
-def job_counts(workers: list[dict], orders: list[dict], active_work: dict) -> dict[str, int]:
-    """Rows by lane and in all. An agent with an order, and a job or subagent of an agent or order, is no row of its own."""
+def job_count(workers: list[dict], orders: list[dict], active_work: dict) -> int:
+    """Rows of the page. An agent with an order, and a job or subagent of an agent or order, is no row of its own."""
     local = _low(active_work.get("local_host"))
     find = _Workers(workers, local)
     started = [o for o in orders if o.get("status") in ("running", "waiting")]
     busy = {id(find.named(o.get("worker"), o.get("host"))) for o in started}
     busy |= {id(w) for w in workers if w.get("order") and w["order"].get("status") not in ("open", "blocked")}
-    lanes = [_order_lane(o) for o in orders]
-    lanes += [_worker_lane(w) for w in workers if id(w) not in busy and _short(w.get("name")).lower() != "overlord"]
+    n = len(orders) + sum(id(w) not in busy and _short(w.get("name")).lower() != "overlord" for w in workers)
     for a in active_work.get("subagents") or []:
-        if not (find.session(a.get("id")) or find.session(a.get("parent_id")) or find.alone_in(a.get("cwd"), a.get("host"))):
-            lanes.append("running" if a.get("state") == "running" else "waiting")
+        n += not (find.session(a.get("id")) or find.session(a.get("parent_id")) or find.alone_in(a.get("cwd"), a.get("host")))
     for j in active_work.get("simq") or []:
         owner = find.named(j.get("worker"), j.get("host")) or find.session(j.get("session_id")) or find.alone_in(j.get("cwd"), j.get("host"))
-        if not owner and not any(_order_owns_job(o, j, local) for o in started):
-            lanes.append("running" if j.get("state") == "running" else "waiting")
-    for j in ((active_work.get("ops_worker") or {}).get("jobs") or {}).get("active") or []:
-        if j.get("state") in ("running", "queued"):
-            lanes.append("running" if j["state"] == "running" else "waiting")
-    n = Counter(lanes)
-    return {**{k: n[k] for k in LANES}, "total": len(lanes)}
+        n += not owner and not any(_order_owns_job(o, j, local) for o in started)
+    ops_jobs = ((active_work.get("ops_worker") or {}).get("jobs") or {}).get("active") or []
+    return n + sum(j.get("state") in ("running", "queued") for j in ops_jobs)

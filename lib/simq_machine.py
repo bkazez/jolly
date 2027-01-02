@@ -7,6 +7,7 @@ import os
 import re
 import resource
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ DISK_FLOOR_GB = 10 if LINUX else 20
 LOW_BATTERY_PCT = 20
 IN_USE_SEC = 300
 PROCESS_SHARE = 0.5        # of the processes one user may have: past it nothing starts, for at the limit nothing on the machine can
+KINFO, ZOMBIE = 648, 5   # the size of the Mac's struct kinfo_proc, and SZOMB
 CRITICAL = 3   # kern.memorystatus_vm_pressure_level is 1, 2 or 4; homebase sits at 2 for hours with 44% free
 
 
@@ -189,25 +191,44 @@ def proc_table():
         if f[0] == "Z":
             continue
         table[int(name)] = {"ppid": int(f[1]), "pgid": int(f[2]), "rss_gb": int(f[21]) * page / 1024 ** 3,
-                            "start": time.ctime(boot + int(f[19]) / tick)}
+                            "start": boot + int(f[19]) / tick}
     return table or None
+
+
+def mac_processes(what=0, which=0):
+    """processes() asked of the Mac's kernel itself, as `ps` does; WHAT=1 asks for the process WHICH alone. Memory is not in it:
+    see footprint_gb."""
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    mib, size = (ctypes.c_int * 4)(1, 14, what, which), ctypes.c_size_t(0)   # CTL_KERN, KERN_PROC, KERN_PROC_ALL or KERN_PROC_PID
+    for _ in range(5):   # the list may outgrow the room between the two calls
+        if libc.sysctl(mib, 4 if what else 3, None, ctypes.byref(size), None, ctypes.c_size_t(0)):
+            return None
+        size.value += size.value // 4 + KINFO
+        room = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 4 if what else 3, room, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0:
+            break
+    else:
+        return None
+    table, raw = {}, room.raw
+    for at in range(0, size.value - KINFO + 1, KINFO):   # struct kinfo_proc
+        sec, usec = struct.unpack_from("=qi", raw, at)
+        (stat,), (pid,), (ppid, pgid) = (struct.unpack_from(f, raw, at + off) for f, off in (("=b", 36), ("=i", 40), ("=ii", 560)))
+        if stat != ZOMBIE:
+            table[pid] = {"ppid": ppid, "pgid": pgid, "rss_gb": 0.0, "start": sec + usec / 1e6}
+    return table
 
 
 def processes():
-    """{pid: {ppid, pgid, rss_gb, start}} of everything alive, or None when ps says nothing: no news is not death."""
+    """{pid: {ppid, pgid, rss_gb, start}} of everything alive, or None when the system says nothing: no news is not death."""
     if LINUX:
         with contextlib.suppress(OSError, ValueError, StopIteration):
             return proc_table()
-    table = {}
-    for line in output("ps", "-axo", "pid=,ppid=,pgid=,stat=,rss=,lstart=", timeout=20).splitlines():
-        f = line.split(None, 5)
-        if len(f) == 6 and not f[3].startswith("Z"):
-            table[int(f[0])] = {"ppid": int(f[1]), "pgid": int(f[2]), "rss_gb": int(f[4]) / 1024 ** 2, "start": f[5].strip()}
-    return table or None
+        return None
+    return mac_processes() or None
 
 
 def gone(pid, start):
-    """Whether the process PID that started at START has ended; a ps that says nothing does not make it so."""
+    """Whether the process PID that started at START has ended; no answer does not make it so."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -219,24 +240,25 @@ def gone(pid, start):
 
 
 def started(pid):
-    """When PID started, as ps words it, or '' if it is gone."""
+    """When PID started, in seconds since 1970, or 0.0 if it is gone. Never as text in local time: a session may have a time
+    zone of its own (TZ), the leader does not, and then no process was the one it knew and it could stop none."""
     if LINUX:
         try:
             boot = next(int(l.split()[1]) for l in Path("/proc/stat").read_text().splitlines() if l.startswith("btime"))
             ticks = int(Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[19])
-            return time.ctime(boot + ticks / os.sysconf("SC_CLK_TCK"))
+            return boot + ticks / os.sysconf("SC_CLK_TCK")
         except (OSError, ValueError, IndexError, StopIteration):
-            return ""
-    return output("ps", "-o", "lstart=", "-p", str(pid)).strip()
+            return 0.0
+    return (mac_processes(1, int(pid)) or {}).get(int(pid), {}).get("start", 0.0)
 
 
 def same_start(a, b):
-    """Whether two ps start times are one process's; Linux works them out from uptime and drifts a second."""
-    try:
-        a, b = (time.mktime(time.strptime(t, "%a %b %d %H:%M:%S %Y")) for t in (a, b))
-    except (TypeError, ValueError):
+    """Whether two start times are one process's; Linux works them out from uptime and drifts a second."""
+    try:   # a job queued by an older simq has its start as text
+        a, b = (time.mktime(time.strptime(t, "%a %b %d %H:%M:%S %Y")) if isinstance(t, str) else t for t in (a, b))
+    except ValueError:
         return False
-    return abs(a - b) <= 2
+    return bool(a and b) and abs(a - b) <= 2
 
 
 def ancestors(pid, table):

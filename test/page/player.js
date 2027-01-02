@@ -228,7 +228,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       if (!m) return null;
       const seg = m.querySelector('.mix-takes.is-ab[role="tablist"]');
       const tabs = [...m.querySelectorAll('.mix-take[role="tab"]')];
-      const votes = [...m.querySelectorAll('.mix-vote')];
+      const votes = [...m.querySelectorAll('.mix-votes .btn')];
       const audios = [...m.querySelectorAll('audio')];
       const small = [...m.querySelectorAll('button, input')].filter((b) => {
         b.scrollIntoView({ block: 'center' });

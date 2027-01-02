@@ -2014,7 +2014,7 @@ def dispatch_fix_for_run(
         f"(stage {run['stage']}), add bidirectional test in {os.environ.get('BOARD_CI_TOOL_REPO', 'continuo')}, push, and re-run "
         f"`board ci run --project {run['project_slug']} --stage {run['stage']}` until green."
     )
-    title = f"Mix CI red ({proj_name} stage {run['stage']}): {fail_ids}"[:120]
+    title = f"Fix red Mix CI ({proj_name} stage {run['stage']}): {fail_ids}"[:120]
     order_id = None
     if order_fn is not None:
         created = order_fn(
@@ -4269,7 +4269,7 @@ def _token_in_text(token: str, text: str) -> bool:
 def _is_ci_fixer_order(order: dict[str, Any]) -> bool:
     note = str(order.get("note") or "").lower()
     title = str(order.get("title") or "").lower()
-    return any(m in note for m in _FIXER_NOTE_MARKERS) or title.startswith("mix ci red")
+    return any(m in note for m in _FIXER_NOTE_MARKERS) or title.startswith("fix red mix ci")
 
 
 def norm_project_tokens(text: str) -> tuple[str, str]:
@@ -4333,7 +4333,7 @@ _SOUND_TASK_RE = re.compile(
     r"\b(reverbs?|halls?|rooms?|bloom|(?:pre-?)?delay(?:ed|s)?|reflections?|balance|dynamics?|ducking|compress\w*|"
     r"loud\w*|quiet\w*|congest\w*|stereo|cent(?:er|re)|distance|presence|harsh\w*|dull|bright\w*|boomy?|resonances?|"
     r"eq|bleed|unbleed|crossfades?|retouch|noise|clicks?|voc|vox|voices?|vocals?|re-?mix|remaster)\b", re.I)
-_ALBUM_TASK_RE = re.compile(r"\b(albums?|(?:whole|full|entire) (?:record|recording|cd)|publish\w*|stage c)\b", re.I)
+_ALBUM_TASK_RE = re.compile(r"\b(albums?|(?:whole|full|entire) (?:\S+ ){0,4}(?:record|recording|cd)|publish\w*|stage c)\b", re.I)
 
 
 def _task_label(order: dict[str, Any]) -> str:
@@ -4345,7 +4345,7 @@ def _is_sound_task(order: dict[str, Any]) -> bool:
     if _is_ci_fixer_order(order):
         return False
     title = str(order.get("title") or "")
-    if title.startswith("Mix feedback (") or _SOUND_TASK_RE.search(title):
+    if title.startswith("Apply the mix feedback on ") or _SOUND_TASK_RE.search(title):
         return True
     first = str(order.get("ben_words") or "").strip().split("\n", 1)[0]
     return first.startswith("Mix CI feedback:") and "(approved)" not in first and not _ALBUM_TASK_RE.search(title)
@@ -5764,7 +5764,7 @@ def sweep_ci_fixes(
             continue
 
         proj_str = ", ".join(g["project_names"][:3]) + (f" +{len(g['project_names']) - 3}" if len(g["project_names"]) > 3 else "")
-        title = f"Mix CI red ({proj_str} stage {g['stage']}): {g['label']}"[:120]
+        title = f"Fix red Mix CI ({proj_str} stage {g['stage']}): {g['label']}"[:120]
         failed = "\n".join([
             f"Auto-swept Mix CI red cluster `{g['key']}` (fastest reproducer: {g['reproducer_slug']}; "
             f"projects: {', '.join(g['project_slugs'])}, stage {g['stage']}):",

@@ -199,8 +199,7 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
         const br = btn ? btn.getBoundingClientRect() : null;
         const lr = last ? last.getBoundingClientRect() : null;
         const lir = li ? li.getBoundingClientRect() : null;
-        const icon = btn?.querySelector('.reply-icon, svg')?.getBoundingClientRect();
-        const label = btn?.querySelector('span:last-child')?.getBoundingClientRect();
+        const icon = btn?.querySelector('svg')?.getBoundingClientRect();
         const cs = btn ? getComputedStyle(btn) : null;
         return {
           hidden: foot ? foot.hidden : true,
@@ -210,8 +209,8 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
           rightOverflow: br ? br.right > innerWidth + 0.5 : false,
           insideMsg: br && lir ? br.right <= lir.right + 0.5 : false,
           fontSize: cs?.fontSize || '',
-          borderLeft: cs?.borderLeftWidth || '',
-          iconLabelAligned: icon && label ? Math.abs(((icon.top + icon.bottom) / 2) - ((label.top + label.bottom) / 2)) <= 2 : false,
+          evenBorder: !!cs && cs.borderLeft === cs.borderRight,
+          iconCentered: icon ? Math.abs((icon.top + icon.bottom) / 2 - (br.top + br.bottom) / 2) <= 1 : false,
           contentH: body && lr ? Math.round(lr.bottom - body.getBoundingClientRect().top) : 0,
         };
       };
@@ -250,8 +249,8 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
     check('mobile 390px: short message hides bottom Reply; expanded long message and share card show >=44px single-font-size bottom Reply with >=16px clearance and zero overflow (#6246)',
       mobReply.short.hidden && mobReply.short.h === 0
       && !mobReply.long.hidden && mobReply.long.w >= 44 && mobReply.long.h >= 44
-      && mobReply.long.fontSize === '14px' && mobReply.long.borderLeft === '0px'
-      && mobReply.long.gapAbove >= 16 && !mobReply.long.rightOverflow && mobReply.long.iconLabelAligned
+      && mobReply.long.fontSize === '14px' && mobReply.long.evenBorder
+      && mobReply.long.gapAbove >= 16 && !mobReply.long.rightOverflow && mobReply.long.iconCentered
       && (!mobReply.share || (!mobReply.share.hidden && mobReply.share.h >= 44 && mobReply.share.gapAbove >= 16))
       && !mobReply.docOverflow,
       mobReply);
@@ -285,12 +284,12 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
     }, ids);
     await pause(120);
     const deskReply = await inspectBottomReply(ids);
-    check('desktop 1280px: short & now-short medium messages hide bottom Reply; long message shows 14px bottom Reply with zero left border and clean alignment (#6246)',
+    check('desktop 1280px: short & now-short medium messages hide bottom Reply; long message shows 14px bottom Reply with no left bar and clean alignment (#6246)',
       deskReply.short.hidden && deskReply.short.h === 0
       && !mobReply.med.hidden && deskReply.med.hidden
       && !deskReply.long.hidden && deskReply.long.h > 0
-      && deskReply.long.fontSize === '14px' && deskReply.long.borderLeft === '0px'
-      && deskReply.long.insideMsg && deskReply.long.iconLabelAligned
+      && deskReply.long.fontSize === '14px' && deskReply.long.evenBorder
+      && deskReply.long.insideMsg && deskReply.long.iconCentered
       && (!deskReply.share || !deskReply.share.hidden)
       && !deskReply.docOverflow,
       { mobMedHidden: mobReply.med.hidden, deskReply });

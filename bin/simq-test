@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # simq: reads-only
+# simq: portable
 """Checks for simq. The scheduler runs months of random queue in a simulation; everything else runs real jobs, each case in
 a queue of its own, many at once. It signals only processes it started.
 
@@ -14,6 +15,7 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import shutil
 import signal
@@ -33,6 +35,7 @@ import simq_machine as machine
 import simq_place as place
 import simq_sched as sched
 import simq_sims as sims
+import simq_view
 
 HOUR = 3600.0
 AT_ONCE = 6
@@ -261,7 +264,15 @@ def case_machine(_):
     laptop = {**base, "has_battery": True, "battery_pct": 15, "on_battery": True}
     check("a nearly empty battery runs urgent work only", machine.policy(laptop)["floor"] == "urgent")
     check("a full disk starts nothing more", "disk" in machine.policy({**base, "disk_free_gb": 1})["stop"])
-    me = machine.footprint_gb(os.getpid(), machine.processes())
+    listed = lambda: {tuple(map(int, f[:3])) for l in machine.output("ps", "-axo", "pid=,ppid=,pgid=,stat=", timeout=WAIT_SEC).splitlines()
+                      if not (f := l.split())[3].startswith("Z")}
+    before, table, after, mine = listed(), machine.processes(), listed(), os.getpid()
+    wrong = [x for x in before & after if (table.get(x[0], {}).get("ppid"), table.get(x[0], {}).get("pgid")) != x[1:]]
+    check("every process ps lists before and after is in the table, as ps has it", mine in {x[0] for x in before & after} and not wrong, str(wrong[:5]))
+    check("with its start", machine.same_start(table[mine]["start"], machine.started(mine)) and 0 <= time.time() - machine.started(mine) < HOUR,
+          str(table[mine]))
+    check("a process that is gone has no start", machine.started(2 ** 22 + 1) == 0.0)
+    me = machine.footprint_gb(os.getpid(), table)
     check("this process has a memory footprint", 0.003 < me < 2, str(me))
 
     over = lambda start, end=None, **k: {"started": start, **({"ended": end} if end else {}), **k}
@@ -657,6 +668,14 @@ def case_rm(q):
     code, out = q.end(p)
     check("a running one is stopped, and says so", code == 143 and "somebody took it out" in out, f"{code} {out}")
     check("removing nothing says so", "no job #999" in q.ask("rm", 999)[1])
+
+
+def case_time_zone(q):
+    """A session in a time zone of its own: the leader does not have its TZ, and must still know its jobs' processes."""
+    q.extra = {"TZ": "Pacific/Kiritimati"}
+    p = q.run("--timeout", "0.05", sh="sleep 300")
+    code, out = q.end(p)
+    check("a job queued in another time zone is stopped at its limit", code == 124 and "ran past" in out, f"{code} {out}")
 
 
 def case_stuck_reap(q):
@@ -1173,11 +1192,68 @@ def case_route(_):
         machine.HOST = "ops"
         hs = [{"name": "homebase", "os": "macos"}, {"name": "ops-burst", "os": "linux"}]
         host, why = place.choose({"req_cores": 0.5, "req_ram_gb": 1}, {"names": [], "os": "any", "why": "", "stay": ""}, hs,
-                                 place.survey([]) | {"ops-burst": None})
+                                 {"ops-burst": None})
         check("ops says 'no route from here' for homebase, not 'unreachable'", "homebase: no route from here" in why and "homebase: unreachable" not in why, why)
         check("and a burst machine that is down is 'unreachable'", "ops-burst: unreachable" in why, why)
     finally:
         machine.HOST = here
+
+
+def case_cloud_login(q):
+    """From outside Google's network ssh signs in as gcloud does, and a computer that gives no status says why."""
+    log = q.root / "gcloud.log"
+    spec = importlib.util.spec_from_file_location("simq_place_login", place.__file__)
+    place_ = importlib.util.module_from_spec(spec)   # a copy of its own to change: the other cases run at the same time
+    spec.loader.exec_module(place_)
+    q.tool("gcloud", f'echo "$*" >> {log}; echo cloud_user')
+    q.tool("ssh", f'printf "%s\\n" "$@" > {q.root}/ssh.args; cat {q.root}/err >&2; cat {q.root}/out; exit $(cat {q.root}/code)')
+
+    def answer(code, out="", err=""):
+        for name, text in (("code", code), ("out", out), ("err", err)):
+            (q.root / name).write_text(str(text))
+
+    def run(argv, **kw):
+        return subprocess.run([str(q.root / "bin" / argv[0]), *argv[1:]], **kw)
+    ops = {"name": "ops", "os": "linux", "cloud": True}
+    place_.LOGIN = q.root / "login.json"
+    place_.from_outside = lambda h: bool(h.get("cloud"))
+    place_.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": run})
+    answer(0, json.dumps(status()))
+    check("the cloud computer's status is read", place_.probe(ops).get("cpus") == 16)
+    args = (q.root / "ssh.args").read_text().splitlines()
+    check("ssh uses gcloud's user and key, and no other key", args[args.index("-l") + 1] == "cloud_user"
+          and args[args.index("-i") + 1].endswith("/.ssh/google_compute_engine") and "IdentitiesOnly=yes" in args, str(args))
+    check("rsync goes the same way", "-l cloud_user" in place_.rsync_opts(ops)[1])
+    check("gcloud is asked for the user once", len(log.read_text().splitlines()) == 1, log.read_text())
+    check("the tunnel gets the time gcloud needs to open it", f"ConnectTimeout={place_.TUNNEL_SEC}" in args and place_.TUNNEL_SEC >= 20, str(args))
+    plain = place_.rsh({"name": "homebase", "os": "macos"})
+    check("a computer outside the cloud gets no cloud login", "google_compute_engine" not in plain and "-l" not in shlex.split(plain), plain)
+    closed = "Connection closed by UNKNOWN port 65535\n"
+    for err, want in (("me@ops: Permission denied (publickey).\n" + closed, "login refused"),
+                      ("ERROR: Error while connecting [4047: 'Failed to lookup instance'].\n" + closed, "switched off"),
+                      (closed, closed.strip()), ("", "no answer (exit 255)")):
+        answer(255, err=err)
+        st = place_.probe(ops)
+        host, why = place_.choose({"req_cores": 0.5, "req_ram_gb": 1}, {"names": [], "stay": ""}, [ops], {"ops": st})
+        check(f"a job says 'ops: {want}'", host is None and why == f"stays here: ops: {want}", why)
+        if want == "login refused":
+            check("a refused login is asked of gcloud again", not place_.LOGIN.exists())
+    answer(0, "not json")
+    check("an answer that is no status is said as such", place_.probe(ops) == {"error": "its simq gave no status"}, str(place_.probe(ops)))
+    place_.CACHE, place_.CACHE_LOCK = q.root / "hosts.json", q.root / "hosts.lock"
+    answer(255, err="Permission denied")
+    place_.survey([ops], now=1000)
+    answer(0, json.dumps(status()))
+    check("the reason stays while the computer is left alone", place_.survey([ops], now=1060)["ops"] == {"error": "login refused"})
+    check("and goes once it answers", place_.survey([ops], now=1000 + place_.DOWN_SEC + 1)["ops"].get("cpus") == 16)
+    asked = []
+
+    def slow_probe(h):
+        asked.append(place_.survey([ops], now=2000)["ops"])   # another job looks while this one still asks: it must not wait for the lock
+        return status(cpus=8)
+    place_.probe = slow_probe
+    check("while one job asks a computer, others use its last answer and do not ask too", place_.survey([ops], now=2000)["ops"]["cpus"] == 8
+          and [a["cpus"] for a in asked] == [16], str(asked))
 
 
 def case_choice(_):
@@ -1192,7 +1268,15 @@ def case_choice(_):
     host, why = place.choose(job_, any_, hs, {"homebase": None, "ops": full, "ops-burst": None})
     check("nobody has room: it stays, and says what keeps each", host is None and "ops:" in why and "idle cores" in why, why)
     host, why = place.choose(job_, any_, hs, {"ops": status(waiting=3), "ops-burst": None, "homebase": None})
-    check("a computer with a line of its own is not taken", host is None and "already wait" in why, why)
+    check("a computer with a line of its own is not taken", host is None and "3 jobs already wait there for room" in why, why)
+    line = {"why": {"1": sched.SAME_CHECKOUT, "2": "cores 15 of 14"}, "machine": {"cpus": 16, "ram_gb": 64}, "cpu_busy_pct": 10.0, "mode": "full",
+            "reason": "", "stop": "", "budget": [14, 48]}
+    waits = [{"id": i, "enqueued": time.time()} for i in (1, 2)]
+    own, both = simq_view.as_json([], waits[:1], line), simq_view.as_json([], waits, line)
+    check("status tells a wait for room from a wait for the same checkout", (own["simq_waiting"], own["simq_waiting_for_room"]) == (1, 0)
+          and both["simq_waiting_for_room"] == 1, str((own, both)))
+    host, why = place.choose(job_, any_, hs, {"ops": {**status(), **own, "cpus": 16}, "ops-burst": None, "homebase": None})
+    check("a job that only waits for its own checkout there keeps nobody out", host and host["name"] == "ops", why)
     host, why = place.choose(job_, {"names": ["macos", "xcode"], "os": "macos", "why": "uses xcodebuild", "stay": ""}, hs, {"ops": status(), "ops-burst": status(), "homebase": None})
     check("a macOS job goes to no Linux computer, and says so", host is None and "needs macos, xcode (uses xcodebuild)" in why, why)
     host, why = place.choose({**job_, "req_cores": 4}, any_, hs, {"ops": status(busy=90.0), "ops-burst": None, "homebase": None})
@@ -1240,7 +1324,7 @@ def case_placed(q):
         here = repo(q.root / "work", {"in.txt": "from here\n"})
         (here / "keep.sh").write_text("#!/bin/bash\n")
         blocker = jam(q)
-        p = q.run("--label", "suite", "--cores", "1", cwd=here, sh="cat in.txt > out.txt; echo ran on $SIMQ_NO_PLACE; "
+        p = q.run("--label", "suite", "--cores", "1", "--needs", "linux", cwd=here, sh="cat in.txt > out.txt; echo ran on $SIMQ_NO_PLACE; "
                                                                 "echo dirty > new.txt; exit 3")
         until(lambda: q.job(p).get("state") == "placed")
         job_ = q.job(p)
@@ -1248,7 +1332,7 @@ def case_placed(q):
         code, out = q.end(p)
         check("its exit code comes back", code == 3, f"{code} {out[-400:]}")
         check("its result files come back", (here / "out.txt").read_text() == "from here\n" and (here / "new.txt").exists(), out[-400:])
-        check("it ran under the other computer's own queue", "#1 running with" in out and (far.far.dir / "ended/1.json").exists(), out[-400:])
+        check("it ran under the other computer's own queue", "#1 running with" in out and (far.far.dir / "leader.log").exists(), out[-400:])   # not ended/1.json: a reap clears that once no simulator needs it
         check("its output is in the log here too", "ran on 1" in q.log(f"logs/{p.id}.log"), q.log(f"logs/{p.id}.log")[-300:])
         check("and nothing stays over there", not any((far.far.root / ".cache/simq-placed").rglob("in.txt")))
         (q.root / "go").touch()
@@ -1361,6 +1445,88 @@ def case_not_installed(q):
         far.close()
 
 
+def case_failed_there(q):
+    """A job that never said what it needs and fails on the other computer may only have missed a tool: it runs here before it counts as failed."""
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        q.tool("quiet-tool", "echo made here > made.txt")
+        p = q.run("--cores", "1", cwd=here, sh="echo half > half.txt; quiet-tool || exit 1")
+        until(lambda: "exit 1 there" in (q.job(p).get("placement") or ""))
+        check("it waits here again, and not for that computer", q.job(p).get("state") == "waiting" and q.job(p).get("refused") == ["far-ops"], str(q.job(p)))
+        check("nothing of the failed run came back", not (here / "half.txt").exists())
+        (q.root / "go").touch()
+        code, out = q.end(p)
+        check("its result is the one from here", code == 0 and (here / "made.txt").read_text() == "made here\n", f"{code} {out[-300:]}")
+        q.end(blocker)
+    finally:
+        far.close()
+
+
+def case_own_script_placed(q):
+    """A job that states its need and starts a script by its path in the checkout: the script is looked for in the copy."""
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work", {"own": "#!/bin/bash\necho made there > made.txt\nexit 3\n"})
+        (here / "own").chmod(0o755)
+        blocker = jam(q)
+        p = q.run("--needs", "linux", "--cores", "1", cwd=here, cmd=["./own"])
+        until(lambda: q.job(p).get("refused") or p.poll() is not None)
+        check("the other computer finds it", not q.job(p).get("refused"), str(q.job(p)))
+        (q.root / "go").touch()
+        code, out = q.end(p)
+        check("and its exit code counts", code == 3 and "placed on far-ops" in out and (here / "made.txt").exists(), f"{code} {out[-300:]}")
+        q.end(blocker)
+    finally:
+        far.close()
+
+
+def case_placed_late(q):
+    """A leader too busy to answer in time still sends the job away later: its simq must then run it there, not wait here for good."""
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        q.machine["beat_stale_sec"] = 30   # as on a real computer: this leader is slow, not dead
+        placing(q, far, SIMQ_PLACE_EVERY="60")   # asks once: a second request would hide that the first came late
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        p = q.run("--cores", "1", cwd=here, sh="echo there > ran.txt")
+        leader = until(q.leader)
+        os.kill(leader, signal.SIGSTOP)
+        try:
+            asked = until(lambda: any('"place"' in f.read_text() for f in (q.dir / "requests").glob("*.json")))
+            time.sleep(6)   # longer than a request waits by default
+        finally:
+            os.kill(leader, signal.SIGCONT)
+        check("the job asked to go while the leader did not answer", asked)
+        code, out = q.end(p)
+        check("it goes once the leader does", code == 0 and "placed on far-ops" in out and (here / "ran.txt").exists(), f"{code} {out[-300:]}")
+        (q.root / "go").touch()
+        q.end(blocker)
+    finally:
+        far.close()
+
+
+def case_no_offload(q):
+    far = Far(q, cpu_busy_pct=5)
+    try:
+        placing(q, far)
+        here = repo(q.root / "work")
+        blocker = jam(q)
+        p = q.run("--cores", "1", "--no-auto-offload", cwd=here, sh="echo $SIMQ_NO_PLACE > out.txt")
+        check("a job with --no-auto-offload says why it stays", until(lambda: "--no-auto-offload" in (q.job(p).get("placement") or "")),
+              str(q.job(p).get("placement")))
+        (q.root / "go").touch()
+        q.end(blocker)
+        code, out = q.end(p)
+        check("and runs here, though another computer has room", code == 0 and "placed on" not in out
+              and (here / "out.txt").read_text() == "\n", f"{code} {out[-300:]}")
+    finally:
+        far.close()
+
+
 def case_rm_placed(q):
     far = Far(q, cpu_busy_pct=5)
     try:
@@ -1383,16 +1549,26 @@ def case_image(q):
     """A job that needs nothing named runs in the image where there is one, and says which; a computer without it runs the job as is."""
     far = Far(q, cpu_busy_pct=5)
     far.host["image"] = "img:1"
-    far.far.tool("docker", 'if [ "$1" = image ]; then echo sha256:beef; exit 0; fi\n'
+    far.far.tool("docker", f'echo "$*" >> {q.root}/docker.log\n'
+                           'if [ "$1" = image ]; then echo sha256:beef; exit 0; fi\n'
                            'while [ "$1" != img:1 ]; do shift; done; shift; exec "$@"')
     try:
         placing(q, far)
         here = repo(q.root / "work")
         blocker = jam(q)
-        p = q.run("--cores", "1", cwd=here, sh="echo in the box > out.txt; exit 4")
+        (here / "box.sh").write_text("#!/bin/bash\n# simq: portable\necho in the box > out.txt; exit 4\n")
+        p = q.run("--cores", "1", cwd=here, cmd=["bash", "box.sh"])
         code, out = q.end(p)
         check("the job ran in the image, whose id is said", code == 4 and "ran in image img:1 sha256:beef" in out, f"{code} {out[-400:]}")
         check("and its files came back", (here / "out.txt").read_text() == "in the box\n")
+        check("with a home it can write to", "-e HOME=/tmp" in (q.root / "docker.log").read_text(), (q.root / "docker.log").read_text())
+        (here / "killed.sh").write_text("#!/bin/bash\n# simq: portable\nkill -9 $$\n")
+        p = q.run("--cores", "1", "--ram", "0.5", cwd=here, cmd=["bash", "killed.sh"])
+        code, out = q.end(p)
+        limit = re.findall(r"--memory (\S+)g ", (q.root / "docker.log").read_text())[-1]
+        check("a job may grow past what it booked there too, to the ceiling it has outside the image",
+              float(limit) == round(simq_lead.ceiling_gb({"req_ram_gb": 0.5}), 2) > 0.5, limit)
+        check("one killed there says what the limit was", code == 137 and f"its memory limit there is {limit} GB" in out, f"{code} {out[-400:]}")
         far.far.tool("docker", "exit 1")
         p = q.run("--cores", "1", cwd=here, sh="exit 0")
         code, out = q.end(p)

@@ -215,22 +215,13 @@ PY
 )
 page simq
 # A running Order with a live worker in its own directory; two simq jobs belong to it (one by directory, one by "#id" in the label)
-mkdir -p "$work/graphwt"
-graph_oid=$("$root/bin/board" order add "Graph demo order" --deliverable "Graph check" --room team --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-BOARD_WORKER_CMD="sh -c 'echo READY; sleep 600'" "$root/bin/board" worker spawn graphy --dir "$work/graphwt" --order "$graph_oid" >/dev/null
-graph_pids=$(python3 - "$work/graphwt" "$graph_oid" <<'PY' | python3 "$root/test/queue_job.py" "$work/simq"
-import json, os, sqlite3, sys, time
+mkdir -p "$work/healthwt"
+health_oid=$("$root/bin/board" order add "Show the health demo" --deliverable "Health check" --room team --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+BOARD_WORKER_CMD="sh -c 'echo READY; sleep 600'" "$root/bin/board" worker spawn healthy --dir "$work/healthwt" --order "$health_oid" >/dev/null
+health_pids=$(python3 - "$work/healthwt" "$health_oid" <<'PY' | python3 "$root/test/queue_job.py" "$work/simq"
+import json, sys, time
 now = time.time()
 oid = sys.argv[2]
-c = sqlite3.connect(os.environ["BOARD_DB"])
-# 3h of one-minute samples: a busy queue that backs up in the middle and a blocked order near the end
-c.execute("DELETE FROM active_metrics")
-for i in range(180):
-    t = int(now - (179 - i) * 60)
-    wave = 6 if 60 < i < 120 else 1
-    lanes = (2 + (i // 40) % 2, wave * 3 + (i // 20) % 3, wave + (i // 30) % 3, 1 if i > 140 else 0)
-    c.execute("INSERT INTO active_metrics(ts, running, waiting, queued, blocked) VALUES (?,?,?,?,?)", (t, *lanes))
-c.commit(); c.close()
 print(json.dumps([
     {"id": 107, "state": "running", "kind": "heavy", "priority": "normal", "session": "", "label": "Fills the machine, so the jobs below stay waiting", "cwd": "/tmp/full", "started": now - 60, "enqueued": now - 70},
     {"id": 104, "state": "waiting", "kind": "heavy", "priority": "normal", "session": "", "label": "Build in worktree", "cwd": sys.argv[1] + "/sub", "enqueued": now - 20},
@@ -239,8 +230,8 @@ print(json.dumps([
 ]))
 PY
 )
-simq_pids="$simq_pids $graph_pids"
-page graph
+simq_pids="$simq_pids $health_pids"
+page health
 python3 - "$work/ci-seed.json" <<'PY'
 import json, sys
 from pathlib import Path

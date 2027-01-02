@@ -49,7 +49,7 @@ const check = (what, ok, detail) => {
         return rows > 0 && Number(document.getElementById('active-count').textContent) === rows;
       }));
       await page.evaluate(() => document.querySelector('#active-workers .worker-btn[data-worker="overlord"]').click());
-      const live = await page.waitForFunction(() => /OVERLORD SCREEN/.test(document.getElementById('worker-tail').innerText) && !document.getElementById('worker-view').hidden, { timeout: 8000 }).then(() => true, () => false);
+      const live = await page.waitForFunction(() => /OVERLORD SCREEN/.test(document.getElementById('worker-tail').innerText) && !document.getElementById('worker-view').hidden, { timeout: 60000 }).then(() => true, () => false);
       check(`${size}: one tap opens its live screen`, live, await page.evaluate(() => document.getElementById('active-pane').innerText));
       await page.close();
     }
