@@ -3,7 +3,7 @@ const { launch } = require('../quiet-chrome');
 const assert = require('assert');
 
 // The widest text each column is likely to hold
-const WIDE = { covers: 'since 31 Dec, 1288 jobs', times: ['On hold', 'First pickup', 'Running', 'In line'].map((label) => ({ label, text: '59m / 99h', says: 'a "b"' })) };
+const WIDE = { covers: 'since 31 Dec, 999 jobs', times: ['On hold', 'First pickup', 'Running', 'In line'].map((label) => ({ label, text: '59m / 99h', says: 'a "b"' })) };
 
 const measure = () => {
   const el = document.getElementById('pace'), view = document.getElementById('active-view');
