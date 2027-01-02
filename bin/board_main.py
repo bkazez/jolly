@@ -2866,20 +2866,21 @@ def format_parent_ben_sot(conn: sqlite3.Connection, session_id: str, *, max_hops
     return "\n".join(lines)
 
 
-def _in_tmux_worker() -> bool:
-    if os.environ.get("BOARD_WORKER"):
-        return True
-    if not os.environ.get("TMUX") or os.environ.get("BOARD_NO_TMUX") == "1":
-        return False
-    args = ["display-message", "-p"]
-    if pane := os.environ.get("TMUX_PANE"):
-        args.extend(["-t", pane])
-    args.append("#S")
+def _own_tmux_session() -> str:
+    """The tmux session of the pane this process runs in, '' when that pane is gone. Without the pane's name tmux answers
+    with the session somebody used last, which is another worker's."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane or not os.environ.get("TMUX") or os.environ.get("BOARD_NO_TMUX") == "1":
+        return ""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        res = _tmux(*args, timeout=1.0)
-        if res.returncode == 0 and res.stdout.strip().startswith("w-"):
-            return True
-    return False
+        res = _tmux("display-message", "-p", "-t", pane, "#S", timeout=1.0)
+        if res.returncode == 0:
+            return res.stdout.strip()
+    return ""
+
+
+def _in_tmux_worker() -> bool:
+    return bool(os.environ.get("BOARD_WORKER")) or _own_tmux_session().startswith("w-")
 
 
 AGENT_PROCESS_RE = re.compile(r"(?:^|/)(?:claude|antigravity|agy)$")
@@ -4233,15 +4234,10 @@ def _detect_current_worker_session(
         cached = str(seen.get("worker_session") or "").strip()
         if cached.startswith("w-"):
             return cached
-    if os.environ.get("TMUX") and os.environ.get("BOARD_NO_TMUX") != "1":
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            res = _tmux("display-message", "-p", "#S")
-            if res.returncode == 0:
-                sname = res.stdout.strip()
-                if sname.startswith("w-"):
-                    if isinstance(seen, dict):
-                        seen["worker_session"] = sname
-                    return sname
+    if (sname := _own_tmux_session()).startswith("w-"):
+        if isinstance(seen, dict):
+            seen["worker_session"] = sname
+        return sname
     if conn is not None and session_id:
         with contextlib.suppress(sqlite3.Error):
             row = conn.execute(
@@ -14277,9 +14273,11 @@ TURN_ENDS = ("Stop", "StopFailure", "SessionEnd")
 
 def note_agent(session_id: str, state: str, cause: str = "", seen: dict | None = None) -> None:
     """Put it on the record of work that this worker's session is 'working' or 'idle' from now on."""
-    worker = _detect_current_worker_session(seen=seen, session_id=session_id) if session_id and db_path().exists() else ""
-    if worker:
-        with contextlib.suppress(sqlite3.Error, OSError), contextlib.closing(connect()) as conn:
+    if not session_id or not db_path().exists():
+        return
+    worker = _detect_current_worker_session(seen=seen, session_id=session_id)
+    with contextlib.suppress(sqlite3.Error, OSError), contextlib.closing(connect()) as conn:
+        if worker := worker or work_record.worker_of(conn, session_id):   # its pane may be gone when its session ends
             work_record.agent(conn, worker, session_id, state, cause)
 
 
