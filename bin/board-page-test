@@ -21,7 +21,7 @@ export BOARD_HTML_REFRESH=now
 root="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")"; work="$(mktemp -d)"; server=
 trap 'rc=$?; [ -z "$server" ] || { kill -9 "$server"; wait "$server" || true; } 2>/dev/null; [ -z "${simq_pids:-}" ] || kill -9 $simq_pids 2>/dev/null || true; [ -z "${TMUX_TMPDIR:-}" ] || tmux kill-server 2>/dev/null || true; rm -rf "$work" 2>/dev/null || true; exit "$rc"' EXIT
 mkdir -p "$work/tmux" "$work/agy/brain" "$work/simq/jobs" "$work/usage-cache"
-export BOARD_DB="$work/board.db" BOARD_SHARE_DIR="$work/shared" BOARD_CI_CACHE_DIR="$work/ci-cache" BOARD_USAGE_CACHE_DIR="$work/usage-cache" BOARD_HOST="homebase" BOARD_WAKE=off BOARD_NO_OS_SCAN=1 BOARD_NO_OPEN=1 TRANSCRIBE_CMD="$work/hear" TMUX_TMPDIR="$work/tmux" AGY_BRAIN_DIR="$work/agy/brain" SIMQ_DIR="$work/simq" SIMQ_TEST_MACHINE='{"cpus": 10, "ram_gb": 64, "memory_pressure": 1, "disk_free_gb": 100, "load_1m": 9.4, "cpu_busy_pct": 52, "is_homebase": true, "os": "darwin"}'
+export BOARD_DB="$work/board.db" BOARD_SHARE_DIR="$work/shared" BOARD_CI_CACHE_DIR="$work/ci-cache" BOARD_USAGE_CACHE_DIR="$work/usage-cache" BOARD_HOST="homebase" BOARD_TEST_HOMEBASE=1 BOARD_WAKE=off BOARD_NO_OS_SCAN=1 BOARD_NO_OPEN=1 TRANSCRIBE_CMD="$work/hear" TMUX_TMPDIR="$work/tmux" AGY_BRAIN_DIR="$work/agy/brain" SIMQ_DIR="$work/simq" SIMQ_TEST_MACHINE='{"cpus": 10, "ram_gb": 64, "memory_pressure": 1, "disk_free_gb": 100, "load_1m": 9.4, "cpu_busy_pct": 52, "is_homebase": true, "os": "darwin"}'
 unset TMUX TMUX_PANE BOARD_WORKER BOARD_CAPTURE_CHAT
 # Hears a word for each second it can decode, so a recording cut short or unreadable shows.
 printf '%s\n' '#!/bin/bash' 'n=$(ffmpeg -nostdin -v error -i "$1" -f s16le -ar 8000 -ac 1 - | wc -c)' 'for _ in $(seq $((n / 16000))); do echo la; done' >"$work/hear"; chmod +x "$work/hear"
@@ -87,6 +87,11 @@ page ding
 "$root/bin/board" post -b team --from bob "@ann the bridge is yours" >/dev/null
 "$root/bin/board" post -b hall --from cy --plan "@ben which hall?" >/dev/null
 "$root/bin/board" post -b hall --from cy "@ann ours to settle" >/dev/null
+# The player check votes on the first blind pair, and a voted pair has no vote buttons: the rooms check gets a pair nobody has voted on.
+mkdir "$work/blind2"
+ffmpeg -nostdin -v error -y -f lavfi -i "aevalsrc='0.42*sin(2*PI*300*t)*(0.6+0.4*sin(2*PI*0.6*t))':d=3:s=48000" -c:a pcm_s24le "$work/blind2/01-second-warm.wav"
+ffmpeg -nostdin -v error -y -f lavfi -i "aevalsrc='0.24*sin(2*PI*300*t)*(0.6+0.4*sin(2*PI*0.6*t))':d=3:s=48000" -c:a pcm_s24le "$work/blind2/02-second-bright.wav"
+BOARD_BLIND_SEED="page-test-seed-2" "$root/bin/board" share --blind "$work/blind2/01-second-warm.wav" "$work/blind2/02-second-bright.wav" -b blindab --from ann --to "" --not-a-mix "blind test tone two" >/dev/null
 page rooms
 page swipe
 webkit_check swipe 390x844 webkit-tabs.js

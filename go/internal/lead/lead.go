@@ -122,6 +122,7 @@ type Leader struct {
 	tidied   time.Time
 	table    machine.Table
 	haveBusy bool
+	why      map[int]string // id -> why it still waited at the last pass
 }
 
 type stretchPt struct {
@@ -158,8 +159,40 @@ func (l *Leader) save(j store.Job) {
 	delete(l.unsaved, j.ID())
 }
 
+func (l *Leader) record(j store.Job, event string, at float64, more map[string]any) {
+	if err := l.d.Record(j, event, at, more); err != nil {
+		note("#%d %s, not recorded: %v", j.ID(), event, err)
+	}
+}
+
+// usage is the seconds job ran, the CPU seconds it used and the most memory it held in GB, as far as it was watched.
+func (l *Leader) usage(j store.Job) (ran, cpu, peak float64) {
+	ran, cpu = j.F("ran"), j.F("cpu_sec")
+	if u := l.used[j.ID()]; len(u) > 0 {
+		ran, cpu = u[len(u)-1].ran, u[len(u)-1].cpu
+	}
+	return ran, cpu, math.Max(l.peaks[j.ID()], j.F("peak_gb"))
+}
+
+func round(x float64, places int) float64 {
+	p := math.Pow(10, float64(places))
+	return math.Round(x*p) / p
+}
+
+// drop: the job is over, and its room is free.
 func (l *Leader) drop(j store.Job) {
 	id := j.ID()
+	var end map[string]any
+	if !store.ReadJSON(filepath.Join(l.d.Ended, fmt.Sprintf("%d.json", id)), &end) {
+		store.ReadJSON(filepath.Join(l.d.Runs, fmt.Sprintf("%d.json", id)), &end)
+	}
+	_, cpu, peak := l.usage(j)
+	why, _ := stopMark(j)["why"].(string)
+	if _, ok := end["code"]; why == "" && !ok {
+		why = "killed"
+	}
+	at, _ := end["ended"].(float64)
+	l.record(j, "ended", at, map[string]any{"exit": end["code"], "cpu_sec": round(cpu, 1), "peak_gb": round(peak, 2), "why": why})
 	if j.Has("started") {
 		if _, err := os.Stat(filepath.Join(l.d.Ended, fmt.Sprintf("%d.json", id))); err != nil {
 			rec := map[string]any{"id": id, "started": j["started"], "ended": float64(time.Now().UnixNano()) / 1e9, "pgid": j["pgid"]}
@@ -185,16 +218,12 @@ func (l *Leader) learn(j store.Job) {
 	if sig == "" {
 		return
 	}
-	ran, cpu := j.F("ran"), j.F("cpu_sec")
-	if u := l.used[j.ID()]; len(u) > 0 {
-		ran, cpu = u[len(u)-1].ran, u[len(u)-1].cpu
-	}
+	ran, cpu, peak := l.usage(j)
 	var cores *float64
 	if ran >= taught() {
 		c := cpu / ran
 		cores = &c
 	}
-	peak := math.Max(l.peaks[j.ID()], j.F("peak_gb"))
 	var mem *float64
 	if peak != 0 {
 		mem = &peak
@@ -473,6 +502,11 @@ func (l *Leader) heed(jobs map[int]store.Job) {
 				}
 				j["state"], j["placed"] = "placed", placed
 				l.save(j)
+				event := "queued"
+				if r["starts"] == true {
+					event = "started"
+				}
+				l.record(j, event, 0, map[string]any{"host": p["host"]})
 			}
 		case j != nil && r["note"] != nil:
 			for k, v := range r["note"].(map[string]any) {
@@ -487,6 +521,7 @@ func (l *Leader) heed(jobs map[int]store.Job) {
 					j[k] = v
 				}
 				l.save(j)
+				l.record(j, "queued", 0, map[string]any{"why": j.S("placement")})
 			}
 		case j != nil && r["rm"] != nil:
 			switch {
@@ -494,6 +529,7 @@ func (l *Leader) heed(jobs map[int]store.Job) {
 				SignalAll([]int{j.I("pid")}, syscall.SIGTERM)
 			case j.S("state") == "waiting":
 				os.Remove(l.d.JobPath(id))
+				l.record(j, "ended", 0, map[string]any{"why": "removed"})
 				delete(jobs, id)
 			case j.B("held"):
 				if j.Has("holder") {
@@ -628,9 +664,11 @@ func (l *Leader) onePass() bool {
 			j := jobs[s.ID]
 			j["state"], j["started"] = "running", float64(time.Now().UnixNano())/1e9
 			_ = store.WriteJSON(l.d.JobPath(j.ID()), j) // on a full disk nothing starts: its queue process could not know
+			l.record(j, "started", j.F("started"), map[string]any{"why": l.why[j.ID()]})
 			started[s.ID] = true
 		}
 	}
+	l.why = why
 	if now.Sub(l.tidied).Seconds() >= TidySec {
 		l.tidied = now
 		l.tidy()
