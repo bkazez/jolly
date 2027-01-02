@@ -12781,6 +12781,107 @@ def test_health_580(tmp):
     check("and so does its hourly post", "- PAST LIMIT Growth +2" in body, body)
 
 
+def test_work_record_583(tmp):
+    """Order #583: each order, agent and job event is recorded as it happens, and every millisecond of an order is one kind."""
+    import work_record as W
+    T = lambda s: f"2027-01-01T00:00:{s:06.3f}Z"
+    told = [(T(0), "order", "x", "", "waiting", "", "7", ""), (T(1), "order", "x", "waiting", "open", "", "", "#7 delivered"),
+            (T(2), "order", "x", "open", "running", "w", "", ""), (T(5), "agent", "s", "", "working", "w", "", ""),
+            (T(9), "agent", "s", "working", "idle", "w", "", "Stop"), (T(10), "job", "j", "", "queued", "w", "", ""),
+            (T(12), "job", "j", "queued", "started", "w", "", ""), (T(15), "job", "j", "started", "ended", "w", "", ""),
+            (T(16), "order", "x", "running", "delivered", "w", "", "")]
+    life = W.lives(told)["x"]
+    now = life.ended
+    check("each kind gets its own time", [life.ms(now, k) for k in W.KINDS] == [1000, 4000, 7000, 2000, 2000], life)
+    check("they add up to the whole life", W.faults(life, now) == [] and life.ms(now, *W.KINDS) == now - life.submitted == 16000 and life.sound)
+    check("first pickup is the agent's first work, not the assignment", life.picked_up - life.submitted == 5000, life)
+    s = list(life.spans)
+    check("a planted gap is found", "gap" in str(W.faults(life._replace(spans=tuple(s[:1] + s[2:])), now)))
+    check("a planted overlap is found", "overlap" in str(W.faults(life._replace(spans=(s[0]._replace(end=s[0].end + 500), *s[1:])), now)))
+    two = W.lives([(T(0), "order", "a", "", "running", "w", "", ""), (T(0), "order", "b", "", "running", "w", "", ""), (T(1), "agent", "s", "", "working", "w", "", ""),
+                   (T(4), "order", "a", "running", "delivered", "w", "", ""), (T(6), "agent", "s", "working", "working", "w", "", "")])
+    check("an agent with two orders works on the one it got first, and the other waits for it",
+          [[(x.kind, x.start - two["a"].submitted) for x in two[o].spans] for o in "ab"] == [[("ready", 0), ("run", 1000)], [("ready", 0), ("run", 6000)]], two)
+    check("a change that does not follow from the one before it is marked", not W.lives([(T(0), "order", "a", "", "open", "", "", ""), (T(1), "order", "a", "running", "delivered", "", "", "")])["a"].sound)
+    check("an order from before the record has no times", W.lives([(T(0), "order", "a", W.SNAPSHOT, "running", "w", "", "")]) == {})
+
+    env = {**board_env(tmp), "HOME": tmp}
+    db = Path(env["BOARD_DB"])
+    add = lambda title, *more: json.loads(run(env, "order", "add", title, "--deliverable", "x", *more, "--json").stdout)
+    hook = lambda event, e: run({**e, "BOARD_WORKER": "w-t"}, "hook", "--event", event, stdin=json.dumps({"session_id": "s1", "cwd": tmp, "tool_name": "Read", "tool_input": {}}))
+    events = lambda path=db, what="order": [tuple(r) for r in sqlite3.connect(path).execute("SELECT subject, old, new, worker, cause FROM work_events WHERE what = ? ORDER BY at, seq", (what,))]
+    first = add("Ship the first part")
+    second = add("Ship the second part", "--after", str(first["id"]))
+    run(env, "order", "assign", str(first["id"]), "w-t")
+    for _ in range(2):
+        hook("UserPromptSubmit", env)
+        hook("PreToolUse", env)
+    check("an agent's work is recorded once, however many tools it runs", [e[1:] for e in events(what="agent")] == [("", "working", "w-t", "")], events(what="agent"))
+    hook("Stop", env)
+    hook("SessionEnd", env)
+    check("and its idle moment once", [e[1:] for e in events(what="agent")][1:] == [("working", "idle", "w-t", "Stop")], events(what="agent"))
+    run(env, "order", "done", str(first["id"]))
+    mine = [e[1:] for e in events() if e[0] == second["uid"]]
+    check("a freed order names what freed it", mine == [("", "waiting", "", ""), ("waiting", "open", "", f"#{first['id']} delivered")], mine)
+    with contextlib.closing(sqlite3.connect(db)) as c:
+        lives = W.read(c)
+        ms = W.ms_of(c.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").fetchone()[0]) + 1
+        check("every recorded order adds up", len(lives) == 2 and all(W.faults(x, ms) == [] and x.sound for x in lives.values()), lives)
+        check("and ends as its row says", {u: x.delivered for u, x in lives.items()} == {first["uid"]: True, second["uid"]: False})
+        for sql in ("DELETE FROM work_events", "UPDATE work_events SET at = ''"):
+            try:
+                c.execute(sql)
+                check("the record cannot be changed", False, sql)
+            except sqlite3.DatabaseError as exc:
+                check("the record cannot be changed", "append-only" in str(exc), exc)
+
+    far = {**env, "BOARD_DB": str(Path(tmp) / "far.db"), "BOARD_HOST": "farbox"}
+    exchange = Path(tmp) / "exchange.py"
+    exchange.write_text(f"import json, os, sys\nfrom pathlib import Path\nsys.path.insert(0, {str(BOARD.parent.parent / 'lib')!r})\nimport importlib.machinery as m, importlib.util as u\n"
+                        f"l = m.SourceFileLoader('b', {str(BODY)!r}); b = u.module_from_spec(u.spec_from_loader('b', l)); l.exec_module(b)\n"
+                        "import subprocess\nb.peer_reachable = lambda p: True\n"
+                        f"b._run_on_peer = lambda peer, cmd, **k: subprocess.run([{str(BOARD)!r}, '_sync-exchange'], env=json.loads({json.dumps(json.dumps(far))}), capture_output=True, **k)\n"
+                        "b.run_sync('farbox')\n")
+    sync = lambda: subprocess.run([sys.executable, str(exchange)], env=env, capture_output=True, text=True, check=True)
+    far_add = json.loads(run(far, "order", "add", "Ship the far part", "--deliverable", "x", "--json").stdout)
+    for _ in range(3):
+        sync()
+    both = [events(p) for p in (db, far["BOARD_DB"])]
+    check("after a sync both computers hold the same events, each once", both[0] == both[1] and len(both[0]) == 6 and len(set(both[0])) == 6, both)
+    run(far, "order", "cancel", str(far_add["id"]), "not needed")
+    sync()
+    sync()
+    got = [e for e in events() if e[0] == far_add["uid"]]
+    check("a change made there is an event of there, not of here too", [e[2] for e in got] == ["open", "cancelled"], got)
+    old = [json.loads(line) for line in run(far, "export").stdout.splitlines()]
+    old[0].pop("work_have")
+    for r in old:
+        if r["kind"] == "order" and r["uid"] == second["uid"]:
+            r.update(status="blocked", note="stuck", updated_at="2099-01-01T00:00:00Z")
+    run(env, "import", stdin="\n".join(map(json.dumps, old)))
+    check("a change from a board that keeps no record is noted on arrival", events()[-1][:3] == (second["uid"], "open", "blocked"), events()[-1])
+
+    mod = load_board_module()
+    hour_ago = time.time() - 3600
+    talk = Path(tmp) / ".claude" / "projects" / "p" / "s1.jsonl"
+    talk.parent.mkdir(parents=True)
+    say = lambda stop: (talk.write_text(json.dumps({"type": "assistant", "message": {"id": "m", "stop_reason": stop, "content": "x"}}) + "\n"), os.utime(talk, (hour_ago, hour_ago)))
+    with unittest.mock.patch.dict(os.environ, HOME=tmp), contextlib.closing(mod.board_db.connect(db, local_host=lambda: "testbox", has_mention=lambda a, b: 0)) as c:
+        mod.tmux_worker_names = lambda: {"w-t"}
+        W.agent(c, "w-t", "s1", "working")
+        say("tool_use")
+        mod.note_ended_turns(c)
+        check("a long tool call is work", events(what="agent")[-1][2] == "working", events(what="agent"))
+        say("end_turn")
+        mod.note_ended_turns(c)
+        check("a turn that ended without a hook is idle", events(what="agent")[-1][2:] == ("idle", "w-t", "its turn ended"), events(what="agent"))
+        W.agent(c, "w-t", "s1", "working")
+        say("tool_use")
+        mod.tmux_worker_names = lambda: {"w-other"}
+        mod.note_ended_turns(c)
+        check("so is an agent that is gone", events(what="agent")[-1][4] == "w-t is gone", events(what="agent"))
+
+
 def test_auto_project_room(tmp):
     """Order #337 (#8516): board order add auto-creates project rooms and moves inbox threads."""
     proj_root = Path(tmp) / "fake_projects"
@@ -16791,6 +16892,7 @@ GROUPS = {
     "ui_font_sizes_333": test_ui_font_sizes_333,
     "auto_project_room": test_auto_project_room,
     "health_580": test_health_580,
+    "work_record_583": test_work_record_583,
     "job_counts_537": test_job_counts_537,
     "continuo_two_way_sync": test_continuo_two_way_sync,
     "mix_feedback_route": test_mix_feedback_route,

@@ -32,7 +32,7 @@ def _trigger(name: str, when: str, old: str) -> str:
 DROP TRIGGER IF EXISTS {name};
 CREATE TRIGGER {name} {when} BEGIN
     INSERT INTO work_events ({_COLUMNS})
-    SELECT w.host, {_SEQ}, {_NOW}, 'order', new.uid, {old}, new.status, new.worker, new.after_ids,
+    SELECT w.host, {_SEQ}, {_NOW}, 'order', COALESCE(NULLIF(new.uid, ''), w.host || '-' || new.id), {old}, new.status, new.worker, new.after_ids,
            COALESCE(NULLIF(w.cause, ''), CASE WHEN new.status IN ('waiting', 'blocked') THEN new.note ELSE '' END), ''
     FROM work_writer w WHERE NOT w.copying;
 END;
@@ -151,9 +151,10 @@ def have(conn: sqlite3.Connection) -> dict[str, int]:
     return {o: n for o, n in conn.execute("SELECT origin, MAX(seq) FROM work_events GROUP BY origin")}
 
 
-def peer_has(conn: sqlite3.Connection, peer: str) -> dict[str, int]:
+def peer_has(conn: sqlite3.Connection, peer: str) -> dict[str, int] | None:
+    """None: it never said, as an older board does not."""
     row = conn.execute("SELECT have FROM work_peers WHERE peer = ?", (peer,)).fetchone()
-    return json.loads(row[0]) if row else {}
+    return json.loads(row[0]) if row else None
 
 
 def note_peer(conn: sqlite3.Connection, peer: str, theirs: dict[str, int]) -> None:

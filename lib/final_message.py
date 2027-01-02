@@ -17,6 +17,7 @@ import agy_tokens
 # A last message with no end mark after it counts as final once the file has been still this long. Claude Code
 # writes the mark when its Stop hooks are through, and one of them may still send the message back; agy has no mark.
 QUIET_SEC = {"claude": 300, "agy": 60}
+TAIL_BYTES = 200_000
 SENT_BACK = "Stop hook feedback:"
 AGY_SENT_BACK = re.compile(r"injected by an? Stop hook")
 CLOSING = re.compile(r"\s*^\*\*\*PUSHED\*\*\*(?:\s*[^\w\s]{1,8})?\s*\Z", re.M)
@@ -68,8 +69,20 @@ def read(tool: str, session_id: str, *, now: float | None = None) -> Session:
     return Session(True, turns, busy or open_turn is not None, quiet, sent_back)
 
 
-def _records(path: Path) -> Iterator[dict]:
+def activity(session_id: str) -> tuple[float, bool]:
+    """When a session last wrote to its transcript or to one of its subagents', and whether it is in the middle of a turn. (0, False) without a transcript."""
+    for tool, reader in (("claude", _claude), ("agy", _agy)):
+        if path := transcript(tool, session_id):
+            files = [path, *path.with_suffix("").glob("subagents/**/*.jsonl")]
+            return max(f.stat().st_mtime for f in files), reader(iter(list(_records(path, TAIL_BYTES)) or _records(path)))[2]
+    return 0.0, False
+
+
+def _records(path: Path, tail: int = 0) -> Iterator[dict]:
+    """The records of a transcript, or those in its last TAIL bytes."""
     with path.open(encoding="utf-8", errors="replace") as lines:
+        if tail:
+            lines.seek(max(0, path.stat().st_size - tail))
         for line in lines:
             try:
                 rec = json.loads(line)
