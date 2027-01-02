@@ -148,6 +148,12 @@ def agent(conn: sqlite3.Connection, worker: str, session: str, new: str, cause: 
     return True
 
 
+def worker_of(conn: sqlite3.Connection, session: str) -> str:
+    """Whose session it is, as its newest event says."""
+    row = conn.execute("SELECT worker FROM work_events WHERE what = 'agent' AND subject = ? ORDER BY at DESC, seq DESC LIMIT 1", (session,)).fetchone()
+    return row[0] if row else ""
+
+
 def copy_queue(conn: sqlite3.Connection, path: Path) -> int:
     """Copy the lines the queue added to PATH since the last time; how many."""
     added = 0

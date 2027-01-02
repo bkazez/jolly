@@ -12939,6 +12939,16 @@ def test_work_record_583(tmp):
         mod.tmux_worker_names = lambda: {"w-other"}
         mod.note_work(c)
         check("so is an agent that is gone", events(what="agent")[-1][4] == "w-t is gone", events(what="agent"))
+        W.agent(c, "w-t", "s1", "working")
+        panes = {"%5": ""}   # its own pane is gone; asked without a pane, tmux names the worker somebody used last
+        mod._tmux = lambda *args, **kw: subprocess.CompletedProcess(args, 0, panes[args[args.index("-t") + 1]] if "-t" in args else "w-overlord", "")
+        with unittest.mock.patch.dict(os.environ, BOARD_DB=str(db), TMUX="/tmp/x,1,0", TMUX_PANE="%5"):
+            for k in ("BOARD_NO_TMUX", "BOARD_WORKER"):
+                os.environ.pop(k, None)
+            mod.note_agent("s1", "idle", "SessionEnd")
+            check("a session whose pane is gone ends as its own worker's, not another's", events(what="agent")[-1][2:] == ("idle", "w-t", "SessionEnd"), events(what="agent"))
+            panes["%5"] = "w-t2"
+            check("an agent in a pane is the worker of that pane", mod._detect_current_worker_session() == "w-t2")
         queue = Path(tmp) / "events.jsonl"
         said = lambda event, **more: json.dumps({"at": "2027-01-01T00:00:01.500Z", "job": "testbox-1", "event": event, "id": 7, "host": "testbox", "worker": "w-t", **more}) + "\n"
         check("no queue, no events", W.copy_queue(c, queue) == 0)
