@@ -12997,6 +12997,12 @@ def test_work_record_583(tmp):
         mod.note_work(c)
         check("so is an agent that is gone", events(what="agent")[-1][4] == "w-t is gone", events(what="agent"))
         W.agent(c, "w-t", "s1", "working")
+        W.agent(c, "w-t", "s2", "working")
+        W.agent(c, "w-t", "s1", "idle", "Stop")
+        check("a session that ends after another took over does not hide that one", W.busy_sessions(c) == [("w-t", "s2", "working")], W.busy_sessions(c))
+        mod.note_work(c)
+        check("so that one too is idle once its agent is gone", W.busy_sessions(c) == [] and events(what="agent")[-1][:2] == ("s2", "working"), events(what="agent"))
+        W.agent(c, "w-t", "s1", "working")
         panes = {"%5": ""}   # its own pane is gone; asked without a pane, tmux names the worker somebody used last
         mod._tmux = lambda *args, **kw: subprocess.CompletedProcess(args, 0, panes[args[args.index("-t") + 1]] if "-t" in args else "w-overlord", "")
         with unittest.mock.patch.dict(os.environ, BOARD_DB=str(db), TMUX="/tmp/x,1,0", TMUX_PANE="%5"):

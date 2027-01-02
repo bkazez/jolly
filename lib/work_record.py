@@ -176,9 +176,12 @@ def copy_queue(conn: sqlite3.Connection, path: Path) -> int:
 
 
 def busy_sessions(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
-    """(worker, session, state) of each worker whose newest event here says its session is not idle."""
-    rows = conn.execute("SELECT worker, subject, new, MAX(seq) FROM work_events WHERE what = 'agent' AND origin = (SELECT host FROM work_writer) GROUP BY worker")
-    return [(w, s, new) for w, s, new, _ in rows if new != "idle"]
+    """(worker, session, state) of each worker here whose session is not idle. Its session is the one that began to work last,
+    as in `lives`: the one it took over from may end later."""
+    rows = conn.execute("""WITH mine AS (SELECT * FROM work_events WHERE what = 'agent' AND origin = (SELECT host FROM work_writer)),
+                                its AS (SELECT worker, subject, MAX(seq) FROM mine WHERE new = 'working' GROUP BY worker)
+                           SELECT worker, subject, (SELECT new FROM mine WHERE mine.subject = its.subject ORDER BY seq DESC LIMIT 1) FROM its""")
+    return [(w, s, new) for w, s, new in rows if new != "idle"]
 
 
 # ---- Between computers
