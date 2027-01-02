@@ -12810,13 +12810,142 @@ def test_health_580(tmp):
     env = board_env(tmp)
     first = json.loads(run(env, "order", "add", "Ship the first part", "--deliverable", "x", "--json").stdout)["id"]
     run(env, "order", "add", "Ship the second part", "--deliverable", "x", "--after", str(first))
-    told = {n["key"]: n for n in json.loads(run(env, "health", "--json").stdout)}
+    told = {n["key"]: n for n in json.loads(run(env, "health", "--json").stdout)["numbers"]}
     check("board health reads the orders", (told["growth"]["text"], told["growth"]["order"]) == ("+2", first), told)
-    check("board health says it in a line for each number", "PAST LIMIT Growth +2" in (out := run(env, "health").stdout) and len(out.splitlines()) == 4, out)
+    check("board health says it in a line for each number", "PAST LIMIT Growth +2" in (out := run(env, "health").stdout) and len(out.splitlines()) == 10 and "On hold: median " in out, out)
     wd = json.loads(run(env, "watchdog", "--json", "--no-record", "--no-alert", "--exit-zero").stdout)
     check("the hourly check carries the same numbers", [n["text"] for n in wd["metrics"]["health"]] == [n["text"] for n in told.values()], wd["metrics"]["health"])
     body = mod.watchdog.format_alert_body("ok", [], [], {}, {"delivered_24h": 0, "stalled_count": 0}, None, None, health_numbers=list(told.values()))
     check("and so does its hourly post", "- PAST LIMIT Growth +2" in body, body)
+
+
+def test_work_record_583(tmp):
+    """Order #583: each order, agent and job event is recorded as it happens, and every millisecond of an order is one kind."""
+    import work_record as W
+    T = lambda s: f"2027-01-01T00:00:{s:06.3f}Z"
+    told = [(T(0), "order", "x", "", "waiting", "", "7", ""), (T(1), "order", "x", "waiting", "open", "", "", "#7 delivered"),
+            (T(2), "order", "x", "open", "running", "w", "", ""), (T(5), "agent", "s", "", "working", "w", "", ""),
+            (T(9), "agent", "s", "working", "idle", "w", "", "Stop"), (T(10), "job", "j", "", "queued", "w", "", ""),
+            (T(12), "job", "j", "queued", "started", "w", "", ""), (T(15), "job", "j", "started", "ended", "w", "", ""),
+            (T(16), "order", "x", "running", "delivered", "w", "", "")]
+    life = W.lives(told)["x"]
+    now = life.ended
+    check("each kind gets its own time", [life.ms(now, k) for k in W.KINDS] == [1000, 4000, 7000, 2000, 2000], life)
+    check("they add up to the whole life", W.faults(life, now) == [] and life.ms(now, *W.KINDS) == now - life.submitted == 16000 and life.sound)
+    check("first pickup is the agent's first work, not the assignment", life.picked_up - life.submitted == 5000, life)
+    s = list(life.spans)
+    check("a planted gap is found", "gap" in str(W.faults(life._replace(spans=tuple(s[:1] + s[2:])), now)))
+    check("a planted overlap is found", "overlap" in str(W.faults(life._replace(spans=(s[0]._replace(end=s[0].end + 500), *s[1:])), now)))
+    two = W.lives([(T(0), "order", "a", "", "running", "w", "", ""), (T(0), "order", "b", "", "running", "w", "", ""), (T(1), "agent", "s", "", "working", "w", "", ""),
+                   (T(4), "order", "a", "running", "delivered", "w", "", ""), (T(6), "agent", "s", "working", "working", "w", "", "")])
+    check("an agent with two orders works on the one it got first, and the other waits for it",
+          [[(x.kind, x.start - two["a"].submitted) for x in two[o].spans] for o in "ab"] == [[("ready", 0), ("run", 1000)], [("ready", 0), ("run", 6000)]], two)
+    sent = W.lives([(T(0), "order", "a", "", "running", "w", "", ""), (T(0), "agent", "s", "", "working", "w", "", ""), (T(1), "agent", "s", "working", "idle", "w", "", ""),
+                    *((T(at), "job", "j", "", new, "w", "", "") for at, new in ((1, "queued"), (2, "queued"), (4, "started"), (7, "done"), (8, "ended")))])["a"]
+    check("a job that ran on another computer waits in the line there, and runs until its files are back",
+          [(x.kind, x.start - sent.submitted) for x in sent.spans] == [("run", 0), ("line", 1000), ("run", 4000), ("idle", 8000)], sent)
+    check("a change that does not follow from the one before it is marked", not W.lives([(T(0), "order", "a", "", "open", "", "", ""), (T(1), "order", "a", "running", "delivered", "", "", "")])["a"].sound)
+    check("an order from before the record has no times", W.lives([(T(0), "order", "a", W.SNAPSHOT, "running", "w", "", "")]) == {})
+
+    import health as H
+    made = lambda uid, ready, run_, held=0, over=True: W.Life(uid, 0, held + ready if run_ else None, held + ready + run_ if over else None, over,
+        tuple(W.Span(k, a, b if over or k != (W.RUN if run_ else W.READY) else None) for k, a, b in ((W.HOLD, 0, held), (W.READY, held, held + ready), (W.RUN, held + ready, held + ready + run_)) if b > a), True, ())
+    got = {p["key"]: p for p in H.pace([made(str(i), i * 1000, 5000, held=7000) for i in range(1, 21)], 60000)}
+    check("median and p95 of 20 first pickups, with the hold left out", (got["pickup"]["median"], got["pickup"]["p95"], got["hold"]["median"]) == (10, 19, 7), got)
+    got = {p["key"]: p for p in H.pace([made("a", 1000, 2000), made("b", 1000, 0, over=False)], 60000)}
+    check("an order nobody picked up yet counts at its wait so far, and not as run", (got["pickup"]["p95"], got["run"]["orders"]) == (60, 1), got)
+    check("no orders: no numbers", {p["median"] for p in H.pace([], 0)} == {None})
+
+    env = {**board_env(tmp), "HOME": tmp}
+    db = Path(env["BOARD_DB"])
+    add = lambda title, *more: json.loads(run(env, "order", "add", title, "--deliverable", "x", *more, "--json").stdout)
+    hook = lambda event, e: run({**e, "BOARD_WORKER": "w-t"}, "hook", "--event", event, stdin=json.dumps({"session_id": "s1", "cwd": tmp, "tool_name": "Read", "tool_input": {}}))
+    events = lambda path=db, what="order": [tuple(r) for r in sqlite3.connect(path).execute("SELECT subject, old, new, worker, cause FROM work_events WHERE what = ? ORDER BY at, seq", (what,))]
+    first = add("Ship the first part")
+    second = add("Ship the second part", "--after", str(first["id"]))
+    run(env, "order", "assign", str(first["id"]), "w-t")
+    for _ in range(2):
+        hook("UserPromptSubmit", env)
+        hook("PreToolUse", env)
+    check("an agent's work is recorded once, however many tools it runs", [e[1:] for e in events(what="agent")] == [("", "working", "w-t", "")], events(what="agent"))
+    hook("Stop", env)
+    hook("SessionEnd", env)
+    check("and its idle moment once", [e[1:] for e in events(what="agent")][1:] == [("working", "idle", "w-t", "Stop")], events(what="agent"))
+    run(env, "order", "done", str(first["id"]))
+    mine = [e[1:] for e in events() if e[0] == second["uid"]]
+    check("a freed order names what freed it", mine == [("", "waiting", "", ""), ("waiting", "open", "", f"#{first['id']} delivered")], mine)
+    with contextlib.closing(sqlite3.connect(db)) as c:
+        lives = W.read(c)
+        ms = W.ms_of(c.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").fetchone()[0]) + 1
+        check("every recorded order adds up", len(lives) == 2 and all(W.faults(x, ms) == [] and x.sound for x in lives.values()), lives)
+        check("and ends as its row says", {u: x.delivered for u, x in lives.items()} == {first["uid"]: True, second["uid"]: False})
+        check("what is read for the orders asked for gives the same as the whole record", lives == W.lives(c.execute(
+            "SELECT at, what, subject, old, new, worker, after_ids, cause FROM work_events ORDER BY at, origin, seq")), lives)
+        for sql in ("DELETE FROM work_events", "UPDATE work_events SET at = ''"):
+            try:
+                c.execute(sql)
+                check("the record cannot be changed", False, sql)
+            except sqlite3.DatabaseError as exc:
+                check("the record cannot be changed", "append-only" in str(exc), exc)
+
+    far = {**env, "BOARD_DB": str(Path(tmp) / "far.db"), "BOARD_HOST": "farbox"}
+    exchange = Path(tmp) / "exchange.py"
+    exchange.write_text(f"import json, os, sys\nfrom pathlib import Path\nsys.path.insert(0, {str(BOARD.parent.parent / 'lib')!r})\nimport importlib.machinery as m, importlib.util as u\n"
+                        f"l = m.SourceFileLoader('b', {str(BODY)!r}); b = u.module_from_spec(u.spec_from_loader('b', l)); l.exec_module(b)\n"
+                        "import subprocess\nb.peer_reachable = lambda p: True\n"
+                        f"b._run_on_peer = lambda peer, cmd, **k: subprocess.run([{str(BOARD)!r}, '_sync-exchange'], env=json.loads({json.dumps(json.dumps(far))}), capture_output=True, **k)\n"
+                        "b.run_sync('farbox')\n")
+    sync = lambda: subprocess.run([sys.executable, str(exchange)], env=env, capture_output=True, text=True, check=True)
+    far_add = json.loads(run(far, "order", "add", "Ship the far part", "--deliverable", "x", "--json").stdout)
+    for _ in range(3):
+        sync()
+    both = [events(p) for p in (db, far["BOARD_DB"])]
+    check("after a sync both computers hold the same events, each once", both[0] == both[1] and len(both[0]) == 6 and len(set(both[0])) == 6, both)
+    run(far, "order", "cancel", str(far_add["id"]), "not needed")
+    sync()
+    sync()
+    got = [e for e in events() if e[0] == far_add["uid"]]
+    check("a change made there is an event of there, not of here too", [e[2] for e in got] == ["open", "cancelled"], got)
+    old = [json.loads(line) for line in run(far, "export").stdout.splitlines()]
+    old[0].pop("work_have")
+    for r in old:
+        if r["kind"] == "order" and r["uid"] == second["uid"]:
+            r.update(status="blocked", note="stuck", updated_at="2099-01-01T00:00:00Z")
+    run(env, "import", stdin="\n".join(map(json.dumps, old)))
+    check("a change from a board that keeps no record is noted on arrival", events()[-1][:3] == (second["uid"], "open", "blocked"), events()[-1])
+
+    mod = load_board_module()
+    hour_ago = time.time() - 3600
+    talk = Path(tmp) / ".claude" / "projects" / "p" / "s1.jsonl"
+    talk.parent.mkdir(parents=True)
+    say = lambda stop: (talk.write_text(json.dumps({"type": "assistant", "message": {"id": "m", "stop_reason": stop, "content": "x"}}) + "\n"), os.utime(talk, (hour_ago, hour_ago)))
+    with unittest.mock.patch.dict(os.environ, HOME=tmp), contextlib.closing(mod.board_db.connect(db, local_host=lambda: "testbox", has_mention=lambda a, b: 0)) as c:
+        mod.tmux_worker_names = lambda: {"w-t"}
+        W.agent(c, "w-t", "s1", "working")
+        say("tool_use")
+        mod.note_work(c)
+        check("a long tool call is work", events(what="agent")[-1][2] == "working", events(what="agent"))
+        say("end_turn")
+        mod.note_work(c)
+        check("a turn that ended without a hook is idle", events(what="agent")[-1][2:] == ("idle", "w-t", "its turn ended"), events(what="agent"))
+        W.agent(c, "w-t", "s1", "working")
+        say("tool_use")
+        mod.tmux_worker_names = lambda: {"w-other"}
+        mod.note_work(c)
+        check("so is an agent that is gone", events(what="agent")[-1][4] == "w-t is gone", events(what="agent"))
+        queue = Path(tmp) / "events.jsonl"
+        said = lambda event, **more: json.dumps({"at": "2027-01-01T00:00:01.500Z", "job": "testbox-1", "event": event, "id": 7, "host": "testbox", "worker": "w-t", **more}) + "\n"
+        check("no queue, no events", W.copy_queue(c, queue) == 0)
+        queue.write_text(said("queued", label="x") + said("started", why="cores", at="2027-01-01T00:00:02.500Z")[:-9])
+        check("half a line is left for later", W.copy_queue(c, queue) == 1 == len(events(what="job")), events(what="job"))
+        queue.write_text(said("queued", label="x") + said("started", why="cores", at="2027-01-01T00:00:02.500Z") + "{broken\n" + said("ended", exit=0, cpu_sec=1.5, at="2027-01-01T00:00:05.000Z"))
+        check("each line is copied once", [W.copy_queue(c, queue) for _ in range(2)] == [2, 0], events(what="job"))
+        job = events(what="job")
+        check("with what it waited for", [e[2] for e in job] == ["queued", "started", "ended"] and job[1][3:] == ("w-t", "cores"), job)
+        queue.write_text(said("queued"))
+        q = W.queued(c, ["testbox-1"], W.ms_of("2027-01-01T00:00:09.000Z"))[0]
+        check("a queue job's times, and what it waited for", (q.label, q.waited, q.ran, q.waited_for, q.cpu_sec, q.over) == ("x", 1000, 2500, "cores", 1.5, True), q)
+        check("a record that began again is read from its start", W.copy_queue(c, queue) == 1)
 
 
 def test_auto_project_room(tmp):
@@ -16830,6 +16959,7 @@ GROUPS = {
     "ui_font_sizes_333": test_ui_font_sizes_333,
     "auto_project_room": test_auto_project_room,
     "health_580": test_health_580,
+    "work_record_583": test_work_record_583,
     "job_counts_537": test_job_counts_537,
     "continuo_two_way_sync": test_continuo_two_way_sync,
     "mix_feedback_route": test_mix_feedback_route,

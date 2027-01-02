@@ -13,6 +13,7 @@ attention = lazy("attention")
 mix_ci = lazy("mix_ci")
 net_resume = lazy("net_resume")
 watchdog = lazy("watchdog")
+import work_record
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS boards (
@@ -318,9 +319,11 @@ def migrate_schema(conn: sqlite3.Connection, local_host: Callable[[], str]) -> N
     net_resume.ensure_net_resume_schema(conn)
     attention.ensure_attention_schema(conn)
     apns.ensure_apns_schema(conn)
+    conn.executescript(work_record.SCHEMA_SQL)
+    work_record.begin(conn, local_host())
 
 
-SCHEMA_FILES = ("board_db.py", "mix_ci.py", "watchdog.py", "net_resume.py", "attention.py", "apns.py")
+SCHEMA_FILES = ("board_db.py", "mix_ci.py", "watchdog.py", "net_resume.py", "attention.py", "apns.py", "work_record.py")
 
 
 def schema_stamp() -> int:
@@ -337,7 +340,7 @@ def connect(
     readonly: bool = False,
 ) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "missing_workers", "worker_last_ran", "ben_writing", "host_state", "remote_actions", "external_replies", "mix_feedback_routes", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"}
+    needed = {"boards", "posts", "presence", "read_cursors", "attachments", "subscriptions", "departures", "names", "moved", "settings", "orders", "missing_workers", "worker_last_ran", "ben_writing", "host_state", "remote_actions", "external_replies", "mix_feedback_routes", "local_share_state", "ci_projects", "ci_runs", "ci_stage_results", "ci_mix_sentinels", "ci_fixer_slots", "watchdog_runs", "worker_net_resumes", "worker_net_resume_events", "attention_items", "read_watermarks", "read_items", "push_devices", "push_deliveries"} | work_record.TABLES
     if readonly:
         if not path.exists():
             connect(path, local_host=local_host, has_mention=has_mention).close()
@@ -363,6 +366,7 @@ def connect(
             conn.execute("PRAGMA busy_timeout=10000")
             conn.row_factory = sqlite3.Row
             conn.create_function("has_mention", 2, has_mention)
+            work_record.write_as(conn, local_host())
             return conn
         with open(lock_path, "w") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
@@ -381,4 +385,6 @@ def connect(
     conn.execute("PRAGMA busy_timeout=10000")
     conn.row_factory = sqlite3.Row
     conn.create_function("has_mention", 2, has_mention)
+    if not readonly:
+        work_record.write_as(conn, local_host())
     return conn

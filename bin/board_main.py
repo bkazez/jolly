@@ -97,6 +97,7 @@ tempfile = _lazy('tempfile')
 urllib.request = _lazy('urllib.request')
 urllib.error = _lazy('urllib.error')
 jolly_config.load_local_env()
+agent_login = _lazy('agent_login')
 agy_tokens = _lazy('agy_tokens')
 from jolly_identity import USER, NAME, OPERATOR_RE
 apns = _lazy('apns')
@@ -124,6 +125,7 @@ subscription_usage = _lazy('subscription_usage')
 tmux_reaper = _lazy('tmux_reaper')
 trust = _lazy('trust')
 watchdog = _lazy('watchdog')
+work_record = _lazy('work_record')
 import worker_rollover
 from cli_defaults import DEFAULT_BEN_UNANSWERED_MIN, DEFAULT_CI_STAGE_A_BUDGET_S, DEFAULT_SHOWCASE_SLUG, SPAWN_TOOLS, VALID_KINDS, VALID_PRIORITIES
 worker_launch = _lazy("worker_launch")
@@ -4087,9 +4089,10 @@ def reconcile_orders(conn: sqlite3.Connection) -> list[int]:
             if seen is None or seen["worker"] != worker:
                 conn.execute("INSERT OR REPLACE INTO missing_workers(order_id, worker, since) VALUES (?, ?, ?)", (oid, worker, now))
             elif now - seen["since"] >= gone_sec:
-                done = conn.execute(
-                    "UPDATE orders SET status = 'open', worker = '', updated_at = ? WHERE id = ? AND status = 'running' AND worker = ?",
-                    (now_utc(), oid, worker))
+                with work_record.because(conn, f"{worker} is gone"):
+                    done = conn.execute(
+                        "UPDATE orders SET status = 'open', worker = '', updated_at = ? WHERE id = ? AND status = 'running' AND worker = ?",
+                        (now_utc(), oid, worker))
                 conn.execute("DELETE FROM missing_workers WHERE order_id = ?", (oid,))
                 if done.rowcount:
                     reopened.append(oid)
@@ -4472,11 +4475,12 @@ def reports_unfinished_homebase_work(body: str) -> bool:
 def hand_order_off(conn: sqlite3.Connection, row: sqlite3.Row, target: str, note: str) -> None:
     """Open the order again on another host, for a new worker there."""
     with conn:
-        conn.execute(
-            "UPDATE orders SET status = 'open', worker = '', worktree = '', host = ?, migrate_to = '', eta_at = '', delivered_at = '', "
-            "note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ? WHERE id = ?",
-            (target, note, note, _next_order_updated_at(str(row["updated_at"] or ""), now_utc()), row["id"]),
-        )
+        with work_record.because(conn, f"moved to {target}"):
+            conn.execute(
+                "UPDATE orders SET status = 'open', worker = '', worktree = '', host = ?, migrate_to = '', eta_at = '', delivered_at = '', "
+                "note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ? WHERE id = ?",
+                (target, note, note, _next_order_updated_at(str(row["updated_at"] or ""), now_utc()), row["id"]),
+            )
         settle_order_waits(conn)
     old_worker = (row["worker"] or "").strip()
     if old_worker:
@@ -4489,6 +4493,7 @@ def hand_order_off(conn: sqlite3.Connection, row: sqlite3.Row, target: str, note
 
 FINAL_MESSAGES_SINCE = "2026-12-28T00:00:00Z"  # older orders without a delivery post stay as they are
 NO_FINAL_MESSAGE_SEC = 3600
+TURN_QUIET_SEC = 60
 ORDER_COMMAND_RE = re.compile(r"\bboard\s+orders?\s")
 
 
@@ -4560,6 +4565,21 @@ def _blind_test_open(conn: sqlite3.Connection, thread_id: int, session_id: str) 
         if post and (post["session_id"] == session_id or (thread_id and post["thread_id"] == thread_id)):
             return True
     return False
+
+
+def note_work(conn: sqlite3.Connection) -> None:
+    """Put on the record of work what its own hooks do not: the queue's jobs, and the turns that ended without a hook (Esc, a
+    killed agent), at the moment they ended."""
+    work_record.copy_queue(conn, Path(os.environ.get("SIMQ_DIR") or Path.home() / ".cache/simq") / "events.jsonl")
+    working = work_record.working_sessions(conn)
+    live = tmux_worker_names() if working else None
+    for worker, session, _ in working:
+        with contextlib.suppress(OSError):
+            last, busy = final_message.activity(session)
+            gone = bool(live) and worker not in live
+            if gone or last and not busy and time.time() - last > TURN_QUIET_SEC:
+                at = datetime.fromtimestamp(last or time.time(), timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                work_record.agent(conn, worker, session, "idle", f"{worker} is gone" if gone else "its turn ended", at=at)
 
 
 def post_final_messages(conn: sqlite3.Connection) -> list[int]:
@@ -5126,7 +5146,7 @@ def announce_freed_orders(conn: sqlite3.Connection, freed: list[dict], because: 
             if told:
                 line = f"order #{o['id']} is running again: {o['worker']} " + ("could not be told" if told == "failed" else "was told")
             else:
-                with conn:
+                with conn, work_record.because(conn, f"{o['worker']} is gone"):
                     conn.execute("UPDATE orders SET status = 'open', worker = '', updated_at = ? WHERE id = ? AND status = 'running' AND worker = ?",
                                  (_next_order_updated_at(now_utc(), now_utc()), o["id"], o["worker"]))
         lines.append(line)
@@ -5489,8 +5509,31 @@ def _maybe_reexec_ci(conn: sqlite3.Connection) -> bool:
 
 def cmd_health(args) -> int:
     with contextlib.closing(connect(readonly=True)) as conn:
-        numbers = health.of_orders(conn, time.time())
-    print(json.dumps(numbers) if args.json else "\n".join(health.lines(numbers)))
+        if args.order:
+            return _print_order_times(conn, args.order, args.json)
+        numbers, pace = health.of_orders(conn, time.time()), health.pace_of_orders(conn, time.time())
+    print(json.dumps({"numbers": numbers, "pace": pace}) if args.json else "\n".join([*health.lines(numbers), *health.pace_lines(pace)]))
+    return 0
+
+
+def _print_order_times(conn: sqlite3.Connection, order_id: int, as_json: bool) -> int:
+    row = conn.execute("SELECT uid FROM orders WHERE id = ?", (order_id,)).fetchone()
+    if not row:
+        sys.exit(f"board health: no order #{order_id}")
+    life, now = work_record.read(conn).get(row[0]), int(time.time() * 1000)
+    if not life:
+        sys.exit(f"board health: #{order_id} is from before the exact record, which starts at {work_record.began(conn)}")
+    queue = work_record.queued(conn, life.jobs, now)
+    sec = {k: life.ms(now, k) / 1000 for k in work_record.KINDS}
+    if as_json:
+        print(json.dumps({"order": order_id, "seconds": sec, "sound": life.sound, "spans": [s._asdict() for s in life.spans], "queue": [q._asdict() for q in queue]}))
+        return 0
+    at = lambda ms: datetime.fromtimestamp(ms / 1000).astimezone().strftime("%H:%M:%S %Z") if ms else "now"
+    print(f"#{order_id}: " + ", ".join(f"{k} {v:.0f} s" for k, v in sec.items()) + f"; together {sum(sec.values()):.0f} s")
+    for s in life.spans:
+        print(f"  {at(s.start)} to {at(s.end)}  {s.kind}{': ' + s.why if s.why else ''}")
+    for q in queue:
+        print(f"  queue job {q.label}: waited {q.waited / 1000:.0f} s{' (' + q.waited_for + ')' if q.waited_for else ''}, ran {q.ran / 1000:.0f} s on {q.host}")
     return 0
 
 
@@ -11292,8 +11335,9 @@ def kill_tmux_worker(conn: sqlite3.Connection, name: str, *, by_ben: bool = Fals
             if not r["host"] or _is_local_host(r["host"])
         ]
         if reopened:
-            for oid in reopened:
-                conn.execute("UPDATE orders SET status = 'open', worker = '', updated_at = ? WHERE id = ? AND status = 'running'", (ts, oid))
+            with work_record.because(conn, f"{sess} was stopped"):
+                for oid in reopened:
+                    conn.execute("UPDATE orders SET status = 'open', worker = '', updated_at = ? WHERE id = ? AND status = 'running'", (ts, oid))
     tabs = _close_tabs_for_worker(conn, sess) if (killed or reopened) else {"local": None, "queued_hosts": []}
     with contextlib.suppress(Exception):
         mix_ci.release_fixer_slot(conn, host=local_host(), worker=sess)
@@ -11430,7 +11474,7 @@ def run_worker(
                 eff_order_id = int(cur.lastrowid)
         else:
             if action == "rollover":
-                with conn:
+                with conn, work_record.because(conn, f"replaced by a new agent: {decision['reason']}"):
                     prev_rows = conn.execute(
                         "SELECT * FROM orders WHERE worker = ? AND status IN ('open', 'running', 'waiting')",
                         (sess,),
@@ -11557,7 +11601,7 @@ def worker_pause(conn: sqlite3.Connection, name: str, reason: str) -> dict:
     try:
         delivered = _deliver_worker_directive(conn, sess, directive)
     except RuntimeError:
-        with conn:
+        with conn, work_record.because(conn, f"{sess} could not be told"):
             for r in rows:
                 conn.execute("UPDATE orders SET status = 'running', note = ?, updated_at = ? WHERE id = ? AND status = 'blocked'", (r["note"] or "", now_utc(), r["id"]))
         raise
@@ -11587,7 +11631,7 @@ def worker_resume(conn: sqlite3.Connection, name: str, note: str = "") -> dict:
     try:
         delivered = _deliver_worker_directive(conn, sess, directive)
     except RuntimeError:
-        with conn:
+        with conn, work_record.because(conn, f"{sess} could not be told"):
             for r in rows:
                 conn.execute("UPDATE orders SET status = 'blocked', note = ?, updated_at = ? WHERE id = ?", (r["note"] or "", now_utc(), r["id"]))
         raise
@@ -14228,6 +14272,17 @@ def simq_bypass_reason(payload: dict, env: dict | None = None) -> str:
     return ""
 
 
+TURN_ENDS = ("Stop", "StopFailure", "SessionEnd")
+
+
+def note_agent(session_id: str, state: str, cause: str = "", seen: dict | None = None) -> None:
+    """Put it on the record of work that this worker's session is 'working' or 'idle' from now on."""
+    worker = _detect_current_worker_session(seen=seen, session_id=session_id) if session_id and db_path().exists() else ""
+    if worker:
+        with contextlib.suppress(sqlite3.Error, OSError), contextlib.closing(connect()) as conn:
+            work_record.agent(conn, worker, session_id, state, cause)
+
+
 def cmd_hook(args) -> int:
     if os.environ.get("BOARD_HOOK") == "off":
         return 0
@@ -14239,6 +14294,9 @@ def cmd_hook(args) -> int:
     event = args.event or payload.get("hook_event_name") or "PreToolUse"
     hook_tool, session_id = detect_current_session(payload)
 
+    if event in TURN_ENDS:
+        note_agent(session_id, "idle", event)
+        return 0
     if event == "PreToolUse":
         for reason in (owes_final_message(payload, session_id), simq_bypass_reason(payload), check_subagent_bloat_gate(payload, db_path(), caller_id=session_id), check_verbatim_handoff_gate(payload, dbp=db_path(), caller_id=session_id)):
             if reason:
@@ -14436,6 +14494,8 @@ def cmd_hook(args) -> int:
                     seen["context_told"] = time.time()
                     dirty = True
 
+    if gated:
+        note_agent(session_id, "working", seen=seen)
     if dirty and seen_file is not None:
         seen["updated_at"] = now_utc()
         atomic_write_json(seen_file, seen)
@@ -14450,13 +14510,16 @@ _SYNC_LOCK = threading.Lock()
 _PRE_RSYNCED_SLUGS: dict[tuple[str, str], int] = {}
 
 
-def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_since: str | None = None) -> str:
+def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_since: str | None = None, work_have: dict[str, int] | None = None) -> str:
+    """WORK_HAVE: the events of the record of work the other side has. Not known: it gets none, and learns from the header which we have."""
     me = local_host()
     ts_now = now_utc()
-    hdr = {"kind": "host", "host": me, "at": ts_now}
+    hdr = {"kind": "host", "host": me, "at": ts_now, "work_have": work_record.have(conn)}
     if req_since:
         hdr["since"] = req_since
     lines = [json.dumps(hdr)]
+    if work_have is not None:
+        lines += [json.dumps({"kind": "work", **e}) for e in work_record.missing_from(conn, work_have)]
     for r in conn.execute("SELECT * FROM boards ORDER BY name ASC"):
         lines.append(json.dumps({"kind": "board", **row_to_dict(r)}))
     for r in conn.execute("SELECT old, new FROM names"):
@@ -14580,8 +14643,9 @@ def export_jsonl(conn: sqlite3.Connection, since: str | None = None, *, req_sinc
 
 def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
     me, remote_host, req_since = local_host(), None, None
-    buckets: dict[str, list[dict]] = {k: [] for k in ("board", "post", "attachment", "presence", "name", "setting", "order", "host_state", "remote_action", "ci_project", "ci_run", "ci_stage_result", "ci_mix_sentinel", "watchdog_run", "worker_net_resume", "attention_item", "read_watermark", "read_item")}
+    buckets: dict[str, list[dict]] = {k: [] for k in ("board", "post", "attachment", "presence", "name", "setting", "order", "host_state", "remote_action", "ci_project", "ci_run", "ci_stage_result", "ci_mix_sentinel", "watchdog_run", "worker_net_resume", "attention_item", "read_watermark", "read_item", "work")}
     bcast_in = None
+    work_have: dict[str, int] | None = None
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -14593,6 +14657,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
         if k == "host":
             remote_host = rec.get("host")
             req_since = rec.get("since") or None
+            work_have = rec.get("work_have")
         elif k == "broadcast":
             bcast_in = rec
         elif k in buckets:
@@ -14722,107 +14787,110 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
                         elif pull_shares and slug not in missing_slugs:
                             missing_slugs.append(slug)
 
-                incoming_waits: dict[str, tuple[str, list[int], dict]] = {}
-                for o in buckets["order"]:
-                    o_host = str(o.get("host") or remote_host or "").strip()
-                    o_uid = str(o.get("uid") or f"{o_host or 'remote'}-{o.get('id') or uuid.uuid4().hex[:8]}").strip()
-                    inc_upd = str(o.get("updated_at") or o.get("created_at") or now_utc())
-                    post_uid = str(o.get("post_uid") or "").strip()
-                    resolved_pid = uid_to_id.get(post_uid) if post_uid and post_uid in uid_to_id else o.get("post_id")
-                    deliv_uid = str(o.get("delivery_post_uid") or "").strip()
-                    resolved_dpid = uid_to_id.get(deliv_uid) if deliv_uid and deliv_uid in uid_to_id else o.get("delivery_post_id")
-                    o_migrate = ""
-                    with contextlib.suppress(ValueError):
-                        o_migrate = _norm_migrate_to(str(o.get("migrate_to") or ""))
-                    o_prio = _norm_order_priority(o.get("priority"), strict=False)
-                    try:
-                        o_sort = int(o.get("sort_order") or 0)
-                    except (TypeError, ValueError):
-                        o_sort = 0
-                    o_eta = str(o.get("eta_at") or "").strip()
-                    o_started = str(o.get("started_at") or "").strip()
-                    o_wtool = str(o.get("worker_tool") or "").strip().lower()
-                    o_wsid = str(o.get("worker_session_id") or "").strip()
-                    existing_o = conn.execute("SELECT id, updated_at, started_at, delivery_post_id, worker, worker_tool, worker_session_id FROM orders WHERE uid = ?", (o_uid,)).fetchone()
-                    ours = str(existing_o["updated_at"] or "") if existing_o else ""
-                    # A board of before 2027 does not send the list: keep ours. One that was just updated sends every
-                    # list empty, under the time of our own row: between equal times only a list that names something counts.
-                    if "after_ids" in o and (inc_upd > ours or (inc_upd == ours and o["after_ids"])):
-                        incoming_waits[o_uid] = (inc_upd, order_waits.ids_of(o), o.get("after_uids") or {})
-                    if existing_o:
-                        if inc_upd > (existing_o["updated_at"] or ""):
-                            eff_started = o_started or str(existing_o["started_at"] or "") or (inc_upd if str(o.get("status") or "").lower() == "running" else "")
-                            eff_dpid = resolved_dpid if resolved_dpid is not None else existing_o["delivery_post_id"]
-                            eff_wtool = o_wtool or str(existing_o["worker_tool"] or "")
-                            same_worker = str(o.get("worker") or "") == existing_o["worker"]
-                            eff_wsid = o_wsid or str((existing_o["worker_session_id"] if same_worker else "") or "")
-                            conn.execute(
-                                """UPDATE orders SET post_id=?, title=?, ben_words=?, deliverable=?, verify_cmd=?,
-                                   status=?, worker=?, worker_tool=?, worker_session_id=?, worktree=?, host=?, room=?, note=?, migrate_to=?, priority=?, sort_order=?, eta_at=?, started_at=?, delivery_post_id=?, updated_at=?, delivered_at=?
-                                   WHERE uid=?""",
-                                (
-                                    resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
-                                    str(o.get("deliverable") or ""), str(o.get("verify_cmd") or ""),
-                                    str(o.get("status") or "open"), str(o.get("worker") or ""),
-                                    eff_wtool, eff_wsid,
-                                    str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
-                                    str(o.get("note") or ""), o_migrate, o_prio, o_sort, o_eta, eff_started, eff_dpid, inc_upd, str(o.get("delivered_at") or ""), o_uid,
-                                ),
+                # A computer that keeps the record sends its own events; what an older board changed is noted here, when it arrives.
+                with contextlib.nullcontext() if work_have is None else work_record.copying(conn):
+                    incoming_waits: dict[str, tuple[str, list[int], dict]] = {}
+                    for o in buckets["order"]:
+                        o_host = str(o.get("host") or remote_host or "").strip()
+                        o_uid = str(o.get("uid") or f"{o_host or 'remote'}-{o.get('id') or uuid.uuid4().hex[:8]}").strip()
+                        inc_upd = str(o.get("updated_at") or o.get("created_at") or now_utc())
+                        post_uid = str(o.get("post_uid") or "").strip()
+                        resolved_pid = uid_to_id.get(post_uid) if post_uid and post_uid in uid_to_id else o.get("post_id")
+                        deliv_uid = str(o.get("delivery_post_uid") or "").strip()
+                        resolved_dpid = uid_to_id.get(deliv_uid) if deliv_uid and deliv_uid in uid_to_id else o.get("delivery_post_id")
+                        o_migrate = ""
+                        with contextlib.suppress(ValueError):
+                            o_migrate = _norm_migrate_to(str(o.get("migrate_to") or ""))
+                        o_prio = _norm_order_priority(o.get("priority"), strict=False)
+                        try:
+                            o_sort = int(o.get("sort_order") or 0)
+                        except (TypeError, ValueError):
+                            o_sort = 0
+                        o_eta = str(o.get("eta_at") or "").strip()
+                        o_started = str(o.get("started_at") or "").strip()
+                        o_wtool = str(o.get("worker_tool") or "").strip().lower()
+                        o_wsid = str(o.get("worker_session_id") or "").strip()
+                        existing_o = conn.execute("SELECT id, updated_at, started_at, delivery_post_id, worker, worker_tool, worker_session_id FROM orders WHERE uid = ?", (o_uid,)).fetchone()
+                        ours = str(existing_o["updated_at"] or "") if existing_o else ""
+                        # A board of before 2027 does not send the list: keep ours. One that was just updated sends every
+                        # list empty, under the time of our own row: between equal times only a list that names something counts.
+                        if "after_ids" in o and (inc_upd > ours or (inc_upd == ours and o["after_ids"])):
+                            incoming_waits[o_uid] = (inc_upd, order_waits.ids_of(o), o.get("after_uids") or {})
+                        if existing_o:
+                            if inc_upd > (existing_o["updated_at"] or ""):
+                                eff_started = o_started or str(existing_o["started_at"] or "") or (inc_upd if str(o.get("status") or "").lower() == "running" else "")
+                                eff_dpid = resolved_dpid if resolved_dpid is not None else existing_o["delivery_post_id"]
+                                eff_wtool = o_wtool or str(existing_o["worker_tool"] or "")
+                                same_worker = str(o.get("worker") or "") == existing_o["worker"]
+                                eff_wsid = o_wsid or str((existing_o["worker_session_id"] if same_worker else "") or "")
+                                conn.execute(
+                                    """UPDATE orders SET post_id=?, title=?, ben_words=?, deliverable=?, verify_cmd=?,
+                                       status=?, worker=?, worker_tool=?, worker_session_id=?, worktree=?, host=?, room=?, note=?, migrate_to=?, priority=?, sort_order=?, eta_at=?, started_at=?, delivery_post_id=?, updated_at=?, delivered_at=?
+                                       WHERE uid=?""",
+                                    (
+                                        resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
+                                        str(o.get("deliverable") or ""), str(o.get("verify_cmd") or ""),
+                                        str(o.get("status") or "open"), str(o.get("worker") or ""),
+                                        eff_wtool, eff_wsid,
+                                        str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
+                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, o_eta, eff_started, eff_dpid, inc_upd, str(o.get("delivered_at") or ""), o_uid,
+                                    ),
+                                )
+                                if o.get("worker") and _is_local_host(o_host):
+                                    with contextlib.suppress(ValueError, OSError):
+                                        write_worker_migrate_marker(str(o.get("worker")), o_migrate)
+                                updated_orders += 1
+                        else:
+                            eff_started = o_started or (inc_upd if str(o.get("status") or "").lower() == "running" else "")
+                            want_id = o.get("id")
+                            use_id = (
+                                int(want_id)
+                                if isinstance(want_id, int) and want_id > 0
+                                and not conn.execute("SELECT 1 FROM orders WHERE id = ?", (want_id,)).fetchone()
+                                else None
                             )
+                            if use_id is not None:
+                                conn.execute(
+                                    """INSERT INTO orders (id, uid, post_id, title, ben_words, deliverable, verify_cmd,
+                                       status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                    (
+                                        use_id, o_uid, resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
+                                        str(o.get("deliverable") or ""), str(o.get("verify_cmd") or ""),
+                                        str(o.get("status") or "open"), str(o.get("worker") or ""),
+                                        o_wtool, o_wsid,
+                                        str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
+                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, o_eta, eff_started, resolved_dpid, str(o.get("created_at") or inc_upd), inc_upd,
+                                        str(o.get("delivered_at") or ""),
+                                    ),
+                                )
+                            else:
+                                conn.execute(
+                                    """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd,
+                                       status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                    (
+                                        o_uid, resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
+                                        str(o.get("deliverable") or ""), str(o.get("verify_cmd") or ""),
+                                        str(o.get("status") or "open"), str(o.get("worker") or ""),
+                                        o_wtool, o_wsid,
+                                        str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
+                                        str(o.get("note") or ""), o_migrate, o_prio, o_sort, o_eta, eff_started, resolved_dpid, str(o.get("created_at") or inc_upd), inc_upd,
+                                        str(o.get("delivered_at") or ""),
+                                    ),
+                                )
                             if o.get("worker") and _is_local_host(o_host):
                                 with contextlib.suppress(ValueError, OSError):
                                     write_worker_migrate_marker(str(o.get("worker")), o_migrate)
-                            updated_orders += 1
-                    else:
-                        eff_started = o_started or (inc_upd if str(o.get("status") or "").lower() == "running" else "")
-                        want_id = o.get("id")
-                        use_id = (
-                            int(want_id)
-                            if isinstance(want_id, int) and want_id > 0
-                            and not conn.execute("SELECT 1 FROM orders WHERE id = ?", (want_id,)).fetchone()
-                            else None
-                        )
-                        if use_id is not None:
-                            conn.execute(
-                                """INSERT INTO orders (id, uid, post_id, title, ben_words, deliverable, verify_cmd,
-                                   status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at)
-                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                                (
-                                    use_id, o_uid, resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
-                                    str(o.get("deliverable") or ""), str(o.get("verify_cmd") or ""),
-                                    str(o.get("status") or "open"), str(o.get("worker") or ""),
-                                    o_wtool, o_wsid,
-                                    str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
-                                    str(o.get("note") or ""), o_migrate, o_prio, o_sort, o_eta, eff_started, resolved_dpid, str(o.get("created_at") or inc_upd), inc_upd,
-                                    str(o.get("delivered_at") or ""),
-                                ),
-                            )
-                        else:
-                            conn.execute(
-                                """INSERT INTO orders (uid, post_id, title, ben_words, deliverable, verify_cmd,
-                                   status, worker, worker_tool, worker_session_id, worktree, host, room, note, migrate_to, priority, sort_order, eta_at, started_at, delivery_post_id, created_at, updated_at, delivered_at)
-                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                                (
-                                    o_uid, resolved_pid, str(o.get("title") or ""), str(o.get("ben_words") or ""),
-                                    str(o.get("deliverable") or ""), str(o.get("verify_cmd") or ""),
-                                    str(o.get("status") or "open"), str(o.get("worker") or ""),
-                                    o_wtool, o_wsid,
-                                    str(o.get("worktree") or ""), o_host, str(o.get("room") or ""),
-                                    str(o.get("note") or ""), o_migrate, o_prio, o_sort, o_eta, eff_started, resolved_dpid, str(o.get("created_at") or inc_upd), inc_upd,
-                                    str(o.get("delivered_at") or ""),
-                                ),
-                            )
-                        if o.get("worker") and _is_local_host(o_host):
-                            with contextlib.suppress(ValueError, OSError):
-                                write_worker_migrate_marker(str(o.get("worker")), o_migrate)
-                        added_orders += 1
+                            added_orders += 1
 
-                # Every order is in by now, so an id of the other computer can be turned into ours.
-                for o_uid, (inc_upd, ids, uids) in incoming_waits.items():
-                    here = [conn.execute("SELECT 'ben:' || id AS id FROM posts WHERE uid = ?" if order_waits.is_ben(i) else "SELECT id FROM orders WHERE uid = ?",
-                                         (uids.get(str(i), ""),)).fetchone() for i in ids]
-                    conn.execute("UPDATE orders SET after_ids = ? WHERE uid = ? AND updated_at = ?",
-                                 (",".join(str(h["id"] if h else i) for h, i in zip(here, ids)), o_uid, inc_upd))
+                    # Every order is in by now, so an id of the other computer can be turned into ours.
+                    for o_uid, (inc_upd, ids, uids) in incoming_waits.items():
+                        here = [conn.execute("SELECT 'ben:' || id AS id FROM posts WHERE uid = ?" if order_waits.is_ben(i) else "SELECT id FROM orders WHERE uid = ?",
+                                             (uids.get(str(i), ""),)).fetchone() for i in ids]
+                        conn.execute("UPDATE orders SET after_ids = ? WHERE uid = ? AND updated_at = ?",
+                                     (",".join(str(h["id"] if h else i) for h, i in zip(here, ids)), o_uid, inc_upd))
+                work_record.take(conn, buckets["work"])
                 freed_orders = settle_order_waits(conn)
 
                 for hs in buckets["host_state"]:
@@ -15123,6 +15191,7 @@ def import_jsonl(conn: sqlite3.Connection, text: str) -> dict:
         "boards": added_boards, "posts": added_posts, "updated": updated_posts, "attachments": added_attachments,
         "orders": added_orders, "updated_orders": updated_orders, "host_states": host_states,
         "remote_actions": added_actions, "executed_actions": len(executed_actions),
+        "work_have": work_have,
         "missing_slugs": missing_slugs, "remote_online": len(buckets["presence"]),
         "remote_host": remote_host, "req_since": req_since,
     }
@@ -15373,7 +15442,7 @@ def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = No
         return None
     cloud_peer = is_cloud_compute_host(peer)
     with contextlib.closing(connect()) as conn:
-        payload = export_jsonl(conn, since=since, req_since=since)
+        payload = export_jsonl(conn, since=since, req_since=since, work_have=work_record.peer_has(conn, peer))
         peer_share = (os.environ.get("BOARD_PEER_SHARE") or f"{peer}:Desktop/From Agents").rstrip("/")
         rsync_base = [rsync_bin(), "-azs", "--ignore-existing"]
         if ":" in peer_share:
@@ -15413,6 +15482,8 @@ def run_sync(peer: str, timeout: float = SYNC_TIMEOUT, *, since: str | None = No
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or f"ssh to {peer} exited {res.returncode}")
         stats = import_jsonl(conn, res.stdout)
+        if stats["work_have"] is not None:
+            work_record.note_peer(conn, peer, stats["work_have"])
         if cloud_peer:
             pulled = _pull_cloud_peer_shares(conn, peer, root, stats.get("missing_slugs") or [], timeout=timeout)
             if pulled:
@@ -15492,8 +15563,10 @@ def cmd_sync_exchange(args) -> int:
         with contextlib.suppress(Exception):
             wake_held_turn()
         with contextlib.suppress(Exception):
+            note_work(conn)
+        with contextlib.suppress(Exception):
             post_final_messages(conn)
-        sys.stdout.write(export_jsonl(conn, since=stats.get("req_since")) + json.dumps({"kind": "missing", "slugs": stats.get("missing_slugs") or []}) + "\n")
+        sys.stdout.write(export_jsonl(conn, since=stats.get("req_since"), work_have=stats["work_have"]) + json.dumps({"kind": "missing", "slugs": stats.get("missing_slugs") or []}) + "\n")
     return 0
 
 
@@ -17653,6 +17726,7 @@ def cmd_serve(args) -> int:
                     with contextlib.suppress(Exception):
                         wake_held_turn()
                     with contextlib.suppress(Exception), contextlib.closing(connect()) as c:
+                        note_work(c)
                         post_final_messages(c)
 
             threading.Thread(target=_bg_wake_held, daemon=True).start()
@@ -18127,7 +18201,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bcast.add_argument("text", nargs="*")
 
     p_hook = sub.add_parser("hook", help="Claude Code / agy hook")
-    p_hook.add_argument("--event", choices=("SessionStart", "UserPromptSubmit", "PreInvocation", "PreToolUse", "PostToolUse"))
+    p_hook.add_argument("--event", choices=("SessionStart", "UserPromptSubmit", "PreInvocation", "PreToolUse", "PostToolUse", *TURN_ENDS))
 
     p_setting = sub.add_parser("setting", help="read or change board settings")
     p_setting.add_argument("key", nargs="?")
@@ -18378,6 +18452,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ci.add_argument("--json", action="store_true")
     p_health = sub.add_parser("health", help="the health of the whole system in four numbers, as at the top of the Jobs page")
     p_health.add_argument("--json", action="store_true")
+    p_health.add_argument("--order", type=int, metavar="N", help="the exact times of one order and of its jobs in the queue")
     p_wd = sub.add_parser("watchdog", help="deterministic hourly fleet & performance watchdog (zero LLM tokens when healthy)")
     p_wd.add_argument("--overlord", action="store_true", help="fast deterministic overlord liveness & unanswered @ben SLA check only")
     p_wd.add_argument("--ben-grace-min", dest="ben_grace_min", type=float, default=DEFAULT_BEN_UNANSWERED_MIN, help="minutes before an unanswered @ben post trips the watchdog (default 5)")

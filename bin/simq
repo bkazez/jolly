@@ -61,6 +61,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
@@ -225,6 +226,10 @@ def publish(job):
     job.update(state="waiting", enqueued=time.time(), pid_start=machine.started(os.getpid()),
                log_path=str(simq_log.job_log_path(job["id"])))
     job["at"] = simq_lead.order_number(job)
+    sender = json.loads(os.environ.pop("SIMQ_FOR", "{}"))   # the computer that placed it here, which has it on its record already
+    job.update(sender or {"uid": f"{machine.HOST}-{uuid.uuid4().hex[:12]}", "worker": worker_name()})
+    with contextlib.suppress(OSError):
+        store.record(job, "queued", job["enqueued"], label=job["label"], cores=job["req_cores"], ram_gb=job["req_ram_gb"])
     store.write_json(store.job_path(job["id"]), job)
     return lock
 
@@ -293,10 +298,10 @@ def tell(job, **fields):
     return store.ask([{"id": job["id"], "note": fields}])
 
 
-def placed_on(job, host, why):
+def placed_on(job, host, why, starts=False):
     """Has the leader send JOB to HOST; whether it went. Waits as long as the leader takes: a request left behind is still
-    carried out later, and the job then stood as placed for good while its own simq waited here."""
-    store.ask([{"id": job["id"], "place": {"host": host, "why": why}}], wait=math.inf)
+    carried out later, and the job then stood as placed for good while its own simq waited here. STARTS: there is no line there."""
+    store.ask([{"id": job["id"], "place": {"host": host, "why": why}, "starts": starts}], wait=math.inf)
     return (store.read_json(store.job_path(job["id"])) or {}).get("state") == "placed"
 
 
@@ -321,7 +326,7 @@ def elsewhere_for(job, argv, need, cloud=None):
                 why = "ops-cno-worker is ready; here it waits"
                 if why != state["note"]:
                     tell(job, placement=why)
-                if placed_on(job, "ops-cno-worker", why):
+                if placed_on(job, "ops-cno-worker", why, starts=True):
                     say(f"#{job['id']} placed on ops-cno-worker (slug={cloud['slug']}): {why}")
                     raise Placed(cloud_run(job, cloud), "ops-cno-worker")
         hs = place.hosts()
@@ -502,9 +507,11 @@ def exit_code(job, code):
 def finish(job, code, lock):
     """Writes down how JOB ended, frees its room, and tells the session that queued it. The exit code is CODE whatever fails here."""
     ended = time.time()
-    if job.get("started"):
-        with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError):
+        if job.get("started"):
             store.write_json(store.ENDED / f"{job['id']}.json", {"id": job["id"], "started": job["started"], "ended": ended, "code": code})
+        elif store.job_path(job["id"]).exists():
+            store.write_json(store.RUNS / f"{job['id']}.json", {"ended": ended, "code": code})
     lock.close()
     started = job.get("started", ended)
     say(f"#{job['id']} on {machine.HOST} done: waited {int(started - job['enqueued'])}s, ran {int(ended - started)}s, exit {code}")
@@ -606,7 +613,7 @@ def run(args):
     except Exception:
         wait_limit = run_limit = math.inf
     job = {"pid": os.getpid(), "priority": opts["priority"], "kind": opts["kind"], "label": label, "cwd": os.getcwd(),
-           "session": session_name(os.getpid(), table), "worker": worker_name(),
+           "session": session_name(os.getpid(), table),
            "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("LC_CLAUDE_SESSION_ID"),
            "caller": os.environ.get("SSH_CLIENT", "").split(" ")[0] or None,
            "timeout_min": opts["timeout"], "est_sec": round(min(opts["timeout"] * 60, run_limit), 1), **reservation(argv, opts),

@@ -7,10 +7,11 @@ from __future__ import annotations
 import math
 import sqlite3
 from collections import defaultdict
-from datetime import datetime
-from typing import NamedTuple
+from datetime import datetime, timezone
+from typing import Iterable, NamedTuple
 
 import order_waits
+import work_record
 
 HOUR = 3600
 DAY = 24 * HOUR
@@ -113,13 +114,66 @@ def _ts(stamp: str) -> float | None:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() if stamp else None
 
 
+def _stamp(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def of_orders(conn: sqlite3.Connection, now: float) -> list[dict]:
+    """An order on the exact record is started when an agent first worked on it; an older one, when it was assigned."""
+    lives = work_record.read(conn, _stamp(now - WEEK))
     jobs = []
-    for oid, title, status, created, started, delivered, updated, after in conn.execute(
-            "SELECT id, title, status, created_at, started_at, delivered_at, updated_at, after_ids FROM orders"):
+    for uid, oid, title, status, created, started, delivered, updated, after in conn.execute(
+            "SELECT uid, id, title, status, created_at, started_at, delivered_at, updated_at, after_ids FROM orders"):
         ended = {"delivered": delivered or updated, "cancelled": updated}.get(status, "")
-        jobs.append(Job(oid, title, _ts(created), _ts(started), _ts(ended), status == "delivered", tuple(order_waits.ids_of({"after_ids": after}))))
+        life = lives.get(uid)
+        first = life.picked_up and life.picked_up / 1000 if life else _ts(started)
+        jobs.append(Job(oid, title, _ts(created), first, _ts(ended), status == "delivered", tuple(order_waits.ids_of({"after_ids": after}))))
     return health(jobs, now)
+
+
+PACES = (("hold", "On hold", "time an order waited for another order, for an answer or for a stated reason"),
+         ("pickup", "First pickup", "time an order was free to start until an agent first worked on it, holds left out"),
+         ("run", "Running", "time its agent worked or a queued job of it computed"),
+         ("line", "In line", "time its agent waited for a job in the queue"),
+         ("idle", "Idle", "time its agent did nothing and nobody said why"))
+
+
+def spread(values: list[int]) -> tuple[int, int] | None:
+    """(median, p95), each a value that occurred."""
+    ranked = sorted(values)
+    return (ranked[math.ceil(0.5 * len(ranked)) - 1], ranked[math.ceil(0.95 * len(ranked)) - 1]) if ranked else None
+
+
+def pace(lives: Iterable[work_record.Life], now: int) -> list[dict]:
+    """Median and p95 of each kind of time over 7 days, in seconds. Hold and first pickup count an unfinished order at its time
+    so far, or the stuck ones would look quick; the others are known only once an order is delivered."""
+    recent = [x for x in lives if x.ended is None or x.delivered and now - x.ended < WEEK * 1000]
+    done = [x for x in recent if x.delivered]
+    pickups = [(x.ms(now, work_record.READY, until=x.picked_up), x) for x in recent]
+    values = {"hold": [x.ms(now, work_record.HOLD) for x in recent],
+              "pickup": [ms for ms, x in pickups if ms or x.picked_up],   # one on hold since it came could not be picked up
+              **{k: [x.ms(now, k) for x in done] for k in ("run", "line", "idle")}}
+    out = []
+    for key, label, says in PACES:
+        both = spread(values[key])
+        median, p95 = (round(ms / 1000, 3) for ms in both) if both else (None, None)
+        out.append({"key": key, "label": label, "median": median, "p95": p95, "orders": len(values[key]), "says": says})
+    return out
+
+
+def _span(sec: float | None) -> str:
+    return "none yet" if sec is None else f"{round(sec)} s" if sec < 60 else _hours(sec / HOUR)
+
+
+def pace_of_orders(conn: sqlite3.Connection, now: float) -> dict:
+    lives = work_record.read(conn, _stamp(now - WEEK))
+    return {"since": work_record.began(conn), "orders": len(lives), "times": pace(lives.values(), int(now * 1000))}
+
+
+def pace_lines(p: dict) -> list[str]:
+    since = datetime.fromtimestamp(_ts(p["since"])).astimezone().strftime("%-d %b %H:%M %Z") if p["since"] else "its first order"
+    return [f"Exact times since {since}, {p['orders']} orders; orders from before are left out"] + [
+        f"{t['label']}: median {_span(t['median'])}, p95 {_span(t['p95'])} ({t['orders']} orders; {t['says']})" for t in p["times"]]
 
 
 def lines(numbers: list[dict]) -> list[str]:

@@ -12,6 +12,8 @@ import re
 import sqlite3
 from typing import Any, Callable, Collection
 
+import work_record
+
 BEN = "ben"
 ACTIVE = ("open", "running", "waiting", "blocked")
 
@@ -129,11 +131,13 @@ def settle(conn: sqlite3.Connection, stamp: Callable[[str], str], answered: Coll
         if left == ids and status == r["status"]:
             continue
         ts = stamp(r["updated_at"] or "")
-        conn.execute(
-            "UPDATE orders SET after_ids = ?, status = ?, updated_at = ?, "
-            "started_at = CASE WHEN ? = 'running' AND status != 'running' THEN ? ELSE started_at END WHERE id = ?",
-            (_join(left), status, ts, status, ts, r["id"]),
-        )
+        gone = [i for i in ids if i not in left]
+        with work_record.because(conn, ", ".join("Ben answered" if is_ben(i) else f"#{i} delivered" for i in gone)):
+            conn.execute(
+                "UPDATE orders SET after_ids = ?, status = ?, updated_at = ?, "
+                "started_at = CASE WHEN ? = 'running' AND status != 'running' THEN ? ELSE started_at END WHERE id = ?",
+                (_join(left), status, ts, status, ts, r["id"]),
+            )
         if not left and status != r["status"]:
             freed.append({"id": int(r["id"]), "title": r["title"], "worker": r["worker"], "was": ids})
     return freed

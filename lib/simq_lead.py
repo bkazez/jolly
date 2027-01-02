@@ -82,6 +82,13 @@ class Leader:
         self.busy = None
         self.tidied = -TIDY_SEC
         self.table = None
+        self.why = {}         # id -> why it still waited at the last pass
+
+    def record(self, job, event, *args, **more):
+        try:
+            store.record(job, event, *args, **more)
+        except OSError as e:
+            note(f"#{job['id']} {event}, not recorded: {e}")
 
     def tick(self, job, what):
         """Seconds WHAT has been true of JOB since a pass first saw it."""
@@ -101,6 +108,10 @@ class Leader:
     def drop(self, job):
         """JOB is over: its room is free."""
         jid = job["id"]
+        end = store.read_json(store.ENDED / f"{jid}.json") or store.read_json(store.RUNS / f"{jid}.json", {})
+        _, cpu_sec, peak = self.usage(job)
+        self.record(job, "ended", end.get("ended"), exit=end.get("code"), cpu_sec=round(cpu_sec, 1), peak_gb=round(peak, 2),
+                    why=(job.get("stop") or {}).get("why") or ("" if "code" in end else "killed"))
         with contextlib.suppress(OSError):   # a full disk must not keep its room taken
             if job.get("started") and not (store.ENDED / f"{jid}.json").exists():
                 store.write_json(store.ENDED / f"{jid}.json", {"id": jid, "started": job["started"], "ended": time.time(),
@@ -113,12 +124,16 @@ class Leader:
             kept.pop(jid, None)
         self.unsaved.pop(jid, None)
 
+    def usage(self, job):
+        """(seconds JOB ran, CPU seconds it used, the most memory it held in GB), as far as it was watched."""
+        ran, cpu_sec = self.used.get(job["id"], [(job.get("ran") or 0.0, job.get("cpu_sec") or 0.0)])[-1]
+        return ran, cpu_sec, max(self.peaks.get(job["id"], 0.0), float(job.get("peak_gb") or 0.0))
+
     def learn(self, job):
         if not job.get("sig"):
             return
-        ran, cpu_sec = self.used.get(job["id"], [(job.get("ran") or 0.0, job.get("cpu_sec") or 0.0)])[-1]
+        ran, cpu_sec, peak = self.usage(job)
         cores = cpu_sec / ran if ran >= TAUGHT_SEC else None
-        peak = max(self.peaks.get(job["id"], 0.0), float(job.get("peak_gb") or 0.0))
         for path, seen in ((store.LEARNED, peak or None), (store.LEARNED_CORES, cores)):
             if seen is not None:
                 learned = store.read_json(path, {})
@@ -267,6 +282,7 @@ class Leader:
                 if job["state"] == "waiting":
                     job.update(state="placed", placed={**r["place"], "since": time.time()})
                     self.save(job)
+                    self.record(job, "started" if r.get("starts") else "queued", host=r["place"]["host"])
             elif job and r.get("note"):   # what its simq says of it (where it may run): never a change of its place in line
                 job.update(r["note"])
                 self.save(job)
@@ -276,11 +292,13 @@ class Leader:
                     job.pop("placed", None)
                     job.update(r.get("set") or {})
                     self.save(job)
+                    self.record(job, "queued", why=job.get("placement") or "")
             elif job and r.get("rm"):
                 if job["state"] == "placed":
                     signal_all([job["pid"]], signal.SIGTERM)   # its simq stops the command there, then is over
                 elif job["state"] == "waiting":
                     store.job_path(job["id"]).unlink(missing_ok=True)
+                    self.record(job, "ended", why="removed")
                     del jobs[job["id"]]
                 elif job.get("held"):
                     signal_all([job["holder"]] if job.get("holder") else [], signal.SIGTERM)
@@ -344,6 +362,8 @@ class Leader:
             for j in start:
                 j.update(state="running", started=time.time())
                 store.write_json(store.job_path(j["id"]), j)   # on a full disk nothing starts: its simq could not know
+                self.record(j, "started", j["started"], why=self.why.get(j["id"], ""))
+        self.why = why
         if now - self.tidied >= TIDY_SEC:
             self.tidied = now
             tidy()
