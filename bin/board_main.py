@@ -34,7 +34,7 @@
   board export / import         JSONL export/import for cross-machine sync
   board hook                    SessionStart/UserPromptSubmit/PreInvocation/PreToolUse hook
   board status                  board overview and active rooms
-  board health [--json]         the health of the whole system in four numbers, each with its limit and what to act on past it
+  board health [--json]         four numbers with their limits and what to act on past them, and the median and p95 of each kind of time a job has
   board watchdog [--act] [--json]  deterministic hourly fleet & perf check; --act wakes @overlord hourly with per-host CPU/RAM/queue table
   board sql [QUERY]             read-only SQL query, or schema + column hints when omitted
 
@@ -5468,8 +5468,8 @@ def cmd_health(args) -> int:
     with contextlib.closing(connect(readonly=True)) as conn:
         if args.order:
             return _print_order_times(conn, args.order, args.json)
-        numbers, pace = health.of_orders(conn, time.time()), health.pace_of_orders(conn, time.time())
-    print(json.dumps({"numbers": numbers, "pace": pace}) if args.json else "\n".join([*health.lines(numbers), *health.pace_lines(pace)]))
+        report = health.report(conn, time.time())
+    print(json.dumps(report) if args.json else "\n".join(health.report_lines(report)))
     return 0
 
 
@@ -5680,7 +5680,7 @@ def cmd_watchdog(args) -> int:
                 f"{ci_str} | orders 24h={ord_m['delivered_24h']} stalled={ord_m['stalled_count']} | "
                 f"{ops_str} | {dk_str} | findings={len(res['findings'])}"
             )
-            for line in health.lines(m["health"]):
+            for line in health.report_lines(m["health"]):
                 print(f"  {line}")
             for f in res["findings"]:
                 print(f"  [{f['severity'].upper()}] {f['code']}: {f['summary']}")

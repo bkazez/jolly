@@ -223,6 +223,15 @@ def pace_lines(p: dict) -> list[str]:
         f"{t['label']}: median {_span(t['median'])}, p95 {_span(t['p95'])} ({t['orders']} orders; {t['says']})" for t in p["times"]]
 
 
+def report(conn: sqlite3.Connection, now: float) -> dict:
+    """All an agent is told of the system's health, in `board health`, the hourly check and its post alike."""
+    return {"numbers": of_orders(conn, now), "pace": pace_of_orders(conn, now)}
+
+
+def report_lines(r: dict) -> list[str]:
+    return [*lines(r["numbers"]), *pace_lines(r["pace"])]
+
+
 def lines(numbers: list[dict]) -> list[str]:
     """A line for each number, for an agent to read."""
     return [f"{'PAST LIMIT' if n['over'] else 'ok'} {n['label']} {n['text']} ({n['says']})" + (f": {n['action']}" if n.get("action") else "") for n in numbers]
