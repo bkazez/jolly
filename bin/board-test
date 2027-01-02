@@ -7287,6 +7287,44 @@ def test_same_recording(tmp):
             mci._execute_project_ci_body, mci.select_ci_runners, mci.plan_parallel_assignments = body, runners, plan
 
 
+def test_agent_config(tmp):
+    from datetime import datetime, timezone
+    sys.path.insert(0, str(BOARD.parent.parent / "lib"))
+    import claude_config as cc
+    import watchdog as wd
+
+    fresh, loaded = Path(tmp) / "bare", Path(tmp) / "loaded"
+    (loaded / "skills" / "board").mkdir(parents=True)
+    (loaded / "skills" / "board" / "SKILL.md").write_text("x")
+    (loaded / "CLAUDE.md").write_text("rules")
+    fresh.mkdir()
+    (fresh / "settings.json").write_text("{}")
+    check("a ~/.claude with neither rules nor skills lacks both, a full one lacks nothing, a computer that does not report lacks nothing",
+          cc.lacks(cc.collect(fresh)) == ["CLAUDE.md", "skills"] and cc.lacks(cc.collect(loaded)) == [] and cc.lacks(None) == [],
+          json.dumps([cc.collect(fresh), cc.collect(loaded)]))
+
+    env = {**os.environ, "BOARD_DB": str(Path(tmp) / "cfg.db"), "BOARD_NO_SYNC": "1", "BOARD_NO_TMUX": "1", "BOARD_NO_CONTINUO": "1"}
+    run(env, "order", "ls")
+    db = sqlite3.connect(env["BOARD_DB"])
+    db.row_factory = sqlite3.Row
+    host = lambda name, workers, cfg: {"host": name, "local": False, "workers": workers, "active_workers": workers, "cpus": 4,
+                                       "load": 0.1, "load_1m": 0.1, "load_cap": 4, "claude_config": cfg}
+
+    def hourly(hosts):
+        res = wd.run_watchdog(db, now_dt=datetime.now(timezone.utc), active_work={"hosts": hosts}, cno_info={},
+                              continuo_dir=Path(tmp) / "none", disk_free_gb_override=500.0, ci_procs=[], code_paths=[],
+                              record=False, post_alert_fn=lambda t, b: 1)
+        return res, [f for f in res["findings"] if f["code"] == "agent_config_missing"]
+
+    res, found = hourly([host("ops", 9, cc.collect(fresh)), host("laptop", 0, cc.collect(fresh)),
+                         host("homebase", 3, cc.collect(loaded)), host("old", 2, None)])
+    check("the hourly check fails for the computer that runs agents and lacks the rules and skills, and names it and the fix",
+          len(found) == 1 and found[0]["details"]["hosts"] == {"ops": ["CLAUDE.md", "skills"]} and res["status"] != "ok"
+          and "ops" in found[0]["summary"] and "install-linux" in found[0]["summary"], json.dumps(found))
+    res, found = hourly([host("ops", 9, cc.collect(loaded))])
+    check("control: the same computer with rules and skills raises nothing", found == [], json.dumps(found))
+
+
 def test_watchdog(_wd_tmp_s):
     sys.path.insert(0, str(BOARD.parent.parent / "lib"))
     import mix_ci as _mci29
@@ -16771,6 +16809,7 @@ GROUPS = {
     "liveness": test_liveness,
     "watchdog": test_watchdog,
     "same_recording": test_same_recording,
+    "agent_config": test_agent_config,
     "queue": test_queue,
     "attention": test_attention,
     "eval_push": test_eval_push,
